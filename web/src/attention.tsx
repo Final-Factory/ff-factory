@@ -9,7 +9,7 @@ import { splitMedia } from '../../shared/ask';
 import { cardQuestions } from '../../shared/questionCard';
 import { summarizeToolInput, toolDisplayName } from './components/toolSummary';
 import { isPortalHash } from '../../shared/ledgerScope';
-import { openWait, PageBaseContext, sessionIndex, setTabWaiting } from './store';
+import { forgetTabWaiting, openWait, PageBaseContext, sessionIndex, setTabWaiting, useStore } from './store';
 import { BASE } from './base';
 import { isOpenWork, navigate, useNow, useWorkLive, type Route } from './util';
 
@@ -179,7 +179,13 @@ function Computed({ app, children }: { app: AppState; children: ReactNode }) {
   // are ended, so only the shown page sets it).
   const base = useContext(PageBaseContext);
   const n = value.list.items.length;
-  useEffect(() => setTabWaiting(base ?? BASE, n), [base, n]);
+  // w11643: not from the saved copy a page draws before its live state: what it holds may be answered since.
+  const counted = useStore((s) => s.shell === null) && !!app.me;
+  useEffect(() => {
+    if (!counted) return;
+    setTabWaiting(base ?? BASE, n);
+    return () => forgetTabWaiting(base ?? BASE);
+  }, [base, n, counted]);
   return <OnYouContext.Provider value={value}>{children}</OnYouContext.Provider>;
 }
 

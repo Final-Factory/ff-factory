@@ -4,8 +4,10 @@
 //
 // - the switch: config machines.githubFromVault, per machine (true, false or { "*": …, "<id>": … }), with the machine id "portal" for the
 //   portal's own gh reads (PR states, CI checks). Off by default: until it is on, every caller uses the credential it had;
-// - the portal's gh calls run with GH_TOKEN of the person the work is for (ghRunner), falling back to the portal's own
-//   gh login when the person has no usable token or GitHub refuses theirs;
+// - the portal's gh calls run with GH_TOKEN of the person the work is for (ghRunner). When the person has no usable token
+//   or GitHub refuses theirs, config machines.githubVaultOnly decides (w11633, docs/vault.md section 13.9): off, the portal's
+//   own gh login answers and the log says so; on, the call fails and says what the vault lacks;
+// - each daemon's own git and gh use a vault token too (daemonToken), sent to it by server/machines.ts pushOwnGithub;
 // - every token is probed (GET /user and a few reads per repository): its GitHub account, its expiry, which reads it
 //   has; a 401 marks it bad and no run gets it until it is rotated. A value is never logged: names and last four only.
 import type { Config } from './config.ts';
@@ -17,7 +19,8 @@ import { ghRepoOf } from '../shared/githubAppRoute.ts';
 import type { GithubApps } from './githubApps.ts';
 import { noteGhCall } from './ghBudget.ts';
 import { throttledRun } from './ghThrottleHub.ts';
-import { fingerprintOf } from './vault.ts';
+import { fingerprintOf, unattributedPerson } from './vault.ts';
+import { GITHUB_LOG_ONLY, GITHUB_REFUSED, NO_VAULT_GITHUB, NO_VAULT_GITHUB_TOKEN } from '../shared/ghLogin.ts';
 import { noreplyIdentity } from './publicGit.ts';
 
 /** The machine id machines.githubFromVault uses for the portal's own GitHub reads. */
@@ -44,6 +47,21 @@ export function githubFromVault(cfg: Pick<Config, 'machines'>, machineId: string
 export function portalFromVault(cfg: Pick<Config, 'machines' | 'cellMode'>): boolean {
   return !!cfg.cellMode || githubFromVault(cfg, PORTAL_MACHINE);
 }
+
+/**
+ * Whether a GitHub call with no usable vault token is refused on a machine ("portal": the portal's own calls) instead of using
+ * the computer's own gh login (config machines.githubVaultOnly, w11633; default no: the login answers and the log says so).
+ */
+export function githubVaultOnly(cfg: Pick<Config, 'machines'>, machineId: string): boolean {
+  const u = cfg.machines?.githubVaultOnly;
+  return typeof u === 'object' ? (u[machineId.toLowerCase()] ?? u['*'] ?? false) : u === true;
+}
+
+/** What a daemon gets for its own git and gh: a vault token and its name, or why there is none (never a person's words). */
+export type DaemonToken = { token: string; label: string; missing?: undefined } | { token?: undefined; label?: undefined; missing: string };
+
+/** How many different log-only lines one portal process keeps count of: each is said once. */
+const SAID_MAX = 2000;
 
 /**
  * Whose GitHub token a request's portal-side reads use: the person whose tokens its runs get (docs/vault.md section 10):
@@ -131,7 +149,7 @@ const access = (status: number, notFound: GithubAccess = 'not-selected'): Github
 
 export interface GithubTokensOptions {
   vault: () => Vault | undefined;
-  cfg: Pick<Config, 'machines' | 'cellMode'>;
+  cfg: Pick<Config, 'machines' | 'cellMode' | 'vault'>;
   fetch?: Fetch;
   /** gh, for the portal's calls; tests give their own. */
   run?: Runner;
@@ -296,22 +314,73 @@ export class GithubTokens {
   }
 
   /**
-   * The token the portal's own `git` uses for a GitHub repository (w11565, server/portalGit.ts): undefined on the main
-   * portal, whose account has a login. In a project's cell, a GitHub App's token for the repository, else the system
-   * payer's vault token; with neither, `missing` says what to add.
+   * The token the portal's own `git` uses for a GitHub repository (w11565, w11633, server/portalGit.ts): a GitHub App's
+   * token for the repository, else the system payer's vault token. With neither, `missing` says what to add, in a project's
+   * cell (which has no login) and under machines.githubVaultOnly; else undefined, the main portal's own login, and the log
+   * says so. Undefined too where the portal's calls do not use the vault at all.
    */
   gitAccess(repo: string): { token: string; missing?: undefined } | { token?: undefined; missing: string } | undefined {
-    if (!this.o.cfg.cellMode) return undefined;
+    if (!portalFromVault(this.o.cfg)) return undefined;
     const payer = this.o.payer?.();
-    const token = this.o.apps?.forPortal(payer, repo)?.token ?? this.tokenFor(undefined)?.token;
+    const own = () => {
+      const t = this.tokenFor(undefined)?.token;
+      // Outside a cell, a token the last probe saw refused on this repository is no token for it.
+      return this.o.cfg.cellMode || !payer || this.canReachRepo(payer, repo) ? t : undefined;
+    };
+    const token = this.o.apps?.forPortal(payer, repo)?.token ?? own();
     if (token) return { token };
+    if (!this.o.cfg.cellMode && !this.ownLogin(`git for ${repo}`)) return { missing: NO_VAULT_GITHUB };
+    if (!this.o.cfg.cellMode) return undefined;
     return { missing: `this project's vault has no usable GitHub token for ${payer ?? 'its system payer'} (Settings, Token vault, on this project's page)` };
   }
 
+  private readonly said = new Set<string>();
+
   /**
-   * A gh runner for `person`'s work. With their token: a 401 marks it bad and the call is made again on the portal's own
-   * login; a 403 is noted as the token's last error (a permission it lacks) and made again the same way, except a refused
-   * statusCheckRollup, which no fine-grained token can read (the caller reads Actions runs instead).
+   * Whether `what`, which has no vault token to use, may use the portal's own gh login (w11633): yes while
+   * machines.githubVaultOnly is off for "portal". Said once per `what` either way, so a grep of the log lists every use.
+   */
+  ownLogin(what: string): boolean {
+    const refused = githubVaultOnly(this.o.cfg, PORTAL_MACHINE);
+    const line = refused ? `github: portal: ${what}: ${NO_VAULT_GITHUB} ${GITHUB_REFUSED}` : `github: portal: ${what}: no vault token for it, so the portal's own gh login answers; machines.githubVaultOnly would refuse it ${GITHUB_LOG_ONLY}`;
+    if (!this.said.has(line) && this.said.size < SAID_MAX) {
+      this.said.add(line);
+      this.o.log?.(line);
+    }
+    return !refused;
+  }
+
+  /** What a gh call the portal's guard or publicity check makes adds to its environment (server/ownGh.ts). */
+  ownGhEnv(what: string): Record<string, string> {
+    if (!portalFromVault(this.o.cfg)) return {};
+    const token = this.tokenFor(undefined)?.token;
+    if (token) return { GH_TOKEN: token };
+    return this.ownLogin(what) ? {} : { GH_TOKEN: NO_VAULT_GITHUB_TOKEN };
+  }
+
+  /**
+   * The vault token a machine's daemon uses for its own git and gh (w11633): fetches, clones, clean-up's pushed checks, its
+   * tools. Nobody asked for that work by name, so it is the token of config vault.unattributed's `intake` person, else the
+   * system payer's. `missing` says what to do about there being none.
+   */
+  daemonToken(machineId: string): DaemonToken {
+    if (!githubFromVault(this.o.cfg, machineId)) return { missing: 'machines.githubFromVault is off for it' };
+    const v = this.o.vault();
+    if (!v) return { missing: 'the vault is not open' };
+    const people = [...new Set([unattributedPerson(this.o.cfg, 'intake'), this.o.payer?.()].filter((p): p is string => !!p))];
+    for (const userId of people) {
+      const s = v.forRun({ machineId, role: 'workers', userId }, { claude: false, github: true, githubUsable: this.usable });
+      if (s.github && s.env.GH_TOKEN) return { token: s.env.GH_TOKEN, label: `${s.github.name} …${s.github.last4}` };
+    }
+    const bad = v.list().filter((e) => e.kind === 'github' && !e.disabled && this.unusable(e.fingerprint));
+    return { missing: `the vault has no usable GitHub token for ${people.join(' or ') || 'its system payer'}${bad.length ? ` (${bad.map((e) => `${tokenName(e)}: ${this.unusable(e.fingerprint)}`).join('; ')})` : ''}` };
+  }
+
+  /**
+   * A gh runner for `person`'s work. With their token: a 401 marks it bad, and a 403 is noted as the token's last error (a
+   * permission it lacks), except a refused statusCheckRollup, which no fine-grained token can read (the caller reads Actions
+   * runs instead). Refused, or with no token at all, the call is made on the portal's own login only while
+   * machines.githubVaultOnly is off (ownLogin); on, it fails and says why.
    */
   runner(person: string | undefined, what: string): Runner {
     const raw = this.o.run ?? runProc;
@@ -342,6 +411,7 @@ export class GithubTokens {
       }
       const t = this.tokenFor(person);
       if (!t) {
+        if (cmd === 'gh' && portalFromVault(this.o.cfg) && !this.ownLogin(what)) return { code: 1, stdout: '', stderr: NO_VAULT_GITHUB };
         // The portal's own login: its rate limit is noted and cleared the same way (a successful call is the first good one).
         const r = await run(cmd, args, { ...opts, env: plain });
         const login = this.health.get(PORTAL_LOGIN.fingerprint);
@@ -372,7 +442,7 @@ export class GithubTokens {
       if (!refused && !DENIED.test(said)) return r;
       const line = said.trim().split('\n')[0].slice(0, 160);
       this.noteError(t.entry, `${what}: ${refused ? 'refused (401), not used again until it is rotated or passes a probe' : 'a permission is missing (403)'}: ${line}`, refused);
-      return run(cmd, args, { ...opts, env: plain });
+      return this.ownLogin(`${what} (GitHub refused ${tokenName(t.entry)})`) ? run(cmd, args, { ...opts, env: plain }) : r;
     };
   }
 
@@ -391,7 +461,7 @@ export class GithubTokens {
 
   /**
    * The vault GitHub entry `person`'s runs on `machineId` would get, by name and last four ("vault-ben-github …abcd"), or
-   * undefined (the machine's own gh login): what placement and the worker's brief say of workflow pushes there (w1463).
+   * undefined.
    * Never the token, and nothing is noted as a use.
    */
   entryFor(machineId: string, person: string | undefined): string | undefined {
@@ -412,8 +482,8 @@ export class GithubTokens {
   }
 
   /**
-   * Probe each token not probed within PROBE_EVERY_MS (a new or rotated one at once), and the portal's own gh login (D7)
-   * the same way; `force` probes all now (the vault page's "Re-check now"). Reports each one that turns bad or recovers.
+   * Probe each token not probed within PROBE_EVERY_MS (a new or rotated one at once), and, where the portal's calls do not
+   * use the vault, its own gh login (D7) the same way; `force` probes all now (the vault page's "Re-check now"). Reports each one that turns bad or recovers.
    */
   async tick(force = false): Promise<void> {
     if (this.probing) return;
@@ -421,7 +491,8 @@ export class GithubTokens {
     try {
       const due = (this.o.vault()?.githubTokens() ?? []).filter(({ entry }) => this.due(this.of(entry), force));
       await Promise.all(due.map(({ entry, token }) => this.probe(entry, token)));
-      if (this.o.probePortalLogin !== false) {
+      // The portal's own login matters only where its calls do not use the vault (w11633).
+      if (this.o.probePortalLogin !== false && !portalFromVault(this.o.cfg)) {
         const h = this.of(PORTAL_LOGIN);
         h.portal = true;
         if (this.due(h, force)) await this.probeWith(h, ghReader(this.o.run ?? runProc, this.o.now));

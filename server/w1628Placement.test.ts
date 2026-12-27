@@ -40,14 +40,14 @@ test('w1628: only a release build is build work (w1639: only an urgent one); tim
 test('w1639 (was w1628): an urgent release stays on BEAST with a timed leg queued there, and goes to LothDesktop only when BEAST is offline', () => {
   const beast = box('beast', 8, 'win32', { benchQueue: timed(2) });
   const loth = box('lothdesktop', 4, 'win32');
-  const stay = pickComputer([beast, loth], undefined, {}, 'game', false, 'build')!;
+  const stay = pickComputer([beast, loth], undefined, {}, 'game', 'build')!;
   assert.equal(stay.pick.id, 'beast');
   assert.match(stay.why, /it has 2 timed runs in its bench queue, running or waiting \(the first: probe A round 1\): the release's exclusive tickets go first after the leg running now/);
-  const off = pickComputer([{ ...beast, online: false }, loth], undefined, {}, 'game', false, 'build')!;
+  const off = pickComputer([{ ...beast, online: false }, loth], undefined, {}, 'game', 'build')!;
   assert.equal(off.pick.id, 'lothdesktop');
   assert.match(off.why, /^Urgent release work goes to the first with room in placement\.build \(beast > lothdesktop/);
   // BEAST online but full: the general placement answers, and the note says an urgent release clears BEAST first.
-  const full = pickComputer([{ ...beast, freeSandboxes: 0, sandboxes: 8 }, { ...loth, online: false }, box('m3', 2, 'darwin')], undefined, {}, 'game', false, 'build')!;
+  const full = pickComputer([{ ...beast, freeSandboxes: 0, sandboxes: 8 }, { ...loth, online: false }, box('m3', 2, 'darwin')], undefined, {}, 'game', 'build')!;
   assert.match(full.why, /beast is busy \(no free sandbox .*\): an urgent release clears it first \(build_plan coming with its work_id\), then goes there/);
 });
 
@@ -65,8 +65,8 @@ test('w1628: timed work goes to the smallest computer with room and no timed leg
   assert.equal(pickTimed([beast, { ...loth, live: 8, midTurn: 8 }], {}, 'timed:win32')!.pick.id, 'beast');
   assert.equal(pickTimed([beast, loth], { hold: { lothdesktop: 'a build' } }, 'timed:win32')!.pick.id, 'beast');
   assert.equal(pickTimed([beast, loth], {}, 'timed:darwin'), undefined);
-  assert.match(pickComputer([beast, loth], undefined, {}, 'game', false, 'timed:darwin')!.why, /^timed work, but no computer on darwin has room; so the general placement/);
-  assert.match(pickComputer([beast, loth, m3], undefined, {}, 'game', false, 'timed')!.why, /machines that have a smaller number of editors or slots"\): m3 \(large, 4 agent slots, 2 editors, 1 live\) > lothdesktop .* > beast /);
+  assert.match(pickComputer([beast, loth], undefined, {}, 'game', 'timed:darwin')!.why, /^timed work, but no computer on darwin has room; so the general placement/);
+  assert.match(pickComputer([beast, loth, m3], undefined, {}, 'game', 'timed')!.why, /machines that have a smaller number of editors or slots"\): m3 \(large, 4 agent slots, 2 editors, 1 live\) > lothdesktop .* > beast /);
   assert.ok(capacityLines([beast, loth, m3]).some((l) => /^Next timed work \(benchmarks, perf A\/Bs and probes; on the platform it names, w1628\): m3 /.test(l)));
 });
 

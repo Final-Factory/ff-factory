@@ -89,6 +89,7 @@ import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
+import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
 import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, lingeringRefusal, realHostProcs, removeHostDir, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
@@ -104,7 +105,7 @@ import { splitFolderState } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
-import { LOGIN_NOT_LENT, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
+import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
@@ -178,6 +179,8 @@ import { publishedFile, readPublished, recordPublished } from '../server/publish
 import { Borrowers } from '../server/borrowers.ts';
 import { SessionSweeper, sweepSettings } from '../server/sessionSweep.ts';
 import { FfuBusyRetry } from './ffuBusyRetry.ts';
+import { clearFfuSlots } from './ffuSlotClear.ts';
+import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
@@ -207,7 +210,7 @@ import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn,
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
-import { FfuSlotAutoSweep } from './ffuSlotAutoSweep.ts';
+import { FfuSlotAutoSweep, slotGivenBack } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
@@ -295,7 +298,7 @@ import { PauseStop } from './pauseStop.ts';
 import { trayView } from './pauseRules.ts';
 import { TrayHost, trayInstance } from './tray.ts';
 import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './firefox.ts';
-import { GhLoginWatch, LOOK_EVERY_MS as GH_LOOK_EVERY_MS, lookHostsFile, type GhLoginDeps } from './ghLogin.ts';
+import { ownGithub, useVaultGithub } from './vaultGithub.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
@@ -319,6 +322,8 @@ import { ANOTHER_PROJECT, DISK_CRITICAL_GB_DEFAULT, machinePlatformOf, withStand
 import { isMainModule } from './isMain.ts';
 import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
+import { MainRunners } from './mainRunners.ts';
+import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import { ADMISSION_TAG, askAdmission, reportToParentFull, type MachineHolds } from './childAdmission.ts';
 import { ChildDaemons } from './childDaemons.ts';
 import { readChildFence } from './childFence.ts';
@@ -823,6 +828,8 @@ export interface DaemonConfig {
    */
   childFenceMode?: 'warn' | 'on';
   childGithubMode?: 'warn' | 'on';
+  /** w11556: the same two rules for one project of this computer, over the two above: `{ "<project>": { "childGithubMode": "warn" } }`. */
+  childRuleModes?: Record<string, { childFenceMode?: 'warn' | 'on'; childGithubMode?: 'warn' | 'on' }>;
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
@@ -1182,8 +1189,6 @@ export interface Probes {
   usage: (claude: string | undefined) => Promise<{ reply: UsageReply; account: AccountIdentity }>;
   /** Git Bash's /tmp, made when missing (Windows; server/gitBashTmp.ts). Tests leave it out: the host's is not theirs. */
   bashTmp?: () => Promise<{ dir?: string; made: boolean; error?: string }>;
-  /** gh, for the machine's gh login and its token's scopes (w1463, machine/ghLogin.ts). Tests leave it out: the host's gh is not theirs. */
-  gh?: GhLoginDeps['run'];
   /** The Steam client's keys, files and process (w2459, machine/steamClient.ts). Tests leave it out: the host's Steam is not theirs. */
   steam?: () => SteamClientDeps;
   /** Starting the installed Steam client in the desktop session (w6727, machine/steamStart.ts), Windows only. Tests leave it out. */
@@ -1195,7 +1200,6 @@ const REAL_PROBES: Probes = {
   // the machine's own login stays in the legacy folder (w5305: the Keychain entry's name follows CLAUDE_CONFIG_DIR on macOS)
   usage: (claude) => planUsageOffLoop(usageEnv(loginClaudeEnv(process.env)), { cwd: HOME, claudeExecutable: claude }),
   bashTmp: () => ensureGitBashTmp(),
-  gh: run,
   steam: realSteamDeps,
   steamStart: realSteamStartDeps,
 };
@@ -1496,8 +1500,6 @@ export class Daemon {
   private leavingsKept: Leaving[] = [];
   /** The machine's limit on light folders while they are retired there, as the portal last said. */
   private lightLimit?: number;
-  /** The machine's gh login and its token's scopes, names only (w1463, machine/ghLogin.ts); none when the probes have no gh. */
-  private ghLogin?: GhLoginWatch;
   /** The machine's Steam client: installed, running, signed in, as which account (w2459, machine/steamClient.ts). */
   private steamClient?: SteamClientWatch;
   /** What it last sent of the supervisor's self-reboot file (w6792), as JSON: sent again only when it changes, and after each hello. */
@@ -1604,6 +1606,11 @@ export class Daemon {
     sweep: () => (
       this.keepCheckoutPin(),
       this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode() }), ffuSlotOwnedPaths(this.cfg.root!))
+    ),
+    // w11648: on warn too, the released and saved slots above the count a person set.
+    retire: () => (
+      this.keepCheckoutPin(),
+      this.sharedWrite(() => runFfuSlotSweep({ root: this.cfg.root!, factsFile: cleanupFactsFile(appDirOfConfig(this.cfg)), max: liveFfuSlotMax(this.cfg.root!), checkoutPin: this.checkoutPinMode(), overCount: true }), ffuSlotOwnedPaths(this.cfg.root!))
     ),
     log,
   });
@@ -2318,6 +2325,7 @@ export class Daemon {
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
         holds: () => this.machineHolds(),
+        steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
         reportReply: (project) => ({
           paused: this.pause.current(),
@@ -2325,6 +2333,8 @@ export class Daemon {
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
+          // w11634: only a full-profile project is shown the runners' names and folders
+          ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
         }),
         onFullProfileChange: (active) => {
           log(`full-profile child ${active ? 'active: parent yielding game sandboxes and Unity slots' : 'inactive: parent resuming game sandboxes and Unity slots'}`);
@@ -2489,6 +2499,7 @@ export class Daemon {
     // w8946: machine-wide CI runner managers run ONLY in the parent daemon, never in a child daemon.
     // w11583: that is every one of them, and the state files they keep in the worker root, which a full-profile child shares.
     const runnersMine = ownsCiRunners(cfg);
+    if (!runnersMine) this.mainRunners = new MainRunners();
     const machineReal = real && runnersMine;
     const runnerStateRoot = runnersMine ? cfg.root : undefined;
     this.realRun = real;
@@ -4006,6 +4017,38 @@ export class Daemon {
     });
   }
 
+  private clearingFfuSlots = false;
+  /** w11640: the target folders of named, released ffu slots (machine/ffuSlotClear.ts): no pass, so staleOutput and the timed passes' settings are not read. */
+  private async clearFfuSlots(o: { slots: string[]; dryRun?: boolean; by: string }): Promise<FfuSlotClearResult> {
+    if (!this.cleansRoot()) throw new Error("this computer's disk is cleaned by its main daemon, for every project on it: ask for the pass in the main portal (w11545)");
+    if (this.pool.listUnread) throw new Error(this.pool.listUnread);
+    const root = this.cfg.root;
+    if (!root) throw new Error('this computer has no worker install folder, so it has no ffu slots');
+    if (this.clearingFfuSlots) throw new Error('another ffu_slots clean-up is running on this computer; try again in a few minutes. Nothing was removed by this one.');
+    this.clearingFfuSlots = true;
+    try {
+      const r = await clearFfuSlots(
+        {
+          root,
+          guard: () => this.cleanupGuard(),
+          procs: () => (this.freshProcs ?? this.procs)(),
+          places: () => this.procPlaces(),
+          around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
+          record: (e) => {
+            appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
+            this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
+          },
+          log,
+        },
+        o,
+      );
+      for (const x of r.rows) if (x.outcome === 'removed') this.ffuSized(x.slot, 0);
+      return r;
+    } finally {
+      this.clearingFfuSlots = false;
+    }
+  }
+
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
   private cleanupBusyNow() {
     // Only what the shared rule planned: under off and warn the older rule (w9594) has the same rule name and its own waits.
@@ -5191,7 +5234,7 @@ export class Daemon {
     const mode = closedCloneMode(this.cfg.closedCloneRescueMode);
     if (!root || mode === 'off' || !this.welcomed || !this.owners) return [];
     const idOf = (dir: string) => path.basename(dir).replace(/^ffa-/i, '');
-    const token = async () => (await this.machineGhRead()).GH_TOKEN;
+    const token = async () => (await this.machineGhRead('the rescue of closed workers\' clones')).GH_TOKEN;
     const until = Date.now() + 5 * 60_000;
     const appDir = appDirOfConfig(this.cfg);
     const say = (line: string) => log(`clean-up: ${line} (w11194)`);
@@ -5486,6 +5529,7 @@ export class Daemon {
       ...(this.pool.isSettled && this.currentPool()?.diskCriticalGB !== undefined ? { criticalFreeGB: this.currentPool()!.diskCriticalGB } : {}),
       // w8726: the pool's warning line; an ffu-slot take keeps a cold build from taking free disk below it (ffuSlotAdmission.ts).
       ...(this.pool.isSettled && this.currentPool()?.diskWarnGB !== undefined ? { warnFreeGB: this.currentPool()!.diskWarnGB } : {}),
+      ...(this.pool.isSettled && this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure === 'normal' ? { steadyFfu: true } : {}), // w11648: the usual rules under memory pressure, and while it is not known
       ...(this.timed ? { timedRuns: this.timed.active() } : {}),
       // w5280: the pool's Library seed, whose stale cache entries ff-leftovers lists (cleanupFolders.ts judgeSeedLibraryPath).
       ...(this.currentPool()?.librarySeed ? { librarySeed: this.currentPool()!.librarySeed } : {}),
@@ -5843,16 +5887,9 @@ export class Daemon {
     } else this.pause.setTray(process.platform === 'win32' ? 'off (daemon.json tray)' : 'none (Windows only)');
     // w7646: after the link to the portal and the tray: the slot homes are filled in the background, never before them.
     this.startSlotHomes();
-    // The machine's gh login and its token's scopes (w1463): read now, every 30 minutes, and when gh's hosts file changes.
     // w7004 step 4: decide the pinned gh now, so every gh the daemon runs from here on is the same one (trustedGh too).
-    const pinnedGhExe = this.pinnedGhDecision();
+    this.pinnedGhDecision();
     void this.lookAtPinnedTools();
-    if (this.probes.gh && !lendsNoLogin(this.cfg)) {
-      const probe = this.probes.gh;
-      this.ghLogin = new GhLoginWatch({ run: (cmd, args, o) => probe(cmd === 'gh' && pinnedGhExe ? pinnedGhExe : cmd, args, o), look: () => lookHostsFile(), now: () => new Date(), send: (gh) => this.send({ type: 'gh_login', gh }), log: (line) => log(line) });
-      this.timers.push(setInterval(this.timerFn('ghLogin.tick', () => void this.ghLogin!.tick()), GH_LOOK_EVERY_MS));
-      if (!this.pause.paused) void this.ghLogin.tick();
-    }
     // The machine's Steam client (w2459): read now and every 5 minutes, for pair runs that need Steam.
     if (this.probes.steam) {
       this.steamClient = new SteamClientWatch({ ...this.probes.steam(), send: (steam, desktop) => this.send({ type: 'steam_client', steam, ...(desktop ? { desktop } : {}) }), log: (line) => log(line) });
@@ -6097,7 +6134,7 @@ export class Daemon {
         procs: realHostProcs(),
         folders: () => hostFolders(this.hostsRoot),
         protocol: HOST_PROTOCOL,
-        followed: (id) => !!this.hostSessions.get(id)?.followed,
+        followed: (id) => !!this.hostSessions.get(id)?.followed || this.leftHosts.isStarting(id),
         stranger: (id) => this.hostStranger(id),
         sandboxOf: (dir) => hostPlace(dir)?.sandbox,
         lastWrite: folderLastWrite,
@@ -6353,6 +6390,7 @@ export class Daemon {
 
   shutdown() {
     this.stopped = true;
+    this.leftHosts.stop();
     // w8913 S3: the children stop with their parent (their agents run on in their hosts, as the parent's do).
     void this.children?.stopAll();
     // w8095 finding 2: the build tools an exclusive bench turn paused run again (exitWhenWritten waits for it)
@@ -6647,7 +6685,7 @@ export class Daemon {
 
   /** w5916: tell the portal what a hold does to this machine's CI runners (draining, stopped), when that changes. */
   sendRunnerHold() {
-    const report = this.loadGate.holdReport() ?? null;
+    const report = this.mainRunners ? this.mainRunners.hold(Date.now()) : (this.loadGate.holdReport() ?? null);
     const key = JSON.stringify(report);
     if (key === this.runnerHoldKey || this.ws?.readyState !== WebSocket.OPEN) return;
     this.runnerHoldKey = key;
@@ -6671,13 +6709,23 @@ export class Daemon {
 
   /** The last ci_runners report sent on this link (w9551), without its time, so it goes only when it changes. */
   private ciRunnersKey?: string;
+  /** The last look's report, for a full-profile child's portal (w11634). */
+  private ciRunnersLast?: CiRunnersReport;
+  /** w11634: a project's daemon only: the main daemon's word on the runners, for this daemon's portal. */
+  private mainRunners?: MainRunners;
 
   /** w9551: look at the CI runners (machine/ciRunnerScale.ts) and tell the portal their state when it changed. */
   async sendCiRunners() {
+    if (this.mainRunners) {
+      const passed = this.ws?.readyState === WebSocket.OPEN ? this.mainRunners.next(Date.now()) : undefined;
+      if (passed) this.send({ type: 'ci_runners', report: passed });
+      return;
+    }
     const report = await this.ciRunnerScale?.tick().catch((e: unknown) => {
       log(`ci runners: the look failed: ${(e as Error).message}`);
       return undefined;
     });
+    if (report) this.ciRunnersLast = report;
     if (!report || this.ws?.readyState !== WebSocket.OPEN) return;
     const key = JSON.stringify({ ...report, at: '' });
     if (key === this.ciRunnersKey) return;
@@ -7058,6 +7106,8 @@ export class Daemon {
       ...MOVE_RESCUE_HELLO,
       // It keeps GitHub App installation tokens for its runs (w1519, gh_app_tokens).
       ...(this.ghApp ? { ghApp: true } : {}),
+      // Its own git and gh run on a vault token the portal sends (w11633, own_github).
+      ownGithub: true,
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
       liveView: true,
       liveIdleClose: true,
@@ -7129,9 +7179,6 @@ export class Daemon {
     this.calls.linkUp();
     this.reportSandboxes();
     void this.reportStats();
-    // The last gh login reading (w1463): a portal that restarted, or a new one, has it at once.
-    this.ghLogin?.resend();
-    if (lendsNoLogin(this.cfg)) this.send({ type: 'gh_login', gh: { checkedAt: new Date().toISOString(), ok: false, error: LOGIN_NOT_LENT } }); // w11548
     this.steamClient?.resend();
     // w6792: a portal that restarted has the self-reboot state at once, and the supervisor sees this daemon linked now.
     this.selfRebootSent = undefined;
@@ -7263,7 +7310,8 @@ export class Daemon {
   private refreshFfuReport() {
     // w11555: ffu-slot starts its git in a process of its own, outside a light child's fence, and a light project has no ffu slots.
     if (fencesAll(this.cfg)) return;
-    if (!this.cfg.root || this.ffuReporting || Date.now() - this.ffuReportAt < FFU_REPORT_MS) return;
+    if (!this.cfg.root || this.ffuReporting) return;
+    if (Date.now() - this.ffuReportAt < FFU_REPORT_MS) return void this.lookForFreedSlot(this.cfg.root);
     this.ffuReporting = true;
     this.ffuReportAt = Date.now();
     const root = this.cfg.root;
@@ -7278,6 +7326,23 @@ export class Daemon {
         void this.dropRetired();
       })
       .finally(() => void (this.ffuReporting = false));
+  }
+
+  private slotLooking = false;
+  /** w11648: a slot given back since the last report is reported now, so the next worker in line is woken. One small read, off the event loop. */
+  private async lookForFreedSlot(root: string): Promise<void> {
+    if (this.slotLooking || !this.ffuReport?.slots.some((s) => s.holder)) return;
+    this.slotLooking = true;
+    try {
+      const { slots } = JSON.parse(await fs.promises.readFile(path.join(root, FFU_SLOTS_DIR, 'slots.json'), 'utf8')) as { slots?: { id: string; holder?: string }[] };
+      if (!Array.isArray(slots) || this.ffuReporting || !slotGivenBack(this.ffuReport, slots)) return;
+      this.ffuReportAt = 0;
+      this.refreshFfuReport();
+    } catch {
+      // Being written, or gone: the next look or the next report says it.
+    } finally {
+      this.slotLooking = false;
+    }
   }
 
   private droppingRetired = false;
@@ -7346,6 +7411,12 @@ export class Daemon {
     if (was === count) return;
     log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
     this.ffuReportAt = 0;
+  }
+
+  /** w11648: this computer's memory pressure as last read (a Mac says it), when it is not normal. */
+  private memPressed(): 'warn' | 'critical' | undefined {
+    const p = this.lastStats?.stats.memPressure;
+    return p === 'warn' || p === 'critical' ? p : undefined;
   }
 
   /** RAM in use, %: the last stats (a Mac's counts file cache as free), else Windows' own numbers; undefined: unknown. */
@@ -8494,7 +8565,8 @@ export class Daemon {
     // w5553/w5560: the owner's secrets (gh login, ~/.ssh, browser profiles, the Keychain) are closed with the read fence,
     // on its own off switch; the gh folder stays open only to a run with no GitHub token at all (ownerReadDenied).
     // w5747: wired in ownerSecrets.ts ownerRunWiring, whose test pins what follows the switch and what follows the token.
-    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) });
+    const ow = ownerRunWiring({ sandbox: !!spec.sandbox, enforced: !readOff, platform: process.platform, home: os.homedir(), env: process.env, specEnv: spec.env, root: this.cfg.root, machineGh: () => this.machineGh(), child: lendsNoLogin(this.cfg) || ownGithub.vaultOnly });
+    if (!hasOwnGithub(spec.env) && !lendsNoLogin(this.cfg)) ownGithub.note(`agent ${info.id}`);
     const { ghMachine, owner } = ow;
     const lock = lockArgs ? { writeLock: readOff ? lockArgs : [...lockArgs, ...this.readLock, ...owner.flatMap((o) => ['--no-read', o]), ...(owner.length ? ownerSocketDenyArgs(process.env.XDG_RUNTIME_DIR) : []), ...(ownDir ? ['--read', ownDir] : [])], ...(this.lockMemo?.transcripts ? { writeLockTranscripts: this.lockMemo.transcripts } : {}), ...(scope ? { writeLockSlotClaude: { sandbox: scope.sandbox, claudeHome: scope.claudeHome, claudeDir: scope.claudeDir } } : {}) } : {};
     const unslotted = spec.sandbox ? this.workerFence : undefined;
@@ -8756,15 +8828,20 @@ export class Daemon {
     this.ghReading = machineGhToken()
       .then((token) => {
         this.ghMemo = { at: Date.now(), token };
-        if (had !== Boolean(token)) log(token ? 'owner secrets: runs with no vault GitHub token get the machine gh login as GH_TOKEN (w5548)' : "owner secrets: gh auth token gave no machine login token; runs with no vault GitHub token fall back to the login's folder (w5548)");
+        // Only what a run with no vault token would get while machines.githubVaultOnly is off; a login that gives none is no problem (w11633).
+        if (token && !had) log('owner secrets: a run with no vault GitHub token gets the machine gh login as GH_TOKEN while machines.githubVaultOnly is off (w5548, w11633)');
       })
       .finally(() => (this.ghReading = undefined));
     return this.ghReading;
   }
 
-  /** machineGh once a read has landed (the probes, which run off the launch path and may wait for it). */
-  private async machineGhRead(): Promise<Record<string, string>> {
+  /** The GitHub token of the daemon's own work `what`: the vault's (w11633), else the machine login's while that is allowed. */
+  private async machineGhRead(what: string): Promise<Record<string, string>> {
+    await ownGithub.ready();
+    if (ownGithub.token) return { GH_TOKEN: ownGithub.token };
     if (lendsNoLogin(this.cfg)) return {}; // w11548
+    ownGithub.note(what);
+    if (ownGithub.vaultOnly) return {};
     if (!this.ghMemo || Date.now() - this.ghMemo.at > 30 * 60_000) await this.readMachineGh();
     return machineGhEnv({}, this.ghMemo?.token);
   }
@@ -10408,7 +10485,7 @@ export class Daemon {
    */
   private async lowGhSelfTest(root: string, gh: string | undefined, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<void> {
     if (lendsNoLogin(this.cfg)) return; // w11548: its runs never get the login this tests
-    const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Log gh in as this machine's user (gh auth login), or set GH_CONFIG_DIR for the daemon.`);
+    const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Runs use the vault's GitHub tokens (docs/vault.md section 13): look at their health on the vault page.`);
     try {
       if (!gh) return loud(`no gh login here: no GH_CONFIG_DIR and no hosts.yml under ${process.env.APPDATA ?? '%APPDATA%'}\\GitHub CLI`);
       // w7004 step 4: the pinned gh agents run, once it is placed; else the first gh.exe on the daemon's PATH.
@@ -10421,12 +10498,13 @@ export class Daemon {
       // w5838: nothing of the daemon's environment but the system's folders and the Low worker's gh login (bareEnv).
       // w5749: test the route a run with no vault token takes (ownerRunWiring): the machine login's token as GH_TOKEN when
       // the daemon read one, which is the only route left once the owner's gh folder carries No-Read-Up; else the folder.
-      const token = (await this.machineGhRead()).GH_TOKEN;
+      const token = (await this.machineGhRead('the Low gh self-test')).GH_TOKEN;
+      if (!token && ownGithub.vaultOnly) return loud(NO_VAULT_GITHUB);
       const env = { ...bareEnv(), ...pickEnv(['USERPROFILE']), ...lowEnv(root, undefined, 'PATH', process.env.PATH, token ? undefined : gh), GH_TOKEN: token ?? '', GITHUB_TOKEN: '', GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' };
       const r = await run(copy, ['auth', 'status', '--hostname', 'github.com'], { timeoutMs: 60_000, env });
       const said = `${r.stdout}\n${r.stderr}`.split(/\r?\n/).filter((l) => l.trim() && !/token:/i.test(l));
       if (r.code !== 0) return loud(`gh auth status at Low exited ${r.code}: ${said.slice(0, 3).join(' / ').trim().slice(0, 300)}`);
-      log(`worker integrity: gh authenticates for Low workers (${token ? "the machine login's token as GH_TOKEN" : 'the login folder'}: ${said.find((l) => /Logged in/i.test(l))?.trim() ?? 'gh auth status ok'})`);
+      log(`worker integrity: gh authenticates for Low workers (${token ? 'a token as GH_TOKEN' : 'the login folder'}: ${said.find((l) => /Logged in/i.test(l))?.trim() ?? 'gh auth status ok'})`);
     } catch (e) {
       loud((e as Error).message);
     }
@@ -10636,7 +10714,7 @@ export class Daemon {
     const appDir = appDirOfConfig(this.cfg);
     const holdFile = keychainHoldFile(appDir);
     const version = readVersion();
-    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token: (await this.machineGhRead()).GH_TOKEN, ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
+    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token: (await this.machineGhRead('the read fence\'s probe')).GH_TOKEN, ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
     const said: ToolLegVerdict[] = [];
     for (const leg of legs) {
       const argv = fenced(leg.cmd, leg.args);
@@ -11115,7 +11193,7 @@ export class Daemon {
     if (!fs.existsSync(dir)) return false;
     const look = hostLook(dir);
     if (look === 'alive' || look === 'stale') return true;
-    return look === 'starting' && Date.now() - (folderLastWrite(dir) ?? 0) < 5 * 60_000;
+    return look === 'starting' && Date.now() - (folderLastWrite(dir) ?? 0) < LEFT_HOSTS.STARTING_MS;
   }
 
   /** Where agent hosts keep their files (machine/agentHost.ts). */
@@ -11236,56 +11314,91 @@ export class Daemon {
     let kept = 0;
     let gone = 0;
     for (const h of hostFolders(this.hostsRoot)) {
-      if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
-        // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
-        const outside = this.hostOutsideFence(hostPlace(h.dir));
-        if (outside && pidAlive(h.record.pid)) {
-          log(`agent host ${h.sessionId} (pid ${h.record.pid}): ${outside}: ended`);
-          // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
-          void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
-          continue;
-        }
-        this.leftoverWouldSay(h.sessionId, hostPlace(h.dir));
-        log(`agent host ${h.sessionId} (pid ${h.record.pid}) speaks host protocol ${h.record.hostProtocol}, this daemon ${HOST_PROTOCOL}: left running, not adopted`);
-        continue;
-      }
-      const state = readHostState(h.dir);
-      if (!state) {
-        // Never got going (no record yet): nothing it did can be lost. One whose process still runs, or a folder Windows
-        // still holds, is the host watch's (w799); a failure here never keeps the other hosts from being taken back.
-        if (!h.record || !pidAlive(h.record.pid)) {
-          try {
-            fs.rmSync(h.dir, { recursive: true, force: true });
-          } catch (e) {
-            log(`agent host ${h.sessionId}: could not remove its folder yet: ${(e as Error).message}`);
-          }
-        }
-        continue;
-      }
-      const place = hostPlace(h.dir);
-      const holder: { e?: Entry } = {};
-      const s = this.hostedSession({ ...state.info, pendingPermissions: [] }, 0, holder);
-      const e: Entry = { s, seq: 0, ...(place ? { spec: place as LaunchSpec } : {}) };
-      holder.e = e;
-      this.entries.set(h.sessionId, e);
-      this.closedSince.drop(h.sessionId);
-      this.doneSince.drop(h.sessionId);
-      if (s.adopt()) {
-        e.seq = s.seq;
-        kept++;
-        // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
-        const outside = this.hostOutsideFence(place);
-        if (outside) {
-          log(`agent host ${h.sessionId}: ${outside}: stopped; its next message starts it inside`);
-          s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
-        } else this.leftoverWouldSay(h.sessionId, place);
-        log(`agent host ${h.sessionId} (pid ${h.record?.pid}) adopted: ${s.info.status}${s.live ? ', live' : ''}`);
-      } else {
-        this.entries.delete(h.sessionId);
-        gone++;
-      }
+      const r = this.adoptHost(h);
+      if (r === 'adopted') kept++;
+      else if (r === 'gone') gone++;
     }
     if (kept || gone) log(`agent hosts: ${kept} adopted, ${gone} gone (their sessions are resumed by the portal if they were mid-turn)`);
+  }
+
+  /** w11567: agent hosts found at start that run or may run, but could not be taken back yet. */
+  private readonly leftHosts = new LeftHosts({
+    procs: () => realHostProcs(),
+    lastWrite: folderLastWrite,
+    settled: (id) => this.adoptLate(id),
+    idle: (dir) => {
+      const info = readHostState(dir)?.info;
+      return info?.status ? !isMidTurn(info) : undefined;
+    },
+    tag: ADMISSION_TAG,
+    log: (line) => log(line),
+  });
+
+  /** w11567: a host that was still starting when this daemon did: looked at again, and the portal told once it is taken back. */
+  private adoptLate(id: string) {
+    if (this.stopped || this.entries.has(id) || this.removedHere.has(id)) return;
+    const h = hostFolders(this.hostsRoot).find((f) => f.sessionId === id);
+    if (!h || this.adoptHost(h) !== 'adopted') return;
+    const e = this.entries.get(id)!;
+    this.out({ type: 'session', info: e.s.info, live: e.s.live });
+    this.awake();
+  }
+
+  private adoptHost(h: ReturnType<typeof hostFolders>[number]): 'adopted' | 'gone' | undefined {
+    if (h.record && h.record.hostProtocol !== HOST_PROTOCOL) {
+      // w11548: one the fence was not seen on is never left running in a project's light child, whatever it speaks.
+      const outside = this.hostOutsideFence(hostPlace(h.dir));
+      if (outside && pidAlive(h.record.pid)) {
+        log(`agent host ${h.sessionId} (pid ${h.record.pid}): ${outside}: ended`);
+        // Only when the pid is still that host's (its start time): an old record's may be another program's by now.
+        void endHostTree(realHostProcs(), h.record.pid, h.record.startedAt).then((r) => log(`agent host ${h.sessionId}: ${r.what} (w11548)`)).catch((e) => log(`agent host ${h.sessionId}: could not end it: ${(e as Error).message}`));
+        return undefined;
+      }
+      this.leftoverWouldSay(h.sessionId, hostPlace(h.dir));
+      log(`agent host ${h.sessionId} (pid ${h.record.pid}) speaks host protocol ${h.record.hostProtocol}, this daemon ${HOST_PROTOCOL}: left running, not adopted`);
+      if (pidAlive(h.record.pid)) this.leftHosts.addLeft(h);
+      return undefined;
+    }
+    const state = readHostState(h.dir);
+    if (!state) {
+      // w11567: its folder already holds the session's first message.
+      if ((!h.record || pidAlive(h.record.pid)) && this.leftHosts.young(h.dir)) {
+        this.leftHosts.addStarting(h);
+        return undefined;
+      }
+      // Never got going (no record yet): nothing it did can be lost. One whose process still runs, or a folder Windows
+      // still holds, is the host watch's (w799); a failure here never keeps the other hosts from being taken back.
+      if (!h.record || !pidAlive(h.record.pid)) {
+        try {
+          fs.rmSync(h.dir, { recursive: true, force: true });
+        } catch (e) {
+          log(`agent host ${h.sessionId}: could not remove its folder yet: ${(e as Error).message}`);
+        }
+      }
+      return undefined;
+    }
+    const place = hostPlace(h.dir);
+    const holder: { e?: Entry } = {};
+    const s = this.hostedSession({ ...state.info, pendingPermissions: [] }, 0, holder);
+    const e: Entry = { s, seq: 0, ...(place ? { spec: place as LaunchSpec } : {}) };
+    holder.e = e;
+    this.entries.set(h.sessionId, e);
+    this.closedSince.drop(h.sessionId);
+    this.doneSince.drop(h.sessionId);
+    if (s.adopt()) {
+      e.seq = s.seq;
+      // w11548: one an older daemon started, or started with the fence off, carries no mark and ends here; its next message starts it inside.
+      const outside = this.hostOutsideFence(place);
+      if (outside) {
+        log(`agent host ${h.sessionId}: ${outside}: stopped; its next message starts it inside`);
+        s.stop(false); // not a person's stop: its waiting messages and its open turn stay for the portal
+      } else this.leftoverWouldSay(h.sessionId, place);
+      log(`agent host ${h.sessionId} (pid ${h.record?.pid}) adopted: ${s.info.status}${s.live ? ', live' : ''}`);
+    } else {
+      this.entries.delete(h.sessionId);
+      return 'gone';
+    }
+    return 'adopted';
   }
 
   /** Tell each agent host whether its sandbox's editor is up, when that changes (the guard there asks). */
@@ -11592,7 +11705,8 @@ export class Daemon {
     const p = this.pause.current();
     const guard = this.guard?.blockReason('agent');
     const held = this.agentsHold();
-    return { ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
+    const pressure = this.memPressed();
+    return { ...(pressure ? { pressure } : {}), ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
@@ -11621,6 +11735,9 @@ export class Daemon {
         this.leaveRoot(reply.leaving === true, reply.leavingSince);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
+      this.mainRunners?.take(reply, Date.now());
+      this.sendRunnerHold();
+      void this.sendCiRunners();
     });
   }
 
@@ -11672,6 +11789,8 @@ export class Daemon {
     if (lingering) return lingering;
     const kept = spec.sandbox && this.workersOf.startRefusal(spec.sandbox, sessionId);
     if (kept) return kept;
+    const left = this.leftHosts.refusal(sessionId);
+    if (left) return left;
     // This session's own earlier host, dropped by the portal, still closing: its folder is in use until it is gone.
     const old = this.hostSessions.get(sessionId);
     if (old?.followed && this.entries.get(sessionId)?.s !== old) return `its previous agent host (pid ${old.hostPid ?? '?'}) is still being stopped; send again in a minute`;
@@ -11943,6 +12062,7 @@ export class Daemon {
         return;
       case 'runner_hold':
         // w5916: a person's hold on this machine (placement.hold or a drain): its CI runners drain, and start again on the lift
+        if (!ownsCiRunners(this.cfg)) return; // w11634: a project's hold is no hold on the computer's runners
         void this.loadGate.setHold(typeof msg.why === 'string' && msg.why.trim() ? msg.why.trim() : undefined).then(() => this.sendRunnerHold());
         return;
       case 'portal_ssh': {
@@ -12132,6 +12252,14 @@ export class Daemon {
           },
         );
         return;
+      case 'ffu_slots_clear':
+        void this.clearFfuSlots(msg)
+          .then(
+            (result) => ({ ok: true, result }),
+            (e: unknown) => ({ ok: false, error: (e as Error)?.message ?? String(e) }),
+          )
+          .then((a) => this.out({ type: 'ffu_slots_cleared', id: msg.id, ...a }));
+        return;
       case 'cleanup_room':
         if (!this.cleansRoot()) return log(`clean-up for FFU room (${msg.why}): the parent daemon frees this disk, not this one (w11545)`);
         // w10337: FFU work was refused here for disk space (server/diskRefusals.ts).
@@ -12208,6 +12336,7 @@ export class Daemon {
         this.sendRunnerHold();
         // w9551: the CI runners' state, again for this link
         this.ciRunnersKey = undefined;
+        this.mainRunners?.relinked();
         void this.sendCiRunners();
         // A portal from before protocol 5 sends no pool settings: keep daemon.json's. So does a worker root install
         // (w513) whose record has no pool yet (an enrollment, never deployed from the portal): its hello tells it.
@@ -12331,6 +12460,7 @@ export class Daemon {
         if (into && !this.entries.get(id)?.s.live && this.workersOf.unknown(into)) {
           before = (before ?? Promise.resolve()).then(async () => void (await this.workersOf.check(into)));
         }
+        if (this.leftHosts.holds(id)) before = (before ?? Promise.resolve()).then(() => this.leftHosts.settle(id));
         const parentFile = this.cfg.parentAdmission;
         if (parentFile && !this.entries.get(id)?.s.live) {
           before = (before ?? Promise.resolve()).then(async () => {
@@ -12394,7 +12524,7 @@ export class Daemon {
         void this.children?.unassign(msg.project).catch((e) => log(`child daemons: could not unassign ${msg.project}: ${(e as Error).message}`));
         return;
       case 'project_sync':
-        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
+        if (Array.isArray(msg.projects)) void this.children?.sync(msg.projects, msg.gone).catch((e) => log(`child daemons: could not sync: ${(e as Error).message}`));
         return;
       // w8913 S5a: the hub's secret of a remote cell on this machine (an instance under the hub); never logged.
       case 'cell_secret': {
@@ -12431,6 +12561,14 @@ export class Daemon {
           (err) => this.send({ type: 'switch_result', id: msg.id, ok: false, error: (err as Error).message }),
         );
         return;
+      }
+      case 'own_github': {
+        // The vault token of this daemon's own git and gh (w11633): set() teaches it to redaction first; memory only.
+        const s = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+        ownGithub.set({ token: s(msg.token), label: s(msg.label), missing: s(msg.missing), vaultOnly: msg.vaultOnly === true });
+        // A child that finds no login of the computer's (useChildLogins) reads the project's token here.
+        if (this.ownGitEnv && ownGithub.token) process.env.GH_TOKEN = ownGithub.token;
+        break;
       }
       case 'gh_app_tokens': {
         // GitHub App installation tokens (w1519): learnt by redaction first, then the file the runs' helper and gh shim read.
@@ -12910,6 +13048,8 @@ if (isMainModule(import.meta.filename)) {
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.
   const logThread = process.env.FF_LOG_THREAD !== 'off' && logOffLoop();
   log(`log thread: ${logThread ? 'on' : 'off'} (w11127)`);
+  // w11633: the daemon's own git and gh ask the vault token its portal sends, from the first call on.
+  useVaultGithub((line) => log(line));
   // w6077: programs start from a thread of their own, not the loop (server/spawnThread.ts): starting one PowerShell held BEAST's
   // loop up to 35.5 s. FF_SPAWN_THREAD=off (daemon.json "env") starts them on the loop again; a thread that keeps dying does too.
   useSpawnThread(process.env.FF_SPAWN_THREAD !== 'off', (line) => log(line));

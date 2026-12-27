@@ -8,7 +8,7 @@ import { heavyEndOf } from './heavyWork.ts';
 import { findWork, unreadWork } from './peerLedger.ts';
 import { ffuSlotCountOf, limitFfuReport } from '../shared/ffuSlotCount.ts';
 import { ciMemoryOf } from '../shared/ciMemorySetting.ts';
-import { ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
+import { ciReadingOldMs, ciRunnersReportOf, type CiRunnerPlan } from '../shared/ciRunnerCounts.ts';
 import { planFor, type CiRunnersGithub } from './ciRunners.ts';
 import type { DiskUsageAnswer } from '../shared/diskUsage.ts';
 import { sanitizeBaseline } from '../shared/machineBaseline.ts';
@@ -53,16 +53,16 @@ import { ownersIn, resumableIn, resumableIndex, type ResumableIndex, type Sessio
 import { liveLostNote, movedNote, neverRan, savedNote, workerBranch } from './placeAgain.ts';
 import { safeImage } from './images.ts';
 import { hostStartFailed, offlineDetail } from '../shared/agentState.ts';
-import { ghLoginLabel, sanitizeGhLogin } from '../shared/ghLogin.ts';
 import { sanitizeSteamClient, steamLabel } from '../shared/steam.ts';
 import { sanitizeSelfReboot, selfRebootEligibility, selfRebootEventLine, type SelfRebootInfo } from '../shared/selfReboot.ts';
 import { desktopLabel, sanitizeDesktop } from '../shared/desktop.ts';
 import { isFetchingDetail } from '../shared/attachments.ts';
 import { HOST_LOGIN, accountKeyOf, machineLogin, type AccountIdentity } from './usage.ts';
 import type { AttachmentStore } from './attachments.ts';
+import { ffuSlotsAsked, type FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
-import { ffuSlotFreeOf, keptFfuReport } from '../shared/capacity.ts';
+import { ffuSlotFreeOf, keptFfuReport, steadyFloorGB } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
@@ -267,7 +267,7 @@ export interface SandboxLimits {
 }
 
 /** A machine's pool extras (docs/beast-machine.md): the Library seed, editor priority and the folders never to touch. */
-export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
+export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'steadyFfu' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
 
 /**
  * The machines that take no timed runs unless their record says otherwise (w1861). lothsahn, 2026-10-23, after Ben's
@@ -336,6 +336,7 @@ export function poolSettingsOf(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits &
     ...(m.librarySeedCopy ? { librarySeedCopy: m.librarySeedCopy } : {}),
     ...(m.librarySeedGB !== undefined ? { librarySeedGB: m.librarySeedGB } : {}),
     ...(m.unityBelowNormal ? { belowNormal: true } : {}),
+    ...(m.steadyFfu ? { steadyFfu: true } : {}),
     ...(m.playerMaxFps ? { playerMaxFps: m.playerMaxFps } : {}),
     ...(m.playerRefusedArgs?.length ? { playerRefusedArgs: m.playerRefusedArgs } : {}),
     ...(m.slotRepos === 'new' || m.slotRepos === 'all' ? { slotRepos: m.slotRepos } : {}),
@@ -1057,6 +1058,7 @@ export class MachineManager {
       librarySeedCopy: m.librarySeedCopy,
       librarySeedGB: m.librarySeedGB,
       unityBelowNormal: m.unityBelowNormal,
+      steadyFfu: m.steadyFfu,
       playerMaxFps: m.playerMaxFps,
       playerRefusedArgs: m.playerRefusedArgs,
       slotRepos: m.slotRepos,
@@ -1296,6 +1298,8 @@ export class MachineManager {
   onRemoved?: (machineId: string) => void;
   /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
   projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[];
+  /** w11567: the projects whose own record says this machine is not theirs (project_sync's `gone`). */
+  projectsGone?: (machineId: string) => string[];
   /** w8946: called when a machine connects advertising fullProfileChild, so pending full-profile assignments can attach. */
   onFullProfileHello?: (machineId: string) => void;
   /**
@@ -1644,6 +1648,8 @@ export class MachineManager {
   /** w9691: 10-minute machine usage sample from a daemon, kept on the portal for usage_history (wired by index.ts). */
   usageSample?: (machineId: string, sample: UsageSample) => void;
   private readonly cleanupCalls = new Map<string, { resolve: (s: CleanupSummary) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  /** w11640: ffu_slots clean-ups waiting for their daemon's ffu_slots_cleared. */
+  private readonly ffuSlotClearCalls = new Map<string, { resolve: (r: FfuSlotClearResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8518: firewall_remove_gone runs waiting for their daemon's remove_gone_result. */
   private readonly removeGoneCalls = new Map<string, { resolve: (a: { ok: boolean; output: string; error?: string }) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** w8091: disk_usage_now calls waiting for their disk_usage_result. */
@@ -1722,6 +1728,7 @@ export class MachineManager {
     for (const id of this.links.keys()) {
       if (only && id !== only) continue;
       this.syncAgentsHold(id, false, now);
+      if (this.runnersElsewhere(id)) continue;
       const why = this.runnerHoldFor?.(id) ?? null;
       const last = this.runnerHoldSent.get(id);
       if (last && last.why === why && (why === null || now - last.at < RUNNER_HOLD_REPEAT_MS)) continue;
@@ -1750,10 +1757,24 @@ export class MachineManager {
   /** What each linked daemon was last sent of its ci_runners plan, and when. */
   private ciPlanSent = new Map<string, { key: string; at: number }>();
 
+  /**
+   * w11634: whether `id`'s CI runners are run by the computer's main daemon for the main portal: this portal is a project's,
+   * or the daemon linked here is a project's. This portal then only shows them: it sends no plan and no hold for them.
+   */
+  runnersElsewhere(id: string): boolean {
+    return !!this.cfg.cellMode || this.isChildManaged(id);
+  }
+
+  /** w11634: how old `id`'s CI runner reading is when it is not the state now (shared/ciRunnerCounts.ts ciReadingOldMs), else undefined. */
+  ciReadingOld(id: string, now = Date.now()): number | undefined {
+    const r = this.store.machines.get(id)?.ciRunners;
+    return r && ciReadingOldMs(r, now, this.isOnline(id) && !this.runnersElsewhere(id));
+  }
+
   /** w9551: machine `id`'s ci_runners plan now, or undefined until its daemon reported its runners and GitHub was read. */
   ciRunnerPlanOf(id: string): CiRunnerPlan | undefined {
     const m = this.store.machines.get(id);
-    return this.ciGithub && m ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
+    return this.ciGithub && m && !this.runnersElsewhere(id) ? planFor(id, m.ciRunners, m.ciRunnerCounts, this.ciGithub) : undefined;
   }
 
   /**
@@ -2045,6 +2066,33 @@ export class MachineManager {
   }
 
   /**
+   * w11640: remove the build output of the named, released ffu slots on the machine and nothing else (machine/ffuSlotClear.ts). A
+   * daemon from before w11640 ignores the message and removes nothing.
+   */
+  async clearFfuSlots(machineId: string, opts: { slots: string[]; dryRun?: boolean; by: string; timeoutMs?: number }): Promise<FfuSlotClearResult> {
+    const m = this.require(machineId);
+    const slots = ffuSlotsAsked(opts.slots) ?? ffuSlotsAsked([])!;
+    if (m.local) throw new Error(`${m.id} is this host: its disk is cleaned by this host's guard (host_recovery "cleanup"), not by its daemon`);
+    if (!this.links.has(m.id)) throw new Error(`machine ${m.id} is offline`);
+    const id = randomUUID();
+    const ms = opts.timeoutMs ?? 30 * 60_000;
+    return new Promise<FfuSlotClearResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ffuSlotClearCalls.delete(id);
+        reject(new Error(`${m.id} did not answer within ${Math.round(ms / 60_000)} min: its daemon is from before w11640 (then nothing was removed; it must update first), or the link dropped or the delete goes on (cleanup_log shows each slot it removed)`));
+      }, ms);
+      this.ffuSlotClearCalls.set(id, { resolve, reject, timer });
+      try {
+        this.post(m.id, { type: 'ffu_slots_clear', id, slots, ...(opts.dryRun ? { dryRun: true } : {}), by: opts.by });
+      } catch (e) {
+        clearTimeout(timer);
+        this.ffuSlotClearCalls.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  /**
    * w8518 (lothsahn, for w8483): ask a Windows worker install's daemon to run `worker.ts prompt-rules --remove-gone` (it reads
    * root.json, which an agent account may not) and answer its whole output. The daemon's own limit is 20 min (one UAC prompt);
    * this waits a little longer. A daemon from before w8518 ignores the message, and the call ends at the limit.
@@ -2273,7 +2321,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2839,11 +2887,11 @@ export class MachineManager {
    * w11131: the seats taken on `id`, for placement and start_agent: runningOn and the new workers whose first message is
    * held; and per sandbox. The send check compares the same count (capFull).
    */
-  seatsOn(id: string): { total: number; held: number; inSandbox: ReadonlyMap<string | undefined, number> } {
+  seatsOn(id: string): { total: number; held: number; kept: number; inSandbox: ReadonlyMap<string | undefined, number> } {
     const c = this.liveCountsOf(id);
     const inSandbox = new Map(c.bySandbox);
     for (const [sb, n] of c.heldBySandbox) inSandbox.set(sb, (inSandbox.get(sb) ?? 0) + n);
-    return { total: c.total + c.held + this.othersCounted(id), held: c.held, inSandbox };
+    return { total: c.total + c.held + this.othersCounted(id), held: c.held, kept: this.countOthers ? this.occupancy.keptOn(id, Date.now()) : 0, inSandbox };
   }
 
   /**
@@ -2968,9 +3016,9 @@ export class MachineManager {
     return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${notes ? ` (${notes})` : ''} (its agent cap ${cap})` : undefined;
   }
 
-  /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
+  /** w8913 S4: the other projects' agents mid-turn on `id` (w11648: and the places its daemon keeps for them) that placement here counts against its cap (none in a cell). */
   othersCounted(id: string, now = Date.now()): number {
-    return this.countOthers ? this.occupancy.workersOn(id, now) : 0;
+    return this.countOthers ? this.occupancy.takenOn(id, now) : 0;
   }
 
   /** Re-attach a persisted session on boot. */
@@ -3219,6 +3267,7 @@ export class MachineManager {
       librarySeedCopy: opts.librarySeedCopy ?? prev?.librarySeedCopy,
       librarySeedGB: opts.librarySeedGB ?? prev?.librarySeedGB,
       unityBelowNormal: opts.unityBelowNormal ?? prev?.unityBelowNormal,
+      steadyFfu: opts.steadyFfu ?? prev?.steadyFfu,
       unityPriorityChosen: true, // w10397: this record is past the migration
       playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, prev?.playerMaxFps),
       playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, prev?.playerRefusedArgs),
@@ -3281,6 +3330,7 @@ export class MachineManager {
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.librarySeedGB !== undefined ? { librarySeedGB: opts.librarySeedGB } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
+      ...(opts.steadyFfu !== undefined ? { steadyFfu: opts.steadyFfu } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3331,6 +3381,7 @@ export class MachineManager {
       ...(opts.librarySeed !== undefined ? { librarySeed: opts.librarySeed === '' ? undefined : opts.librarySeed } : {}),
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
+      ...(opts.steadyFfu !== undefined ? { steadyFfu: opts.steadyFfu } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3729,6 +3780,25 @@ export class MachineManager {
     }
   }
 
+  /** The vault GitHub token of a daemon's own git and gh (w11633, server/githubTokens.ts daemonToken), set by server/index.ts. */
+  ownGithubFor?: (machineId: string) => { token?: string; label?: string; missing?: string; vaultOnly?: boolean };
+  /** What each connected daemon was last sent, as a hash: a push says nothing where nothing changed. */
+  private readonly ownGithubSent = new Map<string, string>();
+
+  /** Send `machineId` (`fresh`: at its hello, whatever it had), or every connected daemon whose answer changed, its vault token. */
+  pushOwnGithub(machineId?: string, fresh = false) {
+    if (!this.ownGithubFor) return;
+    for (const id of machineId ? [machineId] : [...this.links.keys()]) {
+      if (!this.hellos.get(id)?.ownGithub) continue;
+      const { token, label, missing, vaultOnly } = this.ownGithubFor(id);
+      const msg = { type: 'own_github' as const, ...(token ? { token } : {}), ...(label ? { label } : {}), ...(missing ? { missing } : {}), ...(vaultOnly ? { vaultOnly } : {}) };
+      const key = createHash('sha256').update(JSON.stringify(msg)).digest('hex');
+      if (!fresh && this.ownGithubSent.get(id) === key) continue;
+      this.ownGithubSent.set(id, key);
+      this.post(id, msg, false);
+    }
+  }
+
   post(machineId: string, msg: ToDaemon, must = true) {
     const link = this.links.get(machineId);
     if (!link) {
@@ -3820,7 +3890,7 @@ export class MachineManager {
     const r = this.stats.get(id)?.ffuSlots;
     if (!r) return;
     const disk = this.diskRoom(id);
-    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB);
+    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB, disk?.floorGB);
     const was = this.ffuTakes.get(id);
     this.ffuTakes.set(id, now);
     if (now && was === false) this.onFfuSlotFreed?.(id);
@@ -4140,7 +4210,7 @@ export class MachineManager {
       .catch((e: Error) => console.warn(`machine ${id}: portal ssh audit config: ${e.message}`));
     this.syncAgentsHold(id, true); // w11545: before any project's daemon may start an agent there
     // w5916: its hold, at every connect (null too: a hold lifted while the link was down lifts now)
-    if (this.runnerHoldFor) {
+    if (this.runnerHoldFor && !this.runnersElsewhere(id)) {
       const why = this.runnerHoldFor(id) ?? null;
       this.runnerHoldSent.set(id, { why, at: Date.now() });
       ws.send(JSON.stringify({ type: 'runner_hold', why } satisfies ToDaemon));
@@ -4331,12 +4401,14 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
+        // And one that runs its own git and gh on the vault its token (w11633).
+        this.pushOwnGithub(id, true);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
-        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id), gone: this.projectsGone?.(id) ?? [] } satisfies ToDaemon));
         if (msg.childDaemons) this.onChildDaemonsHello?.(id);
         if (msg.fullProfileChild && this.onFullProfileHello) this.onFullProfileHello(id);
         // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).
@@ -4793,15 +4865,6 @@ export class MachineManager {
       case 'live_staged':
         this.onLiveStaged?.(id, msg);
         return;
-      case 'gh_login': {
-        // Names only (w1463): sanitizeGhLogin keeps an account, scope names and a source, so nothing else a daemon sends lands here.
-        const gh = sanitizeGhLogin(msg.gh);
-        if (!gh) return;
-        const was = m.gh ? ghLoginLabel(m.gh) : undefined;
-        this.update(id, { gh });
-        if (ghLoginLabel(gh) !== was) console.log(`machine ${id}: gh login ${ghLoginLabel(gh)}`);
-        return;
-      }
       case 'steam_client': {
         // w2459: the account id and display name only (sanitizeSteamClient); placement of a Steam pair run reads it.
         const steam = sanitizeSteamClient(msg.steam);
@@ -4942,6 +5005,15 @@ export class MachineManager {
         this.cleanupCalls.delete(msg.id);
         if (msg.ok && msg.summary) call.resolve(msg.summary);
         else call.reject(new Error(msg.error ?? `${id}: the clean-up pass failed`));
+        return;
+      }
+      case 'ffu_slots_cleared': {
+        const call = this.ffuSlotClearCalls.get(msg.id);
+        if (!call) return;
+        clearTimeout(call.timer);
+        this.ffuSlotClearCalls.delete(msg.id);
+        if (msg.ok && msg.result) call.resolve(msg.result);
+        else call.reject(new Error(msg.error ?? `${id}: the ffu slots' clean-up failed`));
         return;
       }
       case 'remove_gone_result': {
@@ -5097,13 +5169,14 @@ export class MachineManager {
    * line it is judged by, its pool's disk_warn_gb from the machine's record here. Not the daemon's own level: a daemon that
    * just started judges by its daemon.json's number (50 GB on lothdesktop, 80 on beast) until the portal's welcome brings the
    * pool's (15), so its level flips low and fine again at the same free space. Undefined when the machine has no pool or
-   * its daemon has not reported yet.
+   * its daemon has not reported yet. `floorGB` (w11648, steadyFfu alone, and only while memory pressure reads normal): what a new FFU worker needs there, in place of cargoFloorGB.
    */
-  diskRoom(id: string): { freeBytes: number; warnGB: number } | undefined {
+  diskRoom(id: string): { freeBytes: number; warnGB: number; floorGB?: number } | undefined {
     const m = this.store.machines.get(id.toLowerCase());
     const pool = m ? poolSettingsOf(m) : undefined;
     const free = this.disks.get(id.toLowerCase())?.freeBytes;
-    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB } : undefined;
+    const stats = this.statsOf(id.toLowerCase());
+    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB, ...(pool.steadyFfu && stats?.memPressure === 'normal' ? { floorGB: steadyFloorGB(pool.diskWarnGB, stats.ffuSlots) } : {}) } : undefined;
   }
 
   /** A machine's sandbox by id or name. */

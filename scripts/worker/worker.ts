@@ -44,7 +44,7 @@ import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
-import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { devDriveReportLines, devDriveSettingLine, type DevDriveOutcome, type DevDriveReading } from '../../server/devDriveReport.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
@@ -987,7 +987,7 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
         const tail = (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ');
         throw new Error(
           /could not read Username|Authentication failed|terminal prompts disabled|Repository not found/i.test(tail) && !env
-            ? `git clone failed (${r.code}): this computer has no GitHub login that can read ${url}, and the portal sent no GitHub token with the join (machines.githubFromVault is off for this machine, or its person has no usable vault GitHub token): ${tail}`
+            ? `git clone failed (${r.code}): the portal sent no GitHub token with the join, and ${url} is private (its person has no usable GitHub token in the vault, or machines.githubFromVault is off for this machine: add one on the Token vault page, then join again): ${tail}`
             : `git clone failed (${r.code}): ${tail}`,
         );
       }
@@ -1003,14 +1003,14 @@ export async function cloneRepo(l: Pick<Layout, 'repo'>, url: string, relative =
   // (BEAST, w596): set it here, so symlinks check out as plain files the way a person's clone has them.
   if (isWin) await must('git config', 'git', ['-C', l.repo, 'config', 'core.symlinks', 'false']);
   await must('git lfs install', 'git', ['-C', l.repo, 'lfs', 'install', '--local']);
-  // An update (w613) fetches nothing: the clone is there, and the daemon fetches with the user's own credentials when it
-  // next makes a sandbox. Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
-  if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with your own credentials when it next makes a sandbox).`);
+  // An update (w613) fetches nothing: the clone is there, and the daemon fetches with the portal's vault token when it
+  // next makes a sandbox (w11633). Over ssh a Mac's keychain is out of reach and git fetch fails there (m5, 2026-10-07).
+  if (!fetchOrigin) return void say(`Kept the root's clone of the game repo as it is (no fetch: the daemon fetches with the vault's GitHub token when it next makes a sandbox).`);
   say('Fetching origin...');
   // With the join's GitHub token too (w58): a private repo's fetch fails without it, as the clone would have.
   if (!seedFrom) return void (await must('git fetch', 'git', [...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', '--progress', 'origin'], { live: true, ...(cloneEnv(process.env) ? { env: cloneEnv(process.env) } : {}) }));
   const r = await exec('git', ['-c', 'credential.interactive=never', ...lowSpeedGit, '-C', l.repo, 'fetch', '--prune', 'origin'], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }, timeoutMs: 10 * 60_000 });
-  if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the user's own credentials when it next makes a sandbox.)`);
+  if (r.code !== 0) say(`(Could not fetch origin here: ${(r.stderr || r.stdout).trim().split('\n').pop()}. The seed is enough; the daemon fetches with the vault's GitHub token when it next makes a sandbox.)`);
 }
 
 /**
@@ -1024,10 +1024,10 @@ export async function repoIsPrivate(url: string): Promise<boolean> {
 
 /**
  * The clone of a private repo is fetched again after the install (w58): by the daemon when it makes a sandbox
- * (machine/sandboxes.ts) and by git in the sandboxes. On a computer whose own GitHub login cannot read it (cassidy-pc), each
+ * (machine/sandboxes.ts) and by git in the sandboxes. With no login that can read it (cassidy-pc), each
  * of those failed "could not read Username", so the token the join brought (FF_INSTALL_GH_TOKEN) is kept owner-only in
  * <secrets>/github-token, and the clone's own config, which its worktrees share, names a helper that answers it for
- * github.com. A public repo keeps none: the computer's own login, as before, and an earlier helper is taken away. A
+ * github.com. A public repo keeps none (it asks for no login), and an earlier helper is taken away. A
  * session's own token (the daemon's githubNetEnv) comes after the clone's config in git's order and still wins. With no
  * token (an update) it changes nothing. Answers whether a helper is kept. Exported for tests.
  */
@@ -1799,6 +1799,39 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
 }
 
 /**
+ * w9528 (lothsahn: "Please put it back to the default folder", "Remove the daily cleanup task"): a machine w9489 set up still has
+ * the ffsb-helper-livedumps task and LiveKernelReportsPath pointing at <host>\livedumps. Both need an administrator; an elevated
+ * ensure (devdrive.ps1: Set-LiveDumpRetention, Remove-LiveDumpLeftovers) takes them away, asked for the way a missing helper is.
+ */
+async function retireLiveDumpFolder(host: string, ensureArgs: string[], personRan: boolean) {
+  const task = 'ffsb-helper-livedumps';
+  const left = async () => {
+    const t = (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
+    const q = await exec('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\\LiveKernelReports', '/v', 'LiveKernelReportsPath'], { timeoutMs: 30_000 });
+    const p = q.code === 0 ? ourLiveDumpPath(q.stdout, host) : '';
+    return [t ? `the task ${task}` : '', p ? `LiveKernelReportsPath ${p}` : ''].filter(Boolean);
+  };
+  let have = await left();
+  if (!have.length) return void clearHelperAsk(host, `${task} (removal)`);
+  const what = have.join(' and ');
+  if (!elevated() && !(await hasDesktop())) return void say(`Dev Drive: ${what} (w9489) should be gone (w9528), and this session has no desktop for the administrator prompt that removes it: it waits until an update from the PC, an administrator's ssh session or the installer.`);
+  const d = helperAskDecision(readHelperAsks(host), `${task} (removal)`, personRan || elevated());
+  if (!d.ask) return void say(`Dev Drive: ${what} (w9489) is still there: its removal's administrator prompt was declined or failed on ${d.declined.at.slice(0, 10)}, so an update over the daemon's link does not ask again (w6906). An update run at the PC or the installer asks once more.`);
+  say(`Dev Drive: removing ${what} (w9528, back to Windows' own live dump folder): one administrator prompt on this PC (waited for 5 minutes)...`);
+  let why = '';
+  try {
+    await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
+  } catch (e) {
+    why = (e as Error).message;
+  }
+  have = await left();
+  if (!have.length) return void (clearHelperAsk(host, `${task} (removal)`), say('Dev Drive: live kernel dumps are back in Windows\' own folder and the prune task is gone (w9528).'));
+  why ||= `the administrator step ended and ${have.join(' and ')} is still there`;
+  noteHelperDeclined(host, `${task} (removal)`, why);
+  say(`Dev Drive: ${have.join(' and ')} was not removed (${why}). Updates over the daemon's link will not ask again (w6906); an update run at the PC or the installer asks once more.`);
+}
+
+/**
  * w9543: the grow's outcome for the update's report. pending: the daemon grows it (its own event says when); admin: the grow
  * task is not installed, so it waits on the administrator prompt; refused: more than the host volume that holds the VHDX
  * (ffsb-helper.ps1 grow refuses it too, and would only fail every few minutes), and nothing is written.
@@ -1943,8 +1976,8 @@ async function setupDevDriveSteps(o: InstallOptions, l: Layout, f: Facts & { pro
   if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
   if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB), personRan);
-  // Live kernel dumps kept (w9489): the ensure that registers the prune task also sets Windows to keep the next hang's dump.
-  if (had) await ensureHelperTask('ffsb-helper-livedumps', 'the live kernel dump retention task', host, ensureArgs(state.maxGB), personRan);
+  // w9528: w9489's live-dump folder and prune task are taken back out (lothsahn: "Please put it back to the default folder").
+  if (had) await retireLiveDumpFolder(host, ensureArgs(state.maxGB), personRan);
   say(`Dev Drive: ${state.created ? 'created' : 'reused'} ${state.vhdx} as ${state.letter}: (${state.fileSystem || 'ReFS'}${state.devDrive ? ', Dev Drive' : ', not a Dev Drive format'}, block clone ${state.blockClone ? 'yes' : 'not reported'}, up to ${state.maxGB} GB).`);
   if (state.letterChangedFrom) say(`Dev Drive: its letter was ${state.letterChangedFrom}: and is taken, so it is ${state.letter}: now.`);
   const room = { vhdx: state.vhdx || path.join(host, 'devdrive.vhdx'), maxGB: state.maxGB || had?.maxGB || 0 };

@@ -5,7 +5,7 @@ import './reportStart.ts';
 import { TerminalRise } from './terminalRise.ts';
 import { readUsageHistory } from './usageHistoryStore.ts';
 import http from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -131,6 +131,7 @@ import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, pool
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { vaultScopeOf } from '../shared/vaultScope.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -138,18 +139,19 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } fr
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { CiQueueWatch } from './ciQueueWatch.ts';
-import { GithubTokens, ghRunner, githubFromVault, githubPersonOf, githubTokens, portalFromVault, setGithubTokens } from './githubTokens.ts';
+import { GithubTokens, ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly, portalFromVault, setGithubTokens } from './githubTokens.ts';
+import { setOwnGhEnv } from './ownGh.ts';
 import { NEUTRAL_GIT_IDENTITY } from './publicGit.ts';
 import { GithubApps } from './githubApps.ts';
 import { startGhCallLog } from './ghBudget.ts';
 import { startThrottleLog } from './ghThrottleHub.ts';
 import { CiReadWatch, ciReadBanner, ciReadLine, repoSlug } from './ciReadHealth.ts';
-import { ghLoginBanner, ghLoginStatusLines } from '../shared/ghLogin.ts';
 import { GITHUB_REQUIRED_REPOS } from '../shared/githubRequirements.ts';
 import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideWatchState, watchedPortalUrl, watcherOf } from './outsideWatch.ts';
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
+import { whileCleaning } from './whileCleaning.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
@@ -202,7 +204,9 @@ import { CardCritic, sdkCardCritic } from './cardCritic.ts';
 import { PORTAL_ENTRY, PORTAL_ENTRY_NAME, quickRoute, type RouteProject } from '../shared/masterRoute.ts';
 import { NoticeLog } from './cellNotices.ts';
 import { PeerLedger } from './peerLedger.ts';
-import type { OnYou } from '../shared/waiting.ts';
+import { waitMark, type OnYou } from '../shared/waiting.ts';
+import { remoteSnapshot, workerCardsOf } from '../shared/crossChatAsk.ts';
+import { withCounts } from './tabCounts.ts';
 import { CELL_SETTINGS_FILE, CellIdentity, cellInternal, checkCellSettings, type CellSettings } from './cellIdentity.ts';
 import { askLine, checkAskBody, replyTo } from '../shared/projectAsk.ts';
 import { checkRouteBody, routeFollowUpTo, routeReplyRead } from '../shared/projectRoute.ts';
@@ -419,8 +423,13 @@ const versionMemoryNow = () => {
   // w11565: a cell's account has no GitHub login: it asks and pushes with its vault's token, on a branch of its own. The
   // first pass can come before the vault is open: the next one, ten minutes on, does it.
   if (cfg.cellMode && !githubTokens()) return;
-  const cell = cfg.cellMode ? { gh: ghRunner(undefined, 'the orchestrator memory'), access: (url: string) => portalGitAccess(url), branch: memoryBranchOf(cfg) } : {};
-  void versionMemory(memoryRoot, { identity: { ...NEUTRAL_GIT_IDENTITY }, ...cell })
+  // w11633: the main portal does too where its calls use the vault. While machines.githubVaultOnly is off, a push the vault's
+  // token could not make (the memory's repository may not be one it was given) is made again on the portal's own login.
+  const vaulted = portalFromVault(cfg) && !!githubTokens();
+  const identity = { ...NEUTRAL_GIT_IDENTITY };
+  const access = { ...(vaulted ? { gh: ghRunner(undefined, 'the orchestrator memory'), access: (url: string) => portalGitAccess(url) } : {}), ...(cfg.cellMode ? { branch: memoryBranchOf(cfg) } : {}) };
+  void versionMemory(memoryRoot, { identity, ...access })
+    .then((r) => (r.state === 'committed' && vaulted && !cfg.cellMode && githubTokens()!.ownLogin('the orchestrator memory push') ? versionMemory(memoryRoot, { identity }) : r))
     .then((r) => {
       const line = describeMemoryGit(r);
       // A push that keeps failing says so once, not every ten minutes.
@@ -602,6 +611,11 @@ sessions.keepTranscript = (id) => {
 const machines = new MachineManager(cfg, store, sessions);
 // GitHub App tokens go to the machines whose runs use vault GitHub tokens (machines.githubFromVault), granted by the app's entry.
 machines.ghAppTokensFor = (id) => (githubFromVault(cfg, id) ? githubApps.forMachine(id) : []);
+// Each daemon's own git and gh run on a vault token (w11633): at its hello, when the vault changes, and within a minute of a
+// setting or a token's health changing. Nothing is sent where nothing changed.
+machines.ownGithubFor = (id) => ({ ...github.daemonToken(id), vaultOnly: githubVaultOnly(cfg, id) });
+setInterval(() => machines.pushOwnGithub(), 60_000).unref();
+setOwnGhEnv((what) => github.ownGhEnv(what));
 githubApps.start();
 // The machines' host keys, pinned from their records (w568): a rebuilt or moved portal writes them again.
 if (!dryRun()) machines.pinHostKeys();
@@ -609,8 +623,11 @@ if (!dryRun()) machines.pinHostKeys();
 const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
 const pruneAttachments = async () => {
+  // w11651: never beside another that deletes these files; the next hour's pass does it.
   try {
-    const r = await attachments.pruneSoon();
+    const turn = await whileCleaning(cfg.dataDir, "attachments' retention", () => attachments.pruneSoon());
+    if ('held' in turn) return console.log(`attachments: retention skipped, ${turn.held} is deleting files`);
+    const r = turn.done;
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
@@ -1054,6 +1071,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  machines.projectsGone = (id) => projects.notOn(id);
   console.log(fullAssignmentsLine(projects.list()));
   // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
   // for any pending full-profile (or offline-queued) assignments on it.
@@ -1676,14 +1694,32 @@ function onYouOf(me: NonNullable<ReturnType<typeof auth.userInfo>>): OnYou {
   return waiting.onYou(me, agents.orchestrators.homeOf(me.userId)?.info.id);
 }
 
+const shortHash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+let lastWaitMark: string | undefined;
+/**
+ * w11643: a short mark of what waits on anyone here (shared/waiting.ts waitMark). When it moved, the kept inputs go, so the
+ * next count is of now and not up to WAITING_KEEP_MS old.
+ */
+function waitsNow(): string {
+  const mark = shortHash(waitMark({ sessions: [...store.sessions.values()], delegations: [...store.delegations.values()], work: store.work.values() }));
+  if (mark !== lastWaitMark) waiting.drop();
+  return (lastWaitMark = mark);
+}
+/** The mark of everything on `user`'s tab bar: the page asks for the counts again when it moves. */
+function tabsMark(user: string): string {
+  const cells = projects.tabsFor(auth, user).map((t) => `${t.id}:${cellProxy?.badgeOf(t.id, user) ?? '-'}:${cellProxy?.downOf(t.id) ? 1 : 0}`);
+  return shortHash([waitsNow(), ...cells].join('\n'));
+}
+
 /** The tab bar for `user` with each project's count of what waits on them (undefined: its cell has not said lately). */
 function tabsWithCounts(user: string) {
-  return projects.tabsFor(auth, user).map((t) => {
-    const waiting = t.id === HUB_PROJECT && !cfg.cellMode ? waitingCounts([user])[user] : cellProxy?.badgeOf(t.id, user);
-    // A project the hub has no way to (w8987), or whose cell has not answered lately (w8984): its tab says it is not running,
-    // and the All projects view does not read it.
-    const down = !cfg.cellMode && t.id !== HUB_PROJECT && (!projects.cellOf(t.id) || !!cellProxy?.downOf(t.id));
-    return { ...t, ...(waiting === undefined ? {} : { waiting }), ...(down ? { down: true as const } : {}) };
+  return withCounts(projects.tabsFor(auth, user), user, {
+    cellMode: !!cfg.cellMode,
+    portalOnly: isPortalOnlyHub(cfg),
+    own: (u) => waitingCounts([u])[u] ?? 0,
+    badgeOf: (id, u) => cellProxy?.badgeOf(id, u),
+    hasCell: (id) => !!projects.cellOf(id),
+    downOf: (id) => !!cellProxy?.downOf(id),
   });
 }
 // The portal VM's agents as their own OS account (w5598, server/agentAccount.ts): the owner's setting ("warn" while unset;
@@ -2722,9 +2758,16 @@ route('GET', '/api/projects', async (req) => {
   // admin, and (w8944) who holds the portal grant, apart from any project role (auth.ts portalRole).
   // w8938: `user` is whose bar this is. The page keeps a copy in its browser to draw with its first paint, under this
   // name, and draws it only for the same login (shared/tabsCopy.ts).
+  // w11643: before the counts, so a change while they are read shows as a new mark.
+  const mark = tabsMark(username);
   if (!cfg.cellMode) await waiting.ready(); // w11141
-  return { projects: tabsWithCounts(username), current: isPortalOnlyHub(cfg) ? PORTAL_ENTRY : HUB_PROJECT, admin: auth.isAdmin(username), portal: portalOwner(username), user: username };
+  const portal = portalOwner(username);
+  // w11643: on a portal-only hub the portal's own cards are no project's: a count of their own, for who has that page.
+  const portalWaiting = isPortalOnlyHub(cfg) && portal ? { portalWaiting: waitingCounts([username])[username] ?? 0 } : {};
+  return { projects: tabsWithCounts(username), current: isPortalOnlyHub(cfg) ? PORTAL_ENTRY : HUB_PROJECT, admin: auth.isAdmin(username), portal, ...portalWaiting, mark, user: username };
 });
+// w11643: asked every few seconds by each page in view: no live state is worked out for it.
+route('GET', '/api/projects/waiting', async (req) => ({ mark: tabsMark(auth.user(req)!) }));
 /** w8937/w8944: whether `username` manages the portal itself (the master settings): the admin, or a portal owner (§8.1 H2). */
 function portalOwner(username: string | undefined): boolean {
   return !cfg.cellMode && auth.ownsPortal(username);
@@ -3390,7 +3433,10 @@ const requireOwner = (req: http.IncomingMessage) => {
 };
 const vaultView = () => ({
   status: vault.status(),
-  entries: vault.list(),
+  entries: vault.list().map((e) => {
+    const s = vaultScopeOf(e);
+    return { ...e, scope: s.scope, hostPath: s.hostPath };
+  }),
   kinds: VAULT_KINDS,
   roles: VAULT_ROLES,
   people: identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName })),
@@ -3423,7 +3469,7 @@ const vaultChanged = () => {
   // from what the vault holds), and what the checks below find shows when they are done.
   refreshTokenWarnings();
   // A grant may have changed which machines get an app: they get the new set either way.
-  void Promise.allSettled([github.tick(), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
+  void Promise.allSettled([github.tick().then(() => machines.pushOwnGithub()), githubApps.tick().then(() => machines.pushGhAppTokens())]).then(() => refreshTokenWarnings());
   void gemini.tick();
   void agyAccounts.tick();
 };
@@ -4771,7 +4817,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         machineUpdateStatus: (body) => cellMachineUpdates!.status(body),
         // w10801: on-demand immediate --only <cell> update triggered by the hub right after deploy verifies (or admin).
         cellUpdate: (body) => cellUpdater!.trigger(body),
-        notices: (body) => noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] },
+        notices: (body) => ({ ...(noticeLog?.answer(body) ?? { boot: 'none', seq: 0, notices: [] }), waits: waitsNow() }),
         badge: () => waitingCounts(auth.accounts().map((a) => a.userId)),
         provider: () => checkCellProvider(providers.summary()),
         // w8913 S5a: the logins this portal had before it became a cell, for the hub to bring in (§9.1 step 3).
@@ -4882,7 +4928,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const me = auth.userInfo(person);
           if (!me) return { status: 403, body: { error: 'that person holds no grant to this project' } };
           const snap = agents.orchestrators.personAsksFor(me.userId);
-          return { status: 200, body: { snapshot: snap ?? null } };
+          // w11643: its requests' cards too (a worker's question), which no orchestrator chat holds: the list the count is made from.
+          return { status: 200, body: { snapshot: snap ?? null, cards: workerCardsOf(onYouOf(me).items) } };
         },
         // w10694 (shared/masterMessage.ts): project-orchestrator -> master-orchestrator outbox & reply delivery.
         // w11534 (server/peerLedger.ts): the hub's questions about this ledger, and its answers to this one's.
@@ -5133,7 +5180,7 @@ const server = http.createServer(async (req, res) => {
       // 2 MB: the night's report.md rides along (w2613; the portal keeps 300,000 characters of it).
       const parsed = parseNightlyReport(await readJson(req, 2 * 1024 * 1024));
       if ('error' in parsed) return send(res, 400, { error: parsed.error });
-      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643).
+      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643), and no other (w11654).
       nightlyAt = Date.now();
       blockerWatch.kick();
       // Every night is recorded, its regressions filed while the intake is on (w864); `recorded` says which night.
@@ -5924,7 +5971,7 @@ setVaultContext({
     const key = `${person ?? '-'}@${machineId}@${new Date().toISOString().slice(0, 10)}`;
     if (noGithubToken.has(key)) return;
     noGithubToken.add(key);
-    hostNotice(`No GitHub token for ${person ?? 'a run with no person'}`, `${what} on ${machineId} found no usable vault GitHub token for ${person ?? 'its person'}, so it pushes and opens PRs as the machine's own gh login, not as ${person ?? 'them'} (w1031). Add or rotate vault-${person ?? '<person>'}-github (docs/vault.md section 13).`);
+    hostNotice(`No GitHub token for ${person ?? 'a run with no person'}`, `${what} on ${machineId} found no usable vault GitHub token for ${person ?? 'its person'}, so ${githubVaultOnly(cfg, machineId) ? 'its git push and gh calls to GitHub are refused' : "until machines.githubVaultOnly is on, the computer's own gh login answers where it has one"} (w1031, w11633). Add or rotate vault-${person ?? '<person>'}-github (docs/vault.md section 13).`);
   },
   onProblem: (line) => {
     if (vaultProblems.at(-1)?.line !== line) console.warn(`vault: ${line}`);
@@ -6288,25 +6335,16 @@ if (cellProxy) {
   agents.orchestrators.onPersonWrote = (sid) => masterInbox.personWroteLocal(sid);
   // w9232: fetch open/recent ask_person cards and timers for a person from their remote project cells (best-effort).
   agents.orchestrators.remotePersonAsks = async (userId) => {
-    const tabs = projects.tabsFor(auth, userId).filter((t) => t.id !== HUB_PROJECT);
+    // w11643: on a portal-only hub Final Factory is a cell like the others, and was left out here.
+    const tabs = projects.tabsFor(auth, userId).filter((t) => isPortalOnlyHub(cfg) || t.id !== HUB_PROJECT);
     if (!tabs.length) return [];
     const results = await Promise.all(
       tabs.map(async (t) => {
         const cell = projects.cellOf(t.id);
-        if (!cell) return undefined;
-        try {
-          const r = await proxy.call(cell, 'POST', '/internal/person-asks', { person: userId }, true);
-          if (r.status !== 200) return undefined;
-          const parsed = JSON.parse(r.body) as { snapshot?: { chat?: string; sessionId?: string; open?: unknown[]; recent?: unknown[]; timers?: unknown[] } | null };
-          const s = parsed?.snapshot;
-          if (!s || !Array.isArray(s.open) || !Array.isArray(s.recent) || !Array.isArray(s.timers)) return undefined;
-          return { ...s, chat: t.name || s.chat || t.id };
-        } catch {
-          return undefined;
-        }
+        return remoteSnapshot(t.name || t.id, cell && (await proxy.call(cell, 'POST', '/internal/person-asks', { person: userId }, true).catch(() => undefined)));
       }),
     );
-    return results.filter((x): x is NonNullable<typeof x> => !!x) as import('../shared/crossChatAsk.ts').CrossChatSnapshot[];
+    return results;
   };
 }
 if (masterOutbox) {
@@ -6321,12 +6359,10 @@ agents.usagePollChanged = () => {
   machines.pushUsageConfig();
 };
 agents.machineStatusLines = () => machines.list().map((m) => machineLoadLine(m, machines.statsOf(m.id), machines.isOnline(m.id), machines.protocolOf(m.id)));
-/** Each machine's own gh login as the warnings read it (w5932). */
-const ghLoginMachines = () => machines.list().map((m) => ({ id: m.id, online: machines.isOnline(m.id), ...(m.gh ? { gh: m.gh } : {}) }));
 agents.extraStatusLines = (user) => {
   const ffbox = providers.visibleTo(user) ? providers.statusLine() : undefined;
   const idle = liveIdleStatusLine(cfg.live?.enabled === true, cfg.live?.idleCloseMinutes ?? LIVE_IDLE_DEFAULT_MINUTES, machines.list(), liveIdle.keptOpen());
-  return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...ghLoginStatusLines(ghLoginMachines()), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...agents.modelSwitches.statusLines(agents.modelMovesDue()), ...(retiredKeys ? [retiredKeys] : [])];
+  return [...(ffbox ? [ffbox] : []), ...(idle ? [idle] : []), max.statusLine(), ...outsideWatchLines(), ...pathHealth.statusLines(), ...unitWatchdog.statusLines(), ...backupStatusLines(), ...vaultLines(), ciReadLine(ciRead.health), ...tokenReport().lines, ...(tokenStop.statusLine() ? [tokenStop.statusLine()!] : []), ...tokenSwitchLines(), ...agents.modelSwitches.statusLines(agents.modelMovesDue()), ...(retiredKeys ? [retiredKeys] : [])];
 };
 /** The vault's summary for system_status, and its fallbacks in the last 24 hours (docs/vault.md). Never a value. */
 const vaultLines = () => {
@@ -6394,9 +6430,6 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   // CI the portal cannot read (w889): for everyone, as a CI wait is anybody's.
   const ci = ciReadBanner(ciRead.health);
   if (ci) warnings.push({ id: 'ci-read', kind: 'ci-read', text: ci });
-  // A machine's own gh login that GitHub refuses with 401 (w5932): for the owners, whose login it is.
-  const ghl = ghLoginBanner(ghLoginMachines());
-  if (ghl) warnings.push({ id: 'gh-login', kind: 'gh-login', owners: true, text: ghl });
   // A GitHub token that lacks a required repository or permission (w904), or GitHub rate limiting its account (w1186): for its person and the owners.
   for (const b of github.banners()) warnings.push({ id: b.id, kind: b.kind, ...(b.person ? { person: b.person } : {}), owners: true, text: b.text });
   return { lines, warnings };

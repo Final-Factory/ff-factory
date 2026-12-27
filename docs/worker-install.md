@@ -1731,7 +1731,7 @@ which needs no administrator: a session that is not elevated gets `Get-DiskImage
 VHDX) and `Get-Partition -DiskNumber` gives the letter. Until w1633 it piped the image into `Get-Disk`, which fails there, and
 every automatic update on lothdesktop read its mounted `V:` as "not attached" (2026-10-20; `scripts/devdrive.test.ts`, w1633).
 
-**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`, `-livedumps`) comes from one administrator step in an
+**A helper task an older drive lacks** (`ffsb-helper-grow`, `-dedup`, `-deduprepair`) comes from one administrator step in an
 update (`ensureHelperTask`, worker.ts): a UAC prompt for "Node.js JavaScript Runtime" on the PC's desktop, waited for 5 minutes,
 even in an update the portal asks for over the daemon's link. It asks with the strict launch (w6665) and checks the task after
 it; a declined or failed ask is written into `devdrive-asks.json` beside `devdrive.json`, and later updates over the link skip
@@ -1744,12 +1744,14 @@ ResourceTimeout asked for a full live kernel dump three times and was refused ea
 event 1001), because Windows keeps one full live dump by default and GPU watchdog dumps had already met that limit, so nothing was
 left to say what held the lock. `devdrive.ps1 ensure` therefore sets, through `Set-LiveDumpRetention` (devdrive-lib.ps1), the WER
 settings Microsoft documents (learn.microsoft.com/en-us/windows/win32/wer/wer-settings): `FullLiveReportsMax` 3,
-`SystemThrottleThreshold` 0 and `ComponentThrottleThreshold` 24 under `CrashControl\FullLiveKernelReports`, and
-`LiveKernelReportsPath` `\??\<host folder>\livedumps` under `CrashControl\LiveKernelReports` (beside the VHDX: never the Dev
-Drive, and left at Windows' own folder when the host folder is on the system drive). Windows makes that folder with the first dump.
-`ffsb-helper-livedumps` (SYSTEM, at boot and daily at 03:30) keeps the newest dump per component there and deletes the others and
-any older than 30 days, so a run of GPU watchdog dumps cannot use up the slots; it never cleans a folder on the system drive.
-Its result is `results\livedumps.json`. Open a dump with WinDbg: `!analyze -v`, `!locks`, `!stacks 2`.
+`SystemThrottleThreshold` 0 and `ComponentThrottleThreshold` 24 under `CrashControl\FullLiveKernelReports`. The dumps stay in
+Windows' own folder, `C:\Windows\LiveKernelReports` (w9528, lothsahn: "Please put it back to the default folder", "Remove the
+daily cleanup task"): w9489 had pointed `LiveKernelReportsPath` (`CrashControl\LiveKernelReports`) at `\??\<host folder>\livedumps`
+and pruned it with the `ffsb-helper-livedumps` task. `ensure` now removes that one value where it is ours (any other value stays),
+unregisters the task (`Remove-LiveDumpLeftovers`) and deletes `<host folder>\livedumps` only if it is empty and not on the system
+drive. An update that finds the task or the value still there (`retireLiveDumpFolder`, worker.ts) runs the elevated `ensure`
+with one administrator prompt, as for a missing helper task above (an elevated update needs none). Nothing else on C: is touched.
+Open a dump with WinDbg: `!analyze -v`, `!locks`, `!stacks 2`.
 
 **The boot mount.** `scripts/install-privileged-helpers.ps1` (run by the installer, elevated) copies
 `ffsb-helper.ps1` and `devdrive-lib.ps1` to `%ProgramData%\ffsb-helpers` (writable by SYSTEM and Administrators only) and
@@ -2423,7 +2425,8 @@ What was run (2026-10-06):
 1. The root is any folder; nothing assumes a drive.
 2. The daemon runs as the user who installs it.
 3. No HOME override: tools keep their files in the home folder, listed above.
-4. GitHub access through a token the portal hands out (w512), else the user's own gh login.
+4. GitHub access through a vault token the portal hands out (w512, w11633): the join brings one for the clone on every OS, and
+   the daemon gets its own after it connects. Nobody runs `gh auth login` for a worker computer.
 5. The game's save and data folder stays where the game puts it.
 6. Slot names: `slotK-0` and `slotK-1` for sandbox slotK, K = 1..N, N the sandbox count (w576, replacing
    `slot0..slotN-1`).

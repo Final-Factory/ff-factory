@@ -1,5 +1,5 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { childRuleMode } from './childRuns.ts';
+import { childRuleMode, childRulesFor } from './childRuns.ts';
 import { childFenceFile, type ChildFence } from './childFence.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,6 +36,8 @@ export const CHILDREN = {
   BACKOFF_MS: 2_000,
   BACKOFF_MAX_MS: 5 * 60_000,
   UP_RESET_MS: 10 * 60_000,
+  /** w11648: the places kept for a child stay kept this long after its process ended, while the next one starts. */
+  KEEP_PLACES_MS: 5 * 60_000,
   /** A child asked to stop (its stdin ended) that is still running after this long is killed. */
   STOP_KILL_MS: 30_000,
   /** w11545: how often a wait for the game sandboxes to change hands, either way, is looked at again. */
@@ -94,7 +96,7 @@ export function childFiles(root: string) {
 }
 
 /** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'childFenceMode', 'childGithubMode', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /**
  * w11579: what a full-profile child takes besides, since its workers are the computer's own kind: they share the main
@@ -109,6 +111,7 @@ const FULL_COPIED = [
 
 /** The main daemon's settings a full-profile child goes without, and why (a test keeps this and the lists above whole). */
 export const FULL_LEFT_OUT: Partial<Record<keyof DaemonConfig, string>> = {
+  childRuleModes: 'read by the main daemon, which writes each project its own childFenceMode and childGithubMode',
   ownRunners: 'CI runners are the main daemon\'s',
   runnerOwnership: 'CI runners are the main daemon\'s',
   runnerTempMode: 'CI runners are the main daemon\'s',
@@ -180,6 +183,7 @@ export function childConfig(parent: DaemonConfig, project: string, cap: number, 
   const f = childFiles(root);
   const copied: Record<string, unknown> = {};
   for (const k of COPIED) if (parent[k] !== undefined) copied[k] = parent[k];
+  Object.assign(copied, childRulesFor(parent, project).rules);
   const resolvedParentAppDir = parentAppDir ?? parent.appDir ?? (parent.root ? path.join(parent.root, 'daemon') : undefined);
   return {
     ...copied,
@@ -219,6 +223,7 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
   const f = childFiles(childDir);
   const copied: Record<string, unknown> = {};
   for (const k of [...COPIED, ...FULL_COPIED]) if (parent[k] !== undefined) copied[k] = parent[k];
+  Object.assign(copied, childRulesFor(parent, project).rules);
   return {
     ...copied,
     ...MACHINE_WIDE_OFF,
@@ -372,6 +377,8 @@ export interface ChildDaemonsDeps {
   /** The parent's daemon version (a child on another one is not on the parent's commit). */
   version: string;
   holds(): MachineHolds;
+  /** w11648: whether this computer keeps each running child's reserve at all times (the pool's steadyFfu). */
+  steady?(): boolean;
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
@@ -405,6 +412,8 @@ interface Child {
   token?: string;
   proc?: ChildProc;
   startedAt?: number;
+  /** w11648: when its process last ended after a good run (UP_RESET_MS), or the parent took it on: its places are kept a while for its next one (keepsPlaces). */
+  endedAt: number;
   attempts: number;
   /** Stopped on purpose (unassign, shutdown): no restart. */
   stopping?: boolean;
@@ -447,7 +456,7 @@ function moveSandboxList(from: string, to: string, fresh: boolean): boolean {
 
 /** The parent's children: assign, unassign, keep running, and admission over them. */
 export class ChildDaemons {
-  readonly admission = new Admission();
+  readonly admission = new Admission((project) => !!this.d.steady?.() && this.keepsPlaces(project));
   private readonly children = new Map<string, Child>();
   private server?: { url: string; close(): Promise<void> };
   private serving?: Promise<void>;
@@ -508,6 +517,10 @@ export class ChildDaemons {
   sandboxOwner(): string | undefined {
     for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.rec.project;
     return undefined;
+  }
+
+  isFull(project: string): boolean {
+    return this.children.get(project)?.rec.profile === 'full';
   }
 
   leaving(project: string): { leaving: boolean; leavingSince?: string } {
@@ -611,13 +624,28 @@ export class ChildDaemons {
    */
   occupancy(): ProjectOccupancy[] {
     const now = this.now();
-    return [...this.children.values()].map((c) => ({
-      project: c.rec.project,
-      workers: this.admission.used(c.rec.project, now),
-      cap: c.rec.cap,
-      reserve: c.rec.reserve,
-      running: !!c.proc && !c.stopping,
-    }));
+    return [...this.children.values()].map((c) => {
+      const kept = this.admission.kept(c.rec.project, now, this.d.holds().total);
+      return {
+        project: c.rec.project,
+        workers: this.admission.used(c.rec.project, now),
+        cap: c.rec.cap,
+        reserve: c.rec.reserve,
+        running: this.runs(c.rec.project),
+        ...(kept ? { kept } : {}), // w11648
+      };
+    });
+  }
+
+  /** w11648: a child that runs, or is on its way back; not one that leaves, which starts nothing more. */
+  private keepsPlaces(project: string): boolean {
+    const c = this.children.get(project);
+    return !!c && !c.rec.leaving && !c.stopping && (!!c.proc || this.now() - c.endedAt < CHILDREN.KEEP_PLACES_MS);
+  }
+
+  private runs(project: string): boolean {
+    const c = this.children.get(project);
+    return !!c?.proc && !c.stopping;
   }
 
   /** w11545: why the list of the children cannot be read; the game sandboxes are left alone until it can. */
@@ -654,7 +682,7 @@ export class ChildDaemons {
     for (const rec of list) {
       try {
         const root = childRootOf(this.d.cfg.root ?? '', rec.project, this.platform, { allowFinalFactory: rec.profile === 'full' });
-        this.children.set(rec.project, { rec, root, attempts: 0 });
+        this.children.set(rec.project, { rec, root, attempts: 0, endedAt: this.now() });
         this.admission.set(rec.project, { cap: rec.cap, reserve: rec.reserve });
       } catch (e) {
         this.d.log(`child daemons: ${rec.project}: ${(e as Error).message}`);
@@ -723,7 +751,7 @@ export class ChildDaemons {
         c.waitSaid = undefined;
       } else {
         this.save([...this.projects(), rec]);
-        c = { rec, root, attempts: 0 };
+        c = { rec, root, attempts: 0, endedAt: this.now() };
         this.children.set(project, c);
       }
       taken = c;
@@ -920,11 +948,17 @@ export class ChildDaemons {
     this.d.send({ type: 'project_unassigned', project });
   }
 
-  /** project_sync at each welcome: what is no longer assigned stops; a cap or reserve changed is taken. */
-  async sync(list: { project: string; cap: number; reserve: number }[]): Promise<void> {
+  /**
+   * project_sync at each welcome: a cap or reserve changed is taken; a project the portal names as `gone` stops. One it names in
+   * neither list goes on (w11567): a list cut short, or from a portal that lost its records, never ends a project's workers.
+   */
+  async sync(list: { project: string; cap: number; reserve: number }[], goneList?: string[]): Promise<void> {
     const want = new Map(list.filter((p) => p && typeof p.project === 'string').map((p) => [p.project, p]));
     // All asked at once, in each project's own turn: an assign that comes after this sync is not undone by it.
-    const gone = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    const named = new Set(Array.isArray(goneList) ? goneList : []);
+    const missing = [...new Set([...this.children.keys(), ...this.turns.keys()])].filter((project) => !want.has(project));
+    const gone = missing.filter((project) => named.has(project));
+    for (const project of missing) if (!named.has(project)) this.d.log(`child daemons: the portal's list leaves out project ${project} without saying it was unassigned: it goes on (w11567)`);
     await Promise.all([...gone.map((project) => this.unassign(project)), ...[...want].map(([project, p]) => this.turns.run(project, async () => this.syncOne(project, p)))]);
   }
 
@@ -1172,13 +1206,16 @@ export class ChildDaemons {
     } catch {
       // no log yet
     }
+    const rules = childRulesFor(this.d.cfg, c.rec.project);
+    if (rules.own.length) this.d.log(`project ${c.rec.project}: its own rules on this computer (childRuleModes): ${rules.own.join(', ')} (w11556)`);
+    for (const odd of rules.odd) this.d.log(`project ${c.rec.project}: ${odd}: not used (w11556)`);
     const fd = fs.openSync(f.log, 'a');
     let proc: ChildProc;
     const from = Date.now();
     try {
       proc = this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
         cwd: path.dirname(path.dirname(this.d.script)),
-        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(this.d.cfg.childGithubMode) === 'on'),
+        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(rules.rules.childGithubMode) === 'on'),
         stdio: ['pipe', fd, fd],
         windowsHide: true,
       });
@@ -1209,6 +1246,8 @@ export class ChildDaemons {
         over = true;
         clearTimeout(c.killTimer);
         if (c.proc === proc) c.proc = undefined;
+        // w11648: one that keeps crashing renews nothing, so its places are given up in the end
+        if (this.now() - (c.startedAt ?? 0) >= CHILDREN.UP_RESET_MS) c.endedAt = this.now();
         if (run && !unkept) this.forget(run);
         // What it said of its workers was that process's: the next one says it anew.
         c.drained = false;

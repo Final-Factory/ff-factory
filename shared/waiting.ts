@@ -390,7 +390,14 @@ export function onYou(input: OnYouInput): OnYou {
   // Answering or closing the question closes the card too (Orchestrators.handUpCardAnswered).
   const askedAbout = new Set(asks.flatMap((a) => (a.w && !a.closedRequest ? [a.w.id] : [])));
   const foldedHandUp = (i: WaitingItem) => !!i.live.handUpCard && askedAbout.has(i.w.id) && !i.w.question && !i.w.flag && !(i.w.needsYou && !i.w.needsYou.answered);
-  const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i));
+  // w11569: a card the review found to ask what the orchestrator's open question asks: that question shows, for as long as it
+  // is open. Closed without an answer, this card is on the tab again.
+  const foldedCard = (i: WaitingItem) => {
+    const r = i.w.needsYou;
+    const f = r && !r.answered && !i.w.needsYouMore?.length ? r.foldedInto : undefined;
+    return !!f && asks.some((a) => a.sessionId === f.sessionId && a.a.seq === f.seq);
+  };
+  const mine = queue.filter((i) => (i.mine || askedOf.has(i.w.id)) && !foldedHandUp(i) && !foldedCard(i));
   const others = queue.filter((i) => !(i.mine || askedOf.has(i.w.id)));
   // w11141: a request's workers by id, not every session for every card (part of 1 to 2 s portal blocks, 2026-12-24).
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -423,4 +430,45 @@ export function tabsWithWaiting<T extends { path: string; waiting?: number }>(ta
   const t = tabs?.find((x) => x.path === path);
   if (!tabs || !t || (t.waiting ?? 0) === waiting) return undefined;
   return tabs.map((x) => (x === t ? { ...x, waiting } : x));
+}
+
+/**
+ * w11643: what the All projects tab counts: every project's own count and, on a hub that is no project itself, the portal's
+ * own (`portal`; undefined elsewhere, where the hub's project holds it). `title` says where they wait, so the number can be
+ * traced to its cards. A project that has not said its count is named, never taken for 0 in silence.
+ */
+export function allWaiting(tabs: readonly { name: string; waiting?: number }[] | undefined, portal?: number): { n: number; title: string } {
+  const parts: { name: string; waiting?: number }[] = [...(portal === undefined ? [] : [{ name: 'All projects chat', waiting: portal }]), ...(tabs ?? [])];
+  const n = parts.reduce((sum, p) => sum + (p.waiting ?? 0), 0);
+  const where = parts.filter((p) => p.waiting).map((p) => `${p.name} ${p.waiting}`).join(', ');
+  const unknown = parts.filter((p) => p.waiting === undefined).map((p) => p.name).join(', ');
+  return { n, title: `${n} waiting on you${where ? `: ${where}` : ''}${unknown ? ` (not counted, no answer lately: ${unknown})` : ''}` };
+}
+
+/**
+ * w11643: a string that changes when a card, a question or a permission prompt opens, closes or changes hands, from field
+ * reads alone. It is asked every few seconds, where the counts themselves (every request's live state) are too dear; a
+ * change of it is when they are worked out again. A wait only the live state shows is found by the slower polls.
+ */
+export function waitMark(input: Pick<OnYouInput, 'sessions' | 'delegations'> & { work: Iterable<WorkItem> }): string {
+  const out: string[] = [];
+  for (const s of input.sessions) {
+    if (s.pendingPermissions?.length) out.push(`p:${s.pendingPermissions.map((p) => p.requestId).join()}`);
+    if (s.openAsks?.length) out.push(`a:${s.id}:${s.openAsks.map((a) => a.seq).join()}`);
+    if (s.waitingOn) out.push(`s:${s.id}:${JSON.stringify(s.waitingOn)}`);
+  }
+  for (const d of input.delegations ?? []) if (d.status === 'pending') out.push(`d:${d.id}`);
+  for (const w of input.work) {
+    if (!OPEN.has(w.status)) continue;
+    const r = w.needsYou;
+    const card = [
+      w.approval?.state === 'pending' ? 'approve' : '',
+      w.question ? `${w.question.at}>${questionFor(w).map((p) => p.userId).join()}` : '',
+      w.flag ? `${w.flag.at}>${w.flag.for.map((p) => p.userId).join()}` : '',
+      r && !r.answered ? `${r.key}@${r.at}${r.held ? ' held' : ''}>${r.to.join()}` : '',
+      handUpCardOf(w) ? `${w.handedUp?.card}>${(w.handedUp?.to ?? []).join()}` : '',
+    ];
+    if (card.some(Boolean)) out.push(`w:${w.id}:${card.join('|')}`);
+  }
+  return out.join('\n');
 }

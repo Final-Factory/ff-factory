@@ -218,11 +218,18 @@ test('w9701 watch: main changing the broken file clears the hold, and each held 
   const back = s.o.getCiQueue(FFU)!.cancelled!;
   assert.deepEqual(back.map((x) => [x.ref, x.moot, x.since, x.why]), [1500, 1501, 1502].map((n) => [`${FFU}#${n}`, true, at(-30 * MIN), 'ffu-trunk-1']));
   assert.equal(s.gh.merges, 0, 'never merges');
+  // w11660: a gate on the old trunk that fails on the break after it cleared is noted for the CI queue, holding nothing; another error is not.
+  s.gh.breakRun(31, 1600, 'aaaa3333bbbb', 25 * MIN);
+  s.gh.breakRun(32, 1601, 'aaaa4444bbbb', 25 * MIN, LOG.replace('1458:9', '99:1'));
+  await s.run(41, 43);
+  assert.deepEqual(s.store.settings.ciHolds!.map((x) => [x.id, !!x.cleared, x.trunk?.lateRuns]), [['ffu-trunk-1', true, [31]]]);
+  assert.deepEqual([...s.o.trunkBreakRuns(FFU)].sort(), [11, 12, 13, 31]);
+  assert.equal(s.o.trunkBreakRuns('Final-Factory/FinalFactory').size, 0);
   // Two new failures on the same error after it cleared (a fix that did not fix it) hold again.
   const onFix = LOG.replace('d10df7ba70f5', '068533b85abc');
-  s.gh.breakRun(41, 1700, 'aaaa1111bbbb', 41 * MIN, onFix);
-  s.gh.breakRun(42, 1701, 'aaaa2222bbbb', 42 * MIN, onFix);
-  await s.run(43, 45);
+  s.gh.breakRun(41, 1700, 'aaaa1111bbbb', 44 * MIN, onFix);
+  s.gh.breakRun(42, 1701, 'aaaa2222bbbb', 45 * MIN, onFix);
+  await s.run(46, 48);
   assert.equal(s.store.settings.ciHolds!.filter((x) => !x.cleared).map((x) => x.id).join(), 'ffu-trunk-2');
 });
 

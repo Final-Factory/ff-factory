@@ -7,7 +7,7 @@
  *   a sandbox (a standing agent) gets a folder of its own under the child's sandbox root and is fenced as a sandbox run is.
  * - **Every** child, light or full, never lends the computer's own `gh` login: a run with no project token has none.
  *
- * Each rule only logs until this computer's daemon.json turns it on (childRuleMode below).
+ * Each rule only logs until this computer's daemon.json turns it on, for every project or for one (childRulesFor below).
  *
  * A full-profile child (`sharedRoot`, Final Factory's) keeps the fence rules of its parent: it owns the computer's game
  * sandboxes in the parent's root, so "its own root" is the parent's, and its standing agents read the main clone there.
@@ -44,6 +44,33 @@ export const isChild = (cfg: ChildCfg): boolean => !!cfg.parentAdmission;
  */
 export type ChildRuleMode = 'warn' | 'on';
 export const childRuleMode = (v: unknown): ChildRuleMode => (typeof v === 'string' && v.trim().toLowerCase() === 'on' ? 'on' : 'warn');
+const RULE_KEYS = ['childFenceMode', 'childGithubMode'] as const;
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+/**
+ * The two rules as one project's child gets them (w11556): the computer's own, but what its daemon.json `childRuleModes` names
+ * for that project goes first, to hold one project back or to start with one. `odd` lists what is written there and not used.
+ */
+export function childRulesFor(cfg: ChildRuleCfg & { childRuleModes?: unknown }, project: string): { rules: ChildRuleCfg; own: string[]; odd: string[] } {
+  const rules: ChildRuleCfg = {};
+  for (const k of RULE_KEYS) if (cfg[k] !== undefined) rules[k] = cfg[k];
+  const all = cfg.childRuleModes;
+  if (all === undefined) return { rules, own: [], odd: [] };
+  if (!isObject(all)) return { rules, own: [], odd: ['childRuleModes is not an object of projects'] };
+  const mine = Object.hasOwn(all, project) ? all[project] : undefined;
+  if (mine === undefined) return { rules, own: [], odd: [] };
+  if (!isObject(mine)) return { rules, own: [], odd: [`childRuleModes.${project} is not an object of rules`] };
+  const own: string[] = [];
+  const odd: string[] = [];
+  for (const [k, v] of Object.entries(mine)) {
+    const rule = RULE_KEYS.find((r) => r === k);
+    if (!rule) odd.push(`childRuleModes.${project}.${k} is no rule`);
+    else {
+      rules[rule] = v;
+      own.push(`${rule} ${childRuleMode(v)}`);
+    }
+  }
+  return { rules, own, odd };
+}
 /** A light child whose every run is fenced or refused. */
 export const fencesAll = (cfg: ChildCfg & ChildRuleCfg): boolean => isLightChild(cfg) && childRuleMode(cfg.childFenceMode) === 'on';
 /** A child, light or full, whose runs and own git never get the computer's GitHub login. */
@@ -289,6 +316,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   cleanup_context: true,
   cleanup_now: true,
   cleanup_room: true,
+  ffu_slots_clear: true,
   compact: true,
   daemon_control: true,
   decide: true,
@@ -296,6 +324,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   ffu_slot_count: true,
   fs: true,
   gh_app_tokens: true,
+  own_github: true,
   interrupt: true,
   machine_config_portal: true,
   mode: true,

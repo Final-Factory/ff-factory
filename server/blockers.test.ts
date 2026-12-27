@@ -1,7 +1,7 @@
 // w643: what a Blocked request waits on, and when each kind of blocker clears, stays open, gets stuck or needs a person.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ranLongNote, BLOCKER_STUCK_MS, CI_NO_RUN_MS, CI_UNREADABLE_MS, conflictText, ownsPr, cycleBreak, reviewsPr, waitCycles, blockerName, blockerProblem, blockerVerdict, gatesName, gatesOf, isWith, latestWorker, newestFirst, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
+import { clearedByHand, ranLongNote, BLOCKER_STUCK_MS, CI_NO_RUN_MS, CI_UNREADABLE_MS, conflictText, ownsPr, cycleBreak, reviewsPr, waitCycles, blockerName, blockerProblem, blockerVerdict, gatesName, gatesOf, isWith, latestWorker, newestFirst, prRefOf, sameGate, type BlockerFacts, type PrHealth } from '../shared/blockers.ts';
 import type { WorkBlocker, WorkItem } from '../shared/types.ts';
 import { requestWaitOf } from '../shared/workState.ts';
 import { checksState, ghChecks, ghPr, ghPrHealth, prHealthOf, queuedRunsState, runsState } from './blockerWatch.ts';
@@ -757,4 +757,35 @@ test('w6158: a queued pull_request run the head_sha filter misses is found in th
   const none = await ghChecks(ref, refused([unfiltered([other]), { ...suites, out: { check_suites: [suites.out.check_suites[0]] } }]).run);
   assert.equal(none.none, true);
   assert.match(none.text, /has no workflow runs yet/);
+});
+
+test('w11654: a nightly report clears only a wait on the nightly, never a hold somebody named', () => {
+  const nightly = { nightlyAt: NOW - 60_000 };
+  const holds = ['lothsahn-ffu-steam-setup-go', 'lothsahn-sends-bug-reports-over', 'w11529-biscuit-ready', 'all-projects-safety-checks', 'ffu-slot-not-biscuit'];
+  for (const ref of [...holds, 'not-before-nightly-fix', 'lothdesktop bench lock', 'lab']) {
+    const hold = block({ kind: 'lock', ref, what: 'its go' });
+    assert.equal(blockerVerdict(hold, facts([], nightly)).state, 'open', ref);
+    assert.equal(blockerVerdict({ ...hold, at: ago(24 * 30) }, facts([], nightly)).state, 'open', `${ref}: not stalled either, a month on`);
+    assert.equal(clearedByHand(hold), true, ref);
+  }
+  for (const ref of ['lab.lock', 'Lab.lock', 'nightly', 'the nightly lab', "the nightly lab's lab.lock", 'nightly-report']) {
+    const wait = block({ kind: 'lock', ref, what: 'the nightly lab' });
+    assert.equal(blockerVerdict(wait, facts([], nightly)).state, 'clear', ref);
+    assert.equal(blockerVerdict(wait, facts([])).state, 'open', ref);
+    assert.equal(clearedByHand(wait), false, ref);
+  }
+});
+
+test('w11654: a timed wait clears at its time only, whatever the nightly reports', () => {
+  const nightly = { nightlyAt: NOW - 60_000 };
+  const ahead = new Date(NOW + 60_000).toISOString();
+  for (const b of [block({ kind: 'time', what: 'tomorrow' }), block({ kind: 'lock', ref: 'biscuit-ready', what: 'biscuit' })]) {
+    assert.equal(blockerVerdict({ ...b, until: ahead, at: ago(24 * 5) }, facts([], nightly)).state, 'open', `${b.kind}: before its time`);
+    assert.equal(blockerVerdict({ ...b, until: ago(0.01) }, facts([], nightly)).state, 'clear', `${b.kind}: at its time`);
+  }
+  const unread = block({ kind: 'time', until: 'soon', what: 'later' });
+  assert.equal(blockerVerdict(unread, facts([], nightly)).state, 'open', 'no time that can be read never passed');
+  assert.equal(clearedByHand(unread), true);
+  const held = block({ kind: 'lock', ref: 'bench', holder: 'w633', what: 'a run' });
+  assert.equal(blockerVerdict(held, facts([item('w633')], nightly)).state, 'open', "another request's lock");
 });

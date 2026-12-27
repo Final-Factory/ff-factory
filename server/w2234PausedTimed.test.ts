@@ -16,7 +16,7 @@ test('w2234: a paused small computer is skipped and the timed line says "waits o
   assert.match(line, /beast: offline/);
   assert.match(line, /m3: busy \(/);
   // Placement is unchanged: nothing is picked while the only fitting computer is paused.
-  assert.equal(pickComputer(places, undefined, prefs, 'game', false, 'timed'), undefined);
+  assert.equal(pickComputer(places, undefined, prefs, 'game', 'timed'), undefined);
 });
 
 test('w2234: no skipped computers, no waits-on text', () => {

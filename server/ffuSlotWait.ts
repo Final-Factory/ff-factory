@@ -147,6 +147,8 @@ export interface SlotTurn {
   ready: boolean;
   why: string;
   paused?: string;
+  /** w11648: no build starts there while the computer's memory pressure is not normal (steadyFfu). */
+  pressed?: string;
 }
 
 /** How a worker is told that its computer gives it none (w11267). */
@@ -175,9 +177,10 @@ export const slotUnconfirmed = (r: FfuSlotsReport | undefined, session: string, 
  * Whether a slot on `machine` is `session`'s to take now. The free slots go to those resumed for one that have not taken it
  * yet, then in the line's own order (priority, then who asked first), over the workers asleep in it and those still asking.
  * `rankOf`: the priority rank of a session that asks. A report from before the wait says nothing of it: the worker had just
- * been refused. `standing` (w11593): also for one resumed for a slot already: whether that slot is still its to take.
+ * been refused. `floorGB` (w11648, Machines.diskRoom): on a computer with steadyFfu one refused for disk is in this line like the rest and its
+ * own wait bars nobody, so the first in line is woken when the room is there. `standing` (w11593): also for one resumed for a slot already: whether that slot is still its to take.
  */
-export function slotTurn(o: { machine: string; session: string; standing?: boolean; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; rankOf: (session: string) => number }): SlotTurn {
+export function slotTurn(o: { machine: string; session: string; standing?: boolean; waits: readonly SlotWait[]; report?: FfuSlotsReport; freeBytes?: number; warnGB?: number; floorGB?: number; rankOf: (session: string) => number }): SlotTurn {
   const { report: r, session } = o;
   const m = o.machine.toLowerCase();
   if (!r) return { ready: false, why: `${m} has not reported its ffu build slots yet` };
@@ -197,9 +200,10 @@ export function slotTurn(o: { machine: string; session: string; standing?: boole
   const placed = (s: string) => (nth(s) < 0 ? Number.MAX_SAFE_INTEGER : nth(s));
   const line = [
     ...here.filter((w) => !holds.has(w.session) && (!w.paused || w.session === session) && (w.granted || !granted.has(w.session))).map((w) => ({ session: w.session, rank: w.granted ? Infinity : w.rank, t: first(w.session, w.since) })),
-    ...(r.waiters ?? []).filter((w) => !w.disk && ffuWaiterAsking(r, w) && !holds.has(w.session) && !here.some((h) => h.session === w.session)).map((w) => ({ session: w.session, rank: o.rankOf(w.session), t: Date.parse(w.since) || 0 })),
+    ...(r.waiters ?? []).filter((w) => (!w.disk || o.floorGB !== undefined) && ffuWaiterAsking(r, w) && !holds.has(w.session) && !here.some((h) => h.session === w.session)).map((w) => ({ session: w.session, rank: o.rankOf(w.session), t: Date.parse(w.since) || 0 })),
   ].sort((a, b) => (a.rank === b.rank ? (a.rank === Infinity ? placed(a.session) - placed(b.session) : 0) : b.rank - a.rank) || a.t - b.t || (a.session < b.session ? -1 : 1));
   const ahead = line.findIndex((x) => x.session === session);
-  if (ffuSlotFreeOf(r, ahead, o.freeBytes, o.warnGB)) return { ready: true, why: slotPromise(m) };
+  const seen = o.floorGB === undefined ? r : { ...r, waiters: r.waiters?.filter((w) => !w.disk) };
+  if (ffuSlotFreeOf(seen, ahead, o.freeBytes, o.warnGB, o.floorGB)) return { ready: true, why: slotPromise(m) };
   return { ready: false, why: `no build slot on ${m} is free for it yet (${ahead ? `${ahead} ahead of it in line` : 'it is next in line'})` };
 }

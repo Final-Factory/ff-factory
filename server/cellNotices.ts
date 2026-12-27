@@ -35,6 +35,8 @@ export interface NoticesAnswer {
   /** Where the hub stands after this answer. */
   seq: number;
   notices: LoggedNotice[];
+  /** w11643: the cell's mark of what waits on people there (server/index.ts waitsNow); a new one: ask for its counts now. */
+  waits?: string;
 }
 
 /** The cell's side: what it fired, for the hub to collect (Notifier.fired, in cell mode only). */
@@ -105,7 +107,7 @@ export function checkNoticesAnswer(v: unknown): NoticesAnswer | string {
     }
     notices.push({ seq: o.seq as number, at: o.at as number, notice, ...(users ? { users } : {}) });
   }
-  return { boot: a.boot, seq: a.seq as number, notices };
+  return { boot: a.boot, seq: a.seq as number, notices, ...(typeof a.waits === 'string' && /^\w{1,64}$/.test(a.waits) ? { waits: a.waits } : {}) };
 }
 
 /** A cell's answer to POST /internal/badge: per login, how many things wait on them there. A string says what is wrong. */
