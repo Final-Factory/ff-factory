@@ -11300,6 +11300,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (settled) what += `; ${settled.line}`;
     if (!hadWorker(w)) w.firstStartAt = this.now().toISOString();
     w.openPrTurnLogged = undefined;
+    w.openPrTurnTold = undefined;
     w.openPrHeld = undefined;
     w.sessionIds = [...new Set([...w.sessionIds, s.id])];
     w.links = { ...w.links, [s.id]: { at: this.now().toISOString(), how: 'sent' } };
@@ -12633,8 +12634,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     );
     // After the dispatch: with its computers all away, only its first turn tells the dispatcher (assessAutoDispatchNow).
     const x = turn ? this.store.openWork.get(w.id) : undefined;
-    if (x && x.status !== 'blocked' && !hadWorker(x) && !x.openPrTurnLogged) {
+    if (x && !hadWorker(x) && !(x.openPrTurnLogged && x.openPrTurnTold)) {
       x.openPrTurnLogged = true;
+      // One held again at once told nobody.
+      if (x.status !== 'blocked') x.openPrTurnTold = true;
       this.store.putWork(x);
     }
   }

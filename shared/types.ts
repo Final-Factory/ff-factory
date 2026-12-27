@@ -3454,6 +3454,8 @@ export interface WorkItem {
   openPrHeld?: { queued?: true; needs?: string[] };
   /** w11690: its log has its first hold on the limit and first turn; later ones are left out. */
   openPrTurnLogged?: boolean;
+  /** w11690: one of its turns was passed to auto-dispatch, not held again at once: later ones do not wake the dispatcher for computers all away. */
+  openPrTurnTold?: boolean;
   /**
    * Sessions a message for a worker it had been moved off put on it beside another worker still on it (w8545, w8661:
    * Orchestrators.markRescue, from Agents.startFreshSession or the same session put back), session id to when: a

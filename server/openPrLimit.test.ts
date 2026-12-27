@@ -658,7 +658,25 @@ test('w11690: with its computers all away, a request wakes the dispatcher at its
     await new Promise((r) => setImmediate(r));
     return told.splice(0).filter((x) => x.includes('w1')).length;
   };
-  assert.equal(await turn(), 1, 'the first turn');
+  const release = e.o as unknown as { dispatchOrSend: (...a: unknown[]) => void };
+  const dispatch = release.dispatchOrSend.bind(e.o);
+  release.dispatchOrSend = (...a) => {
+    open = 25;
+    dispatch(...a);
+  };
+  for (let n = 0; n < 10; n++) {
+    open = 25;
+    e.o.openPrPass();
+    open = 24;
+    assert.deepEqual(e.o.openPrPass().map(([id]) => id), ['w1']);
+    assert.equal(e.store.work.get('w1')!.status, 'blocked', 'another start took the place in the same look');
+  }
+  release.dispatchOrSend = dispatch;
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(told.splice(0), []);
+  const lines = e.store.work.get('w1')!.log.length;
+  assert.ok(lines <= 3, `held again at once ten times, its log has ${lines} lines`);
+  assert.equal(await turn(), 1, 'the first turn that is not held again at once');
   assert.equal(await turn(), 0, 'a later one');
   e.o.bumpWork('w1', LOTH);
   await new Promise((r) => setImmediate(r));
