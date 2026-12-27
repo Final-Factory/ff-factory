@@ -118,6 +118,7 @@ import { LIGHT_CAP_FLOOR, lightCapOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
 const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
+import { NIGHT_MAX_MS } from '../machine/switchHolds.ts';
 import { MAIN_CLONE_NO_AGENTS, agentCap, defaultAgentLimit, machineDir, noBuildWorkOf, noPlayersOf, workBarsOf, parseSandboxRef, poolSettingsOf, sameCommit, UNSURE_ACCOUNT_MS, timedPlacementRefusalOf } from './machines.ts';
 import { JOIN_TTL_MINUTES } from './machineJoin.ts';
 import { searchTranscripts } from './search.ts';
@@ -4922,7 +4923,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * code and account it started on; the move comes with its first message after the night ends. Logged once per night.
    * w11689: held too while its machine has not said (Machines.longRunUnsure): a move can wait, a night cannot start over.
    */
-  private nightHolds(i: SessionInfo, onto: string, unsureMs = Infinity): boolean {
+  private nightHolds(i: SessionInfo, onto: string, unsureMs = NIGHT_MAX_MS): boolean {
     const night = i.machineId ? this.machines.longRunOf(i.machineId, i.id) : undefined;
     const unsure = !night && i.machineId ? this.machines.longRunUnsure(i.machineId) : undefined;
     if (unsure && this.machines.longRunUnsureFor(i.machineId!) > unsureMs) {
@@ -5167,7 +5168,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const hand = [...new Set([...[...new Set([...h.held, ...h.paused.keys()])].sort(), ...[...new Set(h.served)].sort()])].flatMap((id) => byId.get(id) ?? []);
         const plan = this.modelPlan(i, hand, { live: this.sessions.sessions.get(i.id)?.live ?? false });
         if (!plan) continue;
-        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : this.machines.longRunUnsure(i.machineId) ? 'a night may run under it: once its computer says (w11689)' : undefined;
+        const wait = isMidTurn(i) ? 'mid-turn: after this turn' : i.backgroundTasks ? 'a background task runs: after it' : this.machines.longRunOf(i.machineId, i.id) ? 'a night runs under it: after it (w8417)' : this.machines.nightOrUnsure(i.machineId, i.id) ? 'a night may run under it: once its computer says (w11689)' : undefined;
         out.push({ sessionId: i.id, from: i.model ?? 'unknown', to: plan.model, ...(plan.person ? { person: plan.person } : {}), ...(plan.owner ? { owner: plan.owner } : {}), ...(!plan.person && !plan.auto ? { reason: plan.why } : {}), requests: plan.requests, ...(wait ? { wait } : {}) });
       }
     } finally {

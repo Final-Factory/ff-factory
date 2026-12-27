@@ -1020,6 +1020,7 @@ export class MachineManager {
   noteLongRuns(id: string, holds: unknown, now = Date.now(), unknown?: unknown) {
     const ok = (h: unknown): h is LongRunHold => !!h && typeof (h as LongRunHold).session === 'string' && typeof (h as LongRunHold).what === 'string';
     this.longRuns.set(id, { holds: Array.isArray(holds) ? holds.filter(ok).map((h) => ({ session: h.session, what: h.what.slice(0, 300) })) : [], at: now, ...(typeof unknown === 'string' && unknown ? { unknown: unknown.slice(0, 300) } : {}) });
+    if (!this.longRuns.get(id)!.unknown) this.unsureFrom.delete(id); // known again: a later doubt counts from its own start
   }
 
   /**
@@ -1055,12 +1056,15 @@ export class MachineManager {
     return now - (this.unsureFrom.get(id) ?? now);
   }
 
-  /** The night under a worker, or "perhaps a night (why)" while it is not known: what keeps its process from an idle stop or a move. */
+  /**
+   * The night under a worker, or "perhaps a night (why)" while it is not known: what keeps its process from an idle stop or a
+   * move. The doubt counts for as long as a night may last, so a state folder that never reads does not hold a machine for good.
+   */
   nightOrUnsure(id: string, session: string): string | undefined {
     const night = this.longRunOf(id, session);
     if (night) return night;
     const unsure = this.longRunUnsure(id);
-    return unsure ? `perhaps a night (${unsure.replaceAll(',', ';')})` : undefined;
+    return unsure && this.longRunUnsureFor(id) <= NIGHT_MAX_MS ? `perhaps a night (${unsure.replaceAll(',', ';')})` : undefined;
   }
 
   statsOf(id: string): MachineStats | undefined {
@@ -4299,6 +4303,10 @@ export class MachineManager {
       if (this.links.get(id) === link) this.detach(id);
     });
     ws.on('error', (e) => console.warn(`machine ${id}: socket error:`, e.message));
+    // w11689: what it reported on an earlier link may miss a night begun since; the ones it named still hold. Set here, not in
+    // detach: a daemon that redials before its old link is seen dead replaces it, and detach never runs.
+    const nights = this.longRuns.get(id);
+    if (nights) nights.unknown = `${id} has not reported its running nights since it reconnected`;
     const m = this.require(id);
     Object.assign(m, { online: true, lastSeen: new Date().toISOString() });
     this.store.putMachine(m);
@@ -4397,9 +4405,6 @@ export class MachineManager {
     // w11318: on reconnect its first slot report may show free slots after unknown-counted-as-held; mark false so noteFfuTakes wakes queued FFU work.
     if (this.ffuTakes.has(id)) this.ffuTakes.set(id, false);
     this.pageCaps.delete(id);
-    // w11689: what it reported before the link dropped may miss a night begun since; the ones it named still hold.
-    const nights = this.longRuns.get(id);
-    if (nights) nights.unknown = `${id} has not reported its running nights since its link dropped`;
     if (this.stats.delete(id)) emit({ type: 'machine_stats', id, stats: null });
     if (this.occupancyFromBeats) this.occupancy.clear(id);
     const m = this.store.machines.get(id);

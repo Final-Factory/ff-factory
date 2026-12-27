@@ -733,7 +733,7 @@ it running, mid-turn or idle. The next daemon takes it back.
   move (w1076) of it (`Agents.nightHolds`, logged once per night: "is not moved onto ... while night ... runs under its
   process"). It holds them too while it cannot tell (w11689, `longRunUnsure`: no report since the portal started
   or the link dropped, none for 5 minutes, or a state file the daemon could not read), and logs that; the account move then waits 10
-  minutes at most. The idle reap, the reclaim and the moves below ask the same. The daemon reports with its stats and right
+  minutes at most, the rest `NIGHT_MAX_MS` (36 h). The idle reap, the reclaim and the moves below ask the same. The daemon reports with its stats and right
   before each turn's end (`long_runs`). Its messages then go to the process it has, on the code it started on, and the move comes with its first
   message after the night. The daemon holds its own restage too (`restageIfOther`), and the idle reap keeps it (`keepIdle`).
   The moves of its work to another computer hold too (w8425, `MoveFacts.longRun` in server/resumeMove.ts `moveDecision`):

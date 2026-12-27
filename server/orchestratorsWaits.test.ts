@@ -1,3 +1,5 @@
+import type { WebSocket } from 'ws';
+import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from './store.ts';
 import { promptText, reportClip, SessionManager, setQueryForTesting, type SessionHandle } from './sessions.ts';
+import { NIGHT_MAX_MS } from '../machine/switchHolds.ts';
 import { LONG_RUN_FRESH_MS, MachineManager, STANDING_CAP_NO_POOL, UNSURE_ACCOUNT_MS, agentCap, type RemoteSession } from './machines.ts';
 import { Agents } from './agents.ts';
 import { SpendStore } from './spend.ts';
@@ -1857,6 +1860,14 @@ test('w8417: a worker a night runs under is not restarted onto new code (w1166) 
   from.set('pc', Date.now() - UNSURE_ACCOUNT_MS - 1000);
   assert.match(acct() ?? '', /\(w1076\)/, 'the account move comes after 10 min');
   assert.equal(move(), undefined);
+  // No doubt outlasts a night: a state folder that never reads does not hold the machine for good.
+  from.set('pc', Date.now() - NIGHT_MAX_MS - 1000);
+  assert.match(move() ?? '', /restarts on the new code/, 'the new code comes after 36 h unsure');
+  assert.equal(machines.nightOrUnsure('pc', id), undefined, 'and it may be stopped as idle');
+  // A report that knows ends the doubt: the next one counts from its own start.
+  machines.noteLongRuns('pc', [{ session: id, what: night }]);
+  machines.noteLongRuns('pc', [], Date.now(), 'unreadable');
+  assert.equal(acct(), undefined, 'a new doubt: the account move waits again');
   // Its daemon answers, but could not read a night's state.
   machines.noteLongRuns('pc', [], Date.now(), "a night's state could not be read");
   assert.equal(move(), undefined, 'the daemon is unsure: held');
@@ -1871,6 +1882,20 @@ test('w8417: a worker a night runs under is not restarted onto new code (w1166) 
   await until('the turn ran on a new process', () => w.info.ranOn === NEW && w.info.status === 'idle' && !!user('The night is done.'));
   assert.equal(restarts(), 1, 'one restart, after the night');
   assert.match(user('The night is done.')!.text, /^\[updated\]/);
+});
+
+test('w11689: a daemon that redials before its old link is seen dead: its last report counts as unknown until the next one', async (t) => {
+  const { store, machines } = await setupOnMachine(t);
+  store.putMachine({ ...store.machines.get('pc')!, id: 'pc2', sessionIds: [] });
+  const link = () => Object.assign(new EventEmitter(), { send() {}, ping() {}, close() {}, terminate() {}, readyState: 1 }) as unknown as WebSocket;
+  machines.attach('pc2', link());
+  machines.noteLongRuns('pc2', [{ session: 'named', what: 'night 2026-12-27' }]);
+  assert.equal(machines.longRunUnsure('pc2'), undefined);
+  machines.attach('pc2', link());
+  assert.match(machines.longRunUnsure('pc2') ?? '', /since it reconnected/);
+  assert.equal(machines.longRunOf('pc2', 'named'), 'night 2026-12-27', 'the night it named still holds');
+  machines.noteLongRuns('pc2', []);
+  assert.equal(machines.longRunUnsure('pc2'), undefined);
 });
 
 test('w1076: sessionPerson: the person of the requests in hand, never the session\'s starter; a mixed session keeps the person it ran for', () => {

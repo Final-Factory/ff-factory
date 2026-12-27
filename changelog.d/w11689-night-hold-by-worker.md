@@ -5,5 +5,5 @@
   now also counts for the worker its state names (`workerSession`). The daemon also reports its nights
   right before each turn's end, when a move may follow at once. When it is not known whether a night runs (no report since the
   portal started or the link dropped, one over 5 minutes old, a state file or folder that cannot be read), a move, an idle stop
-  and a reclaim wait and the log says so; an account move waits 10 minutes at most. The default nightly folders are read beside configured ones. Needs a portal deploy and the
+  and a reclaim wait and the log says so; an account move waits 10 minutes at most, the rest 36 hours. The default nightly folders are read beside configured ones. Needs a portal deploy and the
   daemons' update.
