@@ -488,6 +488,14 @@ my default pool for another operator (ben) and then all my billing goes there, o
   also answers which pool settings it keeps at another value, and the hub's log says so once per change (`cell
   final-factory: its own pool setting stays for lothsahn: own-first here, vault:vault-lothsahn-1 on the main portal`), so a
   setting that does not reach a project can be seen.
+- **Both Settings pages say when a project keeps another pool setting (w11685).** The project's page names the main portal's
+  setting; the main portal's page names each such project (`GET /api/pool-projects`, asked of every cell the person is in),
+  and a project that could not be asked, with why. One button makes the project follow the main setting (`POST
+  /api/pool-follow` with the two values the page showed; from the main portal it travels as `followPool` in the preferences
+  push). `Agents.followMainPool` sets nothing when either value changed since, so a newer choice is never overwritten.
+- **A pool setting of the other kind moves a worker too (w11685).** A Google worker whose person now allows only Claude
+  accounts, or the other way round, starts fresh with its hand-over on what the setting allows, at its next message, live or
+  stopped. With no room there the message waits and goes on by itself; before, a Google worker stopped with an error.
 - **Under `own-first`, back to an own account (w11685).** A worker or a person's orchestrator that went to a shared account while
   its person's own had no room goes back at its next message once one has (`Vault.ownFirstPick`, the pick a start would
   make). Before, it stayed on the shared one until its process ended.

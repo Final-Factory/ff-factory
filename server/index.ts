@@ -4580,6 +4580,29 @@ route('GET', '/api/models', async (req) => {
   return { catalog: MODEL_CATALOG, lists: agents.modelListViews(me.userId, owner) };
 });
 
+/** w11685: on the main portal, each project where the signed-in person's Account pool setting is another than here, asked now. */
+route('GET', '/api/pool-projects', async (req) => ({ projects: (await cellProxy?.poolsKept(requesterOf(req).userId)) ?? [] }));
+
+/**
+ * w11685: the signed-in person's one click that makes a project follow the main portal's setting. `project`: which, on the main
+ * portal's page; absent on the project's own page. `here` and `main` are what the page showed: changed since, nothing is set.
+ */
+route('POST', '/api/pool-follow', async (req) => {
+  const b = await readJson<{ project?: unknown; here?: unknown; main?: unknown }>(req);
+  if (typeof b.here !== 'string' || typeof b.main !== 'string' || (b.project !== undefined && typeof b.project !== 'string')) throw new HttpError(400, 'here and main: the two settings the page showed; project: its id, on the main portal');
+  const me = requesterOf(req);
+  const ask = { person: me.userId, here: b.here, main: b.main };
+  try {
+    if (b.project !== undefined) {
+      if (!cellProxy) throw new Error('only the main portal can name a project');
+      await cellProxy.followPool(b.project, { ...ask, name: me.displayName.slice(0, 100) });
+    } else agents.followMainPool(ask, onPage(me));
+  } catch (e) {
+    throw new HttpError(409, (e as Error).message);
+  }
+  return store.settings;
+});
+
 route('POST', '/api/settings', async (req) => {
   const b = await readJson<{ heartbeatMinutes?: number | null; pool?: unknown; model?: unknown; geminiModel?: unknown; modelList?: { kind?: unknown; tiers?: unknown } }>(req);
   const m = b.heartbeatMinutes;
@@ -5019,9 +5042,9 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
           const prefs = checkUserPrefsBody(body);
           if (typeof prefs === 'string') return { status: 400, body: { error: prefs } };
           // w11685: applied as a save on this portal's own Settings page is; `kept` goes back for the hub's log.
-          const { changed, kept } = agents.takeHubPrefs(prefs);
+          const { changed, ...rest } = agents.takeHubPrefs(prefs);
           if (changed) broadcast({ type: 'settings', settings: store.settings });
-          return { status: 200, body: { ok: true, changed, kept } };
+          return { status: 200, body: { ok: true, changed, ...rest } };
         },
         // w8913 S4: the hub's machine census (server/machineCensus.ts).
         // w8936 (shared/projectAsk.ts): a question from a person's orchestrator at the hub, for the same person's own

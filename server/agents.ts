@@ -74,7 +74,7 @@ import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, claudeModelOf, coordinatorG
 import { handOffText, healMessages, unansweredMessages } from './conversationHeal.ts';
 import { DEFAULT_RESET_OFFSET_HOURS, LEGACY_CLAUDE, LEGACY_GEMINI, MODEL_CATALOG, MODEL_ENGINES, MODEL_LIST_KINDS, quotaScorePerDay, resolutionLine, autoModelTiers, engineOf, modelListProblem, normalizeModelTiers, resolveModelTiers, storedModelTiers, tierModels, withModelTiers, migrateModelSettings, type AnyModelList, type ModelEngine, type ModelListsByPerson, type ModelResolution, type ModelState, type ModelTiers } from '../shared/modelPriority.ts';
 import { usable as poolViewUsable } from './tokenPool.ts';
-import { OWN_FIRST, PORTAL_POOL, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type PoolChoice } from '../shared/poolChoices.ts';
+import { OWN_FIRST, PORTAL_POOL, keptPools, poolChoice, poolChoices, poolText, poolValue, poolValueOf, poolWords, type KeptPool, type PoolChoice } from '../shared/poolChoices.ts';
 import type { AppSettings, PrefChange, PrefKind } from '../shared/types.ts';
 import { byTool, changeText, prefChangeOf, prefGuard, sourceText, withPrefChange, type PrefSource } from './prefSource.ts';
 import type { DispatcherAccount, DispatcherFallback } from './tokenSwitch.ts';
@@ -5633,7 +5633,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * and applied exactly as a save on this portal's own Settings page (w11685: a pool change was only stored, so an idle
    * orchestrator stayed on the old account until a later check). `kept` names each pool setting that stays another here.
    */
-  takeHubPrefs(prefs: HubUserPrefsPayload): { changed: boolean; kept: string[] } {
+  takeHubPrefs(prefs: HubUserPrefsPayload): { changed: boolean; kept: string[]; keptPools: KeptPool[]; followError?: string } {
     const { patch, changes, poolPeople, kept } = mergeHubPrefs(this.store.settings, prefs);
     if (Object.keys(patch).length) this.store.putSettings(patch);
     if (changes.length) console.log(`w10805: preferences from the hub: ${changes.join('; ')}`);
@@ -5644,7 +5644,33 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         console.warn(`w11685: ${person}'s new pool setting is stored, but applying it failed: ${(e as Error).message}`);
       }
     }
-    return { changed: changes.length > 0, kept };
+    let changed = changes.length > 0;
+    let followError: string | undefined;
+    if (prefs.followPool) {
+      try {
+        changed = this.followMainPool(prefs.followPool, { by: prefs.followPool.person, name: prefs.followPool.name, via: 'hub' }) || changed;
+      } catch (e) {
+        followError = (e as Error).message;
+      }
+    }
+    return { changed, kept, keptPools: keptPools(this.store.settings.pool, prefs.pool), ...(followError ? { followError } : {}) };
+  }
+
+  /**
+   * w11685: `person`'s one click, on either Settings page, that makes their pool setting in this project the main portal's.
+   * `here` and `main` are the two values their page showed: with either changed since, nothing is set, so a newer choice is
+   * never overwritten. Returns whether it changed; throws the reason when it cannot be set (an account not lent here).
+   */
+  followMainPool({ person, here, main }: KeptPool, src: PrefSource): boolean {
+    const hub = this.store.settings.hubPrefs;
+    if (!hub) throw new Error('this portal follows no main portal, so there is no setting to follow');
+    const now = poolValueOf(this.store.settings.pool, person);
+    const want = poolValueOf(hub.pool, person);
+    const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+    if (eq(now, want)) return false;
+    if (!eq(now, here) || !eq(want, main)) throw new Error(`your Account pool setting changed since this page showed it (now ${now} in this project, ${want} on the main portal), so nothing was set`);
+    this.setPool(person, want, src);
+    return true;
   }
 
   /** `person`'s pool setting as their Settings page shows it (w11462). */
@@ -5854,10 +5880,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
               if (ctx) {
                 const poolPref = person ? (opts.ownPool ? person : (ctx.poolOf?.(person) ?? person)) : undefined;
                 const picked = this.cachedPickAgy(ctx, person, poolPref, !!opts.ownPool);
-                // w11696: a pinned account or another person's pool with no Google sign-in in it: no run of this worker can start there.
-                if (!picked && person && ['pin', 'owner'].includes(poolPreferenceOf(this.store.settings.pool, person).mode)) {
-                  return { why: `Gemini is unavailable (no Google sign-in in ${poolWords(poolPref, person)})` };
-                }
+                // w11685, w11696: a pool setting other than the portal pool that leaves no Google sign-in: no run of this worker can
+                // start there, so it goes on where the setting has an account. On the portal pool it keeps its conversation (w9304).
+                if (!picked && person && poolPreferenceOf(this.store.settings.pool, person).mode !== 'pool') return { why: `Gemini is unavailable (${NO_AGY_SIGN_IN} ${poolWords(poolPref, person)})` };
                 if (picked) {
                   if (!picked.entry) {
                     return { why: `Gemini is unavailable (${clip(picked.held?.why ?? 'no Google sign-in available', 160)})` };

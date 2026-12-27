@@ -425,13 +425,48 @@ test("w11685: a pool change pushed by the main portal releases the person's requ
     assert.ok(typeof prefs !== 'string');
     return w.agents.takeHubPrefs(prefs);
   };
-  assert.deepEqual(push('vault:own-1'), { changed: true, kept: [] });
-  assert.deepEqual(push('vault:own-1'), { changed: false, kept: [] }, 'a resend changes nothing');
+  assert.deepEqual(push('vault:own-1'), { changed: true, kept: [], keptPools: [] });
+  assert.deepEqual(push('vault:own-1'), { changed: false, kept: [], keptPools: [] }, 'a resend changes nothing');
   assert.deepEqual(released, ['invitee']);
   // Set here since: it stays (w10805), and the answer says so, so the main portal's log shows it.
   w.agents.setPool('invitee', 'own-first', { by: 'person', userId: 'invitee' } as never);
-  assert.deepEqual(push('vault:own-1'), { changed: false, kept: ['invitee: own-first here, vault:own-1 on the main portal'] });
-  assert.deepEqual(push('pool'), { changed: true, kept: [] }, "the main portal's next change wins again");
+  assert.deepEqual(push('vault:own-1'), { changed: false, kept: ['invitee: own-first here, vault:own-1 on the main portal'], keptPools: [{ person: 'invitee', here: 'own-first', main: 'vault:own-1' }] });
+  assert.deepEqual(push('pool'), { changed: true, kept: [], keptPools: [] }, "the main portal's next change wins again");
+});
+
+test("w11685: one click makes this project follow the main portal's pool setting, and never replaces a choice made since the page showed it", (t) => {
+  const bare = world(t); // first: a later world replaces the vault in use
+  const w = lothWorld(t, 'own-first');
+  const now = () => w.agents.poolChoiceOf('invitee').value;
+  const me = { by: 'invitee', name: 'Invitee', via: 'page' };
+  assert.throws(() => bare.agents.followMainPool({ person: 'invitee', here: 'own-first', main: 'pool' }, me), /follows no main portal/);
+  const push = (pool: string, followPool?: object) => {
+    const prefs = checkUserPrefsBody({ version: 1, pool: { invitee: pool }, modelLists: {}, dispatcherModels: null, ...(followPool ? { followPool } : {}) });
+    assert.ok(typeof prefs !== 'string', String(prefs));
+    return w.agents.takeHubPrefs(prefs);
+  };
+  push('vault:own-1');
+  w.agents.setPool('invitee', 'own-first', me);
+  // The project's own page.
+  assert.throws(() => w.agents.followMainPool({ person: 'invitee', here: 'pool', main: 'vault:own-1' }, me), /changed since this page showed it/);
+  assert.throws(() => w.agents.followMainPool({ person: 'invitee', here: 'own-first', main: 'pool' }, me), /changed since this page showed it/);
+  assert.equal(now(), 'own-first', 'nothing set');
+  assert.equal(w.agents.followMainPool({ person: 'invitee', here: 'own-first', main: 'vault:own-1' }, me), true);
+  assert.equal(now(), 'vault:own-1');
+  assert.equal(w.agents.followMainPool({ person: 'invitee', here: 'own-first', main: 'vault:own-1' }, me), false, 'a second click changes nothing');
+  // The main portal's page.
+  w.agents.setPool('invitee', 'own-first', me);
+  const stale = push('vault:own-1', { person: 'invitee', name: 'Invitee', here: 'pool', main: 'vault:own-1' });
+  assert.match(stale.followError ?? '', /changed since/);
+  assert.equal(now(), 'own-first');
+  assert.deepEqual(push('vault:own-1', { person: 'invitee', name: 'Invitee', here: 'own-first', main: 'vault:own-1' }), { changed: true, kept: ['invitee: own-first here, vault:own-1 on the main portal'], keptPools: [] });
+  assert.equal(now(), 'vault:own-1');
+  // An account this project does not hold: the reason, and the setting stays.
+  push('vault:not-lent');
+  w.agents.setPool('invitee', 'own-first', me);
+  assert.ok(push('vault:not-lent', { person: 'invitee', name: 'Invitee', here: 'own-first', main: 'vault:not-lent' }).followError);
+  assert.equal(now(), 'own-first');
+  assert.equal(checkUserPrefsBody({ version: 1, pool: {}, modelLists: {}, followPool: { person: 'invitee' } }), 'malformed followPool');
 });
 
 test('w11685: a worker under own accounts first goes back to an own account with room between turns, never in one', (t) => {

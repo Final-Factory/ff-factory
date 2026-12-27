@@ -233,6 +233,7 @@ test('the cell gives each live agent its account and that account\'s state, and 
   assert.deepEqual(got.agy, { id: 'agy', role: 'worker', account: 'google-1 …HDDD', owner: 'kim', state: 'used up', why: 'Gemini weekly used up', until: '2026-12-30T00:00:00Z' });
   assert.deepEqual([got.host.account, got.host.state], ['host login', 'ok']);
   assert.deepEqual([got.lost.state, got.new.state], ['unknown', 'unknown']);
+  assert.match(got.lost.account, /^a Claude account not in this project's vault under that value \(replaced by a newer sign-in, removed, or no longer lent\); it restarts/);
   assert.equal(got.over, undefined, 'a stopped session is not live');
   assert.doesNotMatch(JSON.stringify(rows()), /token:|agy:|[a-e9]{12}/, 'no key or fingerprint');
 });

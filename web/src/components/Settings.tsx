@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { poolChoices, poolValueOf } from '../../../shared/poolChoices';
+import { keptPools, poolChoice, poolChoices, poolValueOf, type ProjectPool } from '../../../shared/poolChoices';
 import { NOTIFY_KINDS, type AppVersion } from '../../../shared/types';
 import { disablePush, enableInTab, enablePush, pushMode, setPref, testNotification, usePush } from '../notify';
 import { api } from '../api';
@@ -239,8 +239,77 @@ function PoolSettings() {
           accounts.
         </p>
       )}
+      <PoolDifferences me={me} value={value} />
     </div>
   );
+}
+
+/**
+ * w11685: where a project's Account pool setting is another than the main portal's, in plain words, with one click that makes
+ * the project follow. On a project's page the main portal's value is the one it last sent (settings.hubPrefs); on the main
+ * portal's page each project is asked. The server sets nothing when either value changed since it was shown.
+ */
+function PoolDifferences({ me, value }: { me: string; value: string }) {
+  const people = useStore((s) => s.app?.poolPeople);
+  const accounts = useStore((s) => s.app?.poolAccounts);
+  const settings = useStore((s) => s.app?.settings);
+  const main = settings?.hubPrefs?.pool;
+  const [projects, setProjects] = useState<ProjectPool[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [asked, setAsked] = useState(0);
+  useEffect(() => {
+    if (main) return;
+    let gone = false;
+    api.poolProjects().then(
+      (r) => !gone && setProjects(r.projects),
+      () => !gone && setProjects([]),
+    );
+    return () => {
+      gone = true;
+    };
+  }, [main, value, asked]);
+  const label = (v: string) => poolChoice(v, people, accounts).label;
+  const follow = async (ask: { project?: string; here: string; main: string }) => {
+    setBusy(true);
+    await attempt(api.followPool(ask));
+    setBusy(false);
+    setAsked((n) => n + 1);
+  };
+  const button = (ask: { project?: string; here: string; main: string }) => (
+    <button type="button" className="btn small" disabled={busy} onClick={() => void follow(ask)}>
+      Use “{label(ask.main)}” there too
+    </button>
+  );
+  if (main) {
+    const mine = keptPools(settings?.pool, main).find((k) => k.person.toLowerCase() === me.toLowerCase());
+    if (!mine) return null;
+    return (
+      <div className="pool-differs" data-testid="pool-differs">
+        <p className="dim">
+          This project keeps its own setting, “{label(mine.here)}”. Your setting on the main portal is “{label(mine.main)}”. It is used here only if you choose it here or change it there again.
+        </p>
+        <button type="button" className="btn small" disabled={busy} onClick={() => void follow({ here: mine.here, main: mine.main })}>
+          Use the main portal’s setting here
+        </button>
+      </div>
+    );
+  }
+  return projects.map((p) => (
+    <div key={p.id} className="pool-differs" data-testid={`pool-differs-${p.id}`}>
+      {p.error !== undefined ? (
+        <p className="dim">
+          {p.name}: its setting is not known now ({p.error}).
+        </p>
+      ) : (
+        <>
+          <p className="dim">
+            {p.name} keeps its own setting, “{label(p.here)}”, so this one is not used there.
+          </p>
+          {button({ project: p.id, here: p.here, main: p.main })}
+        </>
+      )}
+    </div>
+  ));
 }
 
 /** English Kokoro voices worth offering (the model has more). */
