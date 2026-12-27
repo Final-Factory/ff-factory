@@ -1179,9 +1179,9 @@ export async function readRemotes(dir: string, git: (args: string[], timeoutMs: 
       }
       return { remotes: m };
     }
-    if (/not a git repository|cannot change to/i.test(r.stderr)) return {};
+    if (/not a git repository|cannot change to .*no such file or directory/i.test(r.stderr)) return {};
     // No exit (-1) with no time-out is git that never started or a probe thread that ended: also the computer, not the folder.
-    unread = { busy: !!r.timedOut || r.code < 0 || /\btimed out\b/i.test(r.stderr), why: r.stderr.trim().split('\n')[0].slice(0, 300) || `git ended with ${r.code}` };
+    unread = { busy: !!r.timedOut || (r.code < 0 && !/ENOENT/.test(r.stderr)) || /\btimed out\b/i.test(r.stderr), why: r.stderr.trim().split('\n')[0].slice(0, 300) || `git ended with ${r.code}` };
     if (!unread.busy) break;
   }
   return { unread };

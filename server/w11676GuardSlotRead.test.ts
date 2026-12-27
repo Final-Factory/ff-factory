@@ -82,6 +82,9 @@ test('why the remotes are unknown is kept: busy, broken, or no repository', asyn
   assert.deepEqual(await read({ code: -1, stderr: 'host probe thread ended' }), [true, 2]);
   assert.deepEqual(await read({ stderr: 'fatal: refused by FF Factory (w6632): the scan timed out' }), [true, 2]);
   assert.deepEqual(await read({ stderr: "fatal: detected dubious ownership in repository at 'F:/w'" }), [false, 1]);
+  assert.deepEqual(await read({ code: -1, stderr: 'spawn git ENOENT' }), [false, 1]);
+  assert.deepEqual(await read({ stderr: "fatal: cannot change to 'F:/w': Permission denied" }), [false, 1]);
+  assert.deepEqual(await read({ stderr: "fatal: cannot change to 'F:/w': No such file or directory" }), [undefined, 1]);
   assert.deepEqual(await read({ stderr: 'fatal: not a git repository (or any of the parent directories): .git' }), [undefined, 1]);
 });
 
@@ -119,4 +122,17 @@ test('a build folder leased through another portal\'s daemon is judged by the re
   assert.doesNotMatch(await run(`cd "${slot}" && ff-pr push`), /w8934/);
   assert.match(await run(`cd "${own}" && ff-pr push`), /w8934/);
   assert.match(await run(`cd "${root}" && ff-pr push`), /is not a git repo it could read/);
+});
+
+test('the guard\'s own lookup carries git\'s reason into the refusal', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffslot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'broken').replace(/\\/g, '/');
+  fs.mkdirSync(dir);
+  execFileSync('git', ['-C', dir, 'init', '-q'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, '.git', 'config'), '[core\n');
+  const guard = sandboxGuard({ sandboxId: 'agent3', sandboxPath: root, protectedPaths: [], ...base, env: {} } as never);
+  const r = (await guard({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: `cd "${dir}" && ff-pr push` }, cwd: root } as never, 't', { signal: new AbortController().signal })) as Decision;
+  assert.match(r?.hookSpecificOutput?.permissionDecisionReason ?? '', /w8934/);
+  assert.match(r?.hookSpecificOutput?.permissionDecisionReason ?? '', /git could not read .*broken: /);
 });

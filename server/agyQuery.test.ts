@@ -181,16 +181,16 @@ test('w8946: agy MCP titles map to Claude Code names; permission rules match as 
   assert.equal(permissionRule('Bash', undefined), undefined);
 });
 
-test('w11676: the guards are told that a shell call on Windows runs in PowerShell, and only there', async () => {
+test('w11676: the guards are told that a shell call on Windows runs in PowerShell, and only there', async (t) => {
   for (const [platform, shell] of [['win32', 'PowerShell'], ['darwin', undefined]] as const) {
     const seen: unknown[] = [];
     const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'fenced' } };
     const r = run({ hooks: { PreToolUse: [{ hooks: [async (i) => (seen.push([(i as { tool_name?: string }).tool_name, (i as { shell?: string }).shell]), deny)] }] } }, platform);
+    t.after(() => r.q.close());
     await r.until((m) => m.type === 'system');
     r.input.push('tool');
     await r.until(isResult);
     assert.deepEqual(seen[0], ['Bash', shell]);
-    r.q.close();
   }
 });
 
