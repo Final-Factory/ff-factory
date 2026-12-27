@@ -114,6 +114,8 @@ class FakeDiscord implements DiscordReader {
 function setup(t: { after: (fn: () => void | Promise<void>) => void }, intakeCfg: Config['intake'] = {}, extra: Partial<Config> = {}) {
   const dir = tmpDir('ffsb-intake-');
   const cfg = {
+    // w11569: a card reaches its person at once here; the orchestrator's review before that has its own tests (cardReview.test.ts).
+    cardReview: 'log',
     dataDir: dir,
     sandboxRoot: dir,
     standingRoot: path.join(dir, '_agents'),
