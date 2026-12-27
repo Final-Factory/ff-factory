@@ -1,3 +1,4 @@
+// sync-ok-file: every file call here is in the thread's source, never on the daemon's loop
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { projectNow } from '../server/projectRun.ts';
