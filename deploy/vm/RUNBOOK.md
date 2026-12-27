@@ -398,7 +398,7 @@ tokens of that day. Only another `fffctl migrate` would use it: no backup, and n
 
 ```bash
 sudo fffctl migrate --leftovers          # read only; --all lists every file that is nowhere else
-sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--archive <N files only there> | --lose <N>]
+sudo fffctl migrate --remove-leftovers --by <login> --seen <ID it printed> [--archive <N files only there> | --lose <N>] [--unused <M>]
 ```
 
 A file counts as held only when that is shown: a lasting file of a portal is the same, or has all its lines (a line may differ
@@ -408,7 +408,7 @@ Anything else counts as only there: a chat the portals deleted, an attachment no
 itself shows nothing: older generations (`work.json.3`), rotated logs, `orchestrator-memory.backup`, `review`, Claude Code's own
 folder, hidden and unfinished folders, a cell set aside (`projects/final-factory.failed-<time>`), the split's copies
 (`data/backups`, `data/h4-recovered`) and `data/archive`. Nor does a portal's chat while its data guard may delete old chats
-(`dataGuard.deleteChats` is not `false` in that portal's `config.json`; a move's pause ends by itself and is not enough): those
+(`dataGuard.deleteChats` is `true` in that portal's `config.json`; a move's pause ends by itself and is not enough): those
 chats are archived too, so set it to `false` in both portals first, or the archive holds most of the 2.3 GB.
 
 The removal compares again first, and removes nothing when anything differs from what was seen, when it finds a link, a mount
@@ -421,6 +421,14 @@ each of their files the comparison rests on that changed is compared again just 
 what it had, nothing is removed (compare again then). A run that stopped after the copies can be started again with the same
 words. The portal's backups take the archive in, and its secret scrub masks tokens in it, so a chat's SHA-256 may differ later.
 `--lose N` removes the N files for good.
+
+A picture (`uploads`) or an attachment that no portal has is `unused`, and `--unused M` lets those M go for good instead of into
+the archive, when the retention rule ([docs/retention.md](../../docs/retention.md)) would let it go: its date and its last sending
+are more than `retention.days` ago (the longest of the portals'), and no lasting text of any portal names its id: no chat, request,
+report, note or list of attachments. Anything in doubt is archived. Chats, records, notes and conversations are never `unused`. The
+comparison names, under "To know", each text it could not read to its end and each portal with a longer time of its own for the
+pictures or attachments it has. It also measures what the archive would take, says about how much the removal would free, and
+prints the command. Just before the removal all texts are read again: one that names such a file by then stops it.
 
 An old login file counts as superseded, and is not kept, when the main portal's own is newer and the portals' files have an
 entry for everything it names (settings that are not empty, logins, keys, machines), or all its sessions expired; the check

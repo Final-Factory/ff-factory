@@ -33,7 +33,7 @@
 #                                      `--rollback-dry-run` and `--cut-over` change state: a person's
 #   fffctl migrate --leftovers [--all] what that move left in /srv/fff/migrate/stage, compared with the portals (w11650): paths,
 #                                      sizes, dates and record ids, never a file's text. Read only
-#   fffctl migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N]
+#   fffctl migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] [--unused M]
 #                                      removes that one folder, as --leftovers showed it, once that person has said so;
 #                                      --archive first keeps the N files only there in /srv/fff/data/archive
 #   fffctl scrub-secrets --dry-run     how many vault values and token shapes are still on disk (w1584): paths and counts,
@@ -454,11 +454,12 @@ case "${1:-help}" in
         ;;
       --remove-leftovers)
         # w11650: removes that one folder, only as --leftovers showed it (ID), and only after that person said so.
-        [[ ( $# -eq 6 || ( $# -eq 8 && ( $7 == --lose || $7 == --archive ) && $8 =~ ^[0-9]{1,6}$ ) ) && $3 == --by && ( $4 == ben || $4 == lothsahn ) && $5 == --seen && $6 =~ ^[0-9a-f]{16}$ ]] || refuse "migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] (ID and N from migrate --leftovers)"
+        words='^--remove-leftovers --by (ben|lothsahn) --seen [0-9a-f]{16}( --(lose|archive) [0-9]{1,6})?( --unused [0-9]{1,6})?$'
+        [[ ( $# -eq 6 || $# -eq 8 || $# -eq 10 ) && ${*:2} =~ $words ]] || refuse "migrate --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] [--unused M] (ID, N and M from migrate --leftovers)"
         exec "$FFFCTL" migrate "${@:2}"
         ;;
     esac
-    [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help | --leftovers [--all] | --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
+    [ $# -eq 2 ] && [ "$2" = --help ] || refuse "migrate --help | --leftovers [--all] | --remove-leftovers --by ben|lothsahn --seen ID [--lose N | --archive N] [--unused M] (the migration itself, and migrate --key, which trusts a new host key, are a person's)"
     exec "$FFFCTL" migrate --help
     ;;
   migrate-h4)

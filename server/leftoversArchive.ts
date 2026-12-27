@@ -47,6 +47,16 @@ async function shaOf(fd: number, unpack: boolean): Promise<string> {
   return h.digest('hex');
 }
 
+/** What `files` of `stage` take in an archive, packed the same way; writes nothing. */
+export async function packedBytes(stage: string, files: ArchiveFile[]): Promise<number> {
+  let n = 0;
+  for (const f of files) {
+    const count = new Writable({ write: (b: Buffer, _e, done) => ((n += b.length), done()) });
+    await pipeline(fs.createReadStream(path.join(stage, f.rel), { highWaterMark: 1 << 20 }), zlib.createGzip(), count);
+  }
+  return n;
+}
+
 /**
  * Copies `files` of `stage` to <data>/archive/<name>/files/<rel>.gz as the data folder's owner, who alone may read them, and
  * then reads every one back, unpacked, and compares it with its original. Only its return says the originals may go. The folder
