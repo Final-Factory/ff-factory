@@ -153,6 +153,8 @@ const CAP_WINDOW_MS = 55 * 60_000;
 const SAID_LIST_MS = 26 * 3_600_000;
 const SAID_DELETE_MS = 3 * 3_600_000;
 export const EXCHANGE_MAX_BYTES = 32 * 1024 * 1024;
+/** How the main portal asks: the other's word names the content of every file, far over what a cell's answer may hold otherwise (64 KB). */
+export const LARGE_FILES_CALL = { deadlineMs: 120_000, maxBytes: EXCHANGE_MAX_BYTES };
 
 const gzip = promisify(zlib.gzip);
 const gunzip = promisify(zlib.gunzip);
@@ -812,7 +814,7 @@ export async function swapWords(files: LargeFiles, call: (body: unknown) => Prom
   const mine = await files.word();
   if (!mine) return;
   const r = await call(mine);
-  if (r.status !== 200) throw new Error(`the other portal did not take what this one uses (${r.status || 'unreachable'})`);
+  if (r.status !== 200) throw new Error(`the other portal did not take what this one uses (${r.status || 'no answer'}: ${r.body.slice(0, 200)})`);
   const answer = JSON.parse(r.body) as { gz?: string };
   if (!answer.gz) return; // it has made no list yet
   const bad = await files.take(answer);
