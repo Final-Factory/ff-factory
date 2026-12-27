@@ -15,6 +15,7 @@ days and of attachments after 30: from then on only this rule removes them.
 |---|---|---|
 | `retention.days` | 30 | 1 to 3650: days without use |
 | `retention.delete` | `false` | only a real `true` deletes. Set it to `false` and a batch stops before its next file. |
+| `retention.deleteOnComputers` | `false` | the same switch for the two places on the computers (last section) |
 | `retention.batchMB` | 250 | the most one hourly batch removes; a single larger file goes alone |
 | `retention.batchFiles` | 200 | the most files in a batch |
 | `hostGuard.cleanup.mediaDays` | none | this portal's own days for uploads, review, report media and voice recordings, in place of `retention.days`. 0 keeps every one. |
@@ -143,5 +144,32 @@ Limits:
 
 ## Large files on the computers
 
-Shorter rules cover them already (docs/disk-usage.md, docs/self-recovery.md): an agent's temp folder 2 hours, playtest sessions 14 days,
-builds 2 to 14 days, captures with their sandbox. This rule deletes nothing there.
+Shorter rules cover most of them already (docs/disk-usage.md, docs/self-recovery.md): an agent's temp folder 2 hours, playtest sessions
+14 days, builds 2 to 14 days, captures with their sandbox. Two places had no rule (w11680). On biscuit they held 2.7 GB on 2026-12-27.
+`machine/computerFiles.ts` lists them on the computer; `server/computerFiles.ts` judges them by the same record of uses as above.
+
+**It lists and deletes nothing until `retention.deleteOnComputers` is `true`**, a switch of its own: `retention.delete` does not touch the
+computers. The days and the batch's caps are those of the table above; `attachments.retentionDays` is about the portal's own files only.
+
+| Place | Goes after `retention.days` when | Always kept when |
+|---|---|---|
+| `Inbox/<id>-<name>` in a sandbox or light folder: a copy of an attachment | this portal has the attachment and its file, or removed it by this rule | an open request, an unfinished worker or anything else in "What is in use" names it; the portal has no record of it; it is not the portal's file (size, and SHA-256 before a removal) |
+| `<worker root>/nightly-history/fixtures`: the nightly lab's saves | this portal has the same content (SHA-256), and no test script names it | a file in `scripts` or `.github` of origin's master, main, develop, release* or pre* names it; the computer's clone was last fetched over 2 days ago, or git fails |
+
+The days count from the later of the file's last change, its arrival on the computer and the end of its last use.
+
+- A list 20 minutes after the start, then daily, and again once a computer it missed is online: `data/large-files/computers.json` and
+  `computer files:` lines in the log. Each kept group has its reason. A computer that is offline or has an older daemon is named there.
+- A batch every hour while the switch is on: it asks the computer again, judges the uses again, and names one file at a time. The daemon
+  makes the path itself and checks once more: inside the worker install folder, no link, not the main clone, not drive C:, the same size
+  and date as listed, the same content, and for a fixture that no test names it.
+- Each removal is a line of `data/large-files/computers-removed.jsonl`, and a `large files: removed` line in the computer's daemon log.
+- Each portal judges only its own attachments. A copy whose attachment belongs to the other portal reads "no record" here and is due there.
+
+Limits:
+- Before w11647 the clean-up after 30 days left no note, so a copy of an attachment it removed reads "no record of the attachment" and
+  stays. The list counts those apart; removing them needs a person's decision.
+- Once a computer's fixture is gone, the portal's copy is an ordinary attachment and follows the rule for those.
+
+To switch it on: read `computers.json`, set `retention.deleteOnComputers` to `true` in one portal, compare `computers-removed.jsonl` with
+the list after the first batches, then the other portal.

@@ -580,6 +580,11 @@ export class AttachmentStore {
     return [...this.records.values()];
   }
 
+  /** What the retention rule removed under this id: its name, size and when. */
+  removedByRule(id: string): Readonly<ExpiredAttachment> | undefined {
+    return Object.hasOwn(this.expired, id) ? this.expired[id] : undefined;
+  }
+
   isPinned(id: string): boolean {
     return this.pinned.has(id);
   }

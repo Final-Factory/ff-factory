@@ -167,6 +167,7 @@ import { planUsageOffLoop } from '../server/planUsage.ts';
 import { parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
 import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
+import { ComputerFiles } from './computerFiles.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
 import { cargoFloorGB } from '../shared/capacity.ts';
@@ -1648,6 +1649,8 @@ export class Daemon {
   });
   /** The machine's continuous clean-up (server/cleanup.ts), with the settings the portal sent. */
   readonly cleaner: CleanupRunner;
+  /** w11680: the attachment copies and lab fixtures here, for the portal's 30-day rule. */
+  private readonly computerFiles: ComputerFiles;
   /** w8091: the du-style disk breakdown of the install folder (machine/diskUsage.ts), read through the portal's disk_usage. */
   readonly diskUsage: DiskUsage;
   private ffuRetry?: FfuBusyRetry;
@@ -3788,6 +3791,20 @@ export class Daemon {
     this.ffuRetry = this.makeFfuRetry();
     this.ffuFloorRetry = this.makeFfuFloorRetry();
     this.slotGrowthStop = this.makeSlotGrowthStop();
+    this.computerFiles = new ComputerFiles({
+      root: cfg.root,
+      folders: () => [...this.pool.list(), ...this.light.list()].map((s) => ({ id: s.id, path: s.path })),
+      repoPath: cfg.repoPath,
+      git: (args) =>
+        new Promise((resolve, reject) =>
+          gitExecFile(['-C', cfg.repoPath, ...args], { timeout: 60_000, windowsHide: true, maxBuffer: 8 << 20, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' } }, (err, stdout) => {
+            const code = err ? (err as { code?: unknown }).code : 0;
+            if (typeof code === 'number') resolve({ code, out: stdout });
+            else reject(new Error(`git ${args[0]}: ${err!.message.slice(0, 300)}`));
+          }),
+        ),
+      log,
+    });
     this.diskUsage = new DiskUsage({
       machine: cfg.id,
       appDir: appDirOfConfig(cfg),
@@ -12333,6 +12350,12 @@ export class Daemon {
         return;
       case 'test_history_ack':
         void this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error).catch((e: Error) => log(`test history: ${e.message}`));
+        return;
+      case 'computer_files_now':
+        void this.computerFiles.answer({ fixtures: msg.fixtures, remove: msg.remove }).then(
+          (answer) => this.send({ type: 'computer_files_result', id: msg.id, ok: true, answer }),
+          (e: Error) => this.send({ type: 'computer_files_result', id: msg.id, ok: false, error: e.message }),
+        );
         return;
       case 'disk_usage_now':
         try {

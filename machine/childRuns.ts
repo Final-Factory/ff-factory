@@ -321,6 +321,7 @@ const LIGHT_CHILD_DOES: Record<ToDaemon['type'], boolean> = {
   daemon_control: true,
   decide: true,
   disk_usage_now: true,
+  computer_files_now: true,
   ffu_slot_count: true,
   fs: true,
   gh_app_tokens: true,
@@ -382,6 +383,8 @@ export function refusalReply(msg: ToDaemon, why: string): Record<string, unknown
       return { type: 'steam_start_result', id: msg.id, ok: false, state: 'refused', text: why };
     case 'steam_upload':
       return { type: 'steam_upload_state', id: msg.id, state: 'failed', error: why };
+    case 'computer_files_now':
+      return { type: 'computer_files_result', id: msg.id, ok: false, error: why };
     case 'claude_smoke':
       return { type: 'claude_smoke_result', id: msg.id, ok: false, error: why };
     case 'unity':

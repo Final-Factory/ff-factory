@@ -9,6 +9,8 @@
 export interface RetentionConfig {
   days?: number;
   delete?: boolean;
+  /** w11680: the same for the two places on the computers (server/computerFiles.ts). */
+  deleteOnComputers?: boolean;
   batchMB?: number;
   batchFiles?: number;
 }
@@ -18,11 +20,12 @@ export interface RetentionConfig {
  * the rule keeps up, while one pass is a few seconds of work on a disk that also serves the page; and an hour is long enough to read a
  * batch's log and stop the next one. A single file larger than the cap goes in a batch of its own.
  */
-export const RETENTION_DEFAULTS = { days: 30, delete: false, batchMB: 250, batchFiles: 200 } as const;
+export const RETENTION_DEFAULTS = { days: 30, delete: false, deleteOnComputers: false, batchMB: 250, batchFiles: 200 } as const;
 
 export interface RetentionSettings {
   days: number;
   delete: boolean;
+  deleteOnComputers: boolean;
   batchBytes: number;
   batchFiles: number;
   /** This portal's own days for pictures, videos and recordings (0: never), when it has any. */
@@ -53,10 +56,12 @@ export function retentionSettings(cfg: Cfg | undefined): RetentionSettings {
   const batchFiles = whole(r?.batchFiles, 0, 100_000);
   const media = own(cfg?.hostGuard?.cleanup?.mediaDays);
   const attachments = own(cfg?.attachments?.retentionDays);
+  const sure = readable(r?.days, days) && readable(r?.batchMB, batchMB) && readable(r?.batchFiles, batchFiles);
   return {
     days: days ?? RETENTION_DEFAULTS.days,
     // only a real `true` deletes, and never on days or a cap that cannot be read
-    delete: r?.delete === true && readable(r.days, days) && readable(r.batchMB, batchMB) && readable(r.batchFiles, batchFiles),
+    delete: r?.delete === true && sure,
+    deleteOnComputers: r?.deleteOnComputers === true && sure,
     batchBytes: (batchMB ?? RETENTION_DEFAULTS.batchMB) * 1024 * 1024,
     batchFiles: batchFiles ?? RETENTION_DEFAULTS.batchFiles,
     ...(media === undefined ? {} : { mediaDays: media }),
