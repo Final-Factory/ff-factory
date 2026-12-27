@@ -4299,15 +4299,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // model a person named, and the dispatcher's own start for nobody, are pinned (SessionInfo.modelPinned).
     // w9100: the person's Workers list, or their small-task list for a "small:" start.
     const modelPerson = this.modelPersonFor(req.workId, req.requestedBy?.userId);
-    const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(modelPerson, !!req.small);
+    const forced = req.modelPinned === 'auto' ? undefined : this.workerForcedModel(modelPerson, !!req.small, undefined, m.id);
     let model = req.model || forced || autoWorkerModel(this.cfg);
     // w9590: general any-provider -> any-provider fallback for new workers: if the chosen provider cannot serve a worker
     // right now (pool held/refused/used up, weekly cap, 5h/weekly quota) and any other configured provider has room, start there.
     let providerFallbackNote: string | undefined;
     const fromEngine = engineOf(model);
-    const out = this.providerOf(fromEngine)?.workerOut(modelPerson, { live: false });
+    const out = this.providerOf(fromEngine)?.workerOut(modelPerson, { live: false, machine: m.id });
     if (out) {
-      const fb = this.pickFallbackModel(fromEngine, modelPerson, !!req.small, { allowHeldTarget: out.cap });
+      const fb = this.pickFallbackModel(fromEngine, modelPerson, !!req.small, { allowHeldTarget: out.cap, machine: m.id });
       if (fb) {
         providerFallbackNote = `provider fallback (w9590): new worker for ${req.workId ?? title} moved from ${model} to ${fb.model}: ${out.why}`;
         console.log(providerFallbackNote);
@@ -4990,7 +4990,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w8742: a worker its start put on a default model, with no modelAuto recorded (started before w8703, or named by a
     // dispatcher's stale copy of the default), returns to the model Auto starts workers on.
     const auto = i.modelAuto ?? (logs.some((x) => startedOnDefault(x.log, i.id)) ? autoWorkerModel(this.cfg) : undefined);
-    const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.workerForcedModel(person, i.modelList === 'small', i.model));
+    const want = workerModelWant({ ...i, ...(auto ? { modelAuto: auto } : {}) }, this.workerForcedModel(person, i.modelList === 'small', i.model, i.machineId));
     if (!want || sameModel(this.modelTried.get(i.id), want.model)) return undefined;
     // w9304: never to the other engine while it has a conversation: its conversation lives in its runtime (an agy id given
     // to Claude Code as --resume failed "No conversation found with session ID" for every worker moved gemini-4-neon -> opus).
@@ -5026,15 +5026,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     let out = fromProvider.workerOut(person, { live: opts?.live, info: i });
     let picked: { model: string; engine: ModelEngine } | undefined;
     if (out) {
-      picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap });
+      picked = this.pickFallbackModel(fromEngine, person, i.modelList === 'small', { allowHeldTarget: out.cap, machine: i.machineId });
     } else if (person && this.ownFirst(person) && !i.modelPinned && !hand.some((x) => startedAsked(x.log, i.id)) && i.account && isSamePerson(vaultContext()?.vault.accountEntry?.(i.account)?.owner, person)) {
       // w11696: own-first, and the worker runs on one of the person's own accounts: with every own account of this provider
       // out, their list's pick on another provider's own account comes before a shared account of this one. A worker already
       // on a shared account stays, as after any fallback (no context-losing bounce).
-      out = fromProvider.workerOut(person, { live: opts?.live, ownPool: true, except: i.id }); // it holds its own one-at-a-time slot
+      out = fromProvider.workerOut(person, { live: opts?.live, ownPool: true, except: i.id, machine: i.machineId }); // it holds its own one-at-a-time slot
       if (!out) return undefined;
-      const r = this.resolveModels(i.modelList === 'small' ? 'small' : 'worker', person);
-      const ownRoom = !r.none && r.engine !== fromEngine && !this.providerOf(r.engine)?.workerOut(person, { ownPool: true });
+      const r = this.resolveModels(i.modelList === 'small' ? 'small' : 'worker', person, undefined, i.machineId);
+      const ownRoom = !r.none && r.engine !== fromEngine && !this.providerOf(r.engine)?.workerOut(person, { ownPool: true, machine: i.machineId });
       if (ownRoom) picked = { model: r.model, engine: r.engine };
     }
     if (!out || !picked) return undefined;
@@ -5596,7 +5596,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * used up/refused/capped, or for a worker (`opts.worker`) every one held/retired/reserved/slot-taken so `machineRunEnv`
    * would throw PoolHeldError), else the winning token from `vault.pools` with its `score`, `resetsAt`, and `hasSessionLimit`.
    */
-  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean; except?: string } = {}): ModelState {
+  claudePool(person: string | undefined, ownPool = false, opts: { worker?: boolean; except?: string; machine?: string } = {}): ModelState {
     const ctx = vaultContext();
     if (!ctx || typeof ctx.vault.pools !== 'function') return {}; // no vault (tests, a dry run): nothing to judge, so Claude is not skipped
     if (!person) return { out: 'no pool' };
@@ -5627,8 +5627,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       list = pools.get(poolPref.toLowerCase()) ?? [];
     }
     const poolLabel = poolValue(poolPref, person) === poolPref ? poolWords(poolPref, person) : `${poolPref.toLowerCase()}'s Claude pool`;
-    // w11696: an own token granted to other roles or only to some computers proves no room for a worker that may start anywhere.
-    if (ownPool && opts.worker) list = list.filter((t) => (t.entry.roles?.includes('workers') ?? true) && (t.entry.machines?.includes('*') ?? true));
+    // w11696: an own token granted to other roles, or not to the computer the worker runs on, is no room for it. The computer
+    // not known yet (a list shown before placement): the token counts, and the start asks again with it.
+    if (ownPool && opts.worker) list = list.filter(({ entry: e }) => (e.roles?.includes('workers') ?? true) && (!opts.machine || !e.machines || e.machines.some((m) => m === '*' || m.toLowerCase() === opts.machine!.toLowerCase())));
     if (!list.length) return { out: `${poolLabel}: no Claude token` };
     const avail = list.filter((t) => t.view.state !== 'exhausted' && !t.view.capped);
     if (!avail.length) {
@@ -5674,7 +5675,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   private providerOf(engine: ModelEngine): {
     engine: ModelEngine;
     label: string;
-    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; except?: string; info?: SessionInfo }) => { why: string; cap?: boolean } | undefined;
+    workerOut: (person: string | undefined, opts: { live?: boolean; ownPool?: boolean; except?: string; machine?: string; info?: SessionInfo }) => { why: string; cap?: boolean } | undefined;
     defaultModel: (person: string | undefined, small: boolean) => string;
   } | undefined {
     switch (engine) {
@@ -5696,7 +5697,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
             if (!person) return undefined;
             // w10804: allow idle Claude workers on 5-hour holds (and retired/exhausted/refused pools) to shift to
             // Gemini when Gemini has headroom (pickFallbackModel only moves when another provider has room).
-            const st = this.claudePool(person, !!opts.ownPool, { worker: true, except: opts.except });
+            const st = this.claudePool(person, !!opts.ownPool, { worker: true, except: opts.except, machine: opts.machine });
             return st.out ? { why: st.out } : undefined;
           },
           defaultModel: (_person, small) => {
@@ -5771,10 +5772,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * 3. When `allowHeldTarget` is true (e.g. a hard personal-use cap like agyCap), still move off the capped provider to
    *    the first other configured provider so the cap is never exceeded.
    */
-  private pickFallbackModel(fromEngine: ModelEngine, person: string | undefined, small: boolean, opts: { allowHeldTarget?: boolean } = {}): { model: string; engine: ModelEngine } | undefined {
+  private pickFallbackModel(fromEngine: ModelEngine, person: string | undefined, small: boolean, opts: { allowHeldTarget?: boolean; machine?: string } = {}): { model: string; engine: ModelEngine } | undefined {
     const kind = small ? 'small' : 'worker';
     if (person) {
-      const r = this.resolveModels(kind, person);
+      const r = this.resolveModels(kind, person, undefined, opts.machine);
       if (!r.none && r.engine !== fromEngine) return { model: r.model, engine: r.engine };
     }
     const listed = person ? tierModels(this.modelList(kind, person).tiers) : [];
@@ -5890,7 +5891,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   /** w9100: the model a list picks now for `person` (or the dispatcher), each entry asked whether its engine can run it. */
-  resolveModels(kind: AnyModelList, person: string | undefined, sessionId?: string): ModelResolution {
+  resolveModels(kind: AnyModelList, person: string | undefined, sessionId?: string, machine?: string): ModelResolution {
     const { tiers, auto } = this.modelList(kind, person);
     const dispatcher = kind === 'dispatcher';
     const mine = dispatcher ? this.dispatcherAccount() : undefined;
@@ -5913,7 +5914,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         tiers,
         (_m, engine) => {
           try {
-            return engine === 'agy' ? this.gemini({ person, ownPool: true, coordinator: kind === 'chat', sessionId }) : this.claudePool(person, true, { worker });
+            return engine === 'agy' ? this.gemini({ person, ownPool: true, coordinator: kind === 'chat', sessionId }) : this.claudePool(person, true, { worker, machine });
           } catch (e) {
             return { out: `availability check failed: ${(e as Error).message}` };
           }
@@ -5937,7 +5938,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * (orchestratorEnv) and its move and wait (index.ts dispatcherMoveWhy, dispatcherWaitWhy) all read. Config
    * claudeAccounts.dispatcher's token or pool; else the system payer's pool setting: the account it pins, or the tokens owned
    * by the person it names (themselves for the portal pool and own-first). Never a token another person shares or lends,
-   * unless the payer owns no Claude token at all: then what is shared with them (`shared`)
+   * unless the payer has no enabled Claude token of their own: then what is shared with them (`shared`)
    * (lothsahn, 2026-11-26: "The dispatcher should obey its pool config... It shouldn't use a different pool").
    */
   dispatcherAccount(): DispatcherAccount {
@@ -6023,9 +6024,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * cannot run (its pool used up) moves on to its next entry too, so Auto forces that one. `runsOn`: a running worker's
    * model; it is never moved to the other engine (its conversation lives in its runtime), only within its own.
    */
-  workerForcedModel(person: string | undefined, small: boolean, runsOn?: string): string | undefined {
+  workerForcedModel(person: string | undefined, small: boolean, runsOn?: string, machine?: string): string | undefined {
     if (!person) return undefined;
-    const r = this.resolveModels(small ? 'small' : 'worker', person);
+    const r = this.resolveModels(small ? 'small' : 'worker', person, undefined, machine);
     if (runsOn && engineOf(r.model) !== engineOf(runsOn)) return undefined;
     // Auto that picks its Claude default (workerModel for workers, sonnet for small starts) or can pick none (it waits
     // for its pool, as before w9100): today's rules. When Auto picks another model (such as gemini-4-neon, w9135), force

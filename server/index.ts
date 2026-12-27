@@ -6684,7 +6684,7 @@ function dispatcherMoveWhy(on: string): { why: string; out: boolean } | undefine
   const account = vault.currentKey(on);
   const c = dispatcherAccountCfg();
   const room = !c.pinned && !!dispatcherRoomIn(c, account);
-  const usedUp = !c.pinned && (!!usage.outOf(account) || dispatcherTokens(c).some((t) => `token:${t.entry.fingerprint}` === account && t.view.state === 'exhausted'));
+  const usedUp = !c.pinned && (!!usage.outOf(account) || dispatcherTokens(c).some((t) => `token:${t.entry.fingerprint}` === account && (t.view.state === 'exhausted' || t.view.capped)));
   const pools = c.shared ? [[c.pool, dispatcherTokens(c).map(tokenView)] as const] : poolViews();
   return dispatcherMove(c, pools, account, { label: tokenLabel(account), owner: agents.tokenOwner?.(account), serves: c.shared && agents.tokenServes?.(account, c.pool), room: room || (usedUp && !!dispatcherRoomIn(c, account, true)), atStop: room && stopMeters(usage.usageOf(account), poolLimits(cfg)).length > 0 });
 }

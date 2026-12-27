@@ -245,12 +245,14 @@ test('w11696: a worker does not count itself in the one-at-a-time slot of its ow
   assert.equal(plan()?.model, NEON, 'another worker has it');
 });
 
-test('w11696: an own Claude token for some computers or other roles is no room for a worker that may start anywhere', (t) => {
+test('w11696: an own Claude token for some computers or other roles is room only for a worker it serves', (t) => {
   const env = setup(t, [OWN_1, OWN_G, SHARED_C], 'own-first');
   env.lists(['opus'], [NEON]);
-  assert.equal(env.pick('worker'), 'opus on own-claude-1');
-  env.vault.update('own-claude-1', { machines: ['other'] });
-  assert.equal(env.pick('worker'), `${NEON} on own-google-1`);
+  const at = (machine?: string) => env.agents.resolveModels('worker', 'lothsahn', undefined, machine).model;
+  const plan = () => (env.agents as unknown as { modelPlan(i: SessionInfo, h: WorkItem[]): { model: string } | undefined }).modelPlan({ id: 's1', kind: 'worker', machineId: 'pc', status: 'idle', model: 'opus', account: env.keyOf('own-claude-1'), requestedBy: LOTH, sdkSessionId: 'c1' } as SessionInfo, []);
+  env.vault.update('own-claude-1', { machines: ['pc'] });
+  assert.deepEqual([at('pc'), at('other'), at()], ['opus', NEON, 'opus']);
+  assert.equal(plan(), undefined, 'live on the computer the token is for: it stays');
   env.vault.update('own-claude-1', { machines: ['*'], roles: ['standing'] });
-  assert.equal(env.pick('worker'), `${NEON} on own-google-1`);
+  assert.deepEqual([at('pc'), at()], [NEON, NEON]);
 });
