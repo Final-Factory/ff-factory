@@ -2148,6 +2148,7 @@ export async function planInstallLeftovers(o: {
       if (await procMentioning(b)) continue;
       if (await touchedSince(b, now - s.buildUntouchedHours * HOUR)) continue;
       if (await repoInCache(b, unpushedWork)) continue;
+      if (await savedInBuildWhy(b)) continue; // as the last look asks (w11712): a list-only pass names no build that would stay
       items.set(b, { path: b, rule: 'session-old-build', why: `a player build beyond its session's newest ${s.keepBuilds}, untouched for ${s.buildUntouchedHours} h (rebuildable)`, base: t, inSession: session });
     }
   };

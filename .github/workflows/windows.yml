@@ -86,6 +86,13 @@ on:
       - 'server/w11677Review.test.ts'
       - 'server/w11679ClosedTemp.test.ts'
       - 'server/w11705LightSweep.test.ts'
+      - 'server/w11652HostTemps.test.ts'
+      - 'server/hostWorkerTemps.ts'
+      - 'server/w11706BuildFolders.test.ts'
+      - 'server/w11706HiddenWork.test.ts'
+      - 'server/w11706LastLook.test.ts'
+      - 'server/w11712PlayerBuilds.test.ts'
+      - 'server/savedInBuild.ts'
       - 'server/test/closedTemp.fixtures.ts'
       - 'machine/closedTempUnsaved.ts'
       - 'machine/closedSince.ts'
@@ -235,8 +242,10 @@ on:
       - 'server/w11567Door.test.ts'
       - 'server/w11567PortalFacts.test.ts'
       - 'server/w11567ProjectRun.test.ts'
+      - 'server/w11567ProjectSecrets.test.ts'
       - 'server/w11567HostEnv.test.ts'
       - 'server/projectRun.ts'
+      - 'server/secrets.ts'
       - 'server/w11567FolderLock.test.ts'
       - 'server/w11567InsideRecord.test.ts'
       - 'server/w11567LeftHosts.test.ts'
@@ -310,7 +319,9 @@ jobs:
         # 12-18 s before its last test file would have ended (server/supervisorWin.test.ts, 48 s in; 60-66 s green). So 8 min:
         # 1.4x the slowest green and 1.7x the p99, still 9 min under the step's own limit for a real hang. A quarter of the
         # whole suite about 4 of its 15 (w5810). node --test-shard deals the files
-        # out in turn, in path order. scripts/testEnv.ts first, as
+        # out in turn, in path order. w11712: 11 min, 1.4x the slowest green shard again. Three other green
+        # pull requests' shard 1 took 402-466 s (runs 52128565022, 52126593196, 52123124296), and w11712's was ended at 480 s with every
+        # test passing and its last file near its end (run 52130369295). scripts/testEnv.ts first, as
         # `npm test` loads it on a worker's machine (w6273): with it no test's git asks the runner's credential manager.
         timeout-minutes: 22
         shell: bash
@@ -333,7 +344,7 @@ jobs:
           echo "FF_TESTS_TMP=$d" >> "$GITHUB_ENV"
           t="$(cygpath -w "$d")"
           export TEMP="$t" TMP="$t" TMPDIR="$t"
-          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 20 || echo 8) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
+          node scripts/test-watchdog.ts --minutes $([ "$ALL" = true ] && echo 20 || echo 11) -- node --import ./scripts/testEnv.ts --test --test-timeout=300000 "${shard[@]}" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/test-inflight-reporter.ts --test-reporter-destination=stdout --test-reporter=./scripts/test-file-times.ts --test-reporter-destination=stdout "${files[@]}"
       - name: Nothing left in the tests' temp folder
         # w6835: a full Windows run with a fresh TEMP leaves 0 entries (w6476 made it so, PR #1498; freezeWatch and the
         # ffbox tests slipped back). Each entry is a test's folder or file that no teardown removed: use server/testTmp.ts.

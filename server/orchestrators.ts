@@ -18,7 +18,7 @@ import { clearedByHand, isWith, gateOwnerOf, blockerName, blockerProblem, blocke
 import { workerBranch } from './placeAgain.ts';
 import { COORD_TURN_MAX_CALLS, COORD_TURN_MAX_TOKENS_READ, LOST_CONVERSATION, isMidTurn, type OptionsFactory, type SessionHandle, type SessionManager, type TurnBudgetHit } from './sessions.ts';
 import { actingFor, asRequester, type Identity } from './identity.ts';
-import { isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
+import { isPortalRepo, isPortalWork, portalWorkProblem } from '../shared/portalWork.ts';
 import { classifyOrchestratorNotice } from '../shared/displayOnly.ts';
 import {
   subjectKeys,
@@ -8544,7 +8544,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** Files a fix request of FF Factory's own (a broken trunk's, an intermittent test's), approved, and hands it to a dispatcher. */
-  private fileTrunkFix(c: RepoCi, f: { title: string; brief: string; priority: WorkPriority; keys: string[]; stamp: string; told: (id: string, title: string) => string }): WorkItem {
+  private fileTrunkFix(c: Pick<RepoCi, 'repo'>, f: { title: string; brief: string; priority: WorkPriority; keys: string[]; stamp: string; told: (id: string, title: string) => string }): WorkItem {
     const now = this.now();
     const by = asRequester(this.d.identity.systemPayer());
     const title = clip(f.title, 120);
@@ -8567,12 +8567,58 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       log: [],
       approval: { state: 'approved', by: 'auto', at: now.toISOString() },
       repo: c.repo,
+      ...(isPortalRepo(c.repo) ? { ledger: 'portal' as const } : {}),
       needs: placed.needs,
     };
     this.stamp(w, f.stamp);
     this.store.putWork(w);
     this.dispatchOrGather(w, 'work_request', by, f.told(w.id, w.title));
     return w;
+  }
+
+  /**
+   * w11716 (server/scheduledRuns.ts): the request of a red scheduled workflow, by its id (followed to the one it was merged
+   * into) or as the one in `repo` that names one of `runs`, an open one before a done one.
+   */
+  scheduledRequest(repo: string, q: { id: string } | { runs: readonly number[] }): { id: string; state: 'open' | 'done' | 'declined'; at: string } | undefined {
+    const told = (w: WorkItem) => ({ id: w.id, state: !workClosed(w) ? ('open' as const) : w.status === 'done' || w.outcome?.startsWith('superseded by') ? ('done' as const) : ('declined' as const), at: w.updatedAt });
+    if ('id' in q) {
+      const w = followMerged(q.id, (id) => this.store.work.get(id));
+      return w && w.status !== 'merged' ? told(w) : undefined;
+    }
+    const names = new RegExp(`\\b(?:${q.runs.join('|')})\\b`);
+    return [...this.store.work.values()]
+      .filter((w) => w.repo?.toLowerCase() === repo.toLowerCase() && w.status !== 'merged' && names.test([w.title, w.brief, ...w.log].join('\n')))
+      .map(told)
+      .filter((x) => x.state !== 'declined')
+      .sort((a, b) => Number(b.state === 'open') - Number(a.state === 'open') || b.at.localeCompare(a.at))[0];
+  }
+
+  /** w11716: files the request of a scheduled workflow red twice in a row, or notes the red runs on the one that is about them already; answers its id. */
+  scheduledRed(repo: string, r: { title: string; brief: string; key: string } | { adopt: string; line: string }): string {
+    if ('adopt' in r) {
+      this.noteOnWork(this.store.work.get(r.adopt)!, r.line);
+      return r.adopt;
+    }
+    return this.fileTrunkFix({ repo }, {
+      title: r.title,
+      brief: r.brief,
+      priority: 'high',
+      keys: [r.key],
+      stamp: 'filed by FF Factory: a scheduled workflow is red (w11716)',
+      told: (id, title) => `[scheduled runs] Filed ${id} "${title}": no pull request shows a scheduled run's failure, so it needs a worker.`,
+    }).id;
+  }
+
+  /** w11716: the workflow of request `id` is green again: noted on it, and an open one's worker told, or the dispatcher when none is on it. */
+  scheduledGreen(id: string, a: { line: string; text: string }): void {
+    const w = followMerged(id, (x) => this.store.work.get(x));
+    if (!w) return;
+    this.noteOnWork(w, a.line);
+    if (!isOpen(w)) return;
+    const busy = w.sessionIds.filter((x) => onRequest(w, x)).map((x) => this.store.sessions.get(x)).filter((s) => !!s && BUSY.includes(s.status));
+    for (const s of busy) this.tellWorker(s!, `${a.text} (${w.id})`);
+    if (!busy.length) this.gatherForDispatcher(w.requestedBy, `${a.text} (${w.id})`);
   }
 
   /** w10896 (server/folderSaves.ts): files the request to save or drop a light folder's unsaved work, for the person and on the account of the one it came from. */

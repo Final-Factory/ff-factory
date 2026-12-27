@@ -315,7 +315,7 @@ import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStart
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
 import { CiRunnerScale, readPlanFile, writePlanFile } from './ciRunnerScale.ts';
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
-import { DaemonRpc, RpcRefused, legacyRpcInfoFile, loadRpcKey, makeToken, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
+import { DaemonRpc, RpcKeys, RpcRefused, legacyRpcInfoFile, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { writeHeavyBar } from './heavyBar.ts';
@@ -1408,7 +1408,7 @@ export class Daemon {
   readonly slotMailbox: string;
   /** w5545: the calls workers make to the daemon (slot requests, bench tickets), keyed to their session's token. */
   private rpc?: DaemonRpc;
-  private rpcKey?: Buffer;
+  private readonly rpcKeys = new RpcKeys();
   readonly benchProxy?: BenchProxy;
   /** Ends a sandbox's orphaned or hung batch build, which would hold its Unity slot for hours (machine/unityReaper.ts, w791). */
   readonly reaper: UnityReaper;
@@ -2744,7 +2744,7 @@ export class Daemon {
     // w5545: the daemon's calls for workers. The key signs each agent's token; it lives in the root's secrets (or, with no
     // root, the daemon's folder), so a token outlives a daemon restart, as the agents in hosts do.
     try {
-      this.rpcKey = loadRpcKey(cfg.rpcKeyFile ?? (cfg.root ? rpcKeyFile(cfg.root) : path.join(appDirOfConfig(cfg), 'daemon-rpc.key')));
+      this.rpcKeys.load(this.portals.only.project, cfg.rpcKeyFile ?? (cfg.root ? rpcKeyFile(cfg.root) : path.join(appDirOfConfig(cfg), 'daemon-rpc.key')));
     } catch (e) {
       log(`daemon rpc: no key (${(e as Error).message}); agents get no token, so their unity-slot and bench calls run ungated`);
     }
@@ -6800,9 +6800,9 @@ export class Daemon {
 
   /** w5545: listen for workers' slot and bench calls (machine/daemonRpc.ts), and say where in <app_dir>/rpc/rpc.json. */
   private startRpc() {
-    if (!this.rpcKey) return;
+    if (!this.rpcKeys.any) return;
     this.rpc = new DaemonRpc({
-      key: this.rpcKey,
+      key: this.rpcKeys,
       infoFile: rpcInfoFile(appDirOfConfig(this.cfg)),
       alsoInfoFile: legacyRpcInfoFile(appDirOfConfig(this.cfg)),
       handlers: { ...slotRpcHandlers(this.slots.dir, { filed: () => void this.slots.tick() }), ...(this.benchProxy?.handlers() ?? {}), ...this.playersHandlers(), ...this.longRunsHandlers(), ...this.ffuSlotHandlers(), ...this.evalRunsHandlers(), ...this.evidenceRefreshHandlers(), ...this.ghThrottleHandlers() },
@@ -6815,12 +6815,13 @@ export class Daemon {
 
   /**
    * w5545: what lets a process ask the daemon for slots and bench tickets as `session`: rpc.json's path and a token for
-   * that session and sandbox. Empty when the daemon has no key.
+   * that session and sandbox. Empty when the project whose work this is has no key.
    */
   rpcEnv(session: string, sandbox?: string): Record<string, string> {
-    if (!this.rpcKey) return {};
     try {
-      return { [RPC_ENV]: rpcInfoFile(appDirOfConfig(this.cfg)), [TOKEN_ENV]: makeToken(this.rpcKey, { session, ...(sandbox ? { sandbox } : {}) }) };
+      const token = this.rpcKeys.token({ session, ...(sandbox ? { sandbox } : {}) });
+      if (!token) return {};
+      return { [RPC_ENV]: rpcInfoFile(appDirOfConfig(this.cfg)), [TOKEN_ENV]: token };
     } catch (e) {
       log(`daemon rpc: ${(e as Error).message}`);
       return {};

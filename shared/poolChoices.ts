@@ -38,7 +38,7 @@ export function poolValueOf(pools: Readonly<Record<string, string>> | undefined,
 /** One value (poolValue's form) with its label and meaning. `kind`: a pinned account's, for the company in its label. */
 export function poolChoice(value: string, people: readonly Named[] = [], accounts: readonly { name: string; kind: string }[] = []): PoolChoice {
   if (value === PORTAL_POOL) return { value, label: 'Portal pool (shared accounts)', meaning: 'every account that serves them, their own and the shared ones, whichever has the most room' };
-  if (value === OWN_FIRST) return { value, label: 'Use my own accounts first', meaning: 'their own accounts while one has room, then the shared ones' };
+  if (value === OWN_FIRST) return { value, label: 'Use my own accounts first', meaning: 'every account of their own, whatever model it runs, until none has room; only then the shared ones' };
   if (value.startsWith(PIN_PREFIX)) {
     const name = value.slice(PIN_PREFIX.length);
     const kind = accounts.find((a) => same(a.name, name))?.kind;
