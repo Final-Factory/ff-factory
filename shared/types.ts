@@ -912,6 +912,8 @@ export interface FfuSlotsReport {
   pendingGB?: number;
   /** w10337: the GB one build here was measured to add to a slot, only when that is more than a cold build's 14 (machine/ffuSlotAdmission.ts measuredBuildGB). */
   buildGB?: number;
+  /** w11648: what a build in a warm target was measured to add here (measuredBuildGB), only with the pool's steadyFfu and enough measurements. */
+  warmGB?: number;
   /** w10337: the sessions that gave their slot back in the last 30 minutes and took none since: they are not about to build. */
   released?: string[];
   /**
@@ -1545,6 +1547,8 @@ export interface Machine {
   librarySeedGB?: number;
   /** Its sandbox editors run at below-normal priority. Off is the standard on every machine (w10397). */
   unityBelowNormal?: boolean;
+  /** w11648: this computer keeps one FFU build and its agent going (docs/ffu-sandboxes.md, "A computer that always builds"). Absent: off. */
+  steadyFfu?: boolean;
   /** w10397: unityBelowNormal is a choice made since off became the standard, so the portal's one-time change to off is done here. */
   unityPriorityChosen?: true;
   /**
@@ -1666,6 +1670,8 @@ export interface MachineSandbox {
   madeHere?: boolean;
   /** w11587: a light folder of another portal on this computer (its own daemon made it): no worker of this portal starts there, and it is neither counted nor cleaned up here. Sent by the daemon. */
   otherPortal?: true;
+  /** w11573: with `otherPortal`: the project it belongs to was disconnected from this computer and left it. An admin may free it; nothing does so by itself. */
+  leftBy?: string;
   git?: GitStatus;
   /**
    * Old agent hosts whose process trees still run here while the daemon stops them (w799): the sandbox is not free
@@ -1747,6 +1753,8 @@ export interface SandboxPoolSettings {
   librarySeedGB?: number;
   /** Protocol 6: start sandbox editors at below-normal priority. */
   belowNormal?: boolean;
+  /** w11648: keep one FFU build and its agent going here (Machine.steadyFfu); an older daemon ignores it. */
+  steadyFfu?: boolean;
   /** w7026: cap on a timed leg's player frame rate (Machine.playerMaxFps); an older daemon ignores it. */
   playerMaxFps?: number;
   /** w7026: launch flags no timed leg's player on this computer starts with (Machine.playerRefusedArgs); an older daemon ignores it. */
@@ -4087,6 +4095,8 @@ export interface TrunkBreak {
   bases: string[];
   /** The runs and branches it was read from (the first two/three set the hold). */
   runs: number[];
+  /** w11660: runs read failing on it once its hold had cleared (they held the trunk from before its fix). */
+  lateRuns?: number[];
   branches: string[];
   /** The pull request heads whose gate failed on it: a CI wait on one of them is held, not woken (it failed on the trunk). */
   heads?: string[];
@@ -4958,6 +4968,14 @@ export interface VaultEntryMeta {
   /** kind github-app: uninstall the app from accounts not in appOwners (DELETE /app/installations/{id}); default off. */
   uninstallOthers?: boolean;
   disabled?: boolean;
+  /**
+   * w9742: whether this entry is personal (stored under `/etc/fff-vm/secrets/people/<id>/` on the FFBox host) or global
+   * (shared / build / release account under `vault-extra/`, or VM-only for `github-app`). Derived by `vaultScopeOf`
+   * (matching w9741's host sync rules), never from `owner` alone.
+   */
+  scope?: 'personal' | 'global';
+  /** w9742: relative host storage path (`people/<id>/...`, `vault-extra/<name>`, or `vm-only` for `github-app`). */
+  hostPath?: string;
   /**
    * w8926 (docs/vault.md §17): a Claude entry the main portal lends this project's cell, its owner's own, kept in step
    * with the main portal's vault while the owner allows it. id is the entry's id there; adopted: the cell held the same

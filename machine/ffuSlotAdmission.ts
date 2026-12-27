@@ -183,11 +183,13 @@ export function targetSizeGB(dir: string, o: { budgetMs?: number; stopGB?: numbe
 /**
  * What handing a slot over is likely to write, in GB: nothing for a warm target on the taker's own branch (never refused),
  * else what a cold build's target still lacks, and on another branch never under FFU_HANDOVER_GB (w10356), nor under what builds
- * on this computer measured (`measuredGB`, w10337).
+ * on this computer measured (`measuredGB`, w10337). `steady` (w11648, the pool's steadyFfu): a warm target with a measured figure is
+ * charged that figure in place of FFU_HANDOVER_GB, also when it is less (growths are measured on warm targets alone).
  */
-export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean; measuredGB?: number }): number {
+export function admissionNeedGB(o: { targetGB: number; ownBranch: boolean; measuredGB?: number; steady?: boolean }): number {
   if (o.ownBranch && o.targetGB >= FFU_WARM_TARGET_MIN_GB) return 0;
-  return Math.max(o.ownBranch ? 0 : FFU_HANDOVER_GB, FFU_COLD_BUILD_GB - o.targetGB, o.measuredGB ?? 0);
+  const measuredWarm = !!o.steady && o.measuredGB !== undefined && o.targetGB >= FFU_WARM_TARGET_MIN_GB;
+  return Math.max(o.ownBranch || measuredWarm ? 0 : FFU_HANDOVER_GB, FFU_COLD_BUILD_GB - o.targetGB, o.measuredGB ?? 0);
 }
 
 /**
@@ -215,6 +217,8 @@ export interface AdmissionInput {
   warnGB?: number;
   /** w10337: what builds on this computer measured (measuredBuildGB); absent: too few yet. */
   measuredGB?: number;
+  /** w11648: the pool's steadyFfu (admissionNeedGB). */
+  steady?: boolean;
 }
 
 export interface AdmissionVerdict {
@@ -237,7 +241,7 @@ const n1 = (v: number) => (Object.is(v, -0) ? 0 : v).toFixed(1);
 const tenth = (v: number, up: boolean) => n1((up ? Math.ceil(v * 10 - 1e-9) : Math.floor(v * 10 + 1e-9)) / 10);
 
 export function judgeAdmission(i: AdmissionInput): AdmissionVerdict {
-  const need = (measuredGB?: number) => (i.fresh ? Math.max(FFU_COLD_BUILD_GB, measuredGB ?? 0) : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch, measuredGB }));
+  const need = (measuredGB?: number) => (i.fresh ? Math.max(FFU_COLD_BUILD_GB, measuredGB ?? 0) : admissionNeedGB({ targetGB: i.target.gb, ownBranch: i.ownBranch, measuredGB, steady: i.steady }));
   const needGB = need(i.measuredGB);
   const pending = i.others.reduce((a, o) => a + o.gb, 0);
   const warnGB = i.warnGB !== undefined && i.warnGB >= 0 ? i.warnGB : DISK_WARN_GB_DEFAULT;

@@ -1,4 +1,5 @@
 import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
+import { type LeavingRun, leavingRuns } from '../machine/childAdmission.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
 import type { LongRunHold } from '../machine/longRunHold.ts';
 import { isGhRpcMethod, type GhRpcMethod } from './ghThrottleHub.ts';
@@ -62,7 +63,7 @@ import type { AttachmentStore } from './attachments.ts';
 import { ffuSlotsAsked, type FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import type { ComputerCapacity, BenchPriority, BenchWarning, BusyJob, NoTimedRuns, TimedAskMark, DeliveredAttachment, EffortLevel, FfuSlotsReport, ImageInput, Machine, MachineGuardSettings, MachinePause, MachinePlatform, MachineSandbox, MachineStats, PermissionMode, PersonPlayReport, PlanUsage, Requester, SandboxPoolSettings, SessionInfo, CleanupSummary, WorkerFenceReport, AgentIntegrity } from '../shared/types.ts';
 import { DISK_CRITICAL_GB_DEFAULT, DISK_WARN_GB_DEFAULT } from '../shared/types.ts';
-import { ffuSlotFreeOf, keptFfuReport } from '../shared/capacity.ts';
+import { ffuSlotFreeOf, keptFfuReport, steadyFloorGB } from '../shared/capacity.ts';
 import { pageStats } from './ffuSlotsView.ts';
 import type { StaleContext } from './staleOutput.ts';
 import { SEND_AGAIN_MAX, UNREPORTED_MS, UnreportedSends, type UnreportedSend } from './unreportedSends.ts';
@@ -267,7 +268,7 @@ export interface SandboxLimits {
 }
 
 /** A machine's pool extras (docs/beast-machine.md): the Library seed, editor priority and the folders never to touch. */
-export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
+export type PoolExtras = Pick<Machine, 'librarySeed' | 'librarySeedCopy' | 'librarySeedGB' | 'unityBelowNormal' | 'steadyFfu' | 'unityPriorityChosen' | 'playerMaxFps' | 'playerRefusedArgs' | 'slotRepos' | 'commitCheck' | 'protectedPaths' | 'noTimedRuns' | 'noPlayers' | 'playOnly'>;
 
 /**
  * The machines that take no timed runs unless their record says otherwise (w1861). lothsahn, 2026-10-23, after Ben's
@@ -336,6 +337,7 @@ export function poolSettingsOf(m: Pick<Machine, 'sandboxRoot'> & SandboxLimits &
     ...(m.librarySeedCopy ? { librarySeedCopy: m.librarySeedCopy } : {}),
     ...(m.librarySeedGB !== undefined ? { librarySeedGB: m.librarySeedGB } : {}),
     ...(m.unityBelowNormal ? { belowNormal: true } : {}),
+    ...(m.steadyFfu ? { steadyFfu: true } : {}),
     ...(m.playerMaxFps ? { playerMaxFps: m.playerMaxFps } : {}),
     ...(m.playerRefusedArgs?.length ? { playerRefusedArgs: m.playerRefusedArgs } : {}),
     ...(m.slotRepos === 'new' || m.slotRepos === 'all' ? { slotRepos: m.slotRepos } : {}),
@@ -712,6 +714,12 @@ export interface MachineHooks {
   modelMoved?: (info: SessionInfo, from: string | undefined, why: string) => void;
 }
 
+/** w11573: a project_unassign that waits: since when, and for which workers. */
+export interface ProjectLeaving {
+  since?: string;
+  running: LeavingRun[];
+}
+
 /**
  * The machines (docs/machines.md): their records, their token auth, and the /machine WebSocket each
  * daemon keeps open. Sessions on a machine live in the SessionManager as RemoteSessions; everything
@@ -1057,6 +1065,7 @@ export class MachineManager {
       librarySeedCopy: m.librarySeedCopy,
       librarySeedGB: m.librarySeedGB,
       unityBelowNormal: m.unityBelowNormal,
+      steadyFfu: m.steadyFfu,
       playerMaxFps: m.playerMaxFps,
       playerRefusedArgs: m.playerRefusedArgs,
       slotRepos: m.slotRepos,
@@ -1296,6 +1305,8 @@ export class MachineManager {
   onRemoved?: (machineId: string) => void;
   /** w8913 S3: the projects a machine is assigned to (server/projects.ts assignedTo), sent as project_sync at each hello that offers childDaemons. Wired by index.ts on the hub. */
   projectsFor?: (machineId: string) => { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[];
+  /** w11567: the projects whose own record says this machine is not theirs (project_sync's `gone`). */
+  projectsGone?: (machineId: string) => string[];
   /** w8946: called when a machine connects advertising fullProfileChild, so pending full-profile assignments can attach. */
   onFullProfileHello?: (machineId: string) => void;
   /**
@@ -2317,7 +2328,9 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; projectForce?: boolean; cellSecrets?: boolean }>();
+  /** w11573: what each project being disconnected still runs on a computer, by computer and project, as its daemon said last. Not kept: it says it again when asked again. */
+  private readonly projectLeavings = new Map<string, Map<string, ProjectLeaving>>();
 
   /** Each connected daemon's GPU Whisper (w615), from its hello and its `voice` messages. */
   private readonly voices = new Map<string, RemoteVoiceStatus>();
@@ -2883,11 +2896,11 @@ export class MachineManager {
    * w11131: the seats taken on `id`, for placement and start_agent: runningOn and the new workers whose first message is
    * held; and per sandbox. The send check compares the same count (capFull).
    */
-  seatsOn(id: string): { total: number; held: number; inSandbox: ReadonlyMap<string | undefined, number> } {
+  seatsOn(id: string): { total: number; held: number; kept: number; inSandbox: ReadonlyMap<string | undefined, number> } {
     const c = this.liveCountsOf(id);
     const inSandbox = new Map(c.bySandbox);
     for (const [sb, n] of c.heldBySandbox) inSandbox.set(sb, (inSandbox.get(sb) ?? 0) + n);
-    return { total: c.total + c.held + this.othersCounted(id), held: c.held, inSandbox };
+    return { total: c.total + c.held + this.othersCounted(id), held: c.held, kept: this.countOthers ? this.occupancy.keptOn(id, Date.now()) : 0, inSandbox };
   }
 
   /**
@@ -3012,9 +3025,9 @@ export class MachineManager {
     return all >= cap ? `${all} agents mid-turn on ${m.id}, in sandboxes and standing agents together${notes ? ` (${notes})` : ''} (its agent cap ${cap})` : undefined;
   }
 
-  /** w8913 S4: the other projects' agents mid-turn on `id` that placement here counts against its cap (none in a cell). */
+  /** w8913 S4: the other projects' agents mid-turn on `id` (w11648: and the places its daemon keeps for them) that placement here counts against its cap (none in a cell). */
   othersCounted(id: string, now = Date.now()): number {
-    return this.countOthers ? this.occupancy.workersOn(id, now) : 0;
+    return this.countOthers ? this.occupancy.takenOn(id, now) : 0;
   }
 
   /** Re-attach a persisted session on boot. */
@@ -3263,6 +3276,7 @@ export class MachineManager {
       librarySeedCopy: opts.librarySeedCopy ?? prev?.librarySeedCopy,
       librarySeedGB: opts.librarySeedGB ?? prev?.librarySeedGB,
       unityBelowNormal: opts.unityBelowNormal ?? prev?.unityBelowNormal,
+      steadyFfu: opts.steadyFfu ?? prev?.steadyFfu,
       unityPriorityChosen: true, // w10397: this record is past the migration
       playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, prev?.playerMaxFps),
       playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, prev?.playerRefusedArgs),
@@ -3325,6 +3339,7 @@ export class MachineManager {
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.librarySeedGB !== undefined ? { librarySeedGB: opts.librarySeedGB } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
+      ...(opts.steadyFfu !== undefined ? { steadyFfu: opts.steadyFfu } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3375,6 +3390,7 @@ export class MachineManager {
       ...(opts.librarySeed !== undefined ? { librarySeed: opts.librarySeed === '' ? undefined : opts.librarySeed } : {}),
       ...(opts.librarySeedCopy !== undefined ? { librarySeedCopy: opts.librarySeedCopy } : {}),
       ...(opts.unityBelowNormal !== undefined ? { unityBelowNormal: opts.unityBelowNormal, unityPriorityChosen: true as const } : {}),
+      ...(opts.steadyFfu !== undefined ? { steadyFfu: opts.steadyFfu } : {}),
       ...(opts.playerMaxFps !== undefined ? { playerMaxFps: playerMaxFpsOption(opts.playerMaxFps, undefined) } : {}),
       ...(opts.playerRefusedArgs !== undefined ? { playerRefusedArgs: playerRefusedArgsOption(opts.playerRefusedArgs, undefined) } : {}),
       ...(opts.slotRepos !== undefined ? { slotRepos: opts.slotRepos } : {}),
@@ -3883,7 +3899,7 @@ export class MachineManager {
     const r = this.stats.get(id)?.ffuSlots;
     if (!r) return;
     const disk = this.diskRoom(id);
-    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB);
+    const now = ffuSlotFreeOf(r, 0, disk?.freeBytes, disk?.warnGB, disk?.floorGB);
     const was = this.ffuTakes.get(id);
     this.ffuTakes.set(id, now);
     if (now && was === false) this.onFfuSlotFreed?.(id);
@@ -4227,6 +4243,7 @@ export class MachineManager {
     this.daemonOnly.delete(id);
     this.liveCountsChanged();
     this.hellos.delete(id);
+    this.projectLeavings.delete(id);
     this.voices.delete(id);
     this.voiceDown.delete(id);
     for (const [cid, c] of this.transcribeCalls) {
@@ -4394,14 +4411,14 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // And one that runs its own git and gh on the vault its token (w11633).
         this.pushOwnGithub(id, true);
         // w8913 S3: the projects it is assigned to, to a daemon that runs children (its hello says so), at each link: one
         // unassigned while the link was down stops.
-        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id) } satisfies ToDaemon));
+        if (msg.childDaemons && this.projectsFor) this.links.get(id)?.ws.send(JSON.stringify({ type: 'project_sync', projects: this.projectsFor(id), gone: this.projectsGone?.(id) ?? [] } satisfies ToDaemon));
         if (msg.childDaemons) this.onChildDaemonsHello?.(id);
         if (msg.fullProfileChild && this.onFullProfileHello) this.onFullProfileHello(id);
         // w8913 S5a: the hub's secret of each remote cell this machine runs, at each link (its daemon writes it only when changed).
@@ -4758,9 +4775,20 @@ export class MachineManager {
         // w8913 S3: a child daemon not linked to its cell in time, or an assignment its parent could not carry out.
         if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.childAlert?.(id, msg.project, msg.ok === true, typeof msg.why === 'string' ? msg.why.slice(0, 500) : undefined);
         return;
+      case 'project_leaving': {
+        // w11573: what a project_unassign waits for there.
+        const running = leavingRuns(msg.running);
+        if (typeof msg.project !== 'string' || !/^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project) || !running) return;
+        const of = this.projectLeavings.get(id) ?? new Map<string, ProjectLeaving>();
+        this.projectLeavings.set(id, of.set(msg.project, { ...(typeof msg.since === 'string' && Number.isFinite(Date.parse(msg.since)) ? { since: msg.since } : {}), running }));
+        return;
+      }
       case 'project_unassigned':
         // w11545: nothing of the project runs there any more: its share and its credential can go.
-        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) this.onUnassigned?.(id, msg.project);
+        if (typeof msg.project === 'string' && /^[a-z0-9][a-z0-9-]{1,31}$/.test(msg.project)) {
+          this.projectLeavings.get(id)?.delete(msg.project);
+          this.onUnassigned?.(id, msg.project);
+        }
         return;
       case 'cell_secret_saved':
         // w8913 S5a: whether the machine kept a remote cell's secret.
@@ -5162,13 +5190,14 @@ export class MachineManager {
    * line it is judged by, its pool's disk_warn_gb from the machine's record here. Not the daemon's own level: a daemon that
    * just started judges by its daemon.json's number (50 GB on lothdesktop, 80 on beast) until the portal's welcome brings the
    * pool's (15), so its level flips low and fine again at the same free space. Undefined when the machine has no pool or
-   * its daemon has not reported yet.
+   * its daemon has not reported yet. `floorGB` (w11648, steadyFfu alone, and only while memory pressure reads normal): what a new FFU worker needs there, in place of cargoFloorGB.
    */
-  diskRoom(id: string): { freeBytes: number; warnGB: number } | undefined {
+  diskRoom(id: string): { freeBytes: number; warnGB: number; floorGB?: number } | undefined {
     const m = this.store.machines.get(id.toLowerCase());
     const pool = m ? poolSettingsOf(m) : undefined;
     const free = this.disks.get(id.toLowerCase())?.freeBytes;
-    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB } : undefined;
+    const stats = this.statsOf(id.toLowerCase());
+    return pool && free !== undefined ? { freeBytes: free, warnGB: pool.diskWarnGB, ...(pool.steadyFfu && stats?.memPressure === 'normal' ? { floorGB: steadyFloorGB(pool.diskWarnGB, stats.ffuSlots) } : {}) } : undefined;
   }
 
   /** A machine's sandbox by id or name. */
@@ -5674,6 +5703,16 @@ export class MachineManager {
     if (!this.isOnline(machineId)) return undefined;
     const h = this.hellos.get(machineId);
     return { childDaemons: !!h?.childDaemons, fullProfileChild: !!h?.fullProfileChild };
+  }
+
+  /** w11573: whether its daemon, online now, can disconnect a project without waiting for its workers. */
+  projectForce(machineId: string): boolean {
+    return this.isOnline(machineId) && !!this.hellos.get(machineId)?.projectForce;
+  }
+
+  /** w11573: what `project`, being disconnected from the computer, still runs there; undefined while its daemon has not said. */
+  projectLeaving(machineId: string, project: string): ProjectLeaving | undefined {
+    return this.projectLeavings.get(machineId)?.get(project);
   }
 
   /** w11545: whether its daemon, online now, keeps a full-profile child's workers and its own apart on the root they share. */

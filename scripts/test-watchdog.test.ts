@@ -87,6 +87,25 @@ test('in-flight reporter (w7063): on GitHub Actions a run prints one annotation 
   }
 });
 
+test('in-flight reporter (w11658): a file whose process dies with no failing test says its signal or exit code', { skip: process.platform === 'win32' && 'no signals there' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11658-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'a.test.mjs'), "import { test } from 'node:test';\ntest('a', async () => { process.kill(process.pid, 'SIGKILL'); await new Promise(() => {}); });\n");
+    fs.writeFileSync(path.join(dir, 'b.test.mjs'), "import { test } from 'node:test';\ntest('b', () => process.exit(7));\n");
+    fs.writeFileSync(path.join(dir, 'c.test.mjs'), "import { test } from 'node:test';\ntest('c', () => { throw new Error('boom'); });\n");
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: '', FF_TEST_INFLIGHT: '', GITHUB_ACTIONS: 'true' };
+    delete env.NODE_TEST_CONTEXT;
+    const r = spawnSync(process.execPath, ['--test', `--test-reporter=${REPORTER}`, '--test-reporter-destination=stdout', 'a.test.mjs', 'b.test.mjs', 'c.test.mjs'], { cwd: dir, env, encoding: 'utf8' });
+    assert.deepEqual(r.stdout.split('\n').filter((l) => l.startsWith('::error')).map((l) => l.replace(/^::error .*?::/, '')).sort(), [
+      'a.test.mjs: test failed (its process was ended by SIGKILL, with no failing test: a crash, or a kill from outside)',
+      'b.test.mjs: test failed (its process exited with code 7, with no failing test)',
+      'c: boom',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('watchdog: the tests still running, by file; a file with none left is a process that does not exit', () => {
   const now = 100_000;
   const lines = inflightLines(

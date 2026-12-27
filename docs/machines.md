@@ -2899,6 +2899,10 @@ state like a drain, so it survives portal restarts), wins over the default (an `
 it (a worker there resumes elsewhere only when its own work is barred, as below). `machine_settings` with only a machine
 reads them back, and `list_machines` shows a `work settings` line for every computer: each setting on or off, and who set
 it, when and why, or `(default: ...)`.
+
+`add_machine` with `steady_ffu: true` keeps one FFU build and its agent going on a small computer (w11648; docs/ffu-sandboxes.md,
+"A computer that always builds"). Off everywhere until it is set, on each portal's record.
+
 The same tool sets how many ffu build slots a computer has: setting `ffuBuildSlots`, value 1 to 4 or `default` (4), kept as
 `Machine.ffuSlotCount` (w10899; [ffu-sandboxes.md](ffu-sandboxes.md), "How many slots a computer has is a live setting").
 And it sets the memory marks between which workers' builds wait beside a CI job (w10898; [unity-lifecycle.md](unity-lifecycle.md)):
@@ -4867,6 +4871,7 @@ must hold its main clone.
 - **Ownership handover (`gameOwner`):** On `project-assign` with `profile: 'full'`, the parent hands over `sandboxes.json` and yields game/Unity ownership (`gameOwner`) to the child once no worker of the parent holds a sandbox and nothing of the pool runs; on `project-unassign`, the parent reclaims it once the child's workers have finished (docs/multi-project.md, w11545).
 - **One clean-up per computer (w11545):** Only the parent sweeps, frees low disk and stops slot growth on the shared root. The child does none of it. Each writes what its portal says holds work to `shared-root-facts.json` in its own app folder every 15 s (`machine/sharedRoot.ts`), and judges by both. While the other's facts are missing or older than 90 s, nothing on the root is taken for finished.
 - **Each portal keeps to its own light folders (w11587):** Each daemon also writes which light agent folders it made (`made`), used or not. The main daemon's are those on disk that no project's daemon made. A daemon starts no worker in, makes, releases or deletes none of the other's, empty or not, and its portal lists them as another portal's (`otherPortal`): not counted, not free, not swept. A worker refused a start there gets a new light folder on the same computer, and the old one stays. While the other's facts are missing, or are from code that does not say what it made, a folder this daemon does not know as its own may be the other's: nobody starts there, and the worker waits instead of moving.
+- **What a disconnected project leaves (w11573):** Its last facts stay in `shared-root-retired/<project>.json`. Its light folders are listed with `leftBy` and are still not counted, free or swept. A person frees one (`DELETE /api/machines/:id/left-folders/:folder`, admin, or `delete_sandbox`) through the daemon's usual checks; `force` does not override them there. Facts dated more than 5 s ahead of the clock count as old.
 - **Offline machines (`pendingAssign`):** Assigning a full-profile project while a machine is offline is refused, as its daemon cannot say `fullProfileShared` (w11545). A share queued before that rule has `pendingAssign: true` in `projects.json`; when the machine reconnects (`onFullProfileHello`), the hub issues the cell credential and pushes the assignment automatically.
 
 ## Not in v1

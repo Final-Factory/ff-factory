@@ -49,6 +49,17 @@ to an hour to end by itself. If the second portal is out of reach, its daemon wa
 to say. It must neither cut a turn off nor stay for ever. The cases "a disconnect waits for the second portal's worker's turn to
 end" and "a disconnect finishes once the second portal's workers' turns are over" test the two; both must hold on the running version.
 
+**While it waits, the page names the workers it waits for** (w11573; Portal settings, Projects: "waits for worker 1a2b3c4d in alpha").
+End such a worker from its own portal. When that portal is gone for good and the worker hangs, an admin presses **End them now** beside
+it (the same call with `?force=1`). The project's daemon stops, each of its workers there is ended once it is known to be that worker
+and not another program with a reused number, and the rest of the disconnect goes on. No file is deleted: what they had not saved stays
+in their folders. One that cannot be told apart is left running and the disconnect says so and tries again; restart the computer then.
+Only an online computer whose daemon has this offers it.
+
+**What the project leaves.** Its light folders stay, and the main portal lists them as "Left by final-factory". An admin frees one with
+**Delete the folder** on its page. The computer refuses while anything runs in it or it holds work saved nowhere else, and nothing
+overrides that: connect the project again to reach that work. Its FFU build slots are free again once unused for 2 hours; unpushed work in them is saved first.
+
 ## The first 10 minutes
 
 Look at once, then at about 2, 5 and 10 minutes:
@@ -97,7 +108,8 @@ Let it finish, and look again after 30 minutes
 - the main portal says that a project's list of game sandboxes is lost. The folders are still there: list them before anything else.
 
 Never put a daemon from before the hand-over (pull request #2827) on a connected computer: disconnect first. It would take the
-sandboxes for its own while the second portal's workers are in them.
+sandboxes for its own while the second portal's workers are in them. An update over the link and `worker.ts update` refuse such code
+while a project is connected (w11573, `machine/handoverCode.ts`). A daemon put there by hand is not checked, so the rule stands.
 
 Then: pause LothDesktop from its tray (both portals' new starts wait; running workers go on), send the `DELETE` above, touch no folder,
 start no clean-up by hand, and report what was seen with the log lines and times. Do not connect again, or any other computer, until
@@ -107,3 +119,21 @@ the cause has a case in `server/twoPortals.test.ts`.
 
 One at a time, each with its own list and its own 10 minutes: m3, biscuit, m5, beast. LothLaptop is last and only when
 lothsahn ends its holds. The caps and reserves are in w11545.
+
+## The rare cases (w11573)
+
+Ten cases left out of pull request #2827. Each was first shown by a test, then fixed. "Rig" is `server/twoPortals.test.ts`; the rest are
+unit tests with "case N" in their name, most in `machine/handoverEdges.test.ts`.
+
+| # | Case | Now | Test |
+|---|---|---|---|
+| 1 | Windows: a second copy of the main daemon stayed while a project was connected | the older copy ends itself; one of its own project daemons is never taken for the newer copy | `handoverEdges` |
+| 2 | FFU slots the project's workers held stayed held after a disconnect | each is free once unused for 2 hours, its unpushed work saved first | `handoverEdges` |
+| 3 | The project's light folders were kept for good, unseen | listed as "Left by ..." and freed by a person, never with unsaved work in them | `sharedRoot`, rig "light folders" |
+| 4 | Facts dated in the future counted as fresh | one more than 5 s ahead of the clock counts as old, so nothing is cleaned by it | `handoverEdges` |
+| 5 | A damaged `sandboxes.json` was copied back as it was | unreadable entries are left out, the sandboxes they were come from its older versions, and the log says so | `handoverEdges` |
+| 6 | A reused process number held up a disconnect | the start time is compared too; when it cannot be read, the program counts as running | `handoverEdges` |
+| 7 | A worker whose turn never ends held it up, unnamed | the page names it | `handoverEdges`, rig "connect, disconnect, reconnect" |
+| 8 | Going back to a daemon from before #2827 | refused while a project is connected | `handoverCode`, `machineLink` |
+| 9 | The project's portal is gone and a worker hangs | an admin ends it with "End them now" | `handoverEdges`, rig "a disconnect by force" |
+| 10 | Both copies of the project list unreadable, and only the log said so | the main portal is told, hourly until it is readable again | `handoverEdges` |

@@ -464,6 +464,14 @@ export class Projects {
     return out;
   }
 
+  /**
+   * w11567: the projects whose record, read whole, does not give them `machine`: its daemon stops what it still runs of them. A
+   * record that cannot be read is in neither this list nor assignedTo(), and what runs of it goes on.
+   */
+  notOn(machine: string): string[] {
+    return this.list().filter((p) => !p.builtIn && (p.archived || !p.machines || !Object.hasOwn(p.machines, machine))).map((p) => p.id);
+  }
+
   /** w8946: assignments queued for `machine` while it was offline, to issue & send on its next welcome. */
   pendingFor(machine: string): { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] {
     const out: { project: string; cap: number; reserve: number; profile: 'light' | 'full' }[] = [];

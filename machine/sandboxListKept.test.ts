@@ -204,24 +204,24 @@ it('a list that is lost, every version of it: the hub is told that the older one
   assert.ok(r.sent.some((m) => m.type === 'project_rollout' && m.ok === false && /list of game sandboxes is lost/.test(m.why ?? '')));
 });
 
-it('agent hosts that cannot be read count as running; none, a gone one and an old garbled one do not', (t) => {
+it('agent hosts that cannot be read count as running; none, a gone one and an old garbled one do not', async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-hosts-'));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const root = path.join(base, 'hosts');
-  assert.equal(liveHosts(root), false, 'no folder');
+  assert.equal((await liveHosts(root)).length > 0, false, 'no folder');
   const file = path.join(root, 's1', 'host.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  assert.equal(liveHosts(root), false, 'no record');
+  assert.equal((await liveHosts(root)).length > 0, false, 'no record');
   fs.writeFileSync(file, JSON.stringify({ pid: 2 ** 22 + 12345 }));
-  assert.equal(liveHosts(root), false, 'gone');
+  assert.equal((await liveHosts(root)).length > 0, false, 'gone');
   const held = lock(t, 'readFileSync', file, true);
-  assert.equal(liveHosts(root), true, 'locked');
+  assert.equal((await liveHosts(root)).length > 0, true, 'locked');
   held.on = false;
   fs.writeFileSync(file, '\0\0');
-  assert.equal(liveHosts(root), true, 'garbled, written just now');
+  assert.equal((await liveHosts(root)).length > 0, true, 'garbled, written just now');
   const old = new Date(Date.now() - 3600_000);
   fs.utimesSync(file, old, old);
-  assert.equal(liveHosts(root), false, 'garbled, long ago');
+  assert.equal((await liveHosts(root)).length > 0, false, 'garbled, long ago');
   fs.writeFileSync(file, JSON.stringify({ pid: process.pid }));
-  assert.equal(liveHosts(root), true, 'running');
+  assert.equal((await liveHosts(root)).length > 0, true, 'running');
 });

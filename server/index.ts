@@ -2,6 +2,7 @@
 import './journalRedactStart.ts';
 // Then (w10982): the Node report the Claude SDK asks for with each query is built once, here.
 import './reportStart.ts';
+import type { LeavingRun } from '../machine/childAdmission.ts';
 import { TerminalRise } from './terminalRise.ts';
 import { readUsageHistory } from './usageHistoryStore.ts';
 import http from 'node:http';
@@ -131,6 +132,7 @@ import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, pool
 import { poolForRef, type GatePoolToken } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
+import { vaultScopeOf } from '../shared/vaultScope.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
@@ -150,6 +152,7 @@ import { collectNetwork, loadOutsideWatchState, outsideWatchConfig, saveOutsideW
 import { endMaybeGzip } from './compress.ts';
 import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts';
 import { placeholderSvg, removedMedia, removedText, runMediaRetention, withMedia } from './mediaRetention.ts';
+import { whileCleaning } from './whileCleaning.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
 import { fileWrites } from './writeLane.ts';
@@ -621,8 +624,11 @@ if (!dryRun()) machines.pinHostKeys();
 const attachments = new AttachmentStore(cfg.dataDir, () => cfg.attachments);
 machines.attachments = attachments;
 const pruneAttachments = async () => {
+  // w11651: never beside another that deletes these files; the next hour's pass does it.
   try {
-    const r = await attachments.pruneSoon();
+    const turn = await whileCleaning(cfg.dataDir, "attachments' retention", () => attachments.pruneSoon());
+    if ('held' in turn) return console.log(`attachments: retention skipped, ${turn.held} is deleting files`);
+    const r = turn.done;
     if (r.records || r.blobs || r.partials) console.log(`attachments: retention removed ${r.records} record(s), ${r.blobs} stored file(s), ${r.partials} unfinished upload(s)`);
   } catch (e) {
     console.warn(`attachments: retention failed: ${(e as Error).message}`);
@@ -1066,6 +1072,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
 // and what it says of a child (a failed rollout, an assignment it could not take) goes to the host's devices. The hub only.
 if (!cfg.cellMode) {
   machines.projectsFor = (id) => projects.assignedTo(id);
+  machines.projectsGone = (id) => projects.notOn(id);
   console.log(fullAssignmentsLine(projects.list()));
   // w8946: when a machine reconnects advertising fullProfileChild, automatically issue credentials & send project_assign
   // for any pending full-profile (or offline-queued) assignments on it.
@@ -2801,7 +2808,7 @@ route('GET', '/api/admin/people', async (req) => {
   adminOf(req);
   // w8986: the enrolled computers, each with why it cannot take a project now, so the admin picks one instead of typing an id.
   const enrolled = machines.list().map((m) => ({ id: m.id, ...(machines.childDaemonsRefusal(m.id) ? { refusal: machines.childDaemonsRefusal(m.id) } : {}) }));
-  return { people: auth.accounts(), projects: projects.list(), cells: cellRequests?.states() ?? {}, machines: enrolled, ...(cfg.cellMode ? {} : { ownerMachines: projects.ownerMachines() }) };
+  return { people: auth.accounts(), projects: projects.list(), leaving: leavingNow(), cells: cellRequests?.states() ?? {}, machines: enrolled, ...(cfg.cellMode ? {} : { ownerMachines: projects.ownerMachines() }) };
 });
 // w8936: who may open which project, for "can lothsahn log in to Wingman?" answered from the records (portal_action GET).
 // The admin sees every login and project; anyone else only their own projects and the logins that hold one (w8913).
@@ -3093,6 +3100,13 @@ function shareNow(id: string, mid: string) {
   const m = all && Object.hasOwn(all, mid) ? all[mid] : undefined;
   return m && { cap: m.cap ?? PROJECT_CAP, reserve: m.reserve ?? PROJECT_RESERVE, ...(m.profile ? { profile: m.profile } : {}), ...(m.pendingAssign ? { pendingAssign: true as const } : {}), ...(m.lapsed ? { lapsed: true as const } : {}), ...(m.leaving ? { leaving: true as const } : {}) };
 }
+/** w11573: what each full-profile share being ended waits for, by project and computer; `force`: its daemon can end it now. */
+function leavingNow() {
+  const out: Record<string, Record<string, { since?: string; running?: LeavingRun[]; force?: true }>> = {};
+  for (const p of projects.list())
+    for (const [mid, m] of Object.entries(p.machines ?? {})) if (m.leaving) (out[p.id] ??= {})[mid] = { ...machines.projectLeaving(mid, p.id), ...(machines.projectForce(mid) ? { force: true } : {}) };
+  return out;
+}
 /** What an owner is told of their project after a change: its computers, never the record's other fields. */
 const projectFor = (a: MachineActor, p: ProjectRecord) => (a.admin ? p : { id: p.id, name: p.name, machines: p.machines ?? {} });
 const asWho = (a: MachineActor) => (a.admin ? a.by : `${a.by} (an owner of the project, not the admin; w11546)`);
@@ -3119,7 +3133,8 @@ route('GET', '/api/admin/projects/([a-z0-9][a-z0-9-]{1,31})/machines', async (re
     const share = shareNow(id, m.id);
     const usable = a.admin || inScope(s, a.by, m.id);
     if (!usable && !share) continue;
-    const base = { id: m.id, ...(m.name ? { name: m.name } : {}), online: machines.isOnline(m.id), usable, ...(share ? { share } : {}) };
+    const going = share?.leaving ? machines.projectLeaving(m.id, id) : undefined;
+    const base = { id: m.id, ...(m.name ? { name: m.name } : {}), online: machines.isOnline(m.id), usable, ...(share ? { share } : {}), ...(going ? { running: going.running } : {}) };
     if (!usable) {
       out.push(base);
       continue;
@@ -3258,8 +3273,11 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
     return { project: projectFor(actor, p) };
   });
 });
-route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
+route('DELETE', PROJECT_PATH, async (req, [id, mid], url) => {
   machineActor(req, id, mid);
+  // w11573: without waiting for its workers there: they are ended, what they had not saved stays in their folders. The admin's alone.
+  const force = url.searchParams.get('force') === '1';
+  if (force) adminOf(req);
   if (!cellRequests || !cellProxy) throw new HttpError(404, 'not found');
   const proxy = cellProxy;
   noOverlap(req, id, mid);
@@ -3286,6 +3304,10 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
     // linked to their cell, and the share goes at the computer's project_unassigned. Offline, it is asked at its next hello.
     // Asked a second time of a computer that cannot answer that (offline, or on an older program), it goes at once, below.
     const share = shareNow(id, mid);
+    if (force) {
+      if (share?.profile !== 'full' || share.pendingAssign || share.lapsed) throw new HttpError(400, `${mid} has no workers of "${id}" to wait for: disconnect it without force`);
+      if (!machines.projectForce(mid)) throw new HttpError(409, machines.isOnline(mid) ? `${mid}'s FF Factory program cannot do this yet: update it first. Nothing was changed` : `${mid} is offline: its workers can be ended only while it is connected. Nothing was changed`);
+    }
     if (share?.profile === 'full' && !share.pendingAssign && !share.lapsed && (!share.leaving || machines.fullProfileShared(mid))) {
       let p: ProjectRecord;
       try {
@@ -3293,8 +3315,8 @@ route('DELETE', PROJECT_PATH, async (req, [id, mid]) => {
       } catch (e) {
         throw new HttpError(400, (e as Error).message);
       }
-      machines.post(mid, { type: 'project_unassign', project: id }, false);
-      console.log(`w11545: ${by} is unassigning machine ${mid} from "${id}": ${machines.isOnline(mid) ? 'its workers there finish first' : 'it is offline, and is told when it connects'}`);
+      machines.post(mid, { type: 'project_unassign', project: id, ...(force ? { force } : {}) }, false);
+      console.log(`w11545: ${by} is unassigning machine ${mid} from "${id}": ${force ? 'by force, its workers there are ended (w11573)' : machines.isOnline(mid) ? 'its workers there finish first' : 'it is offline, and is told when it connects'}`);
       return { project: projectFor(actor, p), leaving: true };
     }
     // The child stops now if the machine is online; offline, at its next welcome (project_sync no longer lists the project).
@@ -3427,7 +3449,10 @@ const requireOwner = (req: http.IncomingMessage) => {
 };
 const vaultView = () => ({
   status: vault.status(),
-  entries: vault.list(),
+  entries: vault.list().map((e) => {
+    const s = vaultScopeOf(e);
+    return { ...e, scope: s.scope, hostPath: s.hostPath };
+  }),
   kinds: VAULT_KINDS,
   roles: VAULT_ROLES,
   people: identity.list().map((u) => ({ userId: u.userId, displayName: u.displayName })),
@@ -4513,6 +4538,22 @@ route('GET', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/unity-log',async (_r, 
   lines: (await machines.sandboxLog(id, sb, Math.min(5000, Number(url.searchParams.get('lines')) || 200))).split('\n'),
 }));
 
+// w11573: free a light folder that a project disconnected from this computer left. Its daemon refuses while anything runs in it
+// or it holds work saved nowhere else: nothing here overrides that (connecting the project again is the way to that work).
+route('DELETE', '/api/machines/([\\w-]+)/left-folders/([\\w-]+)', async (req, [id, sb]) => {
+  const by = adminOf(req);
+  const x = store.machines.get(id)?.sandboxes?.find((s) => s.id === sb);
+  if (!x) throw new HttpError(404, `no folder ${id}/${sb}`);
+  if (x.kind !== 'light' || !x.leftBy) throw new HttpError(400, `${id}/${sb} was not left by a disconnected project`);
+  try {
+    const note = await machines.deleteLightFolder(id, sb);
+    console.log(`w11573: ${by} freed ${id}/${sb}, left by the project "${x.leftBy}": ${note}`);
+    return { note };
+  } catch (e) {
+    throw new HttpError(409, (e as Error).message);
+  }
+});
+
 route('POST', '/api/machines/([\\w-]+)/sandboxes/([\\w-]+)/switch-branch', async (req, [id, sb]) => {
   requireProjectMember(req);
   const b = await readJson<{ branch?: string; createFrom?: string }>(req);
@@ -5171,7 +5212,7 @@ const server = http.createServer(async (req, res) => {
       // 2 MB: the night's report.md rides along (w2613; the portal keeps 300,000 characters of it).
       const parsed = parseNightlyReport(await readJson(req, 2 * 1024 * 1024));
       if ('error' in parsed) return send(res, 400, { error: parsed.error });
-      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643).
+      // The nightly lab ran (and let go of its lab.lock): a lock blocker on it clears (w643), and no other (w11654).
       nightlyAt = Date.now();
       blockerWatch.kick();
       // Every night is recorded, its regressions filed while the intake is on (w864); `recorded` says which night.

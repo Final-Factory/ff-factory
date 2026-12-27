@@ -37,6 +37,8 @@ export interface ProjectOccupancy {
   cap: number;
   reserve: number;
   running: boolean;
+  /** w11648: the places its parent keeps free for it now (steadyFfu), over `workers`; absent: none. They count as taken for everyone else. */
+  kept?: number;
 }
 
 /**
@@ -608,12 +610,13 @@ export type ToDaemon =
    */
   | { type: 'project_assign'; project: string; cap: number; reserve: number; token: string; profile?: 'light' | 'full' }
   /** w8913 S3: the assignment is over: the child daemon stops; its folder stays. Sent only to a daemon that offered `childDaemons`. */
-  | { type: 'project_unassign'; project: string }
+  | { type: 'project_unassign'; project: string; /** w11573: do not wait for its workers: end those that still run. Sent only to a daemon that offered `projectForce`. */ force?: boolean }
   /**
-   * w8913 S3: every project this machine is assigned to, at each welcome: a child of a project not listed stops (unassigned
-   * while the link was down); a listed one takes its cap and reserve. Sent only to a daemon that offered `childDaemons`.
+   * w8913 S3: every project this machine is assigned to, at each welcome: a listed one takes its cap and reserve. A child of a
+   * project in `gone` stops (unassigned while the link was down). One in neither list goes on (w11567); a daemon from before that
+   * stops every child not in `projects`. Sent only to a daemon that offered `childDaemons`.
    */
-  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[] }
+  | { type: 'project_sync'; projects: { project: string; cap: number; reserve: number; profile?: 'light' | 'full' }[]; gone?: string[] }
   /**
    * w8913 S5a (docs/multi-project.md §4.6): the hub's secret for a remote cell this machine runs (an instance put under the
    * hub in place). The daemon keeps it in `<root>/secrets/cells/<project>/hub-secret` (machine/cellSecrets.ts), the file the
@@ -712,6 +715,8 @@ export type FromDaemon =
       fullProfileChild?: boolean;
       /** w11545: this daemon and a full-profile child know each other's workers on the root they share. The hub assigns a full profile only to a daemon that says so. */
       fullProfileShared?: boolean;
+      /** w11573: it can carry out a disconnect by force (`project_unassign` with `force`). */
+      projectForce?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */
       cellSecrets?: boolean;
       /** Its owner's pause (w1532, machine/pause.ts): from its tray, its schedule or a person's input. An older portal ignores it. */
@@ -748,6 +753,8 @@ export type FromDaemon =
    * rollout of that project on this machine, which fails nothing of the parent's), or an assignment it could not carry out.
    */
   | { type: 'project_rollout'; project: string; ok: boolean; why?: string }
+  /** w11573: a project_unassign waits: what of the project still runs on this machine (session ids and sandboxes, never what they work on). An older portal ignores it. */
+  | { type: 'project_leaving'; project: string; since?: string; running: { id: string; sandbox?: string; what: string }[] }
   /** w11545: a project_unassign is carried out: nothing of the project runs here, and its credential can go. */
   | { type: 'project_unassigned'; project: string }
   /** w8913 S5a: whether it kept a remote cell's secret (`cell_secret`): the file it wrote, or why not. */

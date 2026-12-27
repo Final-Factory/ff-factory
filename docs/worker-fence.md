@@ -2236,7 +2236,8 @@ So the daemon, outside the fence, reads for the worker (`machine/procsBroker.ts`
 `<FF_UNITY_SLOTS>/procs/ask-<id>.json` (`procs`, `env`, `inspect` or `census`, with pids and `who`), the daemon answers
 `ans-<id>.json` within 250 ms. It answers only those fixed reads and never runs or ends anything for a worker;
 ff-leftovers ends its own processes with kill(2). A worker tries its own `ps` first and asks only when the exec is
-refused, so an unfenced worker works as before. `stopTree` (unity-slot) falls back to `pgrep -P` when `ps` prints nothing.
+refused, so an unfenced worker works as before. What a worker uses in place of `ps` (w11653): `ff-leftovers list` for its own
+processes, `ff-leftovers end <pid>` to end one of them, `pgrep -fl <name>` or `lsof -p <pid>` for a look. `stopTree` (unity-slot) falls back to `pgrep -P` when `ps` prints nothing.
 
 Each worker sees only its own processes (w5558, the rogue-worker audit w5451 item 32). The ask names `who`: the
 worker's session (`FF_SESSION_ID`) and the asking pid; the daemon refuses it unless that pid runs and the nearest process

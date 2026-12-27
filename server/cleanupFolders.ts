@@ -59,6 +59,8 @@ export interface CleanupFacts {
   resumable: string[];
   /** w11545: every worker of this machine that the daemon's own portal knows, running or finished; empty before the welcome, absent from an older daemon: none is known, so none is judged finished. */
   known?: string[];
+  /** w11573: workers of projects disconnected from this machine, whom no portal connected to it knows: what they hold is judged by its use alone. */
+  retired?: string[];
   /** w11563: `known` as portal `portal` last said it, kept while a restarted daemon waits for its welcome: a reinstall asks whose folders these are (worker.ts strangersLeft). */
   lastKnown?: { portal: string; ids: string[] };
   /** Every session of the machine with a request not closed, and the requests it is on (server/resumable.ts ownersOf); absent: the portal never said, and nothing is deletable. */
@@ -97,6 +99,8 @@ export interface CleanupFacts {
    * disk below it (machine/ffuSlotAdmission.ts); absent (no pool, an older daemon): DISK_WARN_GB_DEFAULT.
    */
   warnFreeGB?: number;
+  /** w11648: the pool's steadyFfu: how `ffu-slot` judges a warm slot's disk and its disk line (machine/ffuSlots.ts). Absent: off. */
+  steadyFfu?: boolean;
   /**
    * w8391: the daemon trims the Library seed's stale cache entries itself on every clean-up pass (machine/daemon.ts
    * trimSeedLibrary). A worker's `remove` of one failed with EPERM on m3 (422 rows, 8.3 GB): the shared lock (w5615) keeps

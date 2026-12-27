@@ -1,0 +1,1 @@
+- **VM**: `fffctl migrate --leftovers` compares what BEAST's move left in `/srv/fff/migrate/stage` with both portals, file by file, and `fffctl migrate --remove-leftovers --by <login> --seen <ID>` removes that one folder, only as the comparison showed it (w11650).

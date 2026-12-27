@@ -10,7 +10,8 @@
  *   on (the default since w6484's enforce step, after the warn-only #1500; lothsahn: "Turn it on everywhere: free stale
  *       slots by themselves."): run `ffu-slot sweep` as its own process (the same rule, lock and rescue a worker's sweep runs: unpushed work is saved
  *       on a rescue branch first, the target stays warm), and log what it printed;
- *   warn: log what a sweep would free, once per slot and holder, and free nothing;
+ *   warn: log what a sweep would free, once per slot and holder, and free nothing (w11648: a released slot above the
+ *       computer's count, a person's own choice, goes on warn too, when its work is saved);
  *   off: nothing.
  * Only holders that no longer run are freed (sweepSlots skips running ones when it has no session); a running holder's stale
  * slot is left to the next take. w8597: except one free on the contended limits (another worker with no slot asks and none is
@@ -29,8 +30,14 @@ export interface FfuSlotAutoSweepDeps {
   mode: () => FfuSlotSweepMode;
   /** `ffu-slot sweep`, run as its own process: what it printed, and whether it exited 0. */
   sweep: () => Promise<{ ok: boolean; out: string }>;
+  /** w11648: `ffu-slot sweep --over-count`, for warn: only the released, saved slots above the count go. Absent: they are only said. */
+  retire?: () => Promise<{ ok: boolean; out: string }>;
   log: (s: string) => void;
+  now?: () => number;
 }
+
+/** w11648: how long a slot above the count that could not go on warn is left before it is tried again: each try holds the slots' lock. */
+export const RETIRE_AGAIN_MS = 30 * 60_000;
 
 /** The slots a sweep would free now: free by w5885's rule, and held by a session (a released slot needs nothing). */
 export function staleSlotsOf(r: FfuSlotsReport | undefined): FfuSlotsReport['slots'] {
@@ -46,6 +53,14 @@ export function staleSlotsOf(r: FfuSlotsReport | undefined): FfuSlotsReport['slo
 /** w10899: the released slots above the computer's count, which a sweep saves the work of and removes. */
 export const retiringSlotsOf = (r: FfuSlotsReport | undefined): FfuSlotsReport['slots'] => (r?.slots ?? []).filter((s) => s.over && !s.holder);
 
+/**
+ * w11648: whether a slot that `r` shows held is held by nobody now (`slots`: slots.json as it is). The daemon reads the slots every
+ * 2 minutes, so a slot given back was offered to the next worker in line up to that long after: m3's one slot stood empty for 3
+ * minutes on 2026-12-27. A slot that only changed hands says nothing new to the line.
+ */
+export const slotGivenBack = (r: FfuSlotsReport | undefined, slots: readonly { id: string; holder?: string }[]): boolean =>
+  !!r?.slots.some((s) => s.holder && slots.some((x) => x.id === s.id && !x.holder));
+
 export class FfuSlotAutoSweep {
   /** What warn mode said already (slot, holder), so a slot that stays stale is logged once, not every report. */
   private warned = new Set<string>();
@@ -56,6 +71,9 @@ export class FfuSlotAutoSweep {
   private running = false;
   /** w10899: why each slot above the count stays, as last logged, so one that stays for the same reason is logged once. */
   private keptWhy = new Map<string, string>();
+
+  /** w11648: the count and slots of the last try on warn, and when. */
+  private retireTried?: { key: string; at: number };
 
   private readonly d: FfuSlotAutoSweepDeps;
 
@@ -88,15 +106,26 @@ export class FfuSlotAutoSweep {
         this.warned.add(`${s.id}:${s.holder}`);
         this.d.log(`ffu slots: auto sweep (warn-only, ffuSlotSweep warn): would free ${s.id}${s.branch ? ` on ${s.branch}` : ''}: ${s.why ?? 'stale'}`);
       }
+      if (this.d.retire) {
+        const now = this.d.now?.() ?? Date.now();
+        const key = `${r!.max}:${retiring.map((s) => s.id).join()}`;
+        if (!retiring.length || (this.retireTried?.key === key && now - this.retireTried.at < RETIRE_AGAIN_MS)) return [];
+        this.retireTried = { key, at: now };
+        return this.run(this.d.retire);
+      }
       for (const s of retiring.filter((s) => !this.warned.has(`${s.id}:${s.holder}`))) {
         this.warned.add(`${s.id}:${s.holder}`);
         this.d.log(`ffu slots: auto sweep (warn-only, ffuSlotSweep warn): would remove ${s.id}, released and above this computer's count of ${r!.max} (w10899)`);
       }
       return [...stale, ...retiring].map((s) => s.id);
     }
+    return this.run(this.d.sweep);
+  }
+
+  private async run(sweep: () => Promise<{ ok: boolean; out: string }>): Promise<string[]> {
     this.running = true;
     try {
-      const { ok, out } = await this.d.sweep();
+      const { ok, out } = await sweep();
       const lines = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('ffu-slot'));
       if (!ok) {
         const msg = (lines.join(' | ') || out.trim()).slice(0, 400);

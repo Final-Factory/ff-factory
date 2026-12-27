@@ -183,6 +183,7 @@ const CENSUS: Record<string, [number, string]> = {
   'server/guard.ts': [1, 'a comment of the guard\'s path rules'],
   'server/index.ts': [3, 'the portal\'s own local sessions\' temp folders: the portal VM only (deploy/vm), whose agents get TMPDIR=/tmp/ffa-<session> there'],
   'server/machineDeploy.ts': [2, 'the portal\'s deploy bundle staging (scpBundle): the portal VM only'],
+  'server/ffuSlotGitGuard.ts': [1, 'a comment of the released-slot rule: why a slot path on Windows starts from the drive (w11653)'],
   'server/ffuSlotsTestKit.ts': [2, 'test kit: the test run TMPDIR (w8972)'],
   'server/orchestratorsTestKit.ts': [2, 'test kit: the test run\'s TMPDIR'],
   'server/w11491PlacedTestKit.ts': [2, 'test kit: the test run TMPDIR (w11491)'],

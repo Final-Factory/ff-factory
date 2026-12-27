@@ -19,6 +19,7 @@
 // <root>/secrets/machine-token (owner-only) and never printed or put on a command line.
 
 import type { ChildRecord } from '../../machine/childDaemons.ts';
+import { HANDOVER_FILE, handoverProblem } from '../../machine/handoverCode.ts';
 import { UNRECORDED, workersNoted } from '../../machine/sandboxWorkers.ts';
 import type { CleanupFacts } from '../../server/cleanupFolders.ts';
 import { ISOLATION_VALUES, type IsolationValue } from '../../server/workerIsolation.ts';
@@ -44,7 +45,7 @@ import { rootBackupOf } from '../../machine/selfUpdate.ts';
 import { RUST_BUILD_JOBS_MAX } from '../../machine/rustBuildJobs.ts';
 import { pinnedClaude } from '../../machine/baseline.ts';
 import { LIGHT_DIR, isLightId, scanRepos } from '../../machine/lightFolders.ts';
-import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, moveSandboxes, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
+import { cancelledGrow, carryDevDrive, claudeSlug, decideDevDrive, defaultMaxGB, devDriveDirs, devDriveGuard, gbOf, hostDirOf, linkRootFolders, liveDumpRetireDecision, moveSandboxes, ourLiveDumpPath, parseDevDriveOutput, realMoveDeps, unlinkRootFolder, type DevDriveRecord, type DevDriveState } from './devdrive.ts';
 import { devDriveReportLines, devDriveSettingLine, type DevDriveOutcome, type DevDriveReading } from '../../server/devDriveReport.ts';
 import { REINSTALL_KEEPS, driveRootOf, isHostFile, moveMap, readMoved, rebaseJson, rebasePath, rebaseText, writeMoved } from './driveRoot.ts';
 import { readJsonDurable as readJsonFile } from '../../server/durable.ts';
@@ -1799,6 +1800,40 @@ async function ensureHelperTask(task: string, what: string, host: string, ensure
 }
 
 /**
+ * w9528 (lothsahn: "Please put it back to the default folder", "Remove the daily cleanup task"): a machine w9489 set up still has
+ * the ffsb-helper-livedumps task and LiveKernelReportsPath pointing at <host>\livedumps. Both need an administrator; an elevated
+ * ensure (devdrive.ps1: Set-LiveDumpRetention, Remove-LiveDumpLeftovers) takes them away, asked for the way a missing helper is.
+ */
+async function retireLiveDumpFolder(host: string, ensureArgs: string[], personRan: boolean) {
+  const task = 'ffsb-helper-livedumps';
+  const left = async () => {
+    const t = (await exec('schtasks', ['/query', '/tn', task], { timeoutMs: 30_000 })).code === 0;
+    const q = await exec('reg', ['query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\\LiveKernelReports', '/v', 'LiveKernelReportsPath'], { timeoutMs: 30_000 });
+    const p = q.code === 0 ? ourLiveDumpPath(q.stdout, host) : '';
+    return [t ? `the task ${task}` : '', p ? `LiveKernelReportsPath ${p}` : ''].filter(Boolean);
+  };
+  let have = await left();
+  if (!have.length) return void clearHelperAsk(host, `${task} (removal)`);
+  const what = have.join(' and ');
+  // Second review: the update each computer runs by itself after a deploy (the daemon's link: not elevated, no console) only
+  // reports; it raises no administrator prompt. An elevated update (an administrator's ssh session) removed them already in
+  // its own ensure above; an update run at the PC asks once here.
+  const d = liveDumpRetireDecision({ elevated: elevated(), personRan });
+  if (d === 'report') return void say(`Dev Drive: ${what} (w9489) is still there; w9528 takes it away only in an update a person asks for: an administrator's ssh session (no prompt) or the update run at the PC (one administrator prompt). This update changes nothing.`);
+  if (d === 'prompt') {
+    say(`Dev Drive: removing ${what} (w9528, back to Windows' own live dump folder): one administrator prompt on this PC (waited for 5 minutes)...`);
+    try {
+      await devDriveEnsure(host, ensureArgs, 'ensure', 'devdrive', 5 * 60_000, true);
+    } catch (e) {
+      say(`Dev Drive: the administrator step did not finish (${(e as Error).message}).`);
+    }
+    have = await left();
+  }
+  if (!have.length) return void (clearHelperAsk(host, `${task} (removal)`), say('Dev Drive: live kernel dumps are back in Windows\' own folder and the prune task is gone (w9528).'));
+  say(`Dev Drive: ${have.join(' and ')} was not removed; the update carries on.`);
+}
+
+/**
  * w9543: the grow's outcome for the update's report. pending: the daemon grows it (its own event says when); admin: the grow
  * task is not installed, so it waits on the administrator prompt; refused: more than the host volume that holds the VHDX
  * (ffsb-helper.ps1 grow refuses it too, and would only fail every few minutes), and nothing is written.
@@ -1943,8 +1978,8 @@ async function setupDevDriveSteps(o: InstallOptions, l: Layout, f: Facts & { pro
   if (had) await ensureHelperTask('ffsb-helper-dedup', 'the weekly full dedup task', host, ensureArgs(state.maxGB), personRan);
   // The nightly dedup repair (w6597): ends a dedup service left not watching the drive after a remount, before the night's job.
   if (had) await ensureHelperTask('ffsb-helper-deduprepair', 'the nightly dedup repair task', host, ensureArgs(state.maxGB), personRan);
-  // Live kernel dumps kept (w9489): the ensure that registers the prune task also sets Windows to keep the next hang's dump.
-  if (had) await ensureHelperTask('ffsb-helper-livedumps', 'the live kernel dump retention task', host, ensureArgs(state.maxGB), personRan);
+  // w9528: w9489's live-dump folder and prune task are taken back out (lothsahn: "Please put it back to the default folder").
+  if (had) await retireLiveDumpFolder(host, ensureArgs(state.maxGB), personRan);
   say(`Dev Drive: ${state.created ? 'created' : 'reused'} ${state.vhdx} as ${state.letter}: (${state.fileSystem || 'ReFS'}${state.devDrive ? ', Dev Drive' : ', not a Dev Drive format'}, block clone ${state.blockClone ? 'yes' : 'not reported'}, up to ${state.maxGB} GB).`);
   if (state.letterChangedFrom) say(`Dev Drive: its letter was ${state.letterChangedFrom}: and is taken, so it is ${state.letter}: now.`);
   const room = { vhdx: state.vhdx || path.join(host, 'devdrive.vhdx'), maxGB: state.maxGB || had?.maxGB || 0 };
@@ -3857,10 +3892,14 @@ export async function portalSha(portalUrl: string, fetcher: typeof fetch = fetch
  * The daemon code for an update, in the root's installer checkout (<root>/daemon/src): `--source`, a local checkout, as
  * it is; else ff-factory's public repo, fetched anonymously (no keychain, no credential manager, no prompt), at the
  * portal's own commit by default, so the daemon is never newer or older than its portal. Returns the checkout and its commit.
+ * w11573: refused while a full-profile project is connected here and the code is from before two portals could share a computer.
+ * Exported for tests.
  */
-async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
+export async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promise<{ from: string; commit: string }> {
   if (f.source) {
     if (!fs.existsSync(path.join(f.source, 'machine', 'daemon.ts'))) throw new Error(`--source ${f.source} is not an ff-factory checkout (no machine/daemon.ts)`);
+    const old = await handoverProblem(l.daemon, `--source ${f.source}`, () => fs.existsSync(path.join(f.source!, HANDOVER_FILE)));
+    if (old) throw new Error(old);
     return { from: f.source, commit: (await must('git rev-parse', 'git', ['-C', f.source, 'rev-parse', 'HEAD'])).trim() };
   }
   let want = f.ref ?? 'portal';
@@ -3886,6 +3925,8 @@ async function updateSource(l: Layout, f: UpdateFlags, portalUrl: string): Promi
     const onMain = await exec('git', ['-C', l.src, 'merge-base', '--is-ancestor', commit, 'refs/remotes/github/main']);
     if (onMain.code !== 0) throw new Error(`ff-factory ${commit.slice(0, 12)} is not on ff-factory's main (fetched from ${FF_FACTORY}): refusing to install it, nothing was changed`);
   }
+  const old = await handoverProblem(l.daemon, `ff-factory ${commit.slice(0, 12)}`, async () => (await must('git ls-tree', 'git', ['-C', l.src, 'ls-tree', '--name-only', commit, '--', HANDOVER_FILE])).trim() !== '');
+  if (old) throw new Error(old);
   await must('checking out the daemon code', 'git', ['-C', l.src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', commit]);
   return { from: l.src, commit };
 }

@@ -462,7 +462,7 @@ out=$(h4 check-files) || fail "check-files failed: $out"
 h4 check-files --missing >/dev/null || fail "check-files --missing failed"
 matches -F -- "$files_js --missing" "$W/node.log" || fail "check-files --missing: $(cat "$W/node.log")"
 in_scope "$files_js --missing"
-for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing' 'free-originals --apply' 'free-originals --by ben' 'free-originals --apply --by'; do
+for bad in 'check-files x' 'check-files --apply' 'copy-files' 'copy-files --by' 'copy-files --by ben x' 'undo-copy-files' 'undo-copy-files --missing' 'free-originals --apply' 'free-originals --by ben' 'free-originals --apply --by ben' 'free-originals --apply --plan x --by ben' 'free-originals --apply --plan 20261227T050000Z-abc123 --by' 'free-originals --apply --plan 20261227T050000Z-abc123 --by ben --batches 0' 'free-originals --apply --plan 20261227T050000Z-abc123 --by ben --batches'; do
   # shellcheck disable=SC2086 # the words are the arguments
   if out=$(h4 $bad); then fail "'$bad' was accepted"; fi
 done
@@ -470,7 +470,7 @@ for f in migrate-h4.mutating migrate-h4.request; do
   touch "$W/srv/fff/data/$f"
   if out=$(h4 copy-files --by lothsahn); then fail "copy-files ran beside $f"; fi
   if out=$(h4 undo-copy-files --by lothsahn); then fail "undo-copy-files ran beside $f"; fi
-  if out=$(h4 free-originals --apply --by lothsahn); then fail "free-originals --apply ran beside $f"; fi
+  if out=$(h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn); then fail "free-originals --apply ran beside $f"; fi
   rm -f "$W/srv/fff/data/$f"
 done
 out=$(h4 free-originals) || fail "free-originals failed: $out"
@@ -484,11 +484,11 @@ printf '%s\n' "$out" | matches -F "by lothsahn" || fail "copy-files does not say
 h4 undo-copy-files --by lothsahn >/dev/null || fail "undo-copy-files failed"
 matches -F -- "$files_js --undo" "$W/node.log" || fail "undo-copy-files did not undo: $(cat "$W/node.log")"
 in_scope "$files_js --undo"
-out=$(h4 free-originals --apply --by lothsahn) || fail "free-originals --apply failed: $out"
-matches -F -- "$files_js --free-originals" "$W/node.log" || fail "free-originals --apply did not delete: $(cat "$W/node.log")"
-in_scope "$files_js --free-originals"
+out=$(h4 free-originals --apply --plan 20261227T050000Z-abc123 --by lothsahn --batches 3) || fail "free-originals --apply failed: $out"
+matches -F -- "$files_js --free-originals 20261227T050000Z-abc123 lothsahn 3" "$W/node.log" || fail "free-originals --apply did not delete: $(cat "$W/node.log")"
+in_scope "$files_js --free-originals 20261227T050000Z-abc123 lothsahn 3"
 ! matches -E "^(stop|start|restart) " "$W/sc.log" || fail "the files commands touched a service: $(cat "$W/sc.log")"
-echo "ok: check-files and free-originals only count; copy-files, undo-copy-files and free-originals --apply need a name, wait for no migration to be pending, and stop nothing"
+echo "ok: check-files and free-originals only count; copy-files, undo-copy-files and free-originals --apply need a name (the last a plan too), wait for no migration to be pending, and stop nothing"
 
 # check-chats, restore-chats and undo-restore-chats (w11564): beside the running portals, from the archive this apply made.
 : >"$W/sc.log"
@@ -551,6 +551,88 @@ matches -E -- "--join-undo $W/srv/fff --snapshot $W/srv/fff/.h4-undo\." "$W/node
 [ "$sum0" = "$(hub_sum)" ] || fail "a died rollback changed the hub"
 [ -f "$W/units/fff-portal.service" ] && [ ! -e "$W/run/portal.hold" ] || fail "a died rollback left the portal down"
 echo "ok: a join that dies is taken back, inside and outside config/ and data/, and the portal starts again"
+
+# A deletion still at work holds a rollback off (w11651); a dead one, or a number another process has now, does not.
+sum0=$(hub_sum)
+printf '{"who":"free-originals","pid":%s}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a deletion: request failed"
+if out=$(FFF_MEDIA_WAIT=0 h4 run-request); then fail "a rollback ran beside free-originals: $out"; fi
+printf '%s\n' "$out" | matches -F "still deletes files: roll back after it" || fail "the rollback does not say what it waited for: $out"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback held off changed the hub"
+# A batch that begins the log of what went while the rollback waits for it: put back, the hub still has that log.
+sleep 300 & held=$!
+printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+( n=0; until compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null && [ -e "$W/run/portal.hold" ] || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
+  mkdir -p "$W/srv/fff/data/h4-duplicates"; echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"; kill "$held" ) &
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback beside a first batch: request failed"
+if out=$(FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1 FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback passed though its join died: $out"; fi
+wait
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback put back lost the log of the files that went: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback put back after a first batch changed more than its log"
+# The same when the wait runs out while the batch is still at work.
+log_when_held() {
+  local n=0
+  until { compgen -G "$W/srv/fff/.h4-undo.*/data" >/dev/null && [ -e "$W/run/portal.hold" ]; } || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done
+  mkdir -p "$W/srv/fff/data/h4-duplicates"
+  echo '{"state":"removed"}' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
+}
+sleep 300 & held=$!
+printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+log_when_held & logs=$!
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback whose wait runs out: request failed"
+if out=$(FFF_MEDIA_WAIT=5 FFF_MEDIA_POLL=1 h4 run-request); then fail "a rollback ran beside a first batch: $out"; fi
+wait "$logs"
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback whose wait ran out lost the log of the files that went: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback whose wait ran out changed more than the log"
+# And when the rollback is killed in its wait: the batch ends after it, and the next rollback puts the old snapshot back first.
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback killed in its wait: request failed"
+(export FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1; h4 run-request >"$W/killed.out" 2>&1) & bg=$!
+log_when_held
+kid=$(pgrep -P "$bg" -f fff-migrate-h4 | head -n 1 || true)
+[ -n "$kid" ] || fail "no rollback to kill in its wait: $(cat "$W/killed.out")"
+kill -KILL "$kid"
+wait "$bg" 2>/dev/null || true
+kill "$held"
+wait "$held" 2>/dev/null || true
+h4 rollback --no-wait --by ben >/dev/null || fail "rollback after a killed one: request failed"
+if out=$(FAKE_JOIN_FAIL=live h4 run-request); then fail "a rollback after a killed one passed though its join died: $out"; fi
+printf '%s\n' "$out" | matches -F "left the hub's data half changed; putting back" || fail "the killed rollback's snapshot was not put back: $out"
+[ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "a rollback after a killed one lost the log of the files that went: $out"
+rm -r "$W/srv/fff/data/h4-duplicates"
+[ "$sum0" = "$(hub_sum)" ] || fail "a rollback after a killed one changed more than the log"
+echo "ok: a rollback put back keeps the log of a deletion that began while it waited"
+printf '{"who":"free-originals","pid":%s,"began":"1"}' "$$" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+echo "ok: a rollback waits for a deletion at work, then gives up and puts the hub back"
+
+# A backup does not bring back what free-originals deleted (w11651): refused before anything is stopped or written.
+mkdir -p "$W/srv/fff/data/h4-duplicates" "$W/old-backup/data"
+printf '{}\n' >"$W/srv/fff/data/h4-duplicates/removed.jsonl"
+sum0=$(hub_sum)
+: >"$W/sc.log"
+if out=$(h4 rollback --restore-backup "$W/old-backup" --by ben); then fail "--restore-backup ran after free-originals: $out"; fi
+printf '%s\n' "$out" | matches -F "use a plain rollback, or add --without-freed-files" || fail "--restore-backup does not say why it refuses: $out"
+if [ "$sum0" != "$(hub_sum)" ] || matches -E "^(stop|start) " "$W/sc.log"; then fail "a refused --restore-backup changed something"; fi
+if out=$(h4 rollback --restore-backup "$W/old-backup" --without-freed-files --by ben); then fail "--restore-backup ran beside the portal: $out"; fi
+printf '%s\n' "$out" | matches -F "stop fff-portal.service before rollback" || fail "--without-freed-files did not lift the refusal: $out"
+# Asked again after the wait: the batch that it waited for was the first to delete anything.
+rm -r "$W/srv/fff/data/h4-duplicates"
+sum0=$(hub_sum)
+echo from-backup >"$W/old-backup/data/from-backup.txt"
+mv "$W/units/fff-portal.service" "$W/portal.unit"
+sleep 300 & held=$!
+printf '{"who":"free-originals","pid":%s}' "$held" >"$W/srv/fff/projects/final-factory/data/media-deletion.lock"
+{ log_when_held; kill "$held"; } & logs=$!
+if out=$(FFF_MEDIA_WAIT=60 FFF_MEDIA_POLL=1 h4 rollback --restore-backup "$W/old-backup" --by ben); then fail "--restore-backup ran after the batch it waited for: $out"; fi
+wait "$logs"
+wait "$held" 2>/dev/null || true
+printf '%s\n' "$out" | matches -F "use a plain rollback, or add --without-freed-files" || fail "--restore-backup does not say why it refuses after its wait: $out"
+[ ! -e "$W/srv/fff/data/from-backup.txt" ] && [ -s "$W/srv/fff/data/h4-duplicates/removed.jsonl" ] || fail "--restore-backup wrote the backup or lost the log after its wait: $out"
+rm -r "$W/srv/fff/data/h4-duplicates" "$W/old-backup"
+[ "$sum0" = "$(hub_sum)" ] || fail "a --restore-backup refused after its wait changed the hub"
+mv "$W/portal.unit" "$W/units/fff-portal.service"
+echo "ok: --restore-backup refuses after free-originals, unless told to leave the freed files"
 
 # rollback --no-wait + run-request: --join, the cell archived, the portal back, the watchdog resumed.
 out=$(h4 rollback --no-wait --by ben) || fail "rollback --no-wait failed: $out"

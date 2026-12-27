@@ -1,7 +1,7 @@
 import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type UnitySlotsReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
-import { admitsPriority, ffuSlotsPass, holdLetsThrough, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
+import { admitsPriority, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
 import { AGENT_RAM_CRITICAL_PCT, ramPauseAt } from '../shared/agentBudget.ts';
 import { unityMemShort } from '../shared/unityMemory.ts';
 
@@ -38,6 +38,8 @@ export interface Computer {
    * projects' agents, and new workers whose first message is held.
    */
   midTurn: number;
+  /** w11648: places counted in midTurn that are kept free for another project: they count against the agent limit, and are no load (workingOn). */
+  kept?: number;
   /** The agents that count against its agent limit as its starts are held to it (Machines.runningOn, w10894): shown, not placed by. */
   running?: number;
   /** Its agent limit (server/machines.ts agentCap, w10894): every agent takes one slot. Also sets sizeClass and timedRank. */
@@ -147,6 +149,10 @@ export interface Computer {
   idleEditors?: number;
   /** Its CPU use over the last minute, % (w2054, Machines.cpuOf): the mean of its daemon's 15 s reports; undefined when none came. */
   cpuPct?: number;
+  /** w11648 (steadyFfu): it runs no FFU build, has a slot to take and its memory pressure is normal: its CPU alone bars no FFU work (forFirstFfu). */
+  firstFfuBuild?: true;
+  /** w11648: read for that build (forFirstFfu): swampedWhy says nothing. */
+  cpuWaived?: true;
 }
 
 
@@ -418,16 +424,20 @@ export const memPct = (p: Pick<Computer, 'memUsedBytes' | 'memTotalBytes'>): num
 /** CPU over the last minute, %, at which a computer counts as swamped once half its agents are mid-turn (w10397). */
 export const CPU_FULL_PCT = 95;
 
+/** w11648: the agents mid-turn that load a computer: midTurn without the places kept free there. */
+const workingOn = (p: Pick<Computer, 'midTurn' | 'kept'>): number => p.midTurn - (p.kept ?? 0);
+
 /**
  * w10397: why a computer is swamped, or undefined: its CPU has been at CPU_FULL_PCT or more over the last minute AND at least
  * half its agent cap is mid-turn. More work there only slows what runs: on 2026-12-23 placement took lothdesktop from 6 to 21
  * agents mid-turn in 40 minutes at 100% CPU, and its daemon stalled up to 25.7 s. CPU alone is no reason: one cargo build fills
  * every core, and a computer with few agents still takes work then (w10073, lothsahn: speed is the measure).
  */
-export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents'>): string | undefined {
+export function swampedWhy(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'kept' | 'maxAgents' | 'cpuWaived'>): string | undefined {
+  if (p.cpuWaived) return undefined;
   const cap = p.maxAgents;
-  if (p.cpuPct === undefined || p.cpuPct < CPU_FULL_PCT || p.midTurn < Math.max(1, Math.ceil(cap / 2))) return undefined;
-  return `CPU ${p.cpuPct}% over the last minute with ${p.midTurn} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
+  if (p.cpuPct === undefined || p.cpuPct < CPU_FULL_PCT || workingOn(p) < Math.max(1, Math.ceil(cap / 2))) return undefined;
+  return `CPU ${p.cpuPct}% over the last minute with ${workingOn(p)} of ${cap} agents mid-turn: new work waits until it eases (w10397)`;
 }
 
 /**
@@ -503,10 +513,16 @@ export function agentBusyReasons(p: Computer): string[] {
   }
   const pct = memPct(p);
   if (pct !== undefined && pct >= AGENT_RAM_CRITICAL_PCT) out.push(`RAM ${pct}% used`);
-  else if (pct !== undefined && pct >= RAM_BUSY_PCT && p.midTurn >= ramPauseAt(p.maxAgents)) out.push(`RAM ${pct}% used with ${p.midTurn} of ${p.maxAgents} agents mid-turn`);
+  else if (pct !== undefined && pct >= RAM_BUSY_PCT && workingOn(p) >= ramPauseAt(p.maxAgents)) out.push(`RAM ${pct}% used with ${workingOn(p)} of ${p.maxAgents} agents mid-turn`);
   if (p.agentSeats !== undefined && p.agentSeats <= 0) out.push('no agent seat in any sandbox');
   return out;
 }
+
+/**
+ * w11648: `p` as FFU work reads it. The one FFU build of a computer with steadyFfu does not wait for the CPU other agents' test
+ * runs fill: on m3 CPU at 95% or more with half its cap mid-turn was 6% of two days. Every other reason stands.
+ */
+export const forFirstFfu = (p: Computer): Computer => (p.firstFfuBuild && !p.cpuWaived ? { ...p, cpuWaived: true } : p);
 
 /** An agent slot for work that needs no editor (w1098). */
 export const hasAgentRoom = (p: Computer) => agentBusyReasons(p).length === 0;
@@ -526,6 +542,8 @@ export const hasRoomFor = (p: Computer, kind: NeedKind) => (kind === 'game' ? ha
 export interface RoomNow {
   game: string[];
   agent: string[];
+  /** w11648: computers with an agent place for FFU work alone (forFirstFfu): only their CPU bars the rest. */
+  ffuAgent?: string[];
   /** `except` (w6876): the requests the hold lets through (holdLetsThrough); for them that computer is room (roomIds). */
   held: { id: string; why: string; for: NeedKind[]; except?: string[] }[];
   /**
@@ -658,6 +676,12 @@ export function roomNow(places: readonly Computer[], prefs: PlacementPrefs = {})
   for (const p of places) {
     const kinds = (['game', 'agent'] as const).filter((k) => hasRoomFor(p, k));
     if (!kinds.length) {
+      if (p.firstFfuBuild && !p.noBuildWork && !p.noNewHeavyWork && !hold.has(p.id) && !min.has(p.id) && hasAgentRoom(forFirstFfu(p))) {
+        (out.ffuAgent ??= []).push(p.id);
+        out.slots![`agent:${p.id}`] = 1;
+        out.fit![p.id] = fitOf(p);
+        continue;
+      }
       // w10898: no room for want of memory alone: a Queued FFU request says so (ffuMissingText)
       const busy = agentBusyReasons(p);
       if (busy.length && busy.every((b) => b.startsWith('RAM '))) out.fit![p.id] = { ...fitOf(p), memShort: busy[0] };
@@ -761,9 +785,9 @@ export const RAM_LOAD_FLOOR_PCT = 70;
  * - its CPU use over the last minute,
  * - its RAM % when >= RAM_LOAD_FLOOR_PCT (70%).
  */
-export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
+export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'kept' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes'>): number {
   const cap = p.maxAgents;
-  const agents = cap > 0 ? Math.round((100 * p.midTurn) / cap) : 100;
+  const agents = cap > 0 ? Math.round((100 * workingOn(p)) / cap) : 100;
   const ci = (p.ciBusy ?? 0) * CI_BUSY_LOAD_PCT;
   const ram = memPct(p);
   const ramLoad = ram !== undefined && ram >= RAM_LOAD_FLOOR_PCT ? ram : 0;
@@ -774,7 +798,7 @@ export function loadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'c
  * Effective load for FFU work (w10073): factors FFU build-slot utilization (used / max) into loadOf so new FFU builds
  * spread across computers with free FFU slots before any box saturates its slots and Rust compiler CPU/RAM.
  */
-export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
+export function ffuLoadOf(p: Pick<Computer, 'cpuPct' | 'midTurn' | 'kept' | 'maxAgents' | 'ciBusy' | 'memUsedBytes' | 'memTotalBytes' | 'ffuSlotsFree' | 'ffuSlotsMax'>): number {
   const base = loadOf(p);
   if (!p.ffuSlotsMax || p.ffuSlotsMax <= 0 || p.ffuSlotsFree === undefined) return base;
   const used = Math.max(0, p.ffuSlotsMax - p.ffuSlotsFree);
@@ -872,6 +896,7 @@ export function pickComputer(places: readonly Computer[], last?: string, prefs: 
     }
   }
   if (prefs.ffu) {
+    if (kind === 'agent') places = places.map(forFirstFfu); // w11648
     // w11267: nor FFU work on one that takes no new heavy work; other agent work still goes there.
     const no = places.filter((p) => p.noNewHeavyWork);
     if (no.length) {
@@ -1211,7 +1236,8 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
   const want = needs?.map((n) => n.toLowerCase());
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
-  for (const id of roomIds(r, w.needs ?? 'game', w.priority, w.id)) {
+  const first = r.ffuAgent?.length && w.needs === 'agent' && !w.pair && isFfuCargoWork(w) ? r.ffuAgent : []; // w11648
+  for (const id of [...roomIds(r, w.needs ?? 'game', w.priority, w.id), ...first]) {
     if (want?.length && !want.includes(id.toLowerCase())) continue;
     const why = unfitWhy(w, id, r.fit, needs);
     if (why) unfit.push({ id, why });
