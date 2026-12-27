@@ -1,3 +1,4 @@
+// sync-ok-file: only ff-pr's own process calls this; the daemon imports prFlow.ts for its shim alone
 /**
  * w11720: what `ff-pr push` does in an ffu clone when merging the base stops on conflicts, before the worker spends a turn on
  * them: the base's own `tools/keep_sorted.py --remerge` redoes each conflicted file, merging its marked sorted lists by entry
