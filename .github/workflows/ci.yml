@@ -333,6 +333,13 @@ jobs:
           set -o pipefail
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/w11783BareTestRun.test.ts 2>&1 | tee bare-run.txt
           grep -E '^ℹ skipped 0' bare-run.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
+      - name: The forms the guard names for ending a shell's own job work in this OS's Bash (w11784)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/killWords.test.ts 2>&1 | tee kill-words.txt
+          grep -E '^ℹ skipped 0' kill-words.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

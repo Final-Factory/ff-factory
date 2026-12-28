@@ -1,3 +1,4 @@
+import { hasKillWord, killsOnlyItsOwn } from './killWords.ts';
 import { gitOffThread } from './safeGit.ts';
 import type { RunResult } from './proc.ts';
 import { runOffThread } from './hostProbe.ts';
@@ -2730,6 +2731,7 @@ function redirectWords(words: readonly string[], from: number): number[] {
  * `stepsFollow`: this is the text's reading and the steps are judged after it, so a push's redirects may be left out here.
  */
 function checkShellText(command: string, ctx?: ShellContext, steps?: readonly ShellStep[], follow = false, stepsFollow = false): string | undefined {
+  const written = command;
   // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
   if (steps) {
     const strict = ctx?.ownerOnly?.length ? ownerOnlyStrict(command, ctx, steps, follow) : undefined;
@@ -2995,7 +2997,8 @@ function checkShellText(command: string, ctx?: ShellContext, steps?: readonly Sh
   // Process kills are judged on the whole command: `Get-Process Unity | Stop-Process` splits the
   // target and the kill across a pipe. Quotes, brackets and backticks split words too, so `"$(pkill -f node)"` is seen (w2503).
   const all = cmd.toLowerCase().split(/[\s|;&()`"']+/);
-  const killer = all.some((w) => ['taskkill', 'taskkill.exe', 'stop-process', 'kill', 'pkill', 'killall', 'spps'].includes(w));
+  // w11784: a search for the word, `kill -0` and a job this command started itself end nobody else's process (server/killWords.ts).
+  const killer = hasKillWord(cmd) && !killsOnlyItsOwn(withoutTextArgs(written), ctx?.shell === 'PowerShell');
   // The FF Factory daemon's LaunchAgent and scheduled task, for every agent: on a machine, and in the sandboxes of the
   // portal's own host, whose daemon runs beside the portal (docs/beast-machine.md).
   const lc = cmd.toLowerCase();
@@ -3007,7 +3010,7 @@ function checkShellText(command: string, ctx?: ShellContext, steps?: readonly Sh
   if (/schtasks(\.exe)?\s+[^;&|]*\/(end|delete|change)\b[^;&|]*fffactory|schtasks(\.exe)?\s+[^;&|]*fffactory[^;&|]*\/(end|delete|change)\b/.test(lc)) return "Ending, changing or deleting the FF Factory daemon's scheduled task is blocked.";
   if (/(stop|disable|unregister|set)-scheduledtask\b[^;&]*fffactory|fffactory[^;&]*\|\s*(stop|disable|unregister|set)-scheduledtask\b/.test(lc)) return "Ending, changing or deleting the FF Factory daemon's scheduled task is blocked.";
   if (killer && all.some((w) => /unity|node|claude|powershell|pwsh|tailscale|supervise/.test(w))) {
-    return 'Killing Unity, node, claude or PowerShell processes by hand is blocked: other sandboxes and the live co-op game share this machine. Use mcp__machine__unity (action restart; force: true for a frozen editor) to stop or restart your own editor. Processes you started yourself: `ff-leftovers list` names them (it works where `ps` is not permitted), `ff-leftovers end <pid>` ends just that one, and `ff-leftovers end` ends them all.';
+    return 'Killing Unity, node, claude or PowerShell processes by hand is blocked: other sandboxes and the live co-op game share this machine. Use mcp__machine__unity (action restart; force: true for a frozen editor) to stop or restart your own editor. Processes you started yourself: `ff-leftovers list` names them (it works where `ps` is not permitted), `ff-leftovers end <pid>` ends just that one, and `ff-leftovers end` ends them all. A job inside this one command: `timeout -s TERM <seconds> <command>`, or `<command> & P=$!; <checks>; kill $P` in Bash, with no `( )` around the kill, no `wait` before it and no `&` after it. To ask whether a process runs: `kill -0 <pid>` or `kill -0 "$P"`. To search for the word: plain `grep` or `rg`, piped only into `head`, `cut`, `sort` and the like.';
   }
   return undefined;
 }
