@@ -1064,6 +1064,10 @@ the page used to show a login form for it, a second sign-in that could not work.
     the only one while a daemon has one portal. The daemon writes no login into its own environment once it runs: a light child keeps
     the project's token in that record and gives it to its git, its `gh`, its agent hosts and its ffu slot runs. Before a second
     project moves inside, work started outside a message (start-up, timers) must name its project too.
+    An agent's launch that waited its turn, and an answer of the spawn thread, come back in the project that asked. For a second
+    project in a process, `splitProcessEnv()` (`server/projectProcessEnv.ts`) makes `process.env` that project's own in its work and in
+    the programs it starts; nothing calls it yet. It does not reach a worker thread made without `env` or with `SHARE_ENV`,
+    `os.tmpdir()` on macOS and Linux, or a value read when a file is loaded: read the environment where it is used.
   - **What an agent host gets of the daemon's environment** (w11567, `machine/hostEnvList.ts`): a list of names (folders, the desktop
     session, tool caches, git's settings, FF Factory's own), what the project's daemon.json names in `env`, and what the launch gives.
     `FF_HOST_ENV` (daemon.json `env`) is `warn` when unset: a host still gets everything, and the log says once per name what is on
