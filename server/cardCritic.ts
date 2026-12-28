@@ -1,67 +1,19 @@
 // Cheap reader-critic pass before a decision card is shown to a person (w9238).
-// Mirrors server/masterRouter.ts: one tool-less Agent SDK turn on `haiku` (~$0.0005/card, 15 s timeout), fail-open on
+// One tool-less turn on the person's own runtime (server/helperRun.ts; `haiku` on Claude, ~$0.0005/card; 15 s timeout), fail-open on
 // model/timeout errors, skipped for probe logins, and capped at 2 refusals per question stem so an author never loops.
-import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { Ask } from '../shared/ask.ts';
 import { CARD_CRITIC_MODEL, CARD_CRITIC_SYSTEM, cardCriticPrompt, parseCardCritic, type CardCriticVerdict } from '../shared/cardCritic.ts';
-import type { ModelTok } from '../shared/spend.ts';
-import { agentProcessOptions } from './agentAccount.ts';
 import type { Config } from './config.ts';
+import { helperTurn, type HelperDeps, type HelperSpend } from './helperRun.ts';
 import { isProbeLogin } from './probeChat.ts';
-import { poolRunEnv } from './secrets.ts';
 
 export type CardCriticModel = (prompt: string, login: string) => Promise<string>;
-export type CardCriticSpendHook = (usd: number, models: ModelTok, login: string, account?: string) => void;
 
 const CRITIC_TIMEOUT_MS = 15_000;
 const MAX_REFUSALS_PER_QUESTION = 2;
 
-export function sdkCardCritic(
-  cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>,
-  model = CARD_CRITIC_MODEL,
-  onSpend?: CardCriticSpendHook,
-): CardCriticModel {
-  return async (prompt, login) => {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), CRITIC_TIMEOUT_MS);
-    timer.unref();
-    try {
-      const run = poolRunEnv({ role: 'orchestrator', personId: login });
-      const q = query({
-        prompt,
-        options: {
-          cwd: cfg.dataDir,
-          model,
-          systemPrompt: CARD_CRITIC_SYSTEM,
-          tools: [],
-          allowedTools: [],
-          settingSources: [],
-          persistSession: false,
-          maxTurns: 1,
-          env: run.env,
-          abortController: abort,
-          ...agentProcessOptions(),
-          ...(cfg.claudeExecutable ? { pathToClaudeCodeExecutable: cfg.claudeExecutable } : {}),
-        },
-      });
-      for await (const m of q) {
-        if (m.type !== 'result') continue;
-        if (onSpend) {
-          const models: ModelTok = {};
-          for (const [k, u] of Object.entries(m.modelUsage ?? {})) {
-            if (!u) continue;
-            models[k] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
-          }
-          onSpend(m.total_cost_usd ?? 0, models, login, run.account);
-        }
-        if (m.subtype !== 'success') throw new Error(`card critic turn ended ${m.subtype}`);
-        return m.result;
-      }
-      throw new Error('card critic gave no result');
-    } finally {
-      clearTimeout(timer);
-    }
-  };
+export function sdkCardCritic(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>, deps: HelperDeps, onSpend?: HelperSpend, claudeModel = CARD_CRITIC_MODEL): CardCriticModel {
+  return (prompt, login) => helperTurn(cfg, deps, { role: 'card-critic', login, claudeModel, system: CARD_CRITIC_SYSTEM, prompt, timeoutMs: CRITIC_TIMEOUT_MS, onSpend });
 }
 
 export class CardCritic {

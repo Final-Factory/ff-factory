@@ -2208,6 +2208,7 @@ const bugThreads = new BugThreadWatch({
   identity,
   orchestrators: agents.orchestrators,
   discord: new FfboxBugThreads(providers),
+  helper: agents.helperDeps,
   onSpend: (usd, models, login, account) => {
     spend.recordSystem('_standing:bug-threads', new Date().toISOString(), models, account, login, 'bug-threads judge');
     usage.recordExtra(usd);
@@ -2843,14 +2844,14 @@ route('POST', '/api/for-me/orchestrator', async (req, _p, url) => {
 // w8925 (docs/master-view.md §3): which of the caller's projects a message in the "All projects" chat is for. At the hub only;
 // the projects are the caller's own grants, so it names no project they do not hold.
 const masterRouter = new MasterRouter(
-  sdkRouteModel(cfg, undefined, (usd, models, login, account) => {
+  sdkRouteModel(cfg, agents.helperDeps, (usd, models, login, account) => {
     spend.recordSystem('_standing:master-router', new Date().toISOString(), models, account, login, 'master-router');
     usage.recordExtra(usd);
   }),
 );
-// w9238: cheap reader-critic pass (haiku) before a decision card is shown to a person.
+// w9238: cheap reader-critic pass before a decision card is shown to a person.
 const cardCritic = new CardCritic(
-  sdkCardCritic(cfg, undefined, (usd, models, login, account) => {
+  sdkCardCritic(cfg, agents.helperDeps, (usd, models, login, account) => {
     spend.recordSystem('_standing:card-critic', new Date().toISOString(), models, account, login, 'card-critic');
     usage.recordExtra(usd);
   }),

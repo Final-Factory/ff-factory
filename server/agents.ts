@@ -166,6 +166,7 @@ import { ReportError, audienceOf, type ReportStore } from './reports.ts';
 import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
 import { REPORT_KINDS, questionFor, type HandUpItem, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
+import type { HelperDeps } from './helperRun.ts';
 import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, opsAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { Identity, forLine } from './identity.ts';
@@ -15302,7 +15303,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
    * open job stays on the runtime its conversation is in while that can run. Claude counts as out only when used up or
    * absent (w1112: the pool's caps never hold the ops worker). Nothing can run: Claude, whose start says why.
    */
-  opsRun(info: Pick<SessionInfo, 'requestedBy'> & Partial<Pick<SessionInfo, 'id' | 'runtime' | 'sdkSessionId'>>): { engine: 'claude' | 'agy'; model: string; geminiOut?: string } {
+  opsRun(info: Pick<SessionInfo, 'requestedBy'> & Partial<Pick<SessionInfo, 'id' | 'runtime' | 'sdkSessionId'>>): RuntimePick {
     const person = info.requestedBy?.userId;
     if (!person) return { engine: 'claude', model: OPS_LIMITS.model };
     const r = this.resolveModels('worker', person);
@@ -15311,22 +15312,73 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       models = models.map((m) => (engineOf(m) === 'claude' ? OPS_LIMITS.model : m));
       if (this.cfg.agentProvider) models = byEngine(models, agentProviderFor(this.cfg, 'ops'));
     }
-    if (!models.some((m) => engineOf(m) === 'claude')) models.push(OPS_LIMITS.model);
-    if (!models.some((m) => engineOf(m) === 'agy') && (this.cfg.orchestrator.gemini ?? '').trim() !== 'off') models.push(coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon');
+    models = this.withOtherRuntime(models, OPS_LIMITS.model);
     if (info.sdkSessionId) models = byEngine(models, info.runtime === 'agy' ? 'agy' : 'claude');
     const geminiOut = this.opsAgyReady() ? this.gemini({ person }).out : 'this VM has no Antigravity CLI for the fff-ops sandbox (docs/ops-worker.md)';
-    const failed = this.agyFallback.get(info.id ?? OPS_ID);
-    const claudeOut = this.opsClaudeOut(person);
+    return this.firstThatRuns(models, geminiOut, this.claudeOut('ops', person), info.id ?? OPS_ID);
+  }
+
+  /** w11734: a list's models, then the other runtime for a pool that serves only that one (config orchestrator.gemini "off": no Gemini the list does not name). */
+  private withOtherRuntime(models: string[], claudeModel: string): string[] {
+    const out = [...models];
+    if (!out.some((m) => engineOf(m) === 'claude')) out.push(claudeModel);
+    if (!out.some((m) => engineOf(m) === 'agy') && (this.cfg.orchestrator.gemini ?? '').trim() !== 'off') out.push(coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon');
+    return out;
+  }
+
+  /** w11734: the first of `models` whose runtime can run now. An agy that failed lately (agyFallback, by `key`) is tried again only when Claude cannot run either. */
+  private firstThatRuns(models: string[], geminiOut: string | undefined, claudeOut: string | undefined, key: string): RuntimePick {
+    const failed = this.agyFallback.get(key);
     const can = (m: string, retry: boolean) => (engineOf(m) === 'agy' ? !geminiOut && (retry || !failed || failed.until <= Date.now()) : !claudeOut);
-    // An agy that failed lately is tried again only when Claude cannot run either.
     const model = models.find((m) => can(m, false)) ?? models.find((m) => can(m, true)) ?? models.find((m) => engineOf(m) === 'claude')!;
     return { engine: engineOf(model) === 'agy' ? 'agy' : 'claude', model, ...(geminiOut ? { geminiOut } : {}) };
   }
 
-  /** w11734: why no Claude token can serve an ops job of `person`, by the pick its start makes (poolRunEnv), or undefined. */
-  private opsClaudeOut(person: string): string | undefined {
+  /** w11734: a pick's environment and model; a Google sign-in lost since the pick falls back to Claude, on `claudeModel`. */
+  private runtimeEnv(run: RuntimePick, claudeModel: string, agy: (() => PoolEnv) | undefined, claude: () => PoolEnv): PoolEnv & { model: string } {
+    let geminiOut = run.geminiOut;
+    if (run.engine === 'agy' && agy) {
+      try {
+        return { ...agy(), model: run.model };
+      } catch (e) {
+        geminiOut = (e as Error).message;
+      }
+    }
     try {
-      poolRunEnv({ role: 'ops', personId: person, claudeOnly: true });
+      return { ...claude(), model: run.engine === 'claude' ? run.model : claudeModel };
+    } catch (e) {
+      if (e instanceof PoolHeldError && geminiOut) throw new PoolHeldError(`${e.message}. Gemini cannot take it either: ${geminiOut}`, e.next, e.waits, e.hold);
+      throw e;
+    }
+  }
+
+  /**
+   * w11737: what one turn of a helper role (server/helperRun.ts: card critic, master router, bug-thread judge) for `person` runs
+   * on: their Chat list and Account pool, as their orchestrator, since the turn serves its chat. The list picks the runtime
+   * and its Gemini model; on Claude the role keeps its own small model.
+   */
+  helperStart(person: string, claudeModel: string): PoolEnv & { model: string } {
+    const r = this.resolveModels('chat', person);
+    const list = [r.model, ...tierModels(r.tiers)].map((m) => (engineOf(m) === 'claude' ? claudeModel : m));
+    const run = this.firstThatRuns(this.withOtherRuntime([...new Set(list)], claudeModel), this.gemini({ person, coordinator: true }).out, this.claudeOut('orchestrator', person), helperKey(person));
+    return this.runtimeEnv(
+      run,
+      claudeModel,
+      () => coordinatorAgyEnv({ model: run.model, ...this.coordinatorAgyRun(person) }),
+      () => poolRunEnv({ role: 'orchestrator', personId: person, claudeOnly: true }),
+    );
+  }
+
+  /** w11737: the helper roles' way to their runtime. An agy that failed for a person leaves their next turns to Claude for a while. */
+  readonly helperDeps: HelperDeps = {
+    pick: (login, claudeModel) => this.helperStart(login, claudeModel),
+    agyFailed: (login, why) => void this.agyFallback.set(helperKey(login), { until: Date.now() + AGY_FALLBACK_MS, why }),
+  };
+
+  /** w11734: why no Claude token can serve such a run of `person`, by the pick its start makes (poolRunEnv), or undefined. */
+  private claudeOut(role: 'ops' | 'orchestrator', person: string): string | undefined {
+    try {
+      poolRunEnv({ role, personId: person, claudeOnly: true });
       return undefined;
     } catch (e) {
       return (e as Error).message;
@@ -15338,23 +15390,10 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   /** w11734: an ops process's environment and model; a Google sign-in lost since the pick falls back to Claude. */
-  private opsEnv(info: SessionInfo): { env: Record<string, string | undefined>; model: string } {
+  private opsEnv(info: SessionInfo): PoolEnv & { model: string } {
     const run = this.opsRun(info);
     const person = info.requestedBy?.userId;
-    let geminiOut = run.geminiOut;
-    if (run.engine === 'agy' && person) {
-      try {
-        return { env: opsAgyEnv(person, run.model).env, model: run.model };
-      } catch (e) {
-        geminiOut = (e as Error).message;
-      }
-    }
-    try {
-      return { env: poolRunEnv({ role: 'ops', personId: person, sessionId: info.id, claudeOnly: true }).env, model: run.engine === 'claude' ? run.model : OPS_LIMITS.model };
-    } catch (e) {
-      if (e instanceof PoolHeldError && geminiOut) throw new PoolHeldError(`${e.message}. Gemini cannot take it either: ${geminiOut}`, e.next, e.waits, e.hold);
-      throw e;
-    }
+    return this.runtimeEnv(run, OPS_LIMITS.model, person ? () => opsAgyEnv(person, run.model) : undefined, () => poolRunEnv({ role: 'ops', personId: person, sessionId: info.id, claudeOnly: true }));
   }
 
   /**
@@ -16226,4 +16265,13 @@ export function retiredText(r: NonNullable<SessionInfo['placeReleased']>): strin
 }
 
 /** The models of one engine first, each engine's in the order given. */
+/** w11734: a runtime and model picked for a run, and why Gemini could not be it. */
+interface RuntimePick {
+  engine: 'claude' | 'agy';
+  model: string;
+  geminiOut?: string;
+}
+type PoolEnv = { env: Record<string, string | undefined>; account: string };
+/** w11737: a person's helper turns' key in agyFallback. */
+const helperKey = (person: string) => `helper:${person.toLowerCase()}`;
 const byEngine = (models: string[], first: 'claude' | 'agy') => [...models.filter((m) => engineOf(m) === first), ...models.filter((m) => engineOf(m) !== first)];

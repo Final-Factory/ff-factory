@@ -17,7 +17,6 @@
 //   2026-12-26, w11574: "don't auto process bug reports. I review those manually"): no request, no card.
 import fs from 'node:fs';
 import path from 'node:path';
-import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { Identity } from './identity.ts';
@@ -29,8 +28,7 @@ import { checkObject, readJsonDurable } from './durable.ts';
 import { fileWrites } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
-import { poolRunEnv } from './secrets.ts';
-import { agentProcessOptions } from './agentAccount.ts';
+import { helperTurn, type HelperDeps, type HelperSpend } from './helperRun.ts';
 import { QueryBudgetSpent } from './ffboxBugThreads.ts';
 import type { ProviderConversation, Requester, WorkItem, WorkSourceKind } from '../shared/types.ts';
 
@@ -98,12 +96,14 @@ export interface BugThreadDeps {
   orchestrators: Orchestrators;
   discord?: BugThreadReader;
   judge?: AckJudge;
+  /** w11737: what the judge's turns run on (Agents.helperDeps). */
+  helper: HelperDeps;
   /** The game repo's open and merged PRs with `Discord:` lines; undefined when gh could not say. */
   fixPrs?: () => Promise<FixPr[] | undefined>;
   /** FFBox's conversations as its connector reported them (server/providers.ts). */
   conversations?: () => ProviderConversation[];
-  /** w9226: record each judge turn's real Claude usage in SpendStore. */
-  onSpend?: (usd: number, models: Record<string, { in: number; out: number; cr: number; cw: number; usd: number }>, login: string, account?: string) => void;
+  /** w9226: record each judge turn's real usage in SpendStore. */
+  onSpend?: HelperSpend;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -187,52 +187,9 @@ export function parseVerdict(out: unknown): AckVerdict {
   return { acknowledged: o.acknowledged, reason: cleanBlock(typeof o.reason === 'string' ? o.reason : '', 200, 1) };
 }
 
-/**
- * The model's judge: one tool-less Agent SDK turn on the owner's own vault pool (secrets.ts poolRunEnv; scripts/ownerAckEval.ts
- * passes its own environment).
- */
-export function sdkJudge(
-  cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>,
-  model: () => string,
-  envFor?: (login: string) => Record<string, string | undefined>,
-  /** w8920: each turn's cost and usage, for scripts/ownerAckEval.ts's spend report (scripts/evalSpend.ts) and w9226 SpendStore. */
-  spent?: (usd: number, usage: Record<string, number> | undefined, model: string, modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheCreationInputTokens?: number; costUSD?: number }>, login?: string, account?: string) => void | Promise<void>,
-): AckJudge {
-  return async (input, login) => {
-    let account: string | undefined;
-    const env = envFor ? envFor(login) : (() => { const r = poolRunEnv({ role: 'orchestrator', personId: login }); account = r.account; return r.env; })();
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 120_000);
-    timer.unref();
-    try {
-      const q = query({
-        prompt: judgePrompt(input),
-        options: {
-          cwd: cfg.dataDir,
-          model: model(),
-          systemPrompt: JUDGE_SYSTEM,
-          tools: [],
-          allowedTools: [],
-          settingSources: [],
-          persistSession: false,
-          maxTurns: 1,
-          env,
-          abortController: abort,
-          ...agentProcessOptions(),
-          ...(cfg.claudeExecutable ? { pathToClaudeCodeExecutable: cfg.claudeExecutable } : {}),
-        },
-      });
-      for await (const m of q) {
-        if (m.type !== 'result') continue;
-        await spent?.(m.total_cost_usd ?? 0, m.usage as unknown as Record<string, number> | undefined, model(), m.modelUsage as never, login, account);
-        if (m.subtype !== 'success') throw new Error(`the judge's turn ended ${m.subtype}`);
-        return parseVerdict(m.result);
-      }
-      throw new Error('the judge gave no result');
-    } finally {
-      clearTimeout(timer);
-    }
-  };
+/** The model's judge: one tool-less turn on the owner's own runtime and vault pool (server/helperRun.ts). */
+export function sdkJudge(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>, deps: HelperDeps, claudeModel: () => string, onSpend?: HelperSpend): AckJudge {
+  return async (input, login) => parseVerdict(await helperTurn(cfg, deps, { role: 'bug-thread-judge', login, claudeModel: claudeModel(), system: JUDGE_SYSTEM, prompt: judgePrompt(input), timeoutMs: 120_000, onSpend }));
 }
 
 // ---------------------------------------------------------------- who owns a thread
@@ -557,17 +514,7 @@ export class BugThreadWatch {
       // no starter readable: the title still makes a report
     }
     const r = parseBugThread(t, starter, { guildId: dc.guildId, channel: `#${t.channel.replace(/_/g, '-')}` });
-    const judge =
-      this.d.judge ??
-      sdkJudge(this.d.cfg, () => this.settings.judgeModel, undefined, (usd, _u, _m, modelUsage, login, account) => {
-        if (!this.d.onSpend) return;
-        const models: Record<string, { in: number; out: number; cr: number; cw: number; usd: number }> = {};
-        for (const [k, u] of Object.entries(modelUsage ?? {})) {
-          if (!u) continue;
-          models[k] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
-        }
-        this.d.onSpend(usd, models, login ?? 'unknown', account);
-      });
+    const judge = this.d.judge ?? sdkJudge(this.d.cfg, this.d.helper, () => this.settings.judgeModel, this.d.onSpend);
     const verdict = await judge(
       {
         title: r.title,

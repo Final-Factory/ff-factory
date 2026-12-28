@@ -150,6 +150,7 @@ test('w6000: ops_worker machine_update daemon_tmpdir reaches the installer on ev
 const CENSUS: Record<string, [number, string]> = {
   'machine/attachments.ts': [1, "w11548: mkdtemp in the daemon's own <appDir>/incoming, where a project's attachment is fetched before it is copied in; removed after it"],
   'machine/lightFolders.ts': [1, 'w11147, w11250: a fetch folder inside the clone\'s own objects folder, not in the temp folder'],
+  'server/helperRun.ts': [2, "w11737: portal only: mkdtemp for the empty working folder of a helper role's one agy turn, outside the portal's data folder on purpose; removed after the turn"],
   'server/agyQuery.ts': [2, "w8912: mkdtemp for an agy session's sign-in copy, in the run's own TMPDIR/TEMP (a worker's ffa- folder inside the root); os.tmpdir() only for a run with neither; removed when the session closes"],
   'server/agyAccounts.ts': [2, "mkdtemp in the portal's data folder (cfg.dataDir): the agy download's stage and each Antigravity CLI sign-in's own HOME (w8013), removed after use"],
   'server/sessionGit.ts': [9, "w8269: comments on Git Bash's /tmp mount, and '/tmp' as cygpath's msys path argument (probeSessionTmp asks which Windows folder a session's /tmp is); nothing is written there"],
