@@ -22,7 +22,7 @@ import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
 import { unsavedFiles } from '../machine/closedTempUnsaved.ts';
-import { cargoParts, savedInBuildWhy } from './savedInBuild.ts';
+import { cargoParts, PLAYER_BUILD_RULES, savedInBuildWhy, savedWithPlayersWhy } from './savedInBuild.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -2044,7 +2044,9 @@ export async function planInstallLeftovers(o: {
   };
   const take = async (p: string, base: string, rule: string, why: string, untouchedMs: number | undefined, anyRepo = false) => {
     if (items.has(p)) return;
-    const b = await blocked(p, base, untouchedMs, anyRepo);
+    let b: { why: string; list: boolean } | undefined = await blocked(p, base, untouchedMs, anyRepo);
+    const saved = !b && PLAYER_BUILD_RULES.has(rule) ? await savedWithPlayersWhy(p) : undefined;
+    if (saved) b = { why: saved, list: true };
     if (!b) items.set(p, { path: p, rule, why, base, ...(rule === 'ffu-runner-work' ? { runner: base } : {}) });
     else if (b.list) listed.set(p, b.why);
   };
@@ -3104,6 +3106,11 @@ export async function planInstallLeftovers(o: {
         const newest = await newestTopWrite(p);
         if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
         if (await touchedSince(p, now - s.cicdBuildDays * DAY)) continue;
+        const saved = await savedWithPlayersWhy(p);
+        if (saved) {
+          listed.set(p, saved);
+          continue;
+        }
         const why = `an old git-ignored cicd/builds entry (${e.name}) untouched for ${s.cicdBuildDays} days (w9542/w9544)`;
         if (s.deadLeftoversMode === 'warn') listed.set(p, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
         else items.set(p, { path: p, rule: 'sandbox-cicd-builds', why, base: sb });

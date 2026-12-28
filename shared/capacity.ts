@@ -411,6 +411,8 @@ export const LEG_HOLD_MS = 30 * 60_000;
 
 /** What a computer with room is, for whether a request can run there (w1944, RoomNow.fit): its platform, and w1861's no-timed-runs reason. */
 export interface RoomFit {
+  /** Computer.emptyFfuSlot (w11648). */
+  emptyFfuSlot?: true;
   platform?: string;
   noTimedRuns?: string;
   /** Why it runs no game players (w4621, Machine.noPlayers; m3 by default): a pair run, whose every leg runs one, never goes there. */

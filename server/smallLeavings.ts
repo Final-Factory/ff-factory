@@ -7,6 +7,7 @@ import type { ProcPlace } from './procPlaces.ts';
 import { withoutCleanSuffix } from './renameAway.ts';
 import { requestIdsIn } from './staleOutput.ts';
 import { homeHeld, madeWork } from '../machine/slotLeavings.ts';
+import { notesWhy } from './savedInBuild.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 
 /**
@@ -178,9 +179,9 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
   }
 
   // ---- temp folders named after a sandbox or a request (a session's, ffa-*, has its own rules)
-  const temp = (p: string, why: string, untouchedMs?: number) => {
+  const temp = async (p: string, why: string, untouchedMs?: number) => {
     try {
-      const held = madeWork(p);
+      const held = madeWork(p) ?? (await notesWhy(p));
       add({ path: p, base: at('tmp'), why, ...(untouchedMs ? { untouchedMs } : {}), ...(held ? { held } : {}) });
     } catch {
       // not all of it could be read: kept
@@ -192,12 +193,12 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
     const id = withoutCleanSuffix(n).replace(/^editor-/i, '');
     if (PLACE.test(id)) {
       if (withoutCleanSuffix(n) !== n) {
-        if (cutShort(n)) temp(p, `the temp folder of ${id}, left over from an interrupted removal`);
-      } else if (isGone(id)) temp(p, `the temp folder of ${id}, which no longer exists`, R.tempDays * 24 * HOUR);
+        if (cutShort(n)) await temp(p, `the temp folder of ${id}, left over from an interrupted removal`);
+      } else if (isGone(id)) await temp(p, `the temp folder of ${id}, which no longer exists`, R.tempDays * 24 * HOUR);
       continue;
     }
     const ids = /^w\d{2,6}(?:-|$)/i.test(n) ? requestIdsIn(n) : [];
-    if (ids.length && o.closed && ids.every((x) => o.closed!.has(x))) temp(p, `a temp folder of ${ids.join(', ')}, closed`, R.tempDays * 24 * HOUR);
+    if (ids.length && o.closed && ids.every((x) => o.closed!.has(x))) await temp(p, `a temp folder of ${ids.join(', ')}, closed`, R.tempDays * 24 * HOUR);
   }
 
   // ---- the kept backup of a gone slot's former plugins (claudeHome.ts sweeps these only when the daemon starts)

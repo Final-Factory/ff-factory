@@ -84,7 +84,7 @@ function made(t: { after: (f: () => void) => void }) {
   put(path.join(root, 'home/workers/slot4/.gitconfig'));
   put(path.join(root, 'home/workers/slot4/Desktop/desktop.ini'));
   put(path.join(root, 'home/editors/slot4/AppData/Local/x.txt'));
-  for (const d of ['tmp/editor-agent9', 'tmp/agent9', 'tmp/w605-e2e', 'tools-medium/slot-plugins/slot4.replaced', 'tools/node.old-1790000000000.ffclean-1790000001000', 'timing/runs/tr_0a1b2c']) put(path.join(root, d, 'x.txt'));
+  for (const d of ['tmp/editor-agent9', 'tmp/agent9', 'tmp/w605-e2e', 'tools-medium/slot-plugins/slot4.replaced', 'tools/node.old-1790000000000.ffclean-1790000001000', 'timing/runs/tr_0a1b2c']) put(path.join(root, d, 'x.log'));
   put(path.join(root, `player-cache/${KEY}-mac.lock`), '');
   put(path.join(root, 'timing/runs/tr_0a1b2c.tar.gz'));
   for (const d of ['0123456789ab', tag(LIVE)]) fs.mkdirSync(path.join(root, 'sccache-sock', d), { recursive: true });
@@ -207,7 +207,7 @@ test('w11175: the look before the removal keeps what came back since the plan', 
   assert.match((await now({ slots: ['slot1', 'agent9'] })(it('tmp/agent9'))) ?? '', /in use again/);
   const procs = [{ pid: 7, ppid: 1, cmd: path.join(root, 'tmp', 'agent9', 'x.exe') }];
   assert.ok(await now({ procs })({ ...it('tmp/agent9'), movedTo: path.join(root, 'tmp/agent9.ffclean-1') }));
-  put(path.join(root, 'tmp/agent9/new.txt'));
+  put(path.join(root, 'tmp/agent9/new.log'));
   assert.match((await now()(it('tmp/agent9'))) ?? '', /written since the plan/);
   // A link that became a folder is no link to take away.
   fs.rmSync(path.join(root, 'claude/ff-slots/sb1'), { recursive: true });
@@ -251,15 +251,24 @@ test("w11175: a timed run whose results the portal does not name is kept and tol
   }
 });
 
+test("w11741: a package's readme, a player's own tables and a run's log do not keep a temp folder", async (t) => {
+  const root = made(t);
+  for (const f of ['node_modules/x/docs.md', 'pkg/README.md', 'win/UnityPlayer.dll', 'win/Localization/de.csv', 'win/AgentKit/a.md', 'run.log', 'step.sh', 'repo/.git/HEAD', 'repo/notes.md']) put(path.join(root, 'tmp/w605-run', f));
+  age(path.join(root, 'tmp/w605-run'), 10 * 24 * HOUR);
+  const l = (await smallLeavings(ask(root))).find((x) => rel(root, x.path) === 'tmp/w605-run');
+  assert.ok(l);
+  assert.equal(l.held, undefined);
+});
+
 test('w11175: loose work outside a repository is kept and told', async (t) => {
   const root = made(t);
-  const work = ['tmp/w605-e2e/only-copy.patch', 'tmp/agent9/a/b.diff', 'home/editors/slot4/AppData/LocalLow/Co/Saves/a.ffs', 'home/workers/slot4/.config/tool/own.toml', 'claude/ff-slots/slot4/skills/mine/SKILL.md', 'claude/ff-slots/slot4/CLAUDE.md'];
+  const work = ['tmp/w605-e2e/only-copy.patch', 'tmp/w605-notes/findings.md', 'tmp/w605-perf/runs/bench.csv', 'tmp/agent9/a/b.diff', 'home/editors/slot4/AppData/LocalLow/Co/Saves/a.ffs', 'home/workers/slot4/.config/tool/own.toml', 'claude/ff-slots/slot4/skills/mine/SKILL.md', 'claude/ff-slots/slot4/CLAUDE.md'];
   for (const w of work) {
     put(path.join(root, w));
     const top = w.split('/').slice(0, w.startsWith('tmp') ? 2 : 3).join('/');
     age(path.join(root, top), 10 * 24 * HOUR);
     const l = (await smallLeavings(ask(root))).find((x) => rel(root, x.path) === top);
-    assert.match(l?.held ?? '', /may exist only there/, w);
+    assert.match(l?.held ?? '', /may exist only there|files somebody saved/, w);
     fs.rmSync(path.join(root, w));
   }
 });
@@ -288,7 +297,7 @@ test('w11175: an interrupted removal is taken up again after an hour, whoever ha
   const root = made(t);
   const old = NOW - 2 * HOUR;
   const dirs = ['claude/ff-slots/slot4', 'home/workers/slot1', 'home/editors/slot4', 'tmp/agent9', 'tools-medium/slot-plugins/slot4.replaced', 'timing/runs/tr_9'];
-  for (const d of dirs) for (const at of [old, NOW - 60_000]) put(path.join(root, `${d}.ffclean-${at}`, d.startsWith('home') ? 'AppData/x.txt' : 'x.txt'));
+  for (const d of dirs) for (const at of [old, NOW - 60_000]) put(path.join(root, `${d}.ffclean-${at}`, d.startsWith('home') ? 'AppData/x.txt' : 'x.log'));
   const named = (await smallLeavings(ask(root))).filter((l) => /ffclean-/.test(l.path) && !l.path.includes('node.old') && !l.held).map((l) => rel(root, l.path));
   assert.deepEqual(named.sort(), dirs.map((d) => `${d}.ffclean-${old}`).sort());
 });
