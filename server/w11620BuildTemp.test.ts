@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { BUILD_MAX_MS, BUILD_TEMP_FILE, buildRuns, parseBuildTemp } from './buildTemp.ts';
 import { saveWork } from './saveWork.ts';
+import { fencedPs } from './testProcs.ts';
 
 const BURST = 'ProjectSettings/BurstAotSettings_StandaloneWindows.json';
 const SETTINGS = 'ProjectSettings/ProjectSettings.asset';
@@ -94,6 +95,7 @@ test('w11620 other work beside a killed build is saved, without the setting', as
 });
 
 test("w11645 a killed build whose pid another process got counts as gone, and its setting is put back", async (t) => {
+  fencedPs(t);
   const s = sandbox(t);
   const spawned = Date.now();
   const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120_000)'], { stdio: 'ignore' });

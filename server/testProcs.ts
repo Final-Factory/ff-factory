@@ -10,7 +10,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { TestContext } from 'node:test';
 import { procsMailbox, orDaemon, askDaemon, execRefused } from '../machine/procsBroker.ts';
 import { localReaders, workerReaders, type ProcReaders } from '../machine/leftovers.ts';
 import { slotsDir } from '../machine/unitySlots.ts';
@@ -44,9 +43,14 @@ export function psTable(): Promise<Proc[]> {
 
 /**
  * Where the fence refuses `ps`, puts server/fencedPs.py on this process's PATH under that name until `t` ends, so the
- * product's own readers run as they are on the processes `t` planted. Anywhere else the real `ps` stays.
+ * product's own readers run as they are on this process and the ones it started. Anywhere else the real `ps` stays.
+ * `t` is a test, or node:test's own `{ after }` for a whole file: use that where a test's own `t.after` needs `ps`, as
+ * hooks run in the order they were added, so this one would take `ps` away first.
+ *
+ * `marker`: for a test whose processes outlive their parent, a text only its own processes have in their arguments or
+ * environment (its temp folder). Those started from here on have it in FF_TEST_PS_MARKER.
  */
-export function fencedPs(t: TestContext): void {
+export function fencedPs(t: { after: (fn: () => void) => void }, marker = ''): void {
   if (process.platform !== 'darwin') return;
   try {
     execFileSync('ps', ['-p', String(process.pid), '-o', 'pid='], { stdio: 'ignore' });
@@ -55,12 +59,15 @@ export function fencedPs(t: TestContext): void {
     if (!execRefused(e)) throw e;
   }
   const dir = tmpDir('fenced-ps-', t);
-  const quoted = `'${path.join(import.meta.dirname, 'fencedPs.py').replaceAll("'", "'\\''")}'`;
-  fs.writeFileSync(path.join(dir, 'ps'), `#!/bin/sh\nexec python3 -I ${quoted} ${process.pid} "$@"\n`, { mode: 0o755 });
-  const was = process.env.PATH;
-  process.env.PATH = `${dir}${path.delimiter}${was ?? ''}`;
+  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  fs.writeFileSync(path.join(dir, 'ps'), `#!/bin/sh\nexec python3 -I ${quote(path.join(import.meta.dirname, 'fencedPs.py'))} ${process.pid} ${quote(marker)} "$@"\n`, { mode: 0o755 });
+  const set = { PATH: `${dir}${path.delimiter}${process.env.PATH ?? ''}`, ...(marker ? { FF_TEST_PS_MARKER: marker } : {}) };
+  const was = Object.keys(set).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, set);
   t.after(() => {
-    if (was === undefined) delete process.env.PATH;
-    else process.env.PATH = was;
+    for (const [k, v] of was) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   });
 }

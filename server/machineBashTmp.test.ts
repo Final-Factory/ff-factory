@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import type { CleanupGuard } from './cleanup.ts';
+import { fencedPs } from './testProcs.ts';
 
 const PROBES: Probes = {
   stats: async () => ({}) as Awaited<ReturnType<Probes['stats']>>,
@@ -32,6 +33,7 @@ const knows = (d: unknown, ...ids: string[]) => {
 };
 
 test("w603: the session folder that became Git Bash's /tmp is kept by clean-up and by the session's removal", async (t) => {
+  fencedPs(t);
   let pinned = '';
   let asked = 0;
   const { d, tempDir } = daemon(t, async () => (asked++, { dir: pinned, made: false }));
@@ -50,6 +52,7 @@ test("w603: the session folder that became Git Bash's /tmp is kept by clean-up a
 });
 
 test("w3559: a session's removal looks /tmp up again: a folder that became /tmp since the last check stays", async (t) => {
+  fencedPs(t);
   let pinned = '';
   const { d, tempDir } = daemon(t, async () => ({ dir: pinned, made: false }));
   const old = path.join(tempDir, 'ffa-old');

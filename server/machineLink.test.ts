@@ -23,6 +23,7 @@ import type { JobSpec } from '../machine/osJob.ts';
 import type { Config } from './config.ts';
 import { tmpDir } from './testTmp.ts';
 import { scanTimeoutForTests } from './safeGit.ts';
+import { fencedPs } from './testProcs.ts';
 
 const PROBES: Probes = {
   stats: async () => ({ hostname: 'mx', platform: 'darwin', cpuCount: 1, cpuModel: 'x', loadPct: 0, memTotalBytes: 2 ** 30, memFreeBytes: 2 ** 30 }),
@@ -997,6 +998,7 @@ test('w5938: a staged job past 10 min is ended by the tick once watched 5 min: f
 });
 
 test('w5938: a job whose process is gone is ended only past 45 min and once watched 5 min awake; after a long reboot its logon task goes first', async (t) => {
+  fencedPs(t);
   const young = overdueFixture(t, { pid: 2 ** 30, createdAt: ago(JOB_LIMIT.inFlightMs - 10 * 60_000) });
   await young.watch(JOB_LIMIT.watchMs);
   assert.equal(readJson<UpdateJob>(young.f.job)?.phase, 'running');
@@ -1027,6 +1029,7 @@ test('w5938: a job whose process is gone is ended only past 45 min and once watc
 });
 
 test('w5938: a live job process past 45 min is stopped and ended only when its log has been quiet 15 min while the daemon watched; one still writing, or frozen by sleep, is never touched', async (t) => {
+  fencedPs(t);
   const busy = await standIn(t);
   const live = overdueFixture(t, { pid: busy.pid, createdAt: ago(3 * 60 * 60_000) }, { command: linuxCommand });
   writeLog(live.f.log);
@@ -1070,6 +1073,7 @@ test('w5938: a live job process past 45 min is stopped and ended only when its l
 });
 
 test('w5938: a hung job that ignores TERM gets KILL; one that will not end is left in flight and the refusal says so; one its process takes back meanwhile is not ended', async (t) => {
+  fencedPs(t);
   const quietFor = async (x: ReturnType<typeof overdueFixture>) => {
     writeLog(x.f.log);
     await x.watch(JOB_LIMIT.quietMs + 60_000);

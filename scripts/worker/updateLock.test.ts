@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { holderLine, linuxStartTicks, takeUpdateLock, UpdateLockRefused, updateLockFile, updateLockModeOf, withUpdateLock, type LockHolder } from './updateLock.ts';
+import { fencedPs } from '../../server/testProcs.ts';
 
 const scratch = (name: string) => fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `w7121-${name}-`));
 const quiet = () => undefined;
@@ -187,7 +188,8 @@ test("w7121: a take in the process that holds the lock is its own (the link job'
   fs.rmSync(F, { recursive: true, force: true });
 });
 
-test('w7121: the lock records this process and its start time, so a stale check can tell a reused pid', async () => {
+test('w7121: the lock records this process and its start time, so a stale check can tell a reused pid', async (t) => {
+  fencedPs(t);
   const F = scratch('record');
   const l = await takeUpdateLock(F, 'me', { mode: 'enforce', say: quiet });
   const h = JSON.parse(fs.readFileSync(updateLockFile(F), 'utf8')) as LockHolder;
@@ -519,7 +521,8 @@ test('w7333 P2: on macOS and Linux node resets a SIGHUP its parent ignored (nohu
   fs.rmSync(F, { recursive: true, force: true });
 });
 
-test('w7331: the exit and signal hooks are there only while a lock is held', async () => {
+test('w7331: the exit and signal hooks are there only while a lock is held', async (t) => {
+  fencedPs(t);
   const F = scratch('hooks');
   const before = process.listenerCount('exit');
   await withUpdateLock(F, 'me', { say: quiet, mode: 'enforce' }, async () => {
@@ -532,7 +535,8 @@ test('w7331: the exit and signal hooks are there only while a lock is held', asy
   fs.rmSync(F, { recursive: true, force: true });
 });
 
-test('w7333 P2: the lock hooks SIGHUP and SIGINT on every OS, and never SIGTERM', async () => {
+test('w7333 P2: the lock hooks SIGHUP and SIGINT on every OS, and never SIGTERM', async (t) => {
+  fencedPs(t);
   const F = scratch('which-signals');
   const sigs = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
   const before = sigs.map((x) => process.listenerCount(x));
