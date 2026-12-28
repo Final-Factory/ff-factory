@@ -1344,8 +1344,8 @@ for (const d of w.open) if (!may(d)) bad.push('could not write ' + d);
 if (bad.length) { console.error(bad.join(', ')); process.exit(1); }`;
 
 /** w11743: every fs call by path and every git asks for these: on a busy disk each look held the daemon, for up to 66 s. */
-const runPlacesKept = new Remembered((f: PlacesInput, look) => runPlaces(f, look));
-const gitDirKept = new Remembered((f: { root?: string; parentRoot?: string }, look) => agentGitPathDir(f.root, process.platform, look.exists, f.parentRoot));
+const runPlacesKept = new Remembered((f: PlacesInput, look) => runPlaces(f, look), { say: log });
+const gitDirKept = new Remembered((f: { root?: string; parentRoot?: string }, look) => agentGitPathDir(f.root, process.platform, look.exists, f.parentRoot), { say: log });
 
 export class Daemon {
   private readonly cfg: DaemonConfig;
@@ -11660,7 +11660,7 @@ export class Daemon {
       ...input,
       platform: process.platform,
       places,
-      held: this.socketGap(),
+      held: this.socketGap() ?? runPlacesKept.tooOld(input),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
       ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),

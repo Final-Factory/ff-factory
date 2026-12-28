@@ -17,7 +17,7 @@ import { fencedSession, win } from './fencedTestKit.ts';
 
 test('the live fence tests hold for an unelevated daemon', { skip: !win && 'needs Windows', timeout: 290_000 }, (t) =>
   // One is left out on Windows: the junction swapped again and again (childGit.test.ts).
-  holdsAsDaemon(t, ['childGit', 'fenceGuard', 'childFenceStart', 'fenceOffLoop'], 1));
+  holdsAsDaemon(t, ['childGit', 'fenceGuard', 'childFenceStart', 'fenceOffLoop', '../server/w11567ProjectRun'], 1));
 
 /** Runs a diskpart script (elevated only, as a GitHub runner is). */
 const diskpart = (dir: string, lines: string[]) => {
