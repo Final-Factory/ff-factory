@@ -694,3 +694,52 @@ test('w11794: a hold that also names a worker, or two messages in a row after th
   assert.equal(after('Should I hold the deploy until tomorrow?', 'what is w5 about?', 'Yes'), false);
   assert.equal(after('I will wait until the ops worker is free, then deploy.', 'ok'), true);
 });
+
+// ---- w11805: what the review of the merged rule found ------------------------------------------------------------------------
+
+test('w11805: what a label says it does not do is no word for choosing it', () => {
+  const pick = (a: [string, string], b: [string, string?]) => {
+    const c = checkAsk({ question: 'What should I do with w5, the belt fix, and the portal now?', about: '', options: [a, b].map(([label, allows]) => ({ label, description: 'It is done at once.', ...(allows ? { allows } : {}) })) });
+    assert.ok('ask' in c, JSON.stringify(c));
+    return c.ask;
+  };
+  const restart = pick(['Yes, put them live', 'deploy'], ['Restart only, no deploy', 'restart']);
+  for (const said of ['yes, deploy', 'deploy']) assert.equal(cardCovers(restart, said, RESTART), false, said);
+  assert.equal(cardCovers(restart, 'restart', RESTART), true);
+  const decline = pick(['Yes', 'approve w5'], ['Decline w5, no approve', 'decline w5']);
+  assert.equal(cardCovers(decline, 'yes, approve', need('decline', 'w5')), false);
+  // And a real yes is not lost because the other answer names the same action to refuse it.
+  for (const [no, said] of [["No, don't deploy yet", 'yes, deploy'], ['No, don\u2019t deploy yet', 'deploy it'], ['Do not deploy', 'yes, deploy now please']] as const) assert.equal(cardCovers(pick(['Yes, deploy now', 'deploy'], [no]), said, DEPLOY), true, `${said} / ${no}`);
+});
+
+const SAVES_ASK = { question: 'Delete the 40 old player saves on the Mac?', options: [{ label: 'Yes', description: 'They are gone for good' }, { label: 'No', description: 'They stay' }] };
+const SUMMARY = { question: 'Shall I post the belt summary to the notes page?', about: 'The summary is written and nobody has read it yet', options: [{ label: 'Yes', description: 'It is posted.' }, { label: 'No', description: 'Nothing changes.' }] };
+
+test('w11805: a yes under another card or message never answers a question only the person decides', async (t) => {
+  const YES = 'Yes, go ahead please';
+  for (const own of [false, true]) {
+    const answered = async (say: (x: ReturnType<typeof ledger>) => void, words: string | undefined = YES) => {
+      const x = ledger(t, needs(ago(60 * MIN), { question: SAVES_ASK.question, about: 'The disk is nearly full', asks: [SAVES_ASK] } as Partial<WorkNeedsYou>));
+      say(x);
+      if (own) x.h.lastFrom = 'human';
+      const r = await x.note({ note: 'Yes', ...(words ? { words } : {}) });
+      return { yes: !!x.w().needsYou!.answered, text: r.text };
+    };
+    const message = (x: ReturnType<typeof ledger>, text: string) => x.answers(x.store.append(x.id, { kind: 'assistant', text } as Parameters<typeof x.store.append>[1]).seq, YES);
+    const other = await answered((x) => x.answers(x.card(SUMMARY), YES));
+    assert.equal(other.yes, false, other.text);
+    assert.match(other.text, /under another card or message/);
+    assert.equal((await answered((x) => message(x, 'The belt summary is written. Shall I post it to the notes page?'))).yes, false);
+    if (own) assert.equal((await answered((x) => x.answers(x.card(), 'Yes, deploy now'), '')).yes, false, 'a click on the deploy card');
+    // A real yes counts: under the same question asked by the orchestrator, a message about it, or no quote at all.
+    for (const [why, say] of [
+      ['its own card for it', (x) => x.answers(x.card({ ...SUMMARY, question: 'May I remove the old player saves from the Mac now?', about: 'The disk is nearly full' }), YES)],
+      ['a message about it', (x) => message(x, 'The worker wants to delete the 40 old player saves on the Mac. Is that fine?')],
+      ['a message that names the request', (x) => message(x, 'w7 still waits for you: may it go on?')],
+      ['no quote', (x) => x.says(YES)],
+    ] as [string, (x: ReturnType<typeof ledger>) => void][]) {
+      const r = await answered(say);
+      assert.equal(r.yes, true, `${why}: ${r.text}`);
+    }
+  }
+});

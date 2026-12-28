@@ -4357,7 +4357,8 @@ go for deleting, spending, publishing, releasing or changing settings, computers
 **A person's earlier words** (`update_work` with `words` from an earlier message) answer an open question only when written after its
 person had it and about what it asks, and the answer recorded is their whole message, never the orchestrator's account of it. Others leave
 it open, and so does a note that asks back or puts it off ("which reports?", "ask me tomorrow"); on what only a person decides the note must name
-the same subject or be a plain reply. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted;
+the same subject or be a plain reply. A plain reply, or a click, under another card or message answers that one (w11805): it answers a question only a person
+decides when what it stands under is about the same thing. While a card is in review its person has not seen it, so a note in their own turn answers it only with their words about it quoted;
 the same goes for a card that came after the message, in one turn too. A click is the answer, whatever the note says: of two
 clicks in a turn each is recorded on its own card, one note each. With several questions open, typed words answer the one shown
 (`whichAsked`), so "Yes", "Go ahead" and "Yes, delete them" do, unless they name another: they quote its question, are its answer word for
@@ -5233,6 +5234,7 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     (`needKey`): not another request, fact, repository, machine or job text.
   - *Which option* (`answered`). A click, the option's label or number, or a plain yes in any everyday words that fits one option
     only. A yes with anything more ("yes, but wait for w5") allows nothing: ask again.
+    Words a label says no to ("Restart only, no deploy", "No, don't deploy yet") never choose it (w11805).
   - *Before it is shown* (`allowsRefusal`). A card is sent back when an option allows something at once while its label or the
     question names a condition or another time, or what stands beside them says the action goes, starts or waits then ("It goes out
     on Friday"; "the chat is away while it restarts" is a consequence and passes), when it does not name the request it allows something on, and when it asks for a deploy, a

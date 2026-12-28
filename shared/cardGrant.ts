@@ -135,6 +135,9 @@ const ACTS = set('deploy restart approve decline close cancel start put ship sen
 const typedOf = (s: string) => flat(s.replace(VOICE_LINE, ' ').replace(/^\s*\[voice:[^\]\n]*\]\s*/, ''));
 const YES_PHRASE = /^(?:(?:(?:yes|ok|okay|sure),? )?go for it|go ahead|do it|do that|please do|of course|sounds good|(?:yes|ok|okay|sure),? you (?:can|may))\b/i;
 
+/** A word that turns round what stands after it. */
+const NEGATES = /^(?:no|not|never|without|don'?t|won'?t|cannot|can'?t)$/;
+
 /** The yes at the start of a typed text and what it says beyond that, or undefined when it has anything but plain words. */
 function read(typed: string): { yes: boolean; rest: string[] } | undefined {
   const s = typedOf(typed).replace(/👍\p{Emoji_Modifier}?|✅/gu, ' yes ').trim();
@@ -165,7 +168,10 @@ export function answered(ask: Card, said: string): number | undefined {
   if (!r || r.rest.some((t) => /^(?:not?|never|nein|don't)$/.test(t))) return undefined;
   const asks = /^(?:may|shall|should|can|could) i (?:now |please )?([a-z]+)\b/i.exec(flat(ask.question))?.[1]?.toLowerCase();
   const fits = ask.options.flatMap((o, i) => {
-    const label = tokensOf(o.label);
+    // What a label says it does not do ("Restart only, no deploy", "No, don't deploy yet") is no word for choosing it.
+    const words = tokensOf(o.label);
+    const not = words.findIndex((t) => NEGATES.test(t));
+    const label = not < 0 ? words : words.slice(0, not);
     if (!r.rest.every((t) => label.includes(t) || (LIVE.has(t) && allowed(o)?.verb === 'deploy'))) return [];
     const says = r.rest.some((t) => ACTS.has(t));
     return says || (r.yes && (YES.has(label[0] ?? '') || YES_PHRASE.test(o.label) || label[0] === asks)) ? [i] : [];
