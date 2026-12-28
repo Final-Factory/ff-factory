@@ -38,6 +38,11 @@ const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
  * at 100 KB/s (run 52207988987, w11567) a clone could be too fast to give up and too slow to end.
  */
 const lowSpeed = ['-c', 'http.lowSpeedLimit=400000', '-c', 'http.lowSpeedTime=30'];
+/**
+ * w11779: the publish's own git (server/agentTools.ts) gives up only under 1 KB/s, right for a machine on a slow line, so its clones
+ * here could crawl for minutes and never be tried again (run 52263279623: 184 s, over the file's 150 s limit). They get the floor above.
+ */
+const atFloor = (args: string[]) => args.map((a) => (a.startsWith('http.lowSpeedLimit=') ? lowSpeed[1] : a));
 const cleanDir = (dir: string) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 
 /** Target directory of a `git [...opts] clone [...flags] <url> <dir>` invocation, or undefined for other git commands. */
@@ -348,7 +353,8 @@ test('w5573: worker.ts tools clones, then fast-forwards, the tools checkout and 
       exec: async (cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) => {
         if (cmd === 'git') {
           const target = cloneTarget(args);
-          return retryExec(() => exec(cmd, args, o), pausesFor, target ? () => cleanDir(target) : undefined);
+          assert.ok(!cloneTarget(args) || atFloor(args).includes(lowSpeed[1]), 'a clone is given up when too slow');
+          return retryExec(() => exec(cmd, atFloor(args), o), pausesFor, target ? () => cleanDir(target) : undefined);
         }
         const cwd = o.cwd ?? '';
         runs.push({ cwd, script: fs.existsSync(path.join(cwd, 'registerAgents.sh')) });
@@ -418,7 +424,8 @@ test("w5597: an old-layout machine publishes from the new checkout; hooks and sc
       exec: async (cmd: string, args: string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}) => {
         if (cmd === 'git') {
           const target = cloneTarget(args);
-          return retryExec(() => exec(cmd, args, o), pausesFor, target ? () => cleanDir(target) : undefined);
+          assert.ok(!cloneTarget(args) || atFloor(args).includes(lowSpeed[1]), 'a clone is given up when too slow');
+          return retryExec(() => exec(cmd, atFloor(args), o), pausesFor, target ? () => cleanDir(target) : undefined);
         }
         const cwd = o.cwd ?? '';
         runs.push(cwd);
