@@ -6,7 +6,7 @@ import { looksSecret } from '../server/cleanup.ts';
 import { inside } from '../server/borrowers.ts';
 import { mountOps, mountsUnder, parseMountinfo } from '../server/deadMounts.ts';
 import { startCheck } from '../server/startChecks.ts';
-import { ciRunnerOf } from './ciTempFolders.ts';
+import { ciRunnerOf, type CiTemp } from './ciTempFolders.ts';
 import { csHelperAsync } from './csHelper.ts';
 import { reason } from './pausedClones.ts';
 
@@ -39,8 +39,8 @@ export interface ShutFoldersDeps {
   log: (line: string) => void;
   /** What was found of each folder before: one that was not empty is asked again only once it changed, and each reason is logged once. */
   asked?: Map<string, string>;
-  /** Why a folder in the `_temp` of a CI runner, last changed at `newest`, stays now (machine/ciTempFolders.ts); absent: all stay. */
-  ciStays?: (runner: string, newest: number) => Promise<string | undefined>;
+  /** For the empty folders in the `_temp` of the CI runners (machine/ciTempFolders.ts); absent: all stay. */
+  ci?: CiTemp;
   /** Told of the folders openShut had no time for. */
   left?: (dirs: string[]) => void;
   /** Also git's commits and branch names, and every file of git's: for a folder that is to be judged, not only looked through for lenders. */
@@ -71,20 +71,25 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
   for (const dir of dirs) {
     try {
       const st = await fs.promises.lstat(dir);
+      if (st.isDirectory() && st.mtimeMs > now() + 60_000) stays(dir, 'its last change is dated in the future');
       if (asked.get(dir) === full(st.mtimeMs) || !st.isDirectory() || now() - st.mtimeMs < SHUT_MS) continue;
       const runner = inside(dir, d.root) ? ciRunnerOf(dir, d.root) : undefined;
-      if (!inside(dir, d.root) || !(d.tempRoots.some((t) => inside(dir, t) && !inside(t, dir)) || (runner && d.ciStays))) {
+      if (!inside(dir, d.root) || !(d.tempRoots.some((t) => inside(dir, t) && !inside(t, dir)) || (runner && d.ci))) {
         stays(dir, 'it is not in a temp folder of the workers or of a CI runner');
         continue;
       }
       // Its own real path may be refused; its parent's is not, and it is no link itself.
-      if (d.guard(dir) || !(await startCheck('sweep', 'trulyWithin', path.dirname(dir), d.root))) continue;
+      const ci = runner && d.ci;
+      if ((ci ? ci.guard(dir) : d.guard(dir)) || !(await startCheck('sweep', 'trulyWithin', path.dirname(dir), d.root))) continue;
       const real = await realIn(dir, d.root);
       if (!real) continue;
-      if (runner && d.ciStays) {
+      if (ci) {
         // By a link it would be another folder, of which the runner's job says nothing.
-        if (!samePath(real, path.join(await fs.promises.realpath(d.root), path.relative(d.root, dir)))) continue;
-        const why = await d.ciStays(runner, Math.max(st.mtimeMs, st.ctimeMs));
+        if (!samePath(real, path.join(await fs.promises.realpath(d.root), path.relative(d.root, dir)))) {
+          stays(dir, 'a link leads to it');
+          continue;
+        }
+        const why = await ci.stays(runner, Math.max(st.mtimeMs, st.ctimeMs));
         if (why) {
           stays(dir, why, `CI: ${why.split(':')[0]}`); // each kind said once: the job is another each time
           continue;
