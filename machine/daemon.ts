@@ -8,6 +8,7 @@ import { onSlowCheck } from '../server/checkLane.ts';
 import { startCheck } from '../server/startChecks.ts';
 import type { StartChecks } from '../server/startChecksThread.ts';
 import { offLoop, quickLook } from '../server/fsChecks.ts';
+import { isThere } from './goneSandboxes.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -3178,7 +3179,7 @@ export class Daemon {
         timedPaused: () => new Set(this.benchRunners.paused().map((p) => p.pid)),
         folders: () => startCheck('notes', 'runnerFolders', root),
         agentName: (dir) => startCheck('notes', 'runnerAgentName', dir),
-        exists: (file) => startCheck('notes', 'exists', file),
+        exists: isThere,
         ...(winStart ? { start: winStart } : {}),
         noStart: () => {
           const noCi = noCiRunnersWhy(cfg.id);
@@ -4508,7 +4509,7 @@ export class Daemon {
     const dir = path.join(this.cfg.root, 'ffu-sandboxes');
     // sync-ok: a daemon's first question only
     if (this.ffuSlotsHere === undefined) return (this.ffuSlotsHere = fs.existsSync(dir));
-    void startCheck('notes', 'exists', dir).then((yes) => (this.ffuSlotsHere = yes), () => undefined);
+    void isThere(dir).then((yes) => (this.ffuSlotsHere = yes));
     return this.ffuSlotsHere;
   }
 

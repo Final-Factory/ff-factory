@@ -2,6 +2,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+/** Whether a path is there, off the event loop with no check thread: a plain look needs no fence, and a first look no wait for a thread's start (w11807). */
+export const isThere = (p: string): Promise<boolean> => fs.promises.access(p).then(() => true, () => false);
+
 /** A folder with something in it; false when it is missing or cannot be read. */
 export function nonEmpty(dir: string): boolean {
   try {
