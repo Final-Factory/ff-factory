@@ -134,6 +134,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'placement.spillAtPercent': 80,
   'placement.exclusions': 'enforce',
   'placement.openPrLimit': { 'Final-Factory/ffu': 30 },
+  'placement.openPrAdjust': { 'Final-Factory/ffu': { mode: 'on', floor: 20, ceiling: 50 } },
   'orchestrator.compactAtTokens': 200000,
   'orchestrator.compactAtTurnUsd': 5,
   'orchestrator.compactIdleSeconds': 300,
