@@ -4,9 +4,14 @@
 // Each project's work has its own (projectRun.ts).
 import { projectNow, type ProjectRun } from './projectRun.ts';
 
-export function setOwnGhEnv(f: ProjectRun['ghEnv']): void {
-  projectNow().ghEnv = f;
+export function setOwnGhEnv(f: ProjectRun['ghEnv'], ready?: ProjectRun['ghReady']): void {
+  const p = projectNow();
+  p.ghEnv = f;
+  p.ghReady = ready;
 }
+
+/** For a background call that can wait: settles once a starting daemon has the portal's answer about its token, or after `maxMs`. */
+export const ownGhReady = (maxMs: number): Promise<void> => projectNow().ghReady?.(maxMs) ?? Promise.resolve();
 
 /** `what` names the call for the log where there is no vault token. Nothing set (tests, a script): nothing added. */
 export const ownGhEnv = (what: string): Record<string, string> => {

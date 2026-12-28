@@ -1915,8 +1915,10 @@ signs it out, and nothing of FF Factory's needs it.
 - **Switching it on:** first a day with no `(log only, w11633)` line on that computer, then
   `set_app_config machines.githubVaultOnly true machine: "<id>"`. Back: `false`; it takes effect within a minute.
 - **Limits.**
-  - A daemon that starts while its portal is down waits up to 30 s for the first token, then goes on as "log only": the switch
-    is not kept on disk.
+  - The switch is not kept on disk, so a starting daemon is "log only" until its portal first answers, even with the switch
+    on. Its git waits up to 30 s for that answer. What can wait longer does, so it never falls back over a late link: the
+    bench script's fetch waits up to 5 min, and Windows' gh self-test for Low workers for as long as it takes; that test
+    tries only the vault token. (LothLaptop's token came 91 s and 117 s after two starts on 2026-12-27 and 28.)
   - The daemon's git makes no second try on the computer's login when its vault token lacks a repository. The portal's own
     calls do, while the switch is off.
   - A project's child daemon with `childGithubMode` on lends no login whatever this switch says (docs/multi-project.md 3.2).

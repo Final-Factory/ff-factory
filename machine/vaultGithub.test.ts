@@ -72,6 +72,47 @@ test('w11633: the first call waits for the portal\'s token, but not for ever; no
   assert.equal(idle.gitEnv(FETCH, {}), undefined);
 });
 
+test('w11633: what can wait for a late link waits past the first wait, and a capped wait still ends', async () => {
+  const { own } = made(1);
+  let answered = false;
+  const p = own.answered().then(() => (answered = true));
+  const hold = setTimeout(() => undefined, 5000);
+  await own.ready();
+  await own.answered(1);
+  assert.equal(answered, false, 'the portal has not answered yet');
+  own.set({ missing: 'none' });
+  await p;
+  await own.answered(60_000);
+  clearTimeout(hold);
+});
+
+test('w11633: the bench script is fetched at a start only once the vault token is there', () => {
+  const script = `
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { useVaultGithub, ownGithub } from './machine/vaultGithub.ts';
+    import { refreshTrustedBenchAsync } from './machine/benchQueue.ts';
+    const lines = [];
+    useVaultGithub((l) => lines.push(l), 1);
+    const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11633-bench-'));
+    const hold = setTimeout(() => {}, 20000);
+    let done = false;
+    // The gh it runs is not there or fails: only when it starts, and with which login, matters here.
+    const p = refreshTrustedBenchAsync({ appDir, background: true }, appDir).then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 100));
+    const early = done || lines.length > 0;
+    ownGithub().set({ token: 'ghp_FAKEvalue4', label: 'x' });
+    await p;
+    clearTimeout(hold);
+    fs.rmSync(appDir, { recursive: true, force: true });
+    console.log(JSON.stringify({ early, ownLogin: lines.some((l) => l.includes('own login answers')) }));`;
+  const env: NodeJS.ProcessEnv = { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:9', https_proxy: 'http://127.0.0.1:9' };
+  delete env.GH_TOKEN;
+  const out = execFileSync(process.execPath, ['--input-type=module-typescript', '-e', script], { cwd: new URL('..', import.meta.url), env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  assert.deepEqual(JSON.parse(out.trim().split('\n').pop()!), { early: false, ownLogin: false });
+});
+
 test('w11633: a daemon git call that reaches a remote carries the token; a local one does not', () => {
   const script = `
     import { useVaultGithub, ownGithub } from './machine/vaultGithub.ts';

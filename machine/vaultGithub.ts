@@ -41,19 +41,14 @@ export class OwnGithub {
   private expects = false;
   private arrived: () => void = () => undefined;
   private first: Promise<void> = Promise.resolve();
+  private answer: Promise<void> = Promise.resolve();
 
   /** The daemon calls this once at its start: from here a first call waits up to `waitMs` for the portal's token. */
   start(log: (line: string) => void, waitMs = FIRST_TOKEN_WAIT_MS): void {
     this.log = log;
     this.expects = true;
-    this.first = new Promise((resolve) => {
-      const t = setTimeout(resolve, waitMs);
-      t.unref?.();
-      this.arrived = () => {
-        clearTimeout(t);
-        resolve();
-      };
-    });
+    this.answer = new Promise((resolve) => (this.arrived = resolve));
+    this.first = this.answered(waitMs);
   }
 
   set(t: OwnGithubToken): void {
@@ -67,6 +62,22 @@ export class OwnGithub {
   /** Settles when the portal has sent its first answer, or the wait for it is over. */
   ready(): Promise<void> {
     return this.first;
+  }
+
+  /**
+   * Settles when the portal has sent its first answer, however long that takes, or after `maxMs`. For what can wait for a
+   * link that comes up late (LothLaptop's token came 91 s and 117 s after two starts), so it never runs on the computer's login.
+   */
+  answered(maxMs?: number): Promise<void> {
+    if (maxMs === undefined) return this.answer;
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, maxMs);
+      t.unref?.();
+      void this.answer.then(() => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
   }
 
   get token(): string | undefined {
@@ -118,6 +129,6 @@ export function ownGithub(): OwnGithub {
 export function useVaultGithub(log: (line: string) => void, waitMs?: number): void {
   const vault = ownGithub();
   vault.start(log, waitMs);
-  setOwnGhEnv((what) => vault.env(what));
+  setOwnGhEnv((what) => vault.env(what), (maxMs) => vault.answered(maxMs));
   setNetGitEnv({ ready: () => vault.ready(), env: (args, env) => vault.gitEnv(args, env) });
 }
