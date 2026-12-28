@@ -1554,6 +1554,8 @@ export class Agents {
     this.orchestrators = new Orchestrators({
       attachments: (ids) => this.attachmentsFor(ids),
       workLive: () => this.workLive(),
+      // Without the computers' room, which costs 0.6 to 2 s and changes no answer read here (w11141).
+      workLiveOf: (of) => this.workLiveNow(of, 'none'),
       holdMachine: (a, by, workId) => this.holdMachine(a, by, workId),
       holdReadback: (machine) => this.holdReadbackOf(machine),
       holdAskState: (a) => this.holdAskState(a),

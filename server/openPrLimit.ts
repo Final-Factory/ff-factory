@@ -3,10 +3,12 @@
 // lands before new work begins (lothsahn, 2026-12-27: "Let's do your recommendations including limiting the number of open
 // prs"). This file decides; Orchestrators.openPrPass and openPrStart hold and release.
 
-import { gatesOf } from '../shared/blockers.ts';
+import { gatesOf, onRequest } from '../shared/blockers.ts';
 import { readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, priorityRank, type WorkItem } from '../shared/types.ts';
+import type { WorkLive } from '../shared/workState.ts';
 import { failureOf } from './failurePriority.ts';
+import { requestIdsIn, titleIdsIn } from './ledgerRules.ts';
 import { startProblem, capacityOrder } from './work.ts';
 
 export type OpenPrLimit = number | 'off';
@@ -27,11 +29,25 @@ export const OPEN_PR_TURN_MS = 30 * 60_000;
 /** The most held requests one look lets go: the rest go in the next minutes, highest first. */
 export const OPEN_PR_RELEASES = 25;
 
-/** What the collector read of a repository: `newest` is its highest open pull request number, which tells a later one apart. */
+/** How long the live states of started requests are kept: as long as a count, so both are of about the same moment. */
+export const OPEN_PR_LIVE_MS = 5 * 60_000;
+
+/**
+ * What the collector read of a repository: `newest` is its highest open pull request number, which tells a later one apart;
+ * `names` the requests its open pull requests name (openPrNames), absent from a count kept by an older portal.
+ */
 export interface OpenPrCount {
   at: string;
   open: number;
   newest: number;
+  names?: string[];
+}
+
+/** The requests an open pull request is for: its `Request:` and `Part of:` lines, its title's ids and its branch's. */
+export function openPrNames(p: { title?: unknown; body?: unknown; branch?: unknown }): string[] {
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const branch = [...text(p.branch).matchAll(/(?<![a-z0-9])w\d+(?![a-z0-9])/gi)].map((m) => m[0].toLowerCase());
+  return [...new Set([...requestIdsIn(text(p.body)), ...titleIdsIn(text(p.title)).ids, ...branch])];
 }
 
 export interface RepoLimit {
@@ -169,9 +185,42 @@ export const firstStart = (w: WorkItem): number | undefined => {
   return at.length ? Math.min(...at) : undefined;
 };
 
+/** Whether a started request with no pull request yet can take a place: not one that opens none, or started a day ago. */
+export function mayOpenPr(w: WorkItem, key: string, now: number): boolean {
+  if (!hadWorker(w) || prsIn(w, key).length || w.status === 'stalled' || w.report || w.pair || w.timedLeg || w.diskCleanup) return false;
+  const since = firstStart(w);
+  return since !== undefined && now - since < OPEN_PR_PENDING_MS;
+}
+
+/**
+ * Whether a started request is being worked on, so its pull request is on its way (w11769). One that waits on another
+ * request, a date or a person, is paused, or sleeps until a check-in opens none until it works again, and counts again then:
+ * about 16 of 23 places were held by such requests while new work waited (an orchestrator's list, 2026-12-28). A wait in a computer's queue or for an ffu
+ * build slot is short and ends in more work, so it keeps its place. With no live state known, it does too.
+ */
+export function atWork(w: WorkItem, live: WorkLive | undefined, midTurn: boolean): boolean {
+  if (!live) return true;
+  if (live.state === 'queued') return true;
+  if (live.state === 'working') return !live.inReview && !live.backlog;
+  if (live.state !== 'blocked') return false;
+  const gates = gatesOf(w);
+  return midTurn || (gates.length > 0 && gates.every((g) => g.kind === 'ffuslot'));
+}
+
+/** One of each group that shares a worker: it opens their pull requests one after another. */
+function onePerWorker(of: readonly WorkItem[]): WorkItem[] {
+  const seen = new Set<string>();
+  return of.filter((w) => {
+    const workers = w.sessionIds.filter((id) => onRequest(w, id));
+    const shared = workers.some((id) => seen.has(id));
+    for (const id of workers) seen.add(id);
+    return !shared;
+  });
+}
+
 /**
  * What one repository may start now. `of` is every open request for it; `candidates` those of them the limit places (not
- * exempt); `turns` how long each has been free to start without starting; `last` when each had its turn or was last let go.
+ * exempt); `atWork` whether a started one is being worked on (atWork above); `turns` how long each has been free to start without starting; `last` when each had its turn or was last let go.
  */
 export function planOpenPrs(x: {
   key: string;
@@ -181,6 +230,7 @@ export function planOpenPrs(x: {
   of: readonly WorkItem[];
   candidates: readonly WorkItem[];
   underWay: (id: string) => boolean;
+  atWork?: (w: WorkItem) => boolean;
   turns: ReadonlyMap<string, number>;
   last: ReadonlyMap<string, number>;
 }): OpenPrPlan {
@@ -191,15 +241,10 @@ export function planOpenPrs(x: {
   let what: string;
   let unknown: string | undefined;
   if (count && age! <= OPEN_PR_COUNT_OLD_MS) {
-    const coming = x.of.filter((w) => {
-      if (!hadWorker(w)) return false;
-      const prs = prsIn(w, key);
-      if (prs.length) return prs.some((p) => p.state === 'open' && p.number > count.newest);
-      if (w.status === 'stalled' || w.report || w.pair || w.timedLeg || w.diskCleanup) return false;
-      const since = firstStart(w);
-      return since !== undefined && now - since < OPEN_PR_PENDING_MS;
-    });
-    const pending = coming.length + starting.length;
+    const opened = x.of.filter((w) => hadWorker(w) && prsIn(w, key).some((p) => p.state === 'open' && p.number > count.newest));
+    const named = new Set(count.names);
+    const coming = onePerWorker(x.of.filter((w) => mayOpenPr(w, key, now) && !named.has(w.id.toLowerCase()) && (x.atWork?.(w) ?? true)));
+    const pending = opened.length + coming.length + starting.length;
     room = Math.max(0, limit - count.open - pending);
     what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (placement.openPrLimit)${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
   } else {
