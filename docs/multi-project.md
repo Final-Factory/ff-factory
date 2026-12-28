@@ -322,7 +322,12 @@ attachment is written, always hold. The table is what `on` gives:
   - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
     (`workersReach`) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
     minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:
-    `openSync` and `createWriteStream` are refused there, and said once in the log.
+    `openSync` and `createWriteStream` are refused there, and said once in the log. Where the runs write is remembered and
+    looked at again every ten seconds off the event loop (machine/diskLook.ts, w11743). A question that meets an error keeps
+    its last answer and is asked again soon; after five looks in a row with no answer at all (each question has a minute)
+    nothing more is started in the fence until the disk answers, and the log says `disk look:`. Where the call's own path really
+    leads is asked anew each time, off the loop too for a call that answers later (`fs.promises`, a callback). A `*Sync`
+    call and `createWriteStream` still ask in place, so on a slow disk prefer the others.
   - *What such a program is given:* a node gets a short list of plain variables and nothing else. `git` loses every variable
     whose name looks like a credential's, the daemon's own token first, since a program planted in a clone inherits them. It
     keeps the GitHub login it fetches with, which a run that is lent one has itself.
@@ -987,9 +992,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     note it rewrites, and what is not known is kept. A worker can write the last two, so they are a hint, never a permission.
   - **Whose what has no label is** (w11567, `machine/ownerRecord.ts`): an agent from before the labels, one whose host folder is
     gone, and every light folder. Each daemon writes its own down in `owners.json` in its app folder, which no worker can write
-    to: at its start every agent in its hosts folder, then each agent it starts, and every 15 s its light folders (on a root it
-    shares, those it made). An agent two scopes claim counts as nobody's. An agent not seen for 60 days leaves it. What is asked
-    of an agent (`machine/door.ts`) goes by its label, else by this record.
+    to: at its start every agent in its hosts folder, then each agent it starts, a light folder when it makes one, and every 15 s
+    all its light folders (on a root it shares, those it made). An agent two scopes claim counts as nobody's. An agent not seen
+    for 60 days leaves it. What is asked of an agent (`machine/door.ts`) goes by its label, else by this record; of a light folder
+    or a file in it, by this record. A late stop of an agent that no longer runs here and that nothing names finds nothing to do
+    and is let through, its removal only once no host or temp folder of it is left.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
@@ -1034,12 +1041,18 @@ the page used to show a login form for it, a second sign-in that could not work.
     a line `door: ...` says once what would be. `computer` refuses all but the owned things, `on` those too, `off` looks at
     nothing. A sender that waits for an answer gets one. While each daemon has one portal, only a thing labelled as another
     project's can be refused; a project's own daemon logs which types it still gets that the main daemon would refuse, and those
-    need another way before a project moves inside. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
+    need another way before a project moves inside. That daemon also keeps `<app folder>/door.json` (`machine/doorRecord.ts`): what
+    of its own work the door would refuse, and when a message to an agent, a stop and a clean-up of its own first went through.
+    `notReady` reads it: a project may move inside only once all three went through and nothing was unclear since. A start after an
+    unclear one begins again; the log says `door: ... it may move into the shared daemon`. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
   - **What each portal said** (w11567, `machine/portalFacts.ts`): its lists of workers, check-ins, owners and closed workers, its
     limits and pool settings, what is not sent to it yet and the tool calls that wait for it are one record per project. A
     question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
     until every portal sent them, no worker a stranger or removed while any portal lists it. A daemon has one portal today and
     refuses a second; a step that has not been told which portal it means throws with several.
+    Its workers' priorities, its bar on heavy work and its hold on game players (`bench_priorities`) are in that record too, and are
+    put together as for two daemons on one root (`machine/sharedBench.ts`): a hold either sets holds for the computer. Of
+    `personPlay` only the main portal's counts.
   - **One id is one worker** (w11567, `idTaken`): a worker's id is eight characters its portal draws, and its host folder, temp
     folder, notes and slots go by it alone. So that they need no new names, a start is refused when another portal of the same
     daemon has a worker of that id (about one pair in four billion); that message fails with words to start a new worker. While

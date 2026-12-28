@@ -6,7 +6,7 @@ import { testsAsDaemon } from '../server/lowRunTest.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { ELEVATED, fencedSession } from './fencedTestKit.ts';
 
-/** Every test of `<name>.test.ts` in this folder passes under a daemon's token, but for `skipped` of them. */
+/** Every test of `<name>.test.ts` (a path from this folder) passes under a daemon's token, but for `skipped` of them. */
 export function holdsAsDaemon(t: TestContext, names: string[], skipped: number): void {
   const inside = fencedSession();
   if (inside) return t.skip(inside);

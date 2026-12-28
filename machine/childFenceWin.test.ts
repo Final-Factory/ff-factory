@@ -1,5 +1,5 @@
 /**
- * The live worker-fence tests (childGit.test.ts, fenceGuard.test.ts, childFenceStart.test.ts; w11555) as a signed-in person's daemon runs them on
+ * The live worker-fence tests (childGit.test.ts, fenceGuard.test.ts, childFenceStart.test.ts, fenceOffLoop.test.ts; w11555, w11743) as a signed-in person's daemon runs them on
  * Windows: a Medium token with Administrators deny-only and no privilege but SeChangeNotify. A GitHub runner's own token
  * passes every integrity label, so there they skip, and this is their only run.
  * Those of closedFenced.test.ts and closedFencedPush.test.ts (w11561) are run by childFenceClosedWin.test.ts (w11727).
@@ -17,7 +17,7 @@ import { fencedSession, win } from './fencedTestKit.ts';
 
 test('the live fence tests hold for an unelevated daemon', { skip: !win && 'needs Windows', timeout: 290_000 }, (t) =>
   // One is left out on Windows: the junction swapped again and again (childGit.test.ts).
-  holdsAsDaemon(t, ['childGit', 'fenceGuard', 'childFenceStart'], 1));
+  holdsAsDaemon(t, ['childGit', 'fenceGuard', 'childFenceStart', 'fenceOffLoop', '../server/w11567ProjectRun'], 1));
 
 /** Runs a diskpart script (elevated only, as a GitHub runner is). */
 const diskpart = (dir: string, lines: string[]) => {

@@ -38,14 +38,14 @@ test('w7024: the socket is used only when it and every folder above it are root\
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('w7024: without the root helper the daemon says so and tries again in an hour; off connects to nothing', async () => {
+test('w7024: without the root helper the daemon says so and tries again in a minute; off connects to nothing', async () => {
   const appDir = tmpDir('rlmac-');
   const lines: string[] = [];
   const r = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), macSocket: path.join(appDir, 'none.sock') });
   assert.equal(r.enabled, true);
   r.start();
   r.stop();
-  assert.ok(lines.some((l) => /^read log: off for now, the root helper is not installed \(no socket at .*\); tried again in an hour/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /^WARNING: read log: off for now, the root helper is not installed \(no socket at .*\); tried again in a minute/.test(l) && l.startsWith('WARNING: ')), lines.join('\n'));
   let tried = 0;
   const off = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'off', platform: 'darwin', hosts: () => [], log: () => undefined, macTrust: () => (tried++, undefined) });
   assert.equal(off.enabled, false);
@@ -112,8 +112,9 @@ test('w7024: the daemon speaks to the root helper over its socket: allowlist, wo
   assert.ok(lines.some((l) => /its first minute saw 9 file opens/.test(l)));
   // the helper drops the connection (restarted): tried again in a minute
   c.destroy();
-  await until(() => lines.some((l) => /closed its pipe; tried again in a minute/.test(l)));
-  assert.ok(lines.some((l) => /tried again in a minute/.test(l)), lines.join('\n'));
+  const dropped = 'WARNING: read log: off for now, the elevated helper closed its pipe; tried again in a minute (warn only: nothing is refused either way)';
+  await until(() => lines.includes(dropped));
+  assert.ok(lines.includes(dropped), lines.join('\n'));
   r.stop();
   await srv.close();
   fs.rmSync(appDir, { recursive: true, force: true });
@@ -125,7 +126,7 @@ test('w7024: a socket that closes before its hello, refuses this daemon, or says
   for (const [act, want, again] of [
     [(c: net.Socket) => c.destroy(), /^WARNING: .*closed the socket before its hello/, /tried again in a minute/],
     [refuse, /^WARNING: .*the root helper \S+ refused this daemon: not the daemon job/, /tried again in a minute/],
-    [(c: net.Socket) => c.write('{"event":"hello","protocol":99}\n'), /speaks protocol 99/, /tried again in an hour/],
+    [(c: net.Socket) => c.write('{"event":"hello","protocol":99}\n'), /^WARNING: .*speaks protocol 99/, /tried again in a minute/],
   ] as const) {
     const srv = await fakeServer(appDir, (c) => act(c));
     const lines: string[] = [];
@@ -137,6 +138,90 @@ test('w7024: a socket that closes before its hello, refuses this daemon, or says
     await srv.close();
     if (process.platform !== 'win32') fs.rmSync(srv.sock, { force: true });
   }
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+const DAY = Date.parse('2026-11-29T12:00:00Z');
+const off = (why: RegExp) => new RegExp(`^WARNING: read log: off for now, ${why.source}.*; tried again in a minute \\(warn only`);
+
+test('w11752: a missing helper is tried again after a minute, and the same reason is written once an hour', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const appDir = tmpDir('rlmac-');
+  const lines: string[] = [];
+  let tried = 0;
+  let now = DAY;
+  const r = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), now: () => new Date(now), macTrust: () => (tried++, 'no socket') });
+  r.start();
+  const step = (ms: number) => ((now += ms), t.mock.timers.tick(ms));
+  step(59_999);
+  assert.equal(tried, 1);
+  step(1);
+  assert.equal(tried, 2);
+  for (let i = 0; i < 58; i++) step(60_000);
+  assert.equal(tried, 60, 'every minute');
+  assert.equal(lines.length, 1, lines.join('\n'));
+  step(60_000);
+  assert.equal(lines.length, 2, 'said again after an hour');
+  for (const l of lines) assert.match(l, off(/the root helper is not installed \(no socket;/));
+  r.stop();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w11752: a helper that does not answer, and a start that throws, are warned and tried again in a minute', async (t) => {
+  const appDir = tmpDir('rlmac-');
+  const srv = await fakeServer(appDir, () => undefined);
+  const lines: string[] = [];
+  const base = { appDir, root: '/Users/me/ffw', mode: 'warn' as const, platform: 'darwin' as const, hosts: () => [], log: (l: string) => lines.push(l), macSocket: srv.sock };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const silent = new ReadLog({ ...base, macTrust: () => undefined });
+  silent.start();
+  t.mock.timers.tick(10_000);
+  silent.stop();
+  assert.match(lines.at(-1)!, off(/the root helper did not answer in 10 s/));
+  const broken = new ReadLog({ ...base, macTrust: () => { throw new Error('boom'); } });
+  broken.start();
+  broken.stop();
+  assert.match(lines.at(-1)!, off(/it failed to start: boom/));
+  t.mock.timers.reset();
+  await srv.close();
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w11752: a socket nothing listens on is warned and tried again in a minute', async () => {
+  const appDir = tmpDir('rlmac-');
+  const lines: string[] = [];
+  const r = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), macSocket: path.join(appDir, 'none.sock'), macTrust: () => undefined });
+  r.start();
+  await until(() => lines.length > 0);
+  r.stop();
+  assert.match(lines[0]!, off(/the root helper's socket: /));
+  fs.rmSync(appDir, { recursive: true, force: true });
+});
+
+test('w11752: a helper that keeps dropping stays on the minute, and neither its warning nor its running line fills the log; a steady run is news again', async () => {
+  const appDir = tmpDir('rlmac-');
+  const srv = await fakeServer(appDir, (c) => c.write(`{"event":"hello","protocol":${READ_LOG_PROTOCOL}}\n{"event":"ready"}\n`));
+  const lines: string[] = [];
+  let now = DAY;
+  const r = new ReadLog({ appDir, root: '/Users/me/ffw', mode: 'warn', platform: 'darwin', hosts: () => [], log: (l) => lines.push(l), now: () => new Date(now), macSocket: srv.sock, macTrust: () => undefined });
+  const running = () => lines.filter((l) => l.startsWith('read log: running')).length;
+  const warned = () => lines.filter((l) => off(/the elevated helper closed its pipe/).test(l)).length;
+  const internals = r as unknown as { child?: unknown; readyAt: number };
+  const drop = async (after: number) => {
+    r.start();
+    await until(() => internals.readyAt > 0);
+    now += after;
+    srv.conns.at(-1)!.destroy();
+    await until(() => !internals.child);
+  };
+  for (let i = 0; i < 6; i++) await drop(1000);
+  assert.equal(warned(), 1, lines.join('\n'));
+  assert.equal(running(), 4, 'the first three, then once an hour');
+  assert.ok(!lines.some((l) => l.includes('an hour')), lines.join('\n'));
+  await drop(11 * 60_000);
+  assert.equal(warned(), 2, lines.join('\n'));
+  r.stop();
+  await srv.close();
   fs.rmSync(appDir, { recursive: true, force: true });
 });
 

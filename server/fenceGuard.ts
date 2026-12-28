@@ -242,6 +242,20 @@ function realPlace(p: string): string {
 
 const reached = (p: string): boolean => workersReach(p) || workersReach(realPlace(p));
 
+const realSoon = fs.promises.realpath;
+/** realPlace() off the event loop: libuv's realpath, as `native` is. */
+async function realPlaceLater(p: string): Promise<string> {
+  for (let d = path.dirname(p); ; d = path.dirname(d)) {
+    try {
+      return path.join(await realSoon(d), path.relative(d, p));
+    } catch {
+      if (path.dirname(d) === d) return p;
+    }
+  }
+}
+/** reached() for a call that has its answer later (w11743): on a busy disk the realpath of one held the daemon for seconds. */
+const reachedLater = async (p: string, l = gitLauncherNow()): Promise<boolean> => workersReach(p, l) || workersReach(await realPlaceLater(p), l);
+
 /** One argument as the helper can read it; throws for what JSON cannot carry. */
 function carried(v: unknown): unknown {
   if (v === undefined || v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v;
@@ -283,11 +297,21 @@ const reading = new AsyncLocalStorage<readonly string[] | undefined>();
  * `work` awaits on this thread; the check threads (startChecks.ts) and other programs read as before. With no launcher: plain.
  */
 export function readFenced<T>(own: readonly string[], work: () => T): T {
+  const reach = gitLauncherNow() && own.find((d) => reached(path.join(d, 'x')));
+  if (reach !== undefined) throw runsWriteIn(reach);
+  return fencedReads(own, work);
+}
+const runsWriteIn = (d: string) => new Error(`runs can write in ${d}, so what is there is not read outside the fence (w11561)`);
+function fencedReads<T>(own: readonly string[], work: () => T): T {
   if (!gitLauncherNow()) return work();
   if (!undo) throw new Error('the file calls of this process are not wrapped, so its reads cannot be fenced (w11561)');
-  const reach = own.find((d) => reached(path.join(d, 'x')));
-  if (reach !== undefined) throw new Error(`runs can write in ${reach}, so what is there is not read outside the fence (w11561)`);
   return reading.run(own.map((d) => path.resolve(d)), work);
+}
+
+/** readFenced() for work that answers later: the look at `own` too is off the event loop (w11743). */
+export async function readFencedLater<T>(own: readonly string[], work: () => Promise<T>): Promise<T> {
+  if (gitLauncherNow()) for (const d of own) if (await reachedLater(path.join(d, 'x'))) throw runsWriteIn(d);
+  return fencedReads(own, work);
 }
 
 /** `work` reading as the daemon does everywhere else: for a look that only decides something and needs this account's rights. */
@@ -402,21 +426,40 @@ interface Passed {
 }
 
 /** The call to pass on, or undefined when it changes nothing a run reaches. Throws when it may not be made at all. */
-function passed(fn: string, args: unknown[]): Passed | undefined {
+function passed(fn: string, args: unknown[], reach = reached, isDir = isDirNow): Passed | undefined {
   const spots = CHANGES[fn];
   // What a run may have put at the source would be read with this account's rights, into a place of the daemon's own.
-  if ((fn === 'copyFile' || fn === 'cp') && fencedPath(args[0]) !== undefined && !reached(pathOf(args[1]) ?? '')) throw eperm(fn, String(args[0]), 'a copy out of the worker fence is not made here (w11561)');
-  const at = spots.map((i) => pathOf(args[i])).find((p) => p !== undefined && reached(p));
+  if ((fn === 'copyFile' || fn === 'cp') && fencedPath(args[0]) !== undefined && !reach(pathOf(args[1]) ?? '')) throw eperm(fn, String(args[0]), 'a copy out of the worker fence is not made here (w11561)');
+  const at = spots.map((i) => pathOf(args[i])).find((p) => p !== undefined && reach(p));
   if (at === undefined) return undefined;
   // Made already: most mkdirs are, and looking changes nothing.
-  if (fn === 'mkdir' && (args[1] as { recursive?: boolean } | undefined)?.recursive && fs.lstatSync(at, { throwIfNoEntry: false })?.isDirectory()) return { fn: '', at, args: [] };
+  if (fn === 'mkdir' && (args[1] as { recursive?: boolean } | undefined)?.recursive && isDir(at)) return { fn: '', at, args: [] };
   const given = args.map((v, i) => (spots.includes(i) || (i === 0 && ['copyFile', 'cp', 'link'].includes(fn)) ? (pathOf(v) ?? v) : v));
-  if (fn === 'copyFile' && !reached(given[0] as string)) return { fn, at, args: given, from: given[0] as string };
+  if (fn === 'copyFile' && !reach(given[0] as string)) return { fn, at, args: given, from: given[0] as string };
   try {
     return { fn, at, args: given.map(carried) };
   } catch (e) {
     throw eperm(fn, at, (e as Error).message);
   }
+}
+
+const isDirNow = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
+/**
+ * passed() for a call that has its answer later (w11743): the same answer, what it asks the disk asked off the event loop. All its
+ * paths are judged by the folders as they were when it was made: where the runs write can change between two of them.
+ */
+async function passedLater(fn: string, args: unknown[]): Promise<Passed | undefined> {
+  const l = gitLauncherNow();
+  const reach = new Map<string, boolean>();
+  for (const i of [...CHANGES[fn]!, ...(fn === 'copyFile' || fn === 'cp' ? [0] : [])]) {
+    const p = pathOf(args[i]);
+    if (p !== undefined && !reach.has(p)) reach.set(p, await reachedLater(p, l));
+  }
+  const c = passed(fn, args, (p) => reach.get(p) ?? workersReach(p, l), () => false);
+  if (c?.fn !== 'mkdir' || !(args[1] as { recursive?: boolean } | undefined)?.recursive) return c;
+  const there = await fs.promises.lstat(c.at).then((s) => s.isDirectory(), () => false);
+  return there ? { fn: '', at: c.at, args: [] } : c;
 }
 
 const COPY = `const fs = require('node:fs'); const [to, mode, excl] = process.argv.slice(1);
@@ -656,19 +699,25 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
     on[name] = Object.assign(make(plain), plain);
   };
   const told = new Set<string>();
+  const refused = (what: string, e: unknown): unknown => {
+    const { code, path: p } = e as { code?: string; path?: string };
+    const key = `${what} ${p ? path.dirname(p) : ''}`;
+    if (code === 'EPERM' && !told.has(key) && told.size < 200) {
+      told.add(key);
+      say(`worker fence: ${(e as Error).message}`);
+    }
+    return e;
+  };
   const checked = <T>(what: string, work: () => T): T => {
     try {
       return work();
     } catch (e) {
-      const { code, path: p } = e as { code?: string; path?: string };
-      const key = `${what} ${p ? path.dirname(p) : ''}`;
-      if (code === 'EPERM' && !told.has(key) && told.size < 200) {
-        told.add(key);
-        say(`worker fence: ${(e as Error).message}`);
-      }
-      throw e;
+      throw refused(what, e);
     }
   };
+  const checkedLater = <T>(what: string, work: Promise<T>): Promise<T> => work.catch((e: unknown) => Promise.reject(refused(what, e)));
+  /** What `make` answers for a call it leaves to the plain one after all. */
+  const PLAIN = Symbol('plain');
   const callback = (plain: Fn, make: (args: unknown[]) => Promise<unknown> | undefined): Fn =>
     function (this: unknown, ...args: unknown[]) {
       const done = args.at(-1);
@@ -680,22 +729,23 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
         p = Promise.reject(e as Error);
       }
       if (!p) return plain.apply(this, args);
-      p.then((v) => process.nextTick(done as Fn, null, v), (e) => process.nextTick(done as Fn, e));
+      p.then((v) => (v === PLAIN ? plain.apply(this, args) : process.nextTick(done as Fn, null, v))).catch((e) => process.nextTick(done as Fn, e));
     };
 
   for (const fn of Object.keys(CHANGES)) {
-    const start = (args: unknown[]) => {
-      const c = checked(fn, () => passed(fn, args));
-      return c && pass(c);
+    const start = async (args: unknown[]): Promise<unknown> => {
+      const c = await checkedLater(fn, passedLater(fn, args));
+      return c ? pass(c) : PLAIN;
     };
     wrap(sync, `${fn}Sync`, (plain) => (...args) => {
       const c = checked(fn, () => passed(fn, args));
       return c ? passSync(c) : plain(...args);
     });
-    wrap(sync, fn, (plain) => callback(plain, start));
+    // With no launcher the plain call, at once.
+    wrap(sync, fn, (plain) => callback(plain, (args) => (gitLauncherNow() ? start(args) : undefined)));
     wrap(later, fn, (plain) => async (...args) => {
-      const p = start(args);
-      return p ? await p : plain(...args);
+      const v = gitLauncherNow() ? await start(args) : PLAIN;
+      return v === PLAIN ? plain(...args) : v;
     });
   }
   // The reads of work in readFenced(), and only those.
@@ -742,22 +792,28 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
     if (p !== undefined) throw eperm(what, p, 'it has no form that reads inside the worker fence (w11561)');
   };
   for (const [on, name] of [[sync, 'opendirSync'], [sync, 'opendir'], [later, 'opendir'], [sync, 'openAsBlob']] as const) wrap(on, name, (plain) => (...args) => (noRead(name, args[0]), plain(...args)));
+  const noWrite = (what: string, p: string) => checked(what, () => { throw eperm(what, p, "a project's daemon opens no file for writing where its runs can write"); });
   const refuse = (what: string, v: unknown) => {
     const p = pathOf(v);
-    if (p !== undefined && reached(p)) checked(what, () => { throw eperm(what, p, "a project's daemon opens no file for writing where its runs can write"); });
+    if (p !== undefined && reached(p)) noWrite(what, p);
+  };
+  const refuseLater = async (what: string, v: unknown): Promise<typeof PLAIN> => {
+    const p = pathOf(v);
+    if (p !== undefined && (await reachedLater(p))) noWrite(what, p);
+    return PLAIN;
   };
   for (const [on, name] of [[sync, 'openSync'], [sync, 'open'], [later, 'open']] as const) {
     wrap(on, name, (plain) => on === later
       ? async (...args) => {
           const p = writes(args[1]) ? pathOf(args[0]) : undefined;
-          if (p !== undefined && reached(p)) return openThere(p, args[1], args[2]);
+          if (p !== undefined && gitLauncherNow() && (await reachedLater(p))) return openThere(p, args[1], args[2]);
           const from = writes(args[1]) ? undefined : fencedPath(args[0]);
           return from !== undefined ? openThere(from, READ_FLAGS, undefined) : plain(...args);
         }
       : name === 'open'
         ? callback(plain, (args) => {
-            if (writes(args[1])) refuse('open', args[0]);
-            else noRead('open', args[0]);
+            if (writes(args[1])) return gitLauncherNow() ? refuseLater('open', args[0]) : undefined;
+            noRead('open', args[0]);
             return undefined;
           })
         : (...args) => {
@@ -770,7 +826,7 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
     if ((args[1] as { fd?: unknown } | undefined)?.fd == null) refuse('open', args[0]);
     return plain(...args);
   });
-  for (const fn of REFUSED) for (const [on, name] of [[sync, `${fn}Sync`], [later, fn]] as const) wrap(on, name, (plain) => (...args) => (refuse(fn, args[0]), plain(...args)));
+  for (const fn of REFUSED) for (const [on, name] of [[sync, `${fn}Sync`], [later, fn]] as const) wrap(on, name, (plain) => (on === later ? async (...args) => (await refuseLater(fn, args[0]), plain(...args)) : (...args) => (refuse(fn, args[0]), plain(...args))));
   syncBuiltinESMExports();
   laneFence(gitLauncherNow);
   return (undo = () => {
