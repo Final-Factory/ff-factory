@@ -291,7 +291,7 @@ import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/process
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { followListenerLog, WinSuspender } from './runnerDrain.ts';
 import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFileLater } from './loadRunners.ts';
-import { memGateNumbers, memGateOf, readMemTraffic, type MemGateNumbers, type MemSnapshot } from './memGate.ts';
+import { memGateNumbers, memGateOf, readMemTraffic, unityPlentyGB, type MemGateNumbers, type MemSnapshot } from './memGate.ts';
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
@@ -419,7 +419,7 @@ export interface DaemonConfig {
   /**
    * w11788: this computer's memory gate for idle CI runners (machine/memGate.ts MemGateNumbers), each key left out at its
    * default. Unset: biscuit is gated by the defaults, no other computer is; set on another, its ffu-* runners are gated.
-   * `plentyAvailGB` also decides when a Unity start ignores low free swap. Read at the daemon's start; a bad value: ignored whole.
+   * `plentyAvailGB` also decides when a Unity start ignores low free swap. Read at the daemon's start; one bad value: the defaults.
    */
   memGate?: Partial<MemGateNumbers>;
   /**
@@ -2673,7 +2673,7 @@ export class Daemon {
         : undefined;
     if (unityMemory) this.timers.push(setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref());
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
-    const memNumbers = memGateNumbers(cfg.memGate);
+    const memNumbers = memGateNumbers(cfg.memGate, os.totalmem() / 1024 ** 3);
     if (memNumbers.bad) log(memNumbers.bad);
     this.slots = new UnitySlots({
       dir: cfg.slotQueueDir ?? path.join(appDirOfConfig(cfg), 'slot-queue'),
@@ -2700,7 +2700,8 @@ export class Daemon {
       ramPct: () => this.ramPct(),
       ramWords: () => warnOnly('reading the commit figure', () => this.commitCheck.words(), log),
       memSnapshot: () => this.memSnapshot(),
-      plentyAvailGB: memNumbers.numbers.plentyAvailGB,
+      plentyAvailGB: (totalGB) => unityPlentyGB(cfg.memGate, totalGB),
+      swapFilling: () => this.loadGate?.swapFilling(),
       ciJobs: () => this.runningCiJobs(),
       // w10901: the job a timed run holds at its first step runs on the moment that run ends
       ciParked: () => (this.ciJobsSeen && Date.now() - this.ciJobsSeen.at < 2 * 60_000 ? this.ciJobsSeen.parked : undefined),
@@ -3205,9 +3206,10 @@ export class Daemon {
       },
       draining: (on) => winSuspender?.keep(on),
       settings: machineReal ? LOAD_GATES[cfg.id.toLowerCase()] : undefined,
-      memGate: machineReal ? memGateOf(cfg.id, cfg.memGate) : undefined,
-      mem: machineReal ? () => this.memSnapshot() : undefined,
-      memTraffic: machineReal ? () => readMemTraffic() : undefined,
+      memGate: machineReal ? memGateOf(cfg.id, cfg.memGate, os.totalmem() / 1024 ** 3) : undefined,
+      memNumbers: memNumbers.numbers,
+      mem: () => this.memSnapshot(),
+      memTraffic: () => readMemTraffic(),
       procs: machineReal ? () => pd.procs() : async () => [],
       freshProcs: machineReal ? () => realUnityDeps(platform).procs() : async () => [],
       cpu: cpuSampler(),

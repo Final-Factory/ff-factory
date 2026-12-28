@@ -10,22 +10,24 @@
 // neither has a recorded history to set a limit from. The gate's lines log pswpout and the pressure so that one exists.
 import fs from 'node:fs';
 import { readLinuxPsi } from '../server/loopWatch.ts';
+import { UNITY_MEM_SHARE } from '../shared/unityMemory.ts';
 
 /** The numbers of a gate, in GB of available RAM and free swap. */
 export interface MemGateNumbers {
   /** Close when available RAM falls below this. */
   pauseBelowAvailGB: number;
-  /** Open once available RAM reaches this. Low free swap closes the gate below it. */
+  /** Open once available RAM reaches this. */
   resumeAtAvailGB: number;
-  /** Free swap below this is low: it closes the gate while available RAM is under resumeAtAvailGB. */
+  /** Free swap below this closes the gate while available RAM is under plentyAvailGB. */
   pauseBelowSwapGB: number;
   /** Free swap below this keeps a closed gate closed while available RAM is under plentyAvailGB. */
   resumeAtSwapGB: number;
   /** Available RAM from which free swap is ignored, here and for Unity starts (machine/unitySlots.ts). */
   plentyAvailGB: number;
-  /** Free swap falling by this much within swapFillMs closes the gate, whatever RAM is available. */
+  /** Free swap falling by this much within windowSeconds closes the gate, whatever RAM is available. */
   swapFillGB: number;
-  swapFillMs: number;
+  /** The fill's window, and how long every look must be good before a closed gate opens. */
+  windowSeconds: number;
 }
 
 export interface MemGateSettings extends MemGateNumbers {
@@ -51,7 +53,7 @@ export interface MemTraffic {
 /**
  * pauseBelowAvailGB: a CI job's 10 GB and 3 GB to spare (w10285). plentyAvailGB: under the 16.1 GB measured above, over the
  * 15.7 GB biscuit had a minute before two memory kills (2026-12-24 12:36Z). swapFillGB: under the 3.0 GB that went in 2
- * minutes before the kill of 2026-12-23 (03:42Z to 03:44Z); the minute's window is a guess.
+ * minutes before the kill of 2026-12-23 (03:42Z to 03:44Z). windowSeconds is a guess.
  */
 export const MEM_GATE_DEFAULTS: MemGateNumbers = {
   pauseBelowAvailGB: 13,
@@ -60,7 +62,7 @@ export const MEM_GATE_DEFAULTS: MemGateNumbers = {
   resumeAtSwapGB: 1.5,
   plentyAvailGB: 16,
   swapFillGB: 1,
-  swapFillMs: 60_000,
+  windowSeconds: 60,
 };
 
 export const BISCUIT_MEM_GATE: MemGateSettings = { ...MEM_GATE_DEFAULTS, runners: /^ffu-/i };
@@ -69,41 +71,90 @@ export const BISCUIT_MEM_GATE: MemGateSettings = { ...MEM_GATE_DEFAULTS, runners
 export const MEM_GATES: Record<string, MemGateSettings> = { biscuit: BISCUIT_MEM_GATE };
 
 /**
- * daemon.json `memGate` over the defaults. A value that is no positive number, or a set that contradicts itself (opening
- * below where it closes), is left out whole with `bad` saying so: a typing error never opens the gate.
+ * daemon.json `memGate` over the defaults. A value of the wrong kind, or a set that contradicts itself (opening below where
+ * it closes, or at more RAM than there is), is left out whole for the defaults, with `bad` saying why.
  */
-export function memGateNumbers(cfg: unknown): { numbers: MemGateNumbers; bad?: string } {
+export function memGateNumbers(cfg: unknown, totalGB = Infinity): { numbers: MemGateNumbers; bad?: string } {
   const numbers = { ...MEM_GATE_DEFAULTS };
   if (cfg === undefined) return { numbers };
-  const refuse = (why: string) => ({ numbers: { ...MEM_GATE_DEFAULTS }, bad: `daemon.json memGate is ignored: ${why}` });
+  const refuse = (why: string) => ({ numbers: { ...MEM_GATE_DEFAULTS }, bad: `daemon.json memGate: the defaults are used: ${why}` });
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return refuse('not an object');
   for (const [k, v] of Object.entries(cfg)) {
     if (!Object.hasOwn(MEM_GATE_DEFAULTS, k)) return refuse(`unknown key ${k}`);
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return refuse(`${k} is not a number over 0`);
     numbers[k as keyof MemGateNumbers] = v;
   }
+  if (numbers.windowSeconds < 10 || numbers.windowSeconds > 600) return refuse('windowSeconds is not between 10 and 600');
   if (numbers.resumeAtAvailGB < numbers.pauseBelowAvailGB) return refuse('resumeAtAvailGB is under pauseBelowAvailGB');
   if (numbers.plentyAvailGB < numbers.resumeAtAvailGB) return refuse('plentyAvailGB is under resumeAtAvailGB');
   if (numbers.resumeAtSwapGB < numbers.pauseBelowSwapGB) return refuse('resumeAtSwapGB is under pauseBelowSwapGB');
+  if (numbers.plentyAvailGB >= totalGB) return refuse(`plentyAvailGB is no less than this computer's ${totalGB.toFixed(1)} GB`);
   return { numbers };
 }
 
-/** This computer's gate: MEM_GATES' computers, and any whose daemon.json names a `memGate`. */
-export function memGateOf(id: string, cfg: unknown): MemGateSettings | undefined {
+/** This computer's gate: MEM_GATES' computers, and any whose daemon.json names a `memGate` (a bad one gates by the defaults). */
+export function memGateOf(id: string, cfg: unknown, totalGB?: number): MemGateSettings | undefined {
   const base = MEM_GATES[id.toLowerCase()];
-  const { numbers, bad } = memGateNumbers(cfg);
-  if (!base && (cfg === undefined || bad)) return undefined;
-  return { runners: (base ?? BISCUIT_MEM_GATE).runners, ...numbers };
+  if (!base && cfg === undefined) return undefined;
+  return { runners: (base ?? BISCUIT_MEM_GATE).runners, ...memGateNumbers(cfg, totalGB).numbers };
 }
 
-/** Whether free swap may be ignored: enough RAM is available. No reading is not enough. */
-export function memPlenty(availGB: number | undefined, plentyAvailGB = MEM_GATE_DEFAULTS.plentyAvailGB): boolean {
-  return availGB !== undefined && availGB >= plentyAvailGB;
+/**
+ * Available RAM from which a Unity start ignores free swap: the setting's, else the default, and on a larger computer no less than the
+ * share of its RAM one editor is given (shared/unityMemory.ts), since the default was measured on 26.5 GB.
+ */
+export function unityPlentyGB(cfg: unknown, totalGB: number): number {
+  const { numbers, bad } = memGateNumbers(cfg, totalGB);
+  const set = !bad && (cfg as Partial<MemGateNumbers> | undefined)?.plentyAvailGB;
+  return set || Math.max(numbers.plentyAvailGB, UNITY_MEM_SHARE * totalGB);
 }
 
-interface Sample extends MemTraffic {
+interface Look extends MemTraffic {
   at: number;
   swapFreeGB?: number;
+}
+
+/** The looks at memory of the last window, and the one before it: a late look still has something to compare with. */
+export class MemLooks {
+  private looks: Look[] = [];
+  private readonly fillGB: number;
+  readonly windowMs: number;
+  constructor(n: Pick<MemGateNumbers, 'swapFillGB' | 'windowSeconds'>) {
+    this.fillGB = n.swapFillGB;
+    this.windowMs = n.windowSeconds * 1000;
+  }
+
+  add(m: MemSnapshot, now: number, traffic?: MemTraffic): void {
+    const kept = this.looks.filter((l) => l.at <= now && now - l.at <= 2 * this.windowMs);
+    const older = kept.findLastIndex((l) => now - l.at >= this.windowMs);
+    this.looks = [...kept.slice(Math.max(0, older)), { at: now, swapFreeGB: m.swapTotalGB ? m.swapFreeGB : undefined, ...traffic }];
+  }
+
+  /** How far free swap has fallen from its highest in the held looks. */
+  filledGB(): number {
+    const last = this.looks.at(-1)?.swapFreeGB;
+    return last === undefined ? 0 : Math.max(...this.looks.flatMap((l) => l.swapFreeGB ?? [])) - last;
+  }
+
+  /** Whether swap fills quickly; undefined while the looks do not span a window, or are old. */
+  filling(now?: number): boolean | undefined {
+    if (this.filledGB() >= this.fillGB) return true;
+    const last = this.looks.at(-1);
+    if (now === undefined) return false;
+    return last && now - last.at <= this.windowMs / 2 && last.at - this.looks[0]!.at >= this.windowMs ? false : undefined;
+  }
+
+  /** Swap-out and memory pressure over the held looks, for the log. */
+  traffic(): string {
+    const a = this.looks[0];
+    const b = this.looks.at(-1);
+    if (!a || !b || b.at <= a.at) return '';
+    const ms = b.at - a.at;
+    const parts: string[] = [];
+    if (a.swapOutPages !== undefined && b.swapOutPages !== undefined) parts.push(`${b.swapOutPages - a.swapOutPages} pages swapped out`);
+    if (a.stallUs !== undefined && b.stallUs !== undefined) parts.push(`tasks waited for memory ${((b.stallUs - a.stallUs) / ms / 10).toFixed(1)}% of the time`);
+    return parts.length ? ` (last ${Math.round(ms / 1000)} s: ${parts.join(', ')})` : '';
+  }
 }
 
 export interface MemGateLook {
@@ -112,46 +163,37 @@ export interface MemGateLook {
   changed?: string;
 }
 
-/** Holds the looks of the last swapFillMs. */
 export class MemGate {
-  private samples: Sample[] = [];
   readonly settings: MemGateSettings;
+  /** Every look since then was good. Not kept over a restart: a gate found closed waits a whole window again. */
+  private good?: { since: number; last: number };
   constructor(settings: MemGateSettings) {
     this.settings = settings;
   }
 
-  look(m: MemSnapshot, closed: boolean, now: number, traffic?: MemTraffic): MemGateLook {
+  /** `looks` holds this look already. */
+  look(m: MemSnapshot, closed: boolean, now: number, looks: MemLooks): MemGateLook {
     const g = this.settings;
     const swapFreeGB = m.swapTotalGB ? m.swapFreeGB : undefined;
-    this.samples = this.samples.filter((s) => now - s.at <= g.swapFillMs && s.at <= now);
-    this.samples.push({ at: now, swapFreeGB, ...traffic });
-    const frees = this.samples.flatMap((s) => (s.swapFreeGB === undefined ? [] : [s.swapFreeGB]));
-    const filledGB = swapFreeGB === undefined ? 0 : Math.max(...frees) - swapFreeGB;
-    const filling = filledGB >= g.swapFillGB;
-    const under = (gb: number) => swapFreeGB !== undefined && swapFreeGB < gb;
+    const lowSwap = (gb: number) => swapFreeGB !== undefined && swapFreeGB < gb && m.availGB < g.plentyAvailGB;
+    const filling = !!looks.filling();
 
     if (closed) {
-      const swapHolds = under(g.resumeAtSwapGB) && !memPlenty(m.availGB, g.plentyAvailGB);
-      if (m.availGB < g.resumeAtAvailGB || swapHolds || filling) return { closed: true };
-      return { closed: false, changed: `memory recovered${this.traffic()}` };
+      if (m.availGB < g.resumeAtAvailGB || lowSwap(g.resumeAtSwapGB) || filling) {
+        this.good = undefined;
+        return { closed: true };
+      }
+      const unbroken = this.good && now >= this.good.last && now - this.good.last <= looks.windowMs;
+      this.good = { since: unbroken ? this.good!.since : now, last: now };
+      if (now - this.good.since < looks.windowMs) return { closed: true };
+      return { closed: false, changed: `memory good for ${g.windowSeconds} s${looks.traffic()}` };
     }
+    this.good = undefined;
     let why: string | undefined;
     if (m.availGB < g.pauseBelowAvailGB) why = `under ${g.pauseBelowAvailGB} GB available`;
-    else if (under(g.pauseBelowSwapGB) && m.availGB < g.resumeAtAvailGB) why = `swap under ${g.pauseBelowSwapGB} GB free with under ${g.resumeAtAvailGB} GB available`;
-    else if (filling) why = `swap filled by ${filledGB.toFixed(1)} GB within ${g.swapFillMs / 1000} s`;
-    return why ? { closed: true, changed: `${why}${this.traffic()}` } : { closed: false };
-  }
-
-  /** What the held looks saw of swap-out and memory pressure, for the log. */
-  private traffic(): string {
-    const a = this.samples[0]!;
-    const b = this.samples.at(-1)!;
-    const ms = b.at - a.at;
-    if (ms <= 0) return '';
-    const parts: string[] = [];
-    if (a.swapOutPages !== undefined && b.swapOutPages !== undefined) parts.push(`${b.swapOutPages - a.swapOutPages} pages swapped out`);
-    if (a.stallUs !== undefined && b.stallUs !== undefined) parts.push(`tasks waited for memory ${((b.stallUs - a.stallUs) / ms / 10).toFixed(1)}% of the time`);
-    return parts.length ? ` (last ${Math.round(ms / 1000)} s: ${parts.join(', ')})` : '';
+    else if (lowSwap(g.pauseBelowSwapGB)) why = `swap under ${g.pauseBelowSwapGB} GB free with under ${g.plentyAvailGB} GB available`;
+    else if (filling) why = `swap filled by ${looks.filledGB().toFixed(1)} GB in about ${g.windowSeconds} s`;
+    return why ? { closed: true, changed: `${why}${looks.traffic()}` } : { closed: false };
   }
 }
 
@@ -160,6 +202,7 @@ export function readMemTraffic(readFile?: (p: string) => string): MemTraffic | u
   if (!readFile && process.platform !== 'linux') return undefined;
   const out: MemTraffic = {};
   try {
+    // sync-ok: the kernel answers /proc from memory, never from a disk (as readLinuxPsi and memSnapshot)
     const m = /^pswpout (\d+)$/m.exec(readFile ? readFile('/proc/vmstat') : fs.readFileSync('/proc/vmstat', 'utf8'));
     if (m) out.swapOutPages = Number(m[1]);
   } catch {

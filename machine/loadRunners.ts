@@ -16,7 +16,7 @@
 // on GitHub (labels, registration) changes. What is suspended is kept in <root>/tmp-daemon/ci-load-gate.json (w8348), so a daemon
 // restarted while they are suspended resumes them.
 import os from 'node:os';
-import { MemGate, type MemGateSettings, type MemSnapshot, type MemTraffic } from './memGate.ts';
+import { MEM_GATE_DEFAULTS, MemGate, MemLooks, type MemGateNumbers, type MemGateSettings, type MemSnapshot, type MemTraffic } from './memGate.ts';
 import { daemonStateFile, readDaemonState, writeDaemonState, writeDaemonStateLater } from './daemonState.ts';
 import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensus } from './benchRunners.ts';
 import { startedText } from './hostGuard.ts';
@@ -115,7 +115,9 @@ export interface LoadGateDeps {
   settings: LoadGateSettings | undefined;
   /** w10285: memory admission gate for idle CI runners on low-RAM shared hosts. */
   memGate?: MemGateSettings;
-  /** w10285: current available RAM and swap snapshot, for memGate. */
+  /** w11788: the numbers swap's filling is read by where no gate is set (Unity starts ask, swapFilling). */
+  memNumbers?: MemGateNumbers;
+  /** w10285: current available RAM and swap snapshot, for memGate and swapFilling. */
   mem?(): MemSnapshot | undefined;
   /** w11788: swap-out and memory pressure counters, for the gate's log lines. */
   memTraffic?(): MemTraffic | undefined;
@@ -172,6 +174,7 @@ const sameRoot = (a: string, b: string) => a.replace(/\\/g, '/').replace(/\/+$/,
 export class LoadGate {
   private readonly d: LoadGateDeps;
   private readonly memGate?: MemGate;
+  private readonly memLooks: MemLooks;
   private st: LoadGateState;
   private ticking = false;
   private samples: { at: number; pct: number }[] = [];
@@ -198,6 +201,7 @@ export class LoadGate {
   constructor(d: LoadGateDeps) {
     this.d = d;
     this.memGate = d.memGate && new MemGate(d.memGate);
+    this.memLooks = new MemLooks(d.memGate ?? d.memNumbers ?? MEM_GATE_DEFAULTS);
     const s = d.read();
     const h = s?.hold;
     this.st = {
@@ -272,6 +276,11 @@ export class LoadGate {
     }
   }
 
+  /** w11788: whether this computer's swap fills quickly now; undefined: not known (just started, or no look lately). */
+  swapFilling(): boolean | undefined {
+    return this.memLooks.filling(this.d.now());
+  }
+
   /** The mean of the samples over the last `ms`, or undefined while fewer than `ms` of samples are held. */
   private mean(ms: number): number | undefined {
     const now = this.d.now();
@@ -320,23 +329,23 @@ export class LoadGate {
       }
     }
     const mg = this.memGate;
+    const m = this.d.mem?.();
+    if (m) this.memLooks.add(m, now, this.d.memTraffic?.());
     if (!mg) {
       if (this.st.memClosed) {
         this.st = { ...this.st, memClosed: false };
         this.d.write(this.st);
       }
     } else {
-      const m = this.d.mem?.();
       if (m) {
-        const wasClosed = !!this.st.memClosed;
-        const look = mg.look(m, wasClosed, now, this.d.memTraffic?.());
+        const look = mg.look(m, !!this.st.memClosed, now, this.memLooks);
         if (look.changed) {
           const n = mg.settings;
           const seen = `${m.availGB.toFixed(1)} of ${m.totalGB.toFixed(1)} GB RAM available${m.swapTotalGB ? `, swap ${m.swapFreeGB?.toFixed(1) ?? '?'} of ${m.swapTotalGB.toFixed(1)} GB free` : ''}`;
           const shutMin = this.st.since ? Math.round((now - Date.parse(this.st.since)) / 60_000) : undefined;
           this.st = { ...this.st, memClosed: look.closed, since: new Date(now).toISOString() };
           if (look.closed) {
-            this.d.log(`ci mem gate: ${seen}: ${look.changed}: idle CI runners wait until >= ${n.resumeAtAvailGB} GB RAM and >= ${n.resumeAtSwapGB} GB swap free, or >= ${n.plentyAvailGB} GB RAM whatever swap is free (w10285, w11788)`);
+            this.d.log(`ci mem gate: ${seen}: ${look.changed}: idle CI runners wait until >= ${n.resumeAtAvailGB} GB RAM and >= ${n.resumeAtSwapGB} GB swap free, or >= ${n.plentyAvailGB} GB RAM whatever swap is free, for ${n.windowSeconds} s (w10285, w11788)`);
           } else {
             why = `${look.changed}, ${seen}`;
             this.d.log(`ci mem gate: open again${shutMin !== undefined ? ` after ${shutMin} min` : ''}: ${why}`);

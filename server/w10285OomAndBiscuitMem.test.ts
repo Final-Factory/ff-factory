@@ -292,6 +292,7 @@ test('w10285: biscuit runner memory gate pauses idle ffu-biscuit listener under 
   const idleListener: Proc = { pid: 500, ppid: 1, name: 'Runner.Listener', cmd: `${R}/bin/Runner.Listener run` };
   const busyWorker: Proc = { pid: 501, ppid: 500, name: 'Runner.Worker', cmd: `${R}/bin/Runner.Worker spawnclient` };
   let procs: Proc[] = [idleListener];
+  let now = NOW;
   let mem: MemSnapshot = { availGB: 10.6, totalGB: 26.5, swapFreeGB: 0.6, swapTotalGB: 8.0 };
   const calls: string[] = [];
   let saved: LoadGateState | undefined;
@@ -308,7 +309,7 @@ test('w10285: biscuit runner memory gate pauses idle ffu-biscuit listener under 
     read: () => saved,
     write: (s) => { saved = s; },
     log: () => {},
-    now: () => NOW,
+    now: () => now,
   };
 
   const g = new LoadGate(deps);
@@ -317,9 +318,13 @@ test('w10285: biscuit runner memory gate pauses idle ffu-biscuit listener under 
   assert.deepEqual(calls, ['suspend:500']);
   assert.equal(g.state().memClosed, true);
 
-  // Worker build finishes (16.4 GB avail, 1.7 GB swap free): idle runner resumed.
+  // Worker build finishes (16.4 GB avail, 1.7 GB swap free): idle runner resumed once that has lasted a minute (w11788).
   mem = { availGB: 16.4, totalGB: 26.5, swapFreeGB: 1.7, swapTotalGB: 8.0 };
-  await g.tick();
+  for (const s of [5, 65]) {
+    assert.deepEqual(calls, ['suspend:500']);
+    now = NOW + s * 1000;
+    await g.tick();
+  }
   assert.deepEqual(calls, ['suspend:500', 'resume:500']);
   assert.equal(g.state().memClosed, false);
 
