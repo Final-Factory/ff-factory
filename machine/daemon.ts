@@ -1315,7 +1315,8 @@ const TEST_HISTORY_MS = 60_000;
 /** How often this Mac's own login's usage is polled until the portal says (usage_config: config usagePollMinutes). */
 const USAGE_DEFAULT_MINUTES = 15;
 // Never a Claude OAuth token in the daemon log (the launch spec carries the host's, server/secrets.ts).
-const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a.map((x) => (typeof x === 'string' ? redactSecrets(x) : redactValue(x))));
+// w11567: the lines of a project inside the main daemon's process name it, for they are in the main one's log.
+const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...(projectNow().inside ? [`[${projectNow().name}]`] : []), ...a.map((x) => (typeof x === 'string' ? redactSecrets(x) : redactValue(x))));
 
 /** w10397: a start prepared longer ago than this is checked again by runSpec: its folders may have changed since. */
 const PREPARED_RUN_MS = 60_000;
@@ -2429,10 +2430,14 @@ export class Daemon {
     return !this.children?.hasFullProfile();
   }
   readonly selfUpdate: SelfUpdater;
+  /** w11567: set for a project that shares the main daemon's process: what is the process's own (its watchers, its end) is the main one's. */
+  private readonly inside = projectNow().inside;
+  /** Ends this daemon: its process, or inside the main one's only itself. */
+  private readonly end = (code: number): void => (this.inside ? this.inside.end(code) : process.exit(code));
   /** How a restart over the link ends this process (its supervisor starts it again); tests replace it. */
   exitForRestart = () => {
     this.shutdown();
-    void this.exitWhenWritten().then(() => process.exit(0));
+    void this.exitWhenWritten().then(() => this.end(0));
   };
 
   /**
@@ -2481,7 +2486,7 @@ export class Daemon {
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
     // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
-    void exitAfterQuiet(this.quietReleased, () => process.exit(DAEMON_YIELD_EXIT), 500, 60_000, () => this.benchQuiet.suspendsSettled());
+    void exitAfterQuiet(this.quietReleased, () => this.end(DAEMON_YIELD_EXIT), 500, 60_000, () => this.benchQuiet.suspendsSettled());
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
@@ -6375,7 +6380,7 @@ export class Daemon {
       log(`agent hosts: could not look for them: ${(e as Error).message}`);
     }
     // w7132: this boot's earliest boot time, kept across daemon restarts, for the before-boot rule of the lock readers (pids.ts).
-    if (this.cfg.root) {
+    if (this.cfg.root && !this.inside) {
       initBootAnchor(bootAnchorFile(this.cfg.root));
       if (bootAnchorWarning) log(bootAnchorWarning);
     }
@@ -6749,35 +6754,7 @@ export class Daemon {
     // w5973 (w5998's review): the trusted bench copy is fetched at start, so the first tickets find it.
     if (this.cfg.root) void refreshTrustedBenchAsync({ appDir: appDirOfConfig(this.cfg), background: true }, this.cfg.root);
     this.timers.push(setInterval(this.timerFn('warmScopeProbes', () => void warmScopeProbes()), 60_000));
-    // w8416: a machine whose cores are all busy starved this loop past the portal's 45 s ping (BEAST, 2026-12-05); run above Normal.
-    log(raiseDaemonPriority());
-    this.loopWatch = new LoopWatch({ log: (l) => log(l), who: 'the daemon', stallLogMs: DAEMON_STALL_LOG_MS }).start();
-    // w6555: BEAST's loop was held 891 s on 2026-11-27 (w6546) and its log said nothing until it ended; this thread says it during.
-    const fw = freezeWatchSettings(this.cfg.freezeWatch);
-    // w6784: run-daemon.ps1 reads this marker to tell a daemon stuck mid-exit (BEAST, 2026-11-28: still there hours after the
-    // freeze watch's kill) from one at work; written just before the kill, and at every exit the process gets to run.
-    const endingMarker = process.platform === 'win32' ? path.join(appDirOfConfig(this.cfg), 'logs', DAEMON_ENDING_MARKER) : undefined;
-    if (endingMarker) {
-      process.once('exit', (code) => {
-        try {
-          fs.writeFileSync(endingMarker, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), why: `exit code ${code}` }));
-        } catch {
-          // The supervisor then waits as it did before w6784.
-        }
-      });
-    }
-    // w6792: tells run-daemon.ps1 this daemon works (linked to the portal), which ends a stuck episode before any reboot, and
-    // sends the portal what the supervisor wrote about rebooting this machine (machine/selfReboot.ts).
-    const rebootLogs = path.join(appDirOfConfig(this.cfg), 'logs');
-    this.timers.push(setInterval(this.timerFn('selfReboot', () => this.selfRebootTick(rebootLogs)), DAEMON_ALIVE_EVERY_MS));
-    void this.selfRebootTick(rebootLogs);
-    if (fw && process.env.FF_FREEZE_WATCH !== 'off') {
-      try {
-        this.freezeWatch = startFreezeWatch({ afterMs: fw.afterMin * 60_000, repeatMs: fw.repeatMin * 60_000, exitMs: fw.exitMin === false || process.env.FF_FREEZE_WATCH === 'log' ? 0 : fw.exitMin * 60_000, markerFile: endingMarker, onError: (e) => log(`freeze watch: its thread failed: ${e.message}`) });
-      } catch (e) {
-        log(`freeze watch: not started: ${(e as Error).message}`);
-      }
-    }
+    if (!this.inside) this.watchProcess();
     // w8416: BEAST's main loop sat 45-186 s in one file call under CPU-hog legs; this thread tells the portal it is alive meanwhile.
     if (process.env.FF_LINK_BEAT !== 'off') {
       try {
@@ -6785,12 +6762,6 @@ export class Daemon {
       } catch (e) {
         log(`link beat: not started: ${(e as Error).message}`);
       }
-    }
-    // w6077: a block LoopWatch can name only by "last ran" (code after an await, under no label) gets the functions that held
-    // the loop from V8's sampling profiler, as the portal's do (server/stallProfile.ts); profiles in <app>/profiles, the newest few.
-    if (this.cfg.root && process.env.FF_STALL_PROFILE !== 'off') {
-      const lw = this.loopWatch;
-      this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's", onWindow: (p) => this.loopTally.add(p) }).start();
     }
     // An update job's result (w1596): sent once the link is up, then the job's task or LaunchAgent removed.
     this.timers.push(setInterval(this.timerFn('selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
@@ -6934,6 +6905,45 @@ export class Daemon {
     } catch (e) {
       log(`daemon rpc: ${(e as Error).message}`);
       return {};
+    }
+  }
+
+  /** The process's own priority, watchers and marks for its supervisor: once per process, so never for a project inside another's. */
+  private watchProcess(): void {
+    // w8416: a machine whose cores are all busy starved this loop past the portal's 45 s ping (BEAST, 2026-12-05); run above Normal.
+    log(raiseDaemonPriority());
+    this.loopWatch = new LoopWatch({ log: (l) => log(l), who: 'the daemon', stallLogMs: DAEMON_STALL_LOG_MS }).start();
+    // w6555: BEAST's loop was held 891 s on 2026-11-27 (w6546) and its log said nothing until it ended; this thread says it during.
+    const fw = freezeWatchSettings(this.cfg.freezeWatch);
+    // w6784: run-daemon.ps1 reads this marker to tell a daemon stuck mid-exit (BEAST, 2026-11-28: still there hours after the
+    // freeze watch's kill) from one at work; written just before the kill, and at every exit the process gets to run.
+    const endingMarker = process.platform === 'win32' ? path.join(appDirOfConfig(this.cfg), 'logs', DAEMON_ENDING_MARKER) : undefined;
+    if (endingMarker) {
+      process.once('exit', (code) => {
+        try {
+          fs.writeFileSync(endingMarker, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), why: `exit code ${code}` }));
+        } catch {
+          // The supervisor then waits as it did before w6784.
+        }
+      });
+    }
+    // w6792: tells run-daemon.ps1 this daemon works (linked to the portal), which ends a stuck episode before any reboot, and
+    // sends the portal what the supervisor wrote about rebooting this machine (machine/selfReboot.ts).
+    const rebootLogs = path.join(appDirOfConfig(this.cfg), 'logs');
+    this.timers.push(setInterval(this.timerFn('selfReboot', () => this.selfRebootTick(rebootLogs)), DAEMON_ALIVE_EVERY_MS));
+    void this.selfRebootTick(rebootLogs);
+    if (fw && process.env.FF_FREEZE_WATCH !== 'off') {
+      try {
+        this.freezeWatch = startFreezeWatch({ afterMs: fw.afterMin * 60_000, repeatMs: fw.repeatMin * 60_000, exitMs: fw.exitMin === false || process.env.FF_FREEZE_WATCH === 'log' ? 0 : fw.exitMin * 60_000, markerFile: endingMarker, onError: (e) => log(`freeze watch: its thread failed: ${e.message}`) });
+      } catch (e) {
+        log(`freeze watch: not started: ${(e as Error).message}`);
+      }
+    }
+    // w6077: a block LoopWatch can name only by "last ran" (code after an await, under no label) gets the functions that held
+    // the loop from V8's sampling profiler, as the portal's do (server/stallProfile.ts); profiles in <app>/profiles, the newest few.
+    if (this.cfg.root && process.env.FF_STALL_PROFILE !== 'off') {
+      const lw = this.loopWatch;
+      this.stallProfiler = new StallProfiler({ dataDir: appDirOfConfig(this.cfg), worstLagSince: (t) => lw.worstLagSince(t), blocksSince: (t) => lw.blocksSince(t), log: (l) => log(l), stallMs: DAEMON_STALL_LOG_MS, whose: "the daemon's", onWindow: (p) => this.loopTally.add(p) }).start();
     }
   }
 
@@ -13902,8 +13912,11 @@ async function folderIsOurs(cfg: DaemonConfig): Promise<void> {
   stdin?.off('end', parentGone).off('close', parentGone);
 }
 
-/** The daemon's start proper, once its folder is its own. */
-function runDaemon(cfg: DaemonConfig): void {
+/**
+ * The start of one project's daemon, once its folder is its own. All it sets is its project's (server/projectRun.ts), process.env
+ * too where the project has its own: what is the whole process's is in runDaemon, or in watchProcess.
+ */
+function startDaemon(cfg: DaemonConfig): Daemon {
   // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end, and their files: FF_ABANDONED_GIT_FILES=log|delete (server/gitTree.ts).
   markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);
@@ -13969,6 +13982,12 @@ function runDaemon(cfg: DaemonConfig): void {
   d.mediumCaches();
   void d.checkUserPath();
   log(`FF Factory daemon for machine ${cfg.id}, repo ${cfg.repoPath}, portal ${cfg.portalUrl}`);
+  return d;
+}
+
+/** The process's one main daemon: started, told on by the log, and ended by the signals and by its parent. */
+function runDaemon(cfg: DaemonConfig): void {
+  const d = startDaemon(cfg);
   // w11614: m5's project daemon hung just after the line above, and nothing told whether its loop still turned or only its log
   // thread had stopped. These go straight to the log's file, past that thread.
   const direct = (line: string) => {
