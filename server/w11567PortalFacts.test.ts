@@ -5,6 +5,8 @@ import { PortalFacts, Portals } from '../machine/portalFacts.ts';
 import type { RpcMessage } from '../machine/portalCalls.ts';
 import type { ToDaemon } from './machineProtocol.ts';
 import { PASSING_REFUSAL } from './machines.ts';
+import type { BenchPriority } from '../shared/types.ts';
+import type { ShellBars } from '../shared/workSettings.ts';
 
 type Welcome = Extract<ToDaemon, { type: 'welcome' }>;
 const welcome = (ids: string[], more: Record<string, unknown> = {}) =>
@@ -116,4 +118,19 @@ test('a worker that moved to another portal, or is in both, starts there', () =>
   b.p.takeWelcome(welcome(['both'], { partKnown: ['both'] }), idle);
   assert.equal(all.idTaken(b.p, 'both', 'hub'), undefined);
   assert.equal(all.idTaken(a.p, 'both', 'hub'), undefined);
+});
+
+test("each portal's bench words stay its own; together a bar of either holds and the main one's words win", () => {
+  const { a, b, all } = two();
+  const bench = () => all.bench;
+  assert.equal(bench(), undefined);
+  const mark = (priority: string) => ({ priority }) as unknown as BenchPriority;
+  b.p.bench = { sessions: { b1: mark('high') }, sent: { singleWorker: true, workBars: { noPlayers: { why: 'demo' } } as unknown as ShellBars } };
+  assert.equal(bench(), b.p.bench);
+  a.p.bench = { sessions: { a1: mark('low') }, sent: { singleWorker: false } };
+  assert.deepEqual(bench()?.sessions, { a1: mark('low'), b1: mark('high') });
+  assert.deepEqual(bench()?.sent, { singleWorker: false, workBars: { noPlayers: { why: 'demo' } } });
+  a.p.bench = { sessions: {}, sent: { workBars: { noPlayers: { why: 'hub' } } as unknown as ShellBars } };
+  assert.deepEqual(bench()?.sent.workBars, { noPlayers: { why: 'hub' } });
+  assert.deepEqual(Object.keys(bench()!.sessions), ['b1'], "the main portal's new list drops nothing of the other's");
 });

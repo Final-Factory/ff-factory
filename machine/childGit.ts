@@ -9,12 +9,12 @@
  * `<root>\tools\low`, which workers cannot write) starts git, because a process takes its level from the file it is started from
  * and `<root>\tools\git`, though Low, is the workers' to write: a link put there could name a git at the daemon's own level.
  */
-import fs from 'node:fs';
 import path from 'node:path';
 import { gitExePath } from '../server/agentGit.ts';
 import { LOW_START_SCRIPT } from '../server/lowStart.ts';
 import type { GitLaunch, GitRefusal } from '../server/safeGit.ts';
 import { fencedArgv, type WorkerFence } from '../server/workerFence.ts';
+import { type DiskLook, LOOK_NOW } from './diskLook.ts';
 import { FF_LANDLOCK, LOCK_PYTHON, LOCKED_CHILDREN } from './writeLock.ts';
 import { lowEnv, MEDIUM_TOOLS, OLD_TOOLS_SHIMS, openChildren } from './lowIntegrity.ts';
 
@@ -43,46 +43,44 @@ export interface ChildGitFence {
   env: NodeJS.ProcessEnv;
   /** Where git keeps its temporary files, when not in `<root>/tmp`: a run's own temp folder. */
   tmp?: string;
+  /** Where the runs write, when the caller knows it already (the daemon's memory of runPlaces); absent: looked at here. */
+  places?: RunPlaces;
 }
+export type RunPlaces = Required<Pick<GitLaunch, 'open' | 'shut'>>;
+export type PlacesInput = Pick<ChildGitFence, 'root' | 'appDir' | 'work'> & { platform?: NodeJS.Platform };
 
-/** Where a light child's runs can write and where never, for this process's own work there (safeGit.ts workersReach). */
-export function runPlaces(f: Pick<ChildGitFence, 'root' | 'appDir' | 'work'> & { platform?: NodeJS.Platform }): Required<Pick<GitLaunch, 'open' | 'shut'>> {
+/**
+ * Where a light child's runs can write and where never, for this process's own work there (safeGit.ts workersReach). It asks the disk
+ * about each place, so the daemon remembers it (diskLook.ts Remembered). No run can make a remembered answer wrong: each place is in
+ * it as written too, and the folders these stand in are no run's to write. Only Seatbelt lets a run put a link at an open one, and
+ * where that leads the run still writes only what is open by its own name.
+ */
+export function runPlaces(f: PlacesInput, look: DiskLook = LOOK_NOW): RunPlaces {
   const root = path.resolve(f.root);
   const work = (f.work ?? []).filter((w): w is string => !!w).map((w) => path.resolve(w));
   // Windows labels what the daemon keeps in `tools` Medium (lowTargets): a Low helper could not write there, and its own node is
   // made in one of them. On the others the runs may write there while the shared lock is off. A link at such a name (left from
   // before the label) keeps nothing: where it leads may be a run's own folder.
-  const kept = (f.platform ?? process.platform) === 'win32' ? [...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(root, 'tools', c)).filter((d) => !linked(path.dirname(d)) && !linked(d)) : [];
-  const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d), whole(d)]))];
+  const kept = (f.platform ?? process.platform) === 'win32' ? [...MEDIUM_TOOLS, OLD_TOOLS_SHIMS].map((c) => path.join(root, 'tools', c)).filter((d) => !look.link(path.dirname(d)) && !look.link(d)) : [];
+  const both = (dirs: string[]) => [...new Set(dirs.flatMap((d) => [d, real(d, look), whole(d, look)]))];
   return {
     // A folder that holds the root (a sandboxes folder above it) opens nothing of it but these.
     open: both([...openChildren(root, work).map((c) => path.join(root, c)), ...work.filter((w) => !root.startsWith(w + path.sep) && w !== root)]),
-    shut: [...both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])]), ...kept.flatMap((d) => [...new Set([d, real(d)])])],
+    shut: [...both([...LOCKED_CHILDREN.map((c) => path.join(root, c)), ...(f.appDir ? [path.resolve(f.appDir)] : [])]), ...kept.flatMap((d) => [...new Set([d, real(d, look)])])],
   };
 }
-const linked = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
 /** The same place by its real name (/var and /private/var on a Mac); the root is there, a folder in it maybe not yet. */
-function real(p: string): string {
-  try {
-    const dir = path.dirname(p);
-    return path.join(fs.realpathSync.native(dir), path.basename(p));
-  } catch {
-    return p;
-  }
+function real(p: string, look: DiskLook): string {
+  const dir = look.real(path.dirname(p));
+  return dir === undefined ? p : path.join(dir, path.basename(p));
 }
 
 /** Where it leads when it is itself a link (a person may keep `cache` on another disk): the runs write there. */
-function whole(p: string): string {
-  try {
-    return fs.realpathSync.native(p);
-  } catch {
-    return p;
-  }
-}
+const whole = (p: string, look: DiskLook): string => look.real(p) ?? p;
 
 /** The launcher for one git call, or why none may start: with no fence there is no git, never one outside it. */
 export function childGitLaunch(f: ChildGitFence): GitLaunch | GitRefusal {
-  const { open, shut } = runPlaces(f);
+  const { open, shut } = f.places ?? runPlaces(f);
   const refuse = (why: string): GitRefusal => ({ open, shut, refuse: `this project's daemon starts git only inside the worker fence, and ${why} (w11555)` });
   if (f.held) return refuse(f.held);
   // The daemon's own temp folder is shut to its workers, so to this git.

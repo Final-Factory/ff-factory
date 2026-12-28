@@ -21,6 +21,8 @@ export const ADMISSION = {
   PENDING_MS: 60_000,
   /** A project whose start was refused this recently has work waiting (its reserve holds slots for it). */
   WAITING_MS: 5 * 60_000,
+  /** w11648: how long a place stays free for an ffu slot's holder after its last turn, its take or its last refused start. */
+  SLOT_SEAT_MS: 10 * 60_000,
   /** A child's ask that takes longer is refused (fail closed). */
   ASK_TIMEOUT_MS: 15_000,
 };
@@ -31,10 +33,22 @@ export const ADMISSION = {
  */
 export const ADMISSION_TAG = "(the machine's admission)";
 
+/** w11648: the words of a start refused so that an ffu slot's holder can go on. */
+const SEAT_HELD = 'the last free place is kept for the worker that holds the ffu build slot (w11648)';
+
 /** One project's share of this machine (docs/multi-project.md §7: defaults cap 2, reserve 1). */
 export interface ProjectShare {
   cap: number;
   reserve: number;
+}
+
+/** w11648: the holders of the slots in slots.json, whose project is the label of the take that gave it (a label of another session says nothing). */
+export function slotHoldersOf(slots: readonly { holder?: string; takenAt?: string; label?: { session: string; scope: string } }[], midTurn: ReadonlySet<string>): SlotHolder[] {
+  return slots.flatMap((s) => {
+    if (!s.holder) return [];
+    const scope = s.label?.session === s.holder && s.label.scope !== 'hub' ? s.label.scope : undefined;
+    return [{ session: s.holder, takenAt: Date.parse(s.takenAt ?? '') || 0, ...(scope ? { project: scope } : {}), ...(midTurn.has(s.holder) ? { midTurn: true } : {}) }];
+  });
 }
 
 /** What the machine holds now, and its own agents (the parent's census). */
@@ -57,6 +71,17 @@ export interface MachineHolds {
   pressure?: 'warn' | 'critical';
 }
 
+/** w11648: a session that holds an ffu build slot of this computer. */
+export interface SlotHolder {
+  session: string;
+  /** Its project; absent: the main daemon's own worker. */
+  project?: string;
+  /** When it took the slot. */
+  takenAt: number;
+  /** Mid-turn in the main daemon now (a child's are in its census). */
+  midTurn?: boolean;
+}
+
 interface ProjectState extends ProjectShare {
   /** The sessions its child counted mid-turn at its last report or ask. */
   counted: Set<string>;
@@ -72,8 +97,43 @@ export class Admission {
   /** w11648: whether this project's reserve is kept at all times (steadyFfu, and its child runs). */
   private readonly steady: (project: string) => boolean;
 
-  constructor(steady: (project: string) => boolean = () => false) {
+  /** w11648: who holds the computer's ffu build slots, where a place is kept for them (steadyFfu, memory pressure normal); else none. */
+  private readonly holders: () => SlotHolder[];
+  /** w11648: when each holder was last seen mid-turn, or refused a start. */
+  private readonly holderAt = new Map<string, number>();
+
+  constructor(steady: (project: string) => boolean = () => false, holders: () => SlotHolder[] = () => []) {
     this.steady = steady;
+    this.holders = holders;
+  }
+
+  /**
+   * w11648: the slot holders between two turns that a place is kept for. The project's reserve did not do it: any one worker of the
+   * project mid-turn met it, so on m3 a slot's holder was refused 30 starts in 14 minutes ("already 3 agents mid-turn") and lost
+   * the slot. Bounded: a holder that waits long keeps no place idle.
+   */
+  private waitingHolders(now: number): SlotHolder[] {
+    const all = this.holders();
+    for (const id of this.holderAt.keys()) if (!all.some((h) => h.session === id)) this.holderAt.delete(id);
+    return all.filter((h) => {
+      if (h.midTurn || [...this.projects.values()].some((p) => this.usedOf(p, now).has(h.session))) {
+        this.holderAt.set(h.session, now);
+        return false;
+      }
+      return now - Math.max(h.takenAt, this.holderAt.get(h.session) ?? 0) <= ADMISSION.SLOT_SEAT_MS;
+    });
+  }
+
+  /** w11648: the places kept now for slot holders, never the computer's last; `project`: only that one's holders. */
+  slotSeats(now: number, total: number, project?: string): number {
+    return Math.min(Math.max(0, total - 1), this.waitingHolders(now).filter((h) => project === undefined || h.project === project).length);
+  }
+
+  /** w11648: a slot holder refused a start keeps its place a while longer. True when `sessionId` is one a place is kept for. */
+  private holderAsks(sessionId: string, now: number, refused: boolean): boolean {
+    const is = this.holders().some((h) => h.session === sessionId);
+    if (is && refused) this.holderAt.set(sessionId, now);
+    return is;
   }
 
   /**
@@ -107,9 +167,10 @@ export class Admission {
   }
 
   /** A child's census: the sessions mid-turn there now. An admitted start it counts holds no pending slot any more. */
-  report(project: string, counted: readonly string[]): void {
+  report(project: string, counted: readonly string[], now = Date.now()): void {
     const p = this.projects.get(project);
     if (!p) return;
+    this.waitingHolders(now); // w11648: one whose turn just ended was mid-turn until now
     p.counted = new Set(counted);
     for (const id of counted) p.pending.delete(id);
   }
@@ -149,6 +210,7 @@ export class Admission {
     if (!p) return `this machine is not assigned to project ${project} ${ADMISSION_TAG}`;
     const why = this.refusal(project, p, sessionId, holds, now);
     if (why) {
+      this.holderAsks(sessionId, now, true);
       // w11648: one refused for memory pressure alone waits for the pressure, so it claims no place from the others
       p.refusedAt = holds.pressure && this.steady(project) ? undefined : now;
       return why;
@@ -172,6 +234,11 @@ export class Admission {
     const all = holds.parentUsed + this.childrenUsed(now);
     const free = holds.total - all;
     if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${holds.total}) ${ADMISSION_TAG}`;
+    // w11648: the place kept for an ffu slot's holder is the holder's alone, and it stands behind nobody's reserve
+    if (this.holderAsks(sessionId, now, false)) return undefined;
+    const seats = this.slotSeats(now, holds.total);
+    if (free <= seats) return `already ${all} agents mid-turn on this machine; ${SEAT_HELD} ${ADMISSION_TAG}`;
+    if (mine.size >= p.cap - this.slotSeats(now, p.cap, project)) return `already ${mine.size} agents mid-turn for project ${project} on this machine (its cap ${p.cap}); ${SEAT_HELD} ${ADMISSION_TAG}`;
     // Under its own reserve it takes a free slot; at or over it, only one no waiting project's reserve still claims.
     if (mine.size >= p.reserve) {
       const owed = this.owed(now, holds.total, project);
@@ -184,11 +251,19 @@ export class Admission {
    * The parent's own start (Final Factory's), only while it has children: refused at the machine's total counting theirs,
    * or when the free slots are owed to a child under its reserve with a start waiting.
    */
-  parentRefusal(parentUsed: number, total: number, now: number): string | undefined {
+  parentRefusal(parentUsed: number, total: number, now: number, sessionId = ''): string | undefined {
+    const why = this.parentRefused(parentUsed, total, now, sessionId);
+    if (why) this.holderAsks(sessionId, now, true);
+    return why;
+  }
+
+  private parentRefused(parentUsed: number, total: number, now: number, sessionId: string): string | undefined {
     if (!this.projects.size) return undefined;
     const all = parentUsed + this.childrenUsed(now);
     const free = total - all;
     if (free <= 0) return `already ${all} agents mid-turn on this machine, every project's together (its total ${total}) ${ADMISSION_TAG}`;
+    if (this.holderAsks(sessionId, now, false)) return undefined;
+    if (free <= this.slotSeats(now, total)) return `already ${all} agents mid-turn on this machine; ${SEAT_HELD} ${ADMISSION_TAG}`;
     const owed = this.owed(now, total);
     if (free <= owed) return `already ${all} agents mid-turn on this machine; its last ${free} free slot(s) are held for other projects under their reserve ${ADMISSION_TAG}`;
     return undefined;
@@ -312,7 +387,7 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
       }
       const counted = strings(body.counted);
       if (!counted) return reply(400, { ok: false, why: 'counted is a list of session ids' });
-      d.admission.report(project, counted);
+      d.admission.report(project, counted, now());
       if (req.url === '/report') {
         d.reported?.(project, {
           counted,

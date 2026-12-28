@@ -49,7 +49,7 @@ import { startHandling, type Handling } from './handling.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { guardFiles, readFenced, readPlain, readsPlain } from '../server/fenceGuard.ts';
+import { guardFiles, readFencedLater, readPlain, readsPlain } from '../server/fenceGuard.ts';
 import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { gitDays } from '../server/gitRetention.ts';
@@ -109,7 +109,8 @@ import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
-import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
+import { Remembered } from './diskLook.ts';
+import { childGitHomeDir, childGitLaunch, type PlacesInput, runPlaces, socketFenceProblem } from './childGit.ts';
 import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
@@ -338,12 +339,12 @@ import { keepComparedIn } from './comparedWithTrunk.ts';
 import { keepAncestorsIn } from './onGithub.ts';
 import { MainRunners } from './mainRunners.ts';
 import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
-import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, type LeavingRun, type MachineHolds } from './childAdmission.ts';
+import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, slotHoldersOf, type LeavingRun, type MachineHolds, type SlotHolder } from './childAdmission.ts';
 import { ChildDaemons, type HostRun } from './childDaemons.ts';
 import { ChildFenceFile } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
-import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
+import { sharedBench, type BenchWord } from './sharedBench.ts';
 import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, forgetLightFolder, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -1342,6 +1343,10 @@ for (const d of w.closed) if (may(d)) bad.push('could write ' + d);
 for (const d of w.open) if (!may(d)) bad.push('could not write ' + d);
 if (bad.length) { console.error(bad.join(', ')); process.exit(1); }`;
 
+/** w11743: every fs call by path and every git asks for these: on a busy disk each look held the daemon, for up to 66 s. */
+const runPlacesKept = new Remembered((f: PlacesInput, look) => runPlaces(f, look));
+const gitDirKept = new Remembered((f: { root?: string; parentRoot?: string }, look) => agentGitPathDir(f.root, process.platform, look.exists, f.parentRoot));
+
 export class Daemon {
   private readonly cfg: DaemonConfig;
   /** The outside watchdog of the portal's host, when this machine is the watcher (machine/outsideWatch.ts). */
@@ -1485,7 +1490,9 @@ export class Daemon {
   /** w1894: the leftovers' look the person's watch was fed last (its `at`). */
   private personLookAt?: string;
   /** w1860: the portal's bench marks per session (its last bench_priorities): an exempt worker's builds are never stopped. */
-  private benchMarks: Record<string, BenchPriority> = {};
+  private get benchMarks(): Record<string, BenchPriority> {
+    return this.portals.bench?.sessions ?? {};
+  }
   /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
   private placedIn(id: string): string[] {
     return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
@@ -1518,8 +1525,7 @@ export class Daemon {
       allowSession: (sandbox, session) => liveInSandbox.has(`${sandbox}\0${session}`) || this.shellGroupTracker.hasVerified(sandbox, session),
     });
   }
-  /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
-  private benchSent?: BenchSent;
+  /** w1962: the passed shared tickets, and what was written last. */
   private benchPassed?: Record<string, PassedMark>;
   private benchWritten = '';
   private benchRaised = '';
@@ -2537,6 +2543,7 @@ export class Daemon {
         version: readVersion(),
         holds: () => this.machineHolds(),
         steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
+        slotHolders: () => this.ffuSlotHolders(),
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
         reportReply: (project) => ({
           paused: this.pause.current(),
@@ -5126,7 +5133,10 @@ export class Daemon {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
     const dir = there !== false || !text.startsWith('Made ') ? undefined : this.light.list().find((l) => l.id === id)?.path;
-    if (dir) this.workersOf.made(dir);
+    if (dir) {
+      this.workersOf.made(dir);
+      this.ownerRecord.madeLight(dir, scopeOf(this.cfg));
+    }
     return text;
   }
 
@@ -5671,7 +5681,7 @@ export class Daemon {
 
   /** w11561: where runs are fenced, `work` reads what they can write inside their fence too; `own`: the daemon's folders it reads itself. */
   private async closedReads<T>(own: string[], work: () => Promise<T>): Promise<T> {
-    return fencesAll(this.cfg) ? readFenced(own, work) : work();
+    return fencesAll(this.cfg) ? readFencedLater(own, work) : work();
   }
 
   /** w11194: what is left of a closed worker's temp folder is saved as one archive, then goes (machine/closedTempPack.ts has the rule). */
@@ -7954,10 +7964,10 @@ export class Daemon {
   }
 
   /** w11267: which of the portal's workers take no new build slot here (noNewHeavyWork): kept in its file, which every ffu-slot run and the Unity slots read. */
-  private keepHeavyBar(bar: HeavyBar | undefined): void {
+  private keepHeavyBar(scope: string, bar: HeavyBar | undefined): void {
     if (!this.cfg.root) return;
     try {
-      if (writeHeavyBar(this.cfg.root, this.cfg.project ?? 'hub', bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
+      if (writeHeavyBar(this.cfg.root, scope, bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
     } catch (e) {
       log(`no new heavy work: could not keep it: ${(e as Error).message}; the portal still places no heavy work here (w11267)`);
     }
@@ -8066,12 +8076,13 @@ export class Daemon {
 
   /** This daemon's part of priorities.json, once its portal has sent its marks. */
   private benchWord(): BenchWord | undefined {
-    if (!this.benchSent) return undefined;
+    const said = this.portals.bench;
+    if (!said) return undefined;
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     return {
-      sessions: { ...editorSessions(placed, this.benchMarks), ...this.benchMarks },
+      sessions: { ...editorSessions(placed, said.sessions), ...said.sessions },
       placed: Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!])),
-      sent: this.benchSent,
+      sent: said.sent,
     };
   }
 
@@ -8094,7 +8105,7 @@ export class Daemon {
 
   private async writePriorities(): Promise<void> {
     const root = this.cfg.root;
-    if (!root || !this.benchSent) return;
+    if (!root || !this.portals.bench) return;
     try {
       // Its own read: before the first ticketLook answer that one reads on the main loop.
       const tickets = await startCheck('notes', 'benchTickets', root);
@@ -11627,22 +11638,27 @@ export class Daemon {
     return readPlain(() => this.childGitNow(run));
   }
   private childGitNow(run?: LaunchSpec): GitLaunch | GitRefusal {
-    const root = this.cfg.root!;
-    const work = [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])];
-    // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
-    if (this.fenceInTheMaking) return { ...runPlaces({ root, appDir: appDirOfConfig(this.cfg), work }), refuse: "this project's daemon starts git only inside the worker fence, which is being set up (w11555)" };
-    const enforced = this.readFenceEnforced();
-    return childGitLaunch({
-      platform: process.platform,
-      root,
+    const input: PlacesInput = {
+      root: this.cfg.root!,
       appDir: appDirOfConfig(this.cfg),
-      work,
+      work: [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])],
+      platform: process.platform,
+    };
+    const places = runPlacesKept.of(input);
+    // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
+    if (this.fenceInTheMaking) return { ...places, refuse: "this project's daemon starts git only inside the worker fence, which is being set up (w11555)" };
+    // Windows' labels are the fence there: nothing below asks.
+    const enforced = process.platform !== 'win32' && this.readFenceEnforced();
+    return childGitLaunch({
+      ...input,
+      platform: process.platform,
+      places,
       held: this.socketGap(),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
       ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),
       lowNode: this.gitLowNode(), // from its making on: the rest of lowSetup works through it
-      lowGitDir: this.agentGitDir(),
+      lowGitDir: gitDirKept.of({ root: this.cfg.root, parentRoot: this.pinnedToolParents().parentRoot }),
       env: process.env,
     });
   }
@@ -12419,6 +12435,17 @@ export class Daemon {
     return { ...(pressure ? { pressure } : {}), ...(guard ? { guard } : {}), ...(held ? { agentsHold: held } : {}), ...(p.paused ? { paused: p.reason ?? p.detail } : {}), ...(bench ? { bench } : {}), total: this.effectiveTotalCap(), parentUsed: this.census().midTurn.length };
   }
 
+  private slotHoldersRead?: { at: number; slots: ReturnType<typeof readSlotState>['slots'] };
+  /** w11648: who holds this computer's ffu build slots, for the place its admission keeps for them. One admission asks several times: slots.json is read at most every 2 s. */
+  private ffuSlotHolders(): SlotHolder[] {
+    const root = this.cfg.root;
+    if (!root) return [];
+    const mid = new Set(this.census().midTurn.map((a) => a.id));
+    const now = Date.now();
+    if (!this.slotHoldersRead || Math.abs(now - this.slotHoldersRead.at) > 2000) this.slotHoldersRead = { at: now, slots: readSlotState(root).slots };
+    return slotHoldersOf(this.slotHoldersRead.slots, mid);
+  }
+
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
   private reportToParent(linked: boolean): void {
     const file = this.cfg.parentAdmission;
@@ -12460,13 +12487,13 @@ export class Daemon {
     const why = this.localStartRefusal(spec, sessionId);
     if (why || !this.children?.active()) return why;
     // w8913 S3 (review F13): while this machine runs children, its own starts count theirs against the machine's total too.
-    return this.children.admission.parentRefusal(this.census().midTurn.length, this.effectiveTotalCap(), Date.now());
+    return this.children.admission.parentRefusal(this.census().midTurn.length, this.effectiveTotalCap(), Date.now(), sessionId);
   }
 
   /** Why no further agent may be mid-turn here: the machine's agent limit alone (w10894), its children's agents included. */
-  private limitRefusal(): string | undefined {
+  private limitRefusal(sessionId: string): string | undefined {
     const counted = this.census().midTurn;
-    return agentLimitRefusal(counted, this.effectiveTotalCap()) ?? (this.children?.active() ? this.children.admission.parentRefusal(counted.length, this.effectiveTotalCap(), Date.now()) : undefined);
+    return agentLimitRefusal(counted, this.effectiveTotalCap()) ?? (this.children?.active() ? this.children.admission.parentRefusal(counted.length, this.effectiveTotalCap(), Date.now(), sessionId) : undefined);
   }
 
   /** w11545: a folder where the other project's worker is, or a game sandbox that is about to be another project's. */
@@ -12703,8 +12730,11 @@ export class Daemon {
 
   private readonly labels: Owners = {
     session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope ?? this.ownerRecord.agentOf(id),
-    sandbox: (id) => this.pool.scopeOf(id),
-    file: (file) => this.pool.scopeAt(file),
+    sandbox: (id) => {
+      const light = this.light.pathOf(id);
+      return light ? this.ownerRecord.lightOf(light) : this.pool.scopeOf(id);
+    },
+    file: (file) => this.pool.scopeAt(file) ?? this.ownerRecord.lightAt(file),
     call: (id) => {
       const session = this.calls.sessionOf(id);
       return session && this.labels.session(session);
@@ -12936,15 +12966,15 @@ export class Daemon {
         // w2218: the portal no longer waits for this run; its ticket goes back with it
         if (!this.timed?.cancel(msg.id, msg.why)) log(`timed run ${msg.id}: cancel (${msg.why}): not here`);
         return;
-      case 'bench_priorities':
+      case 'bench_priorities': {
+        const portal = this.portals.only;
         // Each worker's request priority (w1628): the game repo's bench_queue.py orders tickets by it first.
-        this.benchMarks = msg.sessions;
-        this.benchSent = { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars };
+        portal.bench = { sessions: msg.sessions, sent: { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars } };
         this.writeSharedRootFacts();
         this.benchPriorities();
-        this.keepHeavyBar(msg.heavyBar);
-        // w1894: this machine's machines.personPlay, kept for a restart before the portal answers
-        if (msg.personPlay && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
+        this.keepHeavyBar(portal.scope(), msg.heavyBar);
+        // w1894: this machine's machines.personPlay, kept for a restart before the portal answers; of this daemon's own portal only (w11567)
+        if (msg.personPlay && portal.scope() === scopeOf(this.cfg) && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
           this.personSettings = { enabled: !!msg.personPlay.enabled, graceMinutes: Number(msg.personPlay.graceMinutes) || GRACE_MIN, ...(msg.personPlay.who ? { who: String(msg.personPlay.who).slice(0, 40) } : {}) };
           log(`person play: ${this.personSettings.enabled ? `on (${this.personSettings.who ?? 'someone'}, ${this.personSettings.graceMinutes} min of grace)` : 'off'} on this machine (machines.personPlay)`);
           try {
@@ -12954,6 +12984,7 @@ export class Daemon {
           }
         }
         return;
+      }
       case 'test_history_ack':
         void this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error).catch((e: Error) => log(`test history: ${e.message}`));
         return;
@@ -13127,7 +13158,7 @@ export class Daemon {
         const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
         // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
         const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
-        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();

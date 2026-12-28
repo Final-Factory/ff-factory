@@ -110,14 +110,80 @@ export async function savedInBuildFolder(dir: string, o: { name?: string; max?: 
 const some = (names: string[]) => `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}`;
 
 /** Why the build folder `dir` must not go whole, or undefined: a file somebody saved in it, or a folder in it that cannot be read. */
-export async function savedInBuildWhy(dir: string, name?: string): Promise<string | undefined> {
+export const savedInBuildWhy = (dir: string, name?: string): Promise<string | undefined> => whyOf(() => savedInBuildFolder(dir, { name }));
+
+async function whyOf(look: () => Promise<string[]>): Promise<string | undefined> {
   try {
-    const saved = await savedInBuildFolder(dir, { name });
+    const saved = await look();
     return saved.length ? `it holds files somebody saved in it (${some(saved)})` : undefined;
   } catch (e) {
     return `it could not be told whether somebody saved a file in it (${(e as Error).message.split('\n')[0]})`;
   }
 }
+
+/** The rules that take whole folders of game player builds from a sandbox, the nightly lab or the shared player cache (w11741). */
+export const PLAYER_BUILD_RULES = new Set(['stale-build', 'commit-build', 'old-unattributed-build', 'nightly-build', 'build-cache', 'bench-build', 'sandbox-cicd-builds', 'sandbox-builds', 'player-cache-old']);
+/** What the game's scripts/nightly/build_player.sh puts beside each player it builds; a log there is a run's output. */
+const BUILD_RECORD = /^(?:build-manifest\.json|restored\.patch|.*\.log)$/i;
+/** Folders of a run's output, which go by age or with their request by design, and a Mac release's own tables. */
+const RUN_DIR = /^(?:runs?|logs?|te?mp|localization|agentkit)$/i;
+
+/**
+ * w11741: the files somebody saved in the player builds that `dir` is or holds at any depth, and beside them in `dir`; [] when it holds
+ * no player build, so a run's own output still goes by its rule. `name` and the throws: as savedInBuildFolder.
+ */
+export async function savedWithPlayers(dir: string, name = path.basename(dir)): Promise<string[]> {
+  const inPlayers: string[] = [];
+  const beside: string[] = [];
+  let players = 0;
+  let entries = 0;
+  const walk = async (d: string, called: string, rel: string, counts: boolean): Promise<void> => {
+    const es = await fs.promises.readdir(d, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return [];
+      throw e;
+    });
+    if ((entries += es.length) > MAX_ENTRIES) throw new Error(`more than ${MAX_ENTRIES.toLocaleString('en-US')} entries in a build folder`);
+    const names = es.map((e) => e.name);
+    if (isPlayer(called, names)) {
+      players++;
+      inPlayers.push(...(await savedInBuildFolder(d, { name: called })).map((n) => `${rel}${n}`));
+      return;
+    }
+    if (rel && names.includes('.git')) return;
+    for (const e of es) {
+      if (e.isFile() && counts && result(e.name) && !BUILD_RECORD.test(e.name)) beside.push(`${rel}${e.name}`);
+      if (e.isDirectory() && !PRODUCT_DIR.test(e.name)) await walk(path.join(d, e.name), e.name, `${rel}${e.name}/`, counts && !RUN_DIR.test(e.name));
+    }
+  };
+  await walk(dir, name, '', true);
+  return players ? [...inPlayers, ...beside] : [];
+}
+
+/** Why the folder `dir`, which one of PLAYER_BUILD_RULES would take, must not go, or undefined. */
+export const savedWithPlayersWhy = (dir: string, name?: string): Promise<string | undefined> => whyOf(() => savedWithPlayers(dir, name));
+
+/**
+ * w11741: why the leftover temp folder `dir` must not go, or undefined: the notes, tables and archives in it (server/smallLeavings.ts).
+ * Scripts, logs and pictures do not count there, and a repository is not entered: the caller judges those by themselves.
+ */
+export const notesWhy = (dir: string): Promise<string | undefined> =>
+  whyOf(async () => {
+    const found: string[] = [];
+    let entries = 0;
+    const walk = async (d: string, rel: string): Promise<void> => {
+      const es = await fs.promises.readdir(d, { withFileTypes: true });
+      if ((entries += es.length) > MAX_ENTRIES) throw new Error(`more than ${MAX_ENTRIES.toLocaleString('en-US')} entries in it`);
+      const names = es.map((e) => e.name);
+      if (names.includes('.git') || (names.includes('HEAD') && names.includes('objects') && names.includes('refs'))) return;
+      const player = isPlayer(path.basename(d), names);
+      for (const e of es) {
+        if (e.isFile() && note(e.name)) found.push(`${rel}${e.name}`);
+        if (e.isDirectory() && !PRODUCT_DIR.test(e.name) && !(player && /^(?:contents|agentkit|localization)$/i.test(e.name))) await walk(path.join(d, e.name), `${rel}${e.name}/`);
+      }
+    };
+    await walk(dir, '');
+    return found;
+  });
 
 /** Of the cargo target `dir`, which does not go whole: the folders in it that only cargo writes in. */
 export async function cargoParts(dir: string): Promise<string[]> {

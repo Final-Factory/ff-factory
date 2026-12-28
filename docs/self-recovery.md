@@ -1295,6 +1295,17 @@ target with such a file loses only its `debug/` and `release/`; any other build 
 notes, tables, results, logs, pictures, clips, scripts, archives, saves and secrets by their type (`target/results/bench.csv`, `target/plot.png`,
 `build/report.html`, `builds/run1/result.txt`):
 
+**Player builds outside a worker's folder (w11741).** The rules that take a sandbox's `Builds/`, `.nightly-builds/` and `cicd/builds/` entries, the nightly
+lab's builds and the shared player cache (`stale-build`, `commit-build`, `old-unattributed-build`, `nightly-build`, `build-cache`, `bench-build`,
+`sandbox-cicd-builds`, `sandbox-builds`, `player-cache-old`) ask the same check, in the plan (the entry is then listed with the file's name) and again
+right before the delete and after its rename. In an entry that holds a player build, at any depth, a file saved in the player or beside it keeps the whole entry.
+Not counted beside a player: what `build_player.sh` leaves there (`build-manifest.json`, `restored.patch`, logs) and the folders of a run's output
+(`runs`, `logs`, `temp`). An entry with no player build in it is run output, and goes by its request or its age as before.
+
+**Leftover temp folders (w11741).** Of the small leavings below, `tmp/<gone sandbox>` and `tmp/wNNN-*` are also kept and listed for a note, a table or an
+archive (`findings.md`, `bench.csv`, `results.zip`) at any depth. A package's own readme, `node_modules`, a player's own folders, logs and scripts do not count,
+and a git repository in it is judged by itself.
+
 | Folder | Where it looks |
 |---|---|
 | a cargo `target` (by name, or by what cargo writes in it) | the top, and every folder in it that cargo, its plugins or ffu's scripts do not make |
@@ -1314,6 +1325,7 @@ notes, tables, results, logs, pictures, clips, scripts, archives, saves and secr
 - a file whose type is not in the list (`target/notes`, with no ending, or `target/a.bin`), or whose name a tool uses too: `README*`, `LICENSE*`,
   `CHANGELOG*`, `package.json`, `manifest.json`, `CMakeCache.txt`, `ffu-test-mem.json`, `ffu-test-times.json`;
 - a picture, page or JSON file beside a web build's `index.html`, and a JSON or log file at the top of a Unity `Library`;
+- in a sandbox's `Builds/` or `.nightly-builds/`: an entry with no player build in it, and `runs/`, `logs/` or `temp/` beside one (w11741);
 - a Unity project's `Temp` and `Logs`, once its worker's folder is idle or its requests closed;
 - the files of a worker that said DONE itself: it was told that its folder is erased;
 - commits only the reflog names (below).

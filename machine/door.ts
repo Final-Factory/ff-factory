@@ -23,7 +23,6 @@ export type DoorClass = 'computer' | 'game' | 'owned' | 'project' | 'harmless';
 /** Every type is listed: a new one does not compile until it is. */
 export const DOOR: Record<ToDaemon['type'], DoorClass> = {
   activity_config: 'computer',
-  bench_priorities: 'computer',
   cell_secret: 'computer',
   ci_memory: 'computer',
   ci_runner_plan: 'computer',
@@ -76,6 +75,7 @@ export const DOOR: Record<ToDaemon['type'], DoorClass> = {
   unity: 'owned',
 
   agents_hold: 'project',
+  bench_priorities: 'project',
   cleanup_context: 'project',
   gh_app_tokens: 'project',
   marked: 'project',

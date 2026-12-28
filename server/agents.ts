@@ -11484,13 +11484,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const free = !pressed && ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, dr?.floorGB);
           // w11648: only with pressure read as normal: unknown waives nothing. And only for the project its places are kept for: a
           // portal with other projects there does not see a build one of them started just now, so two would start on a full CPU.
-          const first = !!m.steadyFfu && !this.machines.othersCounted(m.id) && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          const empty = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          const first = empty && !this.machines.othersCounted(m.id);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {
             ...(cs ? { cargoShort: cs } : {}),
             ...(full ? { ffuSlotsFull: full } : {}),
             ...(free ? { ffuSlotFree: true } : {}),
             ...(first ? { firstFfuBuild: true as const } : {}),
+            ...(empty ? { emptyFfuSlot: true as const } : {}),
             ...(ffuPlaced ? { ffuPlaced } : {}),
             ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : awaitingFfu ? { ffuSlotsFree: 0 } : {}),
           };
