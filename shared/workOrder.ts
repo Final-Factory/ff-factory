@@ -1,4 +1,5 @@
 // The order of the Dispatcher page's requests (web/src/components/DispatcherPanel.tsx). Here, so the tests can reach it.
+import { effectivePriority } from './effectivePriority.ts';
 import { asWorkPriority, type WorkItem } from './types.ts';
 
 /** The status groups, top to bottom: questions, new, queued, blocked, active, then the stalled ones, then every closed one together. */
@@ -22,7 +23,7 @@ export function ledgerOrder(work: readonly WorkItem[], viewerId: string | undefi
     const rank = STATUS_RANK[a.status] - STATUS_RANK[b.status];
     if (rank) return rank;
     const open = STATUS_RANK[a.status] < STATUS_RANK.done;
-    if (open && a.priority !== b.priority) return PRIORITY[asWorkPriority(a.priority) ?? 'normal'] - PRIORITY[asWorkPriority(b.priority) ?? 'normal'];
+    if (open && effectivePriority(a) !== effectivePriority(b)) return PRIORITY[asWorkPriority(effectivePriority(a)) ?? 'normal'] - PRIORITY[asWorkPriority(effectivePriority(b)) ?? 'normal'];
     if (mine.get(a) !== mine.get(b)) return mine.get(a) ? -1 : 1;
     return open ? a.createdAt.localeCompare(b.createdAt) : b.updatedAt.localeCompare(a.updatedAt);
   });

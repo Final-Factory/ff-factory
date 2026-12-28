@@ -7,6 +7,7 @@
  * (SessionOwner.slotWait), so the place is kept and a worker behind it does not take the slot first (machine/ffuSlots.ts
  * lineOf, waitersAhead). An older daemon ignores the mark: the worker is resumed when a slot shows free, and may find it taken.
  */
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import { ffuSlotFreeOf, ffuWaiterAsking, heavyBarredFor, heavyBarredOn, heavyPausedFor } from '../shared/capacity.ts';
 import { SLOT_GRANT_MS } from '../shared/ffuSlots.ts';
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
@@ -69,7 +70,7 @@ export function slotLineRank(items: Iterable<WorkItem>, session: string): number
   let onMax = -Infinity;
   for (const w of items) {
     if (!isOpenOrStalled(w) || !isOnSession(w, session)) continue;
-    const r = priorityRank(w.priority ?? 'normal');
+    const r = priorityRank(effectivePriority(w));
     if (r > onMax) onMax = r;
     if ((withMax === -Infinity || r > withMax) && isWith(w, session)) withMax = r;
   }
@@ -108,7 +109,7 @@ export function slotWaitsOf(items: Iterable<WorkItem>, now: number, bySession?: 
     return !heavyBarredFor(mine, machine) ? undefined : heavyPausedFor(mine, machine, now) ? 'paused' : 'off';
   };
   for (const w of open) {
-    const rank = priorityRank(w.priority ?? 'normal');
+    const rank = priorityRank(effectivePriority(w));
     if (w.status === 'blocked' && w.blocked) {
       for (const g of gatesOf(w)) {
         const session = g.kind === 'ffuslot' ? gateSetter(g) : undefined;

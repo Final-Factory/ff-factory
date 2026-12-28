@@ -1,6 +1,7 @@
 // The work ledger's rules (docs/orchestrators.md): the dedupe keys of a request, which work in flight or recently done
 // it may repeat, the status changes allowed, the automated sources' filing limits, and the lines orchestrators read. Pure: the
 // items live in the Store (data/work.json); server/orchestrators.ts does the wiring.
+import { effectivePriority, priorityText } from '../shared/effectivePriority.ts';
 import { WORK_LIVE_LABEL, type WorkLive } from '../shared/workState.ts';
 import { sourceTag } from './intakeRules.ts';
 import { WORK_OPEN, priorityRank, type AttachmentRef, type Requester, type WorkItem, type WorkOverlap, type WorkPriority, type WorkStatus } from '../shared/types.ts';
@@ -469,7 +470,7 @@ export function describeItem(w: WorkItem, workerLine: (id: string) => string, no
     : '';
   // w1600: placed by the Capacity block's "Next Live view work" line (BEAST first), not the general one.
   const live = short ? '' : needsLive(w) ? ` Needs a Live view${w.liveView ? ` (its worker started one on ${w.liveView.machine})` : ''}: place it by "Next Live view work".` : needsBuild(w) ? ` An urgent release${w.build ? ` (its worker declared its build on ${w.build.machine})` : ''}: place it by "Next urgent release work" (w1639: BEAST, else LothDesktop when BEAST is offline).` : needsTimed(w) ? ` Timed work${needsTimed(w) === 'any' ? '' : ` on ${needsTimed(w)}`}: place it by "Next timed work" (w1872: the default unless a machine is named; a computer that takes no timed runs refuses it).` : '';
-  return `- ${w.id} [${w.status}${merged}${w.priority !== 'normal' ? `, ${w.priority}` : ''}${tag ? `; ${tag}` : ''}]${state} "${w.title}" for ${who}, ${w.createdAt.slice(0, 16).replace('T', ' ')}.${runs}${live}${workers}${prs}${stalled}${cost}${w.outcome ? ` Latest: ${clip(oneLine(latestLine(w)!), text)}` : ''}${waits ? `\n${waits}` : ''}`;
+  return `- ${w.id} [${w.status}${merged}${priorityText(w) !== 'normal' ? `, ${priorityText(w)}` : ''}${tag ? `; ${tag}` : ''}]${state} "${w.title}" for ${who}, ${w.createdAt.slice(0, 16).replace('T', ' ')}.${runs}${live}${workers}${prs}${stalled}${cost}${w.outcome ? ` Latest: ${clip(oneLine(latestLine(w)!), text)}` : ''}${waits ? `\n${waits}` : ''}`;
 }
 
 /**
@@ -599,8 +600,8 @@ export function ledgerOrder(a: WorkItem, b: WorkItem): number {
 }
 
 /** Release, urgent, high, normal, low (w4620); within one priority the oldest request first (w1099: the order work goes in). */
-export function priorityThenAge(a: Pick<WorkItem, 'priority' | 'createdAt'>, b: Pick<WorkItem, 'priority' | 'createdAt'>): number {
-  return priorityRank(b.priority) - priorityRank(a.priority) || a.createdAt.localeCompare(b.createdAt);
+export function priorityThenAge(a: Pick<WorkItem, 'priority' | 'raised' | 'createdAt'>, b: Pick<WorkItem, 'priority' | 'raised' | 'createdAt'>): number {
+  return priorityRank(effectivePriority(b)) - priorityRank(effectivePriority(a)) || a.createdAt.localeCompare(b.createdAt);
 }
 
 /**
@@ -622,7 +623,7 @@ export function startedPinned(w: Pick<WorkItem, 'status' | 'legs' | 'queuedFor' 
  * person's priority is their word, and higher work that fits another computer with room goes there (the ping's room).
  */
 export function capacityOrder(a: WorkItem, b: WorkItem): number {
-  return priorityRank(b.priority) - priorityRank(a.priority) || Number(startedPinned(b)) - Number(startedPinned(a)) || a.createdAt.localeCompare(b.createdAt);
+  return priorityRank(effectivePriority(b)) - priorityRank(effectivePriority(a)) || Number(startedPinned(b)) - Number(startedPinned(a)) || a.createdAt.localeCompare(b.createdAt);
 }
 
 /**
@@ -630,14 +631,14 @@ export function capacityOrder(a: WorkItem, b: WorkItem): number {
  * "wA (urgent) goes ahead of wB (normal, queued earlier)": each queue logs these (lothsahn, 2026-11-17: "The factory should
  * be using strict priority queues"). Each item is named once, beside the oldest lower one it passed.
  */
-export function priorityJumps(sorted: readonly Pick<WorkItem, 'id' | 'priority' | 'createdAt'>[]): string[] {
+export function priorityJumps(sorted: readonly Pick<WorkItem, 'id' | 'priority' | 'raised' | 'createdAt'>[]): string[] {
   const out: string[] = [];
   sorted.forEach((a, i) => {
     const passed = sorted
       .slice(i + 1)
-      .filter((b) => priorityRank(b.priority) < priorityRank(a.priority) && b.createdAt < a.createdAt)
+      .filter((b) => priorityRank(effectivePriority(b)) < priorityRank(effectivePriority(a)) && b.createdAt < a.createdAt)
       .sort((x, y) => x.createdAt.localeCompare(y.createdAt))[0];
-    if (passed) out.push(`${a.id} (${a.priority}) goes ahead of ${passed.id} (${passed.priority}, queued earlier)`);
+    if (passed) out.push(`${a.id} (${effectivePriority(a)}) goes ahead of ${passed.id} (${effectivePriority(passed)}, queued earlier)`);
   });
   return out;
 }

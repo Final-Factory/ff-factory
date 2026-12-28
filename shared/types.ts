@@ -3039,6 +3039,11 @@ export interface WorkItem {
   brief: string;
   constraints?: string;
   priority: WorkPriority;
+  /**
+   * w11770: open requests of a higher priority wait on this one, so it goes at theirs (shared/effectivePriority.ts). Worked
+   * out from the waits by Orchestrators.raiseBlockers, never set by hand; gone when nothing higher waits.
+   */
+  raised?: WorkRaise;
   /** Ids the requester named: a spec, a PR, a session, a sandbox, a delegation, another work item. */
   relatedIds?: string[];
   /** Its people's update_work notes, oldest first (w496: every worker started for it gets them with the brief). */
@@ -4264,6 +4269,15 @@ export interface WorkErrorHandled {
   error: string;
   /** The cleanup's resumes of this worker for errors on this request so far. */
   resumes: number;
+}
+
+/** Why a request goes at a higher priority than its own (w11770). */
+export interface WorkRaise {
+  to: WorkPriority;
+  /** The request of that priority that waits on it. */
+  by: string;
+  /** The request between them that waits on it directly, when `by` does not. */
+  through?: string;
 }
 
 /** Why a request is stalled, and what kind of stop it was. */

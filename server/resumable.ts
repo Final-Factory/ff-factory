@@ -1,4 +1,5 @@
 import { gateSetter, gatesOf, isWith } from '../shared/blockers.ts';
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import { isFfuCargoWork } from '../shared/capacity.ts';
 import { resumeOnItsWay, slotWaitsOf } from './ffuSlotWait.ts';
 import { priorityRank, WORK_OPEN, type HeldCheckIn, type SessionStatus, type WorkItem, type WorkPriority } from '../shared/types.ts';
@@ -81,7 +82,7 @@ export function resumableIndex(work: Iterable<WorkItem>): ResumableIndex {
     eachWorker(w, own, wait);
     if (w.heldCheckIns) for (const h of w.heldCheckIns) if (!h.resume) held.push(h);
     if (w.status === 'queued' && !w.pair && isFfuCargoWork(w)) {
-      ffuQueued.push({ rank: priorityRank(w.priority ?? 'normal'), ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs.map((n) => n.toLowerCase()) } : {}) });
+      ffuQueued.push({ rank: priorityRank(effectivePriority(w)), ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs.map((n) => n.toLowerCase()) } : {}) });
     }
   }
   const bySession = new Map<string, WorkItem[]>();
@@ -198,7 +199,7 @@ export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string;
     if (!mine?.some((w) => stillWaits(w))) continue;
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
-      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: w.priority } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
+      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: effectivePriority(w) } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
       // blocked_on is called mid-turn: only once the turn is over (w10898)
       ...((s.status === 'idle' || s.status === 'stopped') && ciWaitGates(mine, s.id) ? { ciWait: true as const } : {}),
       ...slotWaitOf(mine, s.id),

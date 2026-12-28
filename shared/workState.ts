@@ -41,6 +41,7 @@
 // person counts whichever worker of the request said it, also one that went on to other work since (its last report on
 // the request, read from the log). A worker that waits on another request's worker (its files, its results) is Blocked on
 // that request. And a worker that says it waits on the orchestrator for its own work says so in the Stalled line.
+import { effectivePriority } from './effectivePriority.ts';
 import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
 import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
@@ -1043,7 +1044,7 @@ function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefine
   const known = kind === 'game' ? f.room : f.agentRoom;
   // A computer reserved for higher work (w1643) is room only for a request whose priority now reaches its level.
   const reserved = (f.reservedRoom ?? []).filter((r) => r.for.includes(kind) && (!needs?.length || needs.includes(r.id.toLowerCase())));
-  const room = [...(known ?? []), ...through, ...reserved.filter((r) => admitsPriority(r.min, w.priority)).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
+  const room = [...(known ?? []), ...through, ...reserved.filter((r) => admitsPriority(r.min, effectivePriority(w))).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
   // w1944: a computer it cannot run on (a Mac for an MP scenario, the m5 for timed work) is no room for it, and says why.
   const unfit = room.map((id) => ({ id, why: unfitWhy(w, id, f.roomFit, needs) })).filter((x): x is { id: string; why: string } => !!x.why);
   // w2358: nor is room start_agent refuses it (a sandbox held for an older pair run or for timed work): w2363 read "beast has
@@ -1092,7 +1093,7 @@ export function roomShares(items: readonly WorkItem[], f: RoomFacts, extra?: { w
     .filter((w) => live(w) && w.id !== extra?.w.id && (w.status === 'queued' || w.legs?.length))
     .map((w) => (w.status === 'queued' ? { key: w.id, w, wanted: queuedNeeds(w) } : { key: `${w.id}:leg`, w, wanted: (w.legs ?? []).flatMap((l) => l.needs) }));
   if (extra) queue.push({ key: extra.w.id, w: extra.w, wanted: extra.wanted });
-  queue.sort((a, b) => PRIORITY_RANK[asWorkPriority(a.w.priority) ?? 'normal'] - PRIORITY_RANK[asWorkPriority(b.w.priority) ?? 'normal'] || a.w.createdAt.localeCompare(b.w.createdAt) || a.key.localeCompare(b.key));
+  queue.sort((a, b) => PRIORITY_RANK[asWorkPriority(effectivePriority(a.w)) ?? 'normal'] - PRIORITY_RANK[asWorkPriority(effectivePriority(b.w)) ?? 'normal'] || a.w.createdAt.localeCompare(b.w.createdAt) || a.key.localeCompare(b.key));
   const left = new Map(Object.entries(f.roomSlots));
   // w11318: track free ffu build slots per machine across the pass so one free slot is not handed to several queued FFU requests.
   const ffuLeft = new Map<string, number>();
@@ -1170,7 +1171,7 @@ function queuedLive(w: WorkItem, f: WorkLiveFacts, wanted: readonly string[] | u
     return { state: 'queued', why: `${head} ${what}; ${have(fits)} since ${mins} min ago: the capacity ping brings it to the dispatcher` };
   }
   const held = (f.heldRoom ?? []).filter((h) => h.for.includes(kind) && (!needs?.length || needs.includes(h.id.toLowerCase())) && !holdLetsThrough(h.except, w.id));
-  const reservedWhy = reservedText(reserved, kind, w.priority, slot);
+  const reservedWhy = reservedText(reserved, kind, effectivePriority(w), slot);
   const heldWhy = `${held.length ? `; ${held.map((h) => `${h.id} has ${slot} but is held (${h.why})`).join('; ')}` : ''}${reservedWhy ? `; ${reservedWhy}` : ''}${unfit.length ? `; ${unfit.map((u) => `${u.id} has ${slot} but cannot take it: ${u.why}`).join('; ')}` : ''}`;
   // w3507: the sandbox FF Factory frees for it from lower-priority work, or why none may be taken (server/priorityReclaim.ts).
   const reclaim = w.reclaim && key === w.id ? `; ${w.reclaim.text}` : '';

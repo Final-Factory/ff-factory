@@ -3,6 +3,7 @@
 // ledger-read grant on one of its open requests (request_work or update_work ledger_read, from that request's person's
 // orchestrator) it also lists and reads every open and stalled request. Nothing here writes: the answer is built from a
 // copy of what the store holds, and the tool takes no argument that changes anything.
+import { priorityText } from '../shared/effectivePriority.ts';
 import { handUpsPending, WORK_LIVE_LABEL, WORK_LIVE_STATES, type WorkLive, type WorkLiveState } from '../shared/workState.ts';
 import { latestLine } from '../shared/latestLine.ts';
 import { WORK_OPEN, type WorkItem } from '../shared/types.ts';
@@ -215,7 +216,7 @@ function fence(w: WorkItem, text: string, max: number, lines: number): string {
 function headLine(w: WorkItem, now?: WorkLive): string {
   const merged = w.mergedInto ? ` → ${w.mergedInto}` : '';
   const state = now ? ` ${cleanLine(liveLine(now), 320)}` : '';
-  return `${w.id} [${w.status}${merged}${w.priority !== 'normal' ? `, ${w.priority}` : ''}]${state}: "${cleanLine(w.title, 200)}"`;
+  return `${w.id} [${w.status}${merged}${priorityText(w) !== 'normal' ? `, ${priorityText(w)}` : ''}]${state}: "${cleanLine(w.title, 200)}"`;
 }
 
 function prLines(w: WorkItem, max: number): string[] {

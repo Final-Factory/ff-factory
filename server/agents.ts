@@ -1,4 +1,5 @@
 import { movedChatBrief } from '../shared/movedChat.ts';
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { projectLinkText } from '../shared/projectLink.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
@@ -911,7 +912,7 @@ type SandboxPlan = { note: string; branch?: string; run?: () => Promise<{ note: 
  */
 export function benchTopPriority(open: readonly WorkItem[], served: ReadonlySet<string>): WorkPriority {
   const now = open.filter((w) => served.has(w.id));
-  return (now.length ? now : open).reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority);
+  return (now.length ? now : open).reduce((a, w) => (priorityIndex(effectivePriority(w)) > priorityIndex(a) ? effectivePriority(w) : a), 'low' as WorkPriority);
 }
 
 /** What a process runs on once its vault entry is gone (w10805, `tokenGone`). */
@@ -1275,7 +1276,7 @@ export class Agents {
     sessions.benchHolder = (s) => this.benchHeld(s.info).length > 0;
     sessions.ranks = () => {
       const by = workByWorker(this.store.openWork.values());
-      return (s) => rankOf(topPriority(this.openWorkOf(s.info, by).map((w) => w.priority ?? 'normal')) ?? 'normal');
+      return (s) => rankOf(topPriority(this.openWorkOf(s.info, by).map((w) => effectivePriority(w))) ?? 'normal');
     };
     // The coordinators' routine turns on the routine model, a person's on their own (w1158, server/turnModel.ts).
     // w8628: a person's default model (Settings, "Claude pool") forces their orchestrator's every turn; the dispatcher stays on Auto.
@@ -1440,7 +1441,7 @@ export class Agents {
       failedStarts: () => this.failedStartPressure(),
       pairWants: () => this.pairWants(),
       placesOnce: (read) => this.withPlacesOnce(read),
-      priorityOf: (info) => topPriority(this.openWorkOf(info).map((w) => w.priority)),
+      priorityOf: (info) => topPriority(this.openWorkOf(info).map((w) => effectivePriority(w))),
       reclaimHold: (info, sb) => this.reclaimHold(info, sb),
       requestsOf: (info) => this.openWorkOf(info).map((w) => w.id),
       resumePreempt: (info) => !!info.placeReleased && this.roomStuck.get(info.id) === info.placeReleased.at,
@@ -7367,7 +7368,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // beast while normal work held every sandbox there): a sandbox there held by idle lower work is freed for it (the next
     // release pass, run soon; it keeps its warm conversation), else it moves at once to a computer with room (moveDecision),
     // else its resume may pre-empt a mid-turn low or normal worker there at a safe point (w3507, resumePreempt).
-    const urgent = ROOM_WAIT.test(hold) && !!keepWhy(topPriority(this.openWorkOf(info).map((w) => w.priority)));
+    const urgent = ROOM_WAIT.test(hold) && !!keepWhy(topPriority(this.openWorkOf(info).map((w) => effectivePriority(w))));
     if (urgent) {
       const freeing = this.placeAgain.resumeFreeing(info);
       if (freeing) {
@@ -7925,7 +7926,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const places = heavyLetIn([w], this.places()).filter((p) => (!pin?.ids?.length || namesMachine(pin.ids, p.id)) && !barredWorkOf(workBarsOf(p.id), w, '', p.id));
     const kind: NeedKind = needsOf(w) === 'agent' ? 'agent' : 'game';
     const first: FirstKind | false = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w));
-    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), w.priority), w.id), isFfuCargoWork(w) && !w.pair), kind, first);
+    const pick = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), effectivePriority(w)), w.id), isFfuCargoWork(w) && !w.pair), kind, first);
     if (!pick) {
       this.lostFailed.set(w.id, now);
       console.log(`lost check-in: ${w.id}: ${lostLine(l)}; no computer has room for a fresh worker now, tried again in 10 min (w6768)`);
@@ -8280,7 +8281,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         this.failedStarts.delete(id);
         continue;
       }
-      out.push(failedStartPressure(w.id, w.title, w.priority, f.machine));
+      out.push(failedStartPressure(w.id, w.title, effectivePriority(w), f.machine));
     }
     return out;
   }
@@ -8293,7 +8294,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * computer and work in 10 minutes.
    */
   private outrankedThere(info: SessionInfo, reqs: WorkItem[], to: string): string | undefined {
-    const mine = topPriority(reqs.map((w) => w.priority));
+    const mine = topPriority(reqs.map((w) => effectivePriority(w)));
     const ahead = this.placeAgain.outranking(rankOf(mine), to);
     if (!ahead) return undefined;
     const why = `higher-priority ${ahead.work} (${ahead.priority}) is queued for a game sandbox on ${to}, so it goes first (w6432)`;
@@ -8356,7 +8357,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const first: FirstKind | undefined = needsLive(w) ? 'live' : needsBuild(w) ? 'build' : t || undefined;
         return {
           id: w.id,
-          priority: w.priority,
+          priority: effectivePriority(w),
           kind: needsOf(w),
           ...(first ? { first } : {}),
           ...(needsUi(w) ? { ui: true } : {}),
@@ -9082,7 +9083,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const needs = queuedNeeds(w); // w4468: a pair run reads its pair mark, not the computers named
       const has = roomForWork(now, w, needs).ids;
       const room = has.length > 0;
-      if (room) return { work: w.id, title: w.title, priority: w.priority, room, machines: has, preemptOn: [] };
+      if (room) return { work: w.id, title: w.title, priority: effectivePriority(w), room, machines: has, preemptOn: [] };
       const held = new Map<string, string>();
       const timed = !!timedKind(needsTimed(w));
       const free = (ids: string[]) => ids.filter((id) => {
@@ -9093,9 +9094,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         return !held.get(id);
       });
       const machines = free(roomForWork(plus, w, needs).ids);
-      const preemptOn = !atLeast(w.priority, 'urgent') ? [] : free(roomForWork(plusMid, w, needs).ids);
+      const preemptOn = !atLeast(effectivePriority(w), 'urgent') ? [] : free(roomForWork(plusMid, w, needs).ids);
       const heldWhy = [...held].filter(([, why]) => why).map(([id, why]) => `${id}: ${why.startsWith(`${id}'s `) ? why.slice(id.length + 3) : why}`);
-      return { work: w.id, title: w.title, priority: w.priority, room, machines, preemptOn, ...(heldWhy.length ? { held: heldWhy } : {}) };
+      return { work: w.id, title: w.title, priority: effectivePriority(w), room, machines, preemptOn, ...(heldWhy.length ? { held: heldWhy } : {}) };
     });
   }
 
@@ -9115,7 +9116,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const ps = places.map((p) => (p.id === c.id ? { ...p, freeSandboxes: Math.max(1, p.freeSandboxes) } : p));
       const held = this.pairPlan({ ...roomNow(ps, prefs), since: {} }).get(c.id);
       if (!held || held.short) continue;
-      const want = out.get(held.pair.id) ?? { work: held.pair.id, priority: held.pair.priority, machines: [] };
+      const want = out.get(held.pair.id) ?? { work: held.pair.id, priority: effectivePriority(held.pair), machines: [] };
       want.machines.push(c.id);
       out.set(held.pair.id, want);
     }
@@ -9155,7 +9156,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const key = `${e.machine}/${e.sandbox}`;
     const w = this.store.work.get(e.work);
     const theirs = e.sessions.map((s) => ({ s, reqs: this.openWorkOf(s) }));
-    const who = theirs.map(({ s, reqs }) => `worker ${s.id.slice(0, 8)} (${reqs.map((r) => `${r.id}, ${r.priority}`).join('; ') || 'no open request'}${s.reclaimed?.count ? `, moved ${s.reclaimed.count}x` : ''})`).join(', ');
+    const who = theirs.map(({ s, reqs }) => `worker ${s.id.slice(0, 8)} (${reqs.map((r) => `${r.id}, ${effectivePriority(r)}`).join('; ') || 'no open request'}${s.reclaimed?.count ? `, moved ${s.reclaimed.count}x` : ''})`).join(', ');
     const forLine = e.released
       ? `FF Factory freed ${key} for it from ${who}: released, its work saved on its branch; it resumes there when its own wait ends (w3507).`
       : e.preempt
@@ -9165,7 +9166,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       w.reclaim = { at: new Date().toISOString(), text: forLine };
       this.orchestrators.noteWork(w, forLine);
     }
-    const title = w ? `${e.work} ("${w.title}", ${w.priority})` : e.work;
+    const title = w ? `${e.work} ("${w.title}", ${effectivePriority(w)})` : e.work;
     for (const { s, reqs } of theirs) {
       const line = e.released
         ? `its sandbox ${key} was released for higher-priority queued work ${title} (w3507); worker ${s.id.slice(0, 8)} lost nothing (its work is on its branch) and is placed again when it resumes.`
@@ -9175,7 +9176,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       for (const r of reqs) this.orchestrators.noteWork(r, line);
       if (!e.released) this.notifyPeople(reqs.flatMap((r) => r.requesters?.length ? r.requesters : [r.requestedBy]), `[FF Factory] ${reqs.map((r) => r.id).join(', ') || s.id.slice(0, 8)}: ${line}`);
     }
-    this.machines.report?.(`[machines] ${e.released ? 'released' : e.preempt ? 'pre-empting' : 'reclaiming'} ${key} for ${e.work} (${w?.priority ?? '?'}) from ${who}`);
+    this.machines.report?.(`[machines] ${e.released ? 'released' : e.preempt ? 'pre-empting' : 'reclaiming'} ${key} for ${e.work} (${effectivePriority(w) ?? '?'}) from ${who}`);
   }
 
   /** The workers holding a sandbox on `machineId`, each with whether it can move for a timed leg (w2055). */
@@ -9263,7 +9264,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const occupants: Record<string, Occupant[]> = {};
     for (const p of places) if (p.online && !p.noTimedRuns && !p.noLoadTests) occupants[p.id] = this.preemptOccupants(p.id);
     const exclude = this.timedLegExclusions(w);
-    const input = { id: w.id, priority: w.priority, ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms, ...(Object.keys(exclude).length ? { exclude } : {}) };
+    const input = { id: w.id, priority: effectivePriority(w), ...(platform ? { platform } : {}), places, prefs: this.placement(), occupants, now: Date.now(), blipMs: this.timedBlip().ms, ...(Object.keys(exclude).length ? { exclude } : {}) };
     // w2521: a leg pinned to its computer (a display, a GPU) starts or waits there alone, and never widens.
     const pin = this.pinOf(w);
     if (pin) {
@@ -9421,7 +9422,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
   }
 
   private async runTimedLegStart(w: WorkItem, machine: string, why: string, moves: readonly Occupant[]) {
-    const hold = `timed leg ${w.id} (${w.priority} priority) needs ${machine}, and FF Factory freed it for the leg (w2055)`;
+    const hold = `timed leg ${w.id} (${effectivePriority(w)} priority) needs ${machine}, and FF Factory freed it for the leg (w2055)`;
     for (const o of moves) {
       const preAbort = this.timedLegStartAbortReason(w.id, machine);
       if (preAbort) throw new Error(preAbort);
@@ -9573,8 +9574,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const awayNo = this.openWorkOf(info).map((w) => this.awayProblem(target, w)).find(Boolean);
     if (awayNo) throw new Error(`${awayNo} ${sessionId} stays on ${from}.`);
     // A move is new work there (w1643): every request it serves must reach the computer's placement.minPriority.
-    const below = this.openWorkOf(info).filter((w) => reservedReason(target, this.placement(), w.priority));
-    if (below.length) throw new Error(`${target} is ${reservedReason(target, this.placement(), lowestPriority(below))}: ${below.map((w) => `${w.id} (${w.priority})`).join(', ')} may not go there; ${sessionId} stays on ${from}. Move it elsewhere, or raise the request's priority first.`);
+    const below = this.openWorkOf(info).filter((w) => reservedReason(target, this.placement(), effectivePriority(w)));
+    if (below.length) throw new Error(`${target} is ${reservedReason(target, this.placement(), lowestPriority(below))}: ${below.map((w) => `${w.id} (${effectivePriority(w)})`).join(', ')} may not go there; ${sessionId} stays on ${from}. Move it elsewhere, or raise the request's priority first.`);
     // A timed request is never moved to a computer that takes no timed runs (w1861, w1872): handed back, like a pin.
     const timedPin = this.openWorkOf(info).map((w) => this.timedPinProblem(target, timedKind(needsTimed(w)))).find(Boolean);
     if (timedPin) throw new Error(`${timedPin} ${sessionId} stays on ${from}.`);
@@ -9908,7 +9909,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       pairs.push({
         work: w.id,
         since: started.at,
-        priority: asWorkPriority(w.priority) ?? 'normal',
+        priority: asWorkPriority(effectivePriority(w)) ?? 'normal',
         legs: started.legs.map((l) => {
           const info = this.store.sessions.get(l.session);
           return { session: l.session, machine: info?.machineId, holds: this.holdsUnitySlot(info?.machineId, info?.machineSandbox) };
@@ -10988,12 +10989,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const rank = (p: WorkPriority | undefined) => priorityIndex(p ?? 'normal');
     const since = (x: WorkItem) => Date.parse(x.queuedFor?.at ?? x.createdAt) || 0;
     // Work of higher priority than the pair goes first (urgent work: a person's "Start now"), and so does older work of its priority.
-    if (w && (rank(pair.priority) < rank(w.priority) || (rank(pair.priority) === rank(w.priority) && since(pair) > since(w)))) return undefined;
+    if (w && (rank(effectivePriority(pair)) < rank(effectivePriority(w)) || (rank(effectivePriority(pair)) === rank(effectivePriority(w)) && since(pair) > since(w)))) return undefined;
     // w1983, w3530: a pair still short of legs holds PAIR_HOLD_MS from when this computer's room began or the pair was Queued.
     const freeSince = facts.since?.[`game:${place.id}`];
     const lapses = freeSince !== undefined ? Math.max(freeSince, since(pair)) + PAIR_HOLD_MS : undefined;
     if (short && lapses !== undefined && (this.orchestrators?.now().getTime() ?? Date.now()) >= lapses) return undefined;
-    return `${place.id}'s last free sandbox is held for ${pair.id} "${pair.title.slice(0, 80)}" (${pair.priority}, Queued since ${(pair.queuedFor?.at ?? pair.createdAt).slice(11, 16)} UTC), ${pairText(pair.pair!)}, which starts only when that many computers have room at once (w1945)${short ? `: ${short}${lapses !== undefined ? `; the hold lapses at ${new Date(lapses).toISOString().slice(11, 16)} UTC (w1983)` : ''}` : `: it can start now, start its legs first`}. Start ${w ? w.id : 'this'} on another computer; work of higher priority than the pair (a person's "Start now" makes it urgent) goes first.`;
+    return `${place.id}'s last free sandbox is held for ${pair.id} "${pair.title.slice(0, 80)}" (${effectivePriority(pair)}, Queued since ${(pair.queuedFor?.at ?? pair.createdAt).slice(11, 16)} UTC), ${pairText(pair.pair!)}, which starts only when that many computers have room at once (w1945)${short ? `: ${short}${lapses !== undefined ? `; the hold lapses at ${new Date(lapses).toISOString().slice(11, 16)} UTC (w1983)` : ''}` : `: it can start now, start its legs first`}. Start ${w ? w.id : 'this'} on another computer; work of higher priority than the pair (a person's "Start now" makes it urgent) goes first.`;
   }
 
   /**
@@ -11008,7 +11009,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   pairPlan(facts: RoomNow): PairPlan {
     const rank = (p: WorkPriority | undefined) => priorityIndex(p ?? 'normal');
     const since = (x: WorkItem) => Date.parse(x.queuedFor?.at ?? x.createdAt) || 0;
-    const pairs = [...this.store.openWork.values()].filter((p) => p.pair && !p.pair.started && p.status === 'queued').sort((x, y) => rank(y.priority) - rank(x.priority) || since(x) - since(y) || x.id.localeCompare(y.id));
+    const pairs = [...this.store.openWork.values()].filter((p) => p.pair && !p.pair.started && p.status === 'queued').sort((x, y) => rank(effectivePriority(y)) - rank(effectivePriority(x)) || since(x) - since(y) || x.id.localeCompare(y.id));
     const plan: PairPlan = new Map();
     const fits = (p: WorkItem) => roomForWork(facts, p, queuedNeeds(p), { eachLeg: true }).ids.filter((id) => !plan.has(id));
     for (const p of pairs) for (const id of pairRoom(p, fits(p), facts.fit).pick ?? []) plan.set(id, { pair: p });
@@ -11045,14 +11046,14 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const rank = (p: WorkPriority | undefined) => priorityIndex(p ?? 'normal');
     const age = (x: Pick<WorkItem, 'createdAt' | 'queuedFor'>) => Date.parse(x.createdAt) || Date.parse(x.queuedFor?.at ?? '') || 0;
     const mine = w ? age(w) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
-    const before = (l: WorkItem) => rank(l.priority) > rank(w?.priority) || (rank(l.priority) === rank(w?.priority) && age(l) < mine);
-    const order = (x: WorkItem, y: WorkItem) => rank(y.priority) - rank(x.priority) || age(x) - age(y);
+    const before = (l: WorkItem) => rank(effectivePriority(l)) > rank(effectivePriority(w)) || (rank(effectivePriority(l)) === rank(effectivePriority(w)) && age(l) < mine);
+    const order = (x: WorkItem, y: WorkItem) => rank(effectivePriority(y)) - rank(effectivePriority(x)) || age(x) - age(y);
     // w10795: a Queued timed leg pinned to this computer can start nowhere else, so its room there is held while it waits.
     const pinned: PinnedLeg[] = [...this.store.openWork.values()]
       .filter((l) => l.status === 'queued' && l.timedLeg && l.id !== w?.id && before(l) && this.pinOf(l)?.ids.includes(place.id))
       .filter((l) => !timedEligible(place, this.placement(), l.timedLeg!.platform, this.timedLegExclusions(l), needsOf(l)))
       .sort(order)
-      .map((l) => ({ id: l.id, title: l.title, priority: l.priority ?? 'normal', since: l.queuedFor?.at ?? l.createdAt, kind: needsOf(l), ffu: isFfuCargoWork(l) }));
+      .map((l) => ({ id: l.id, title: l.title, priority: effectivePriority(l), since: l.queuedFor?.at ?? l.createdAt, kind: needsOf(l), ffu: isFfuCargoWork(l) }));
     const pinnedHold = pinnedLegHold(place, pinned, { sandbox: takes === 'sandbox', game: !w || needsOf(w) === 'game', ffu: !!w && isFfuCargoWork(w) });
     if (pinnedHold) return pinnedHold;
     const ahead = [...this.store.openWork.values()]
@@ -11077,7 +11078,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     if (freeSince !== undefined && (this.orchestrators?.now().getTime() ?? Date.now()) >= freeSince + LEG_HOLD_MS) return undefined;
     const leg = first.legs!.find((g) => g.needs.some((n) => placeId(n) === place.id))!;
     const more = held.length > 1 ? ` (and ${held.length - 1} more leg${held.length > 2 ? 's' : ''} ahead: ${held.slice(1, 4).map((l) => l.id).join(', ')})` : '';
-    return `${place.id}'s ${short === 'sandbox' ? 'next free sandbox' : short === 'build' ? 'next free ffu build slot' : 'next agent slot'} is held for ${first.id}'s leg "${first.title.slice(0, 80)}" (${first.priority}, filed ${first.createdAt.slice(11, 16)} UTC, its leg queued for ${leg.needs.join(' or ')} since ${leg.at.slice(11, 16)} UTC)${more}: it is ahead of ${w ? `${w.id} (${w.priority ?? 'normal'})` : 'this'} by strict priority, then oldest first (w4620, w5860). Start ${first.id} there first (start_agent with work_id "${first.id}" in a FREE sandbox on ${place.id}; override_duplicate when its own worker still runs elsewhere), or drop its leg (decide_work queue drop_leg)`;
+    return `${place.id}'s ${short === 'sandbox' ? 'next free sandbox' : short === 'build' ? 'next free ffu build slot' : 'next agent slot'} is held for ${first.id}'s leg "${first.title.slice(0, 80)}" (${effectivePriority(first)}, filed ${first.createdAt.slice(11, 16)} UTC, its leg queued for ${leg.needs.join(' or ')} since ${leg.at.slice(11, 16)} UTC)${more}: it is ahead of ${w ? `${w.id} (${w.priority ?? 'normal'})` : 'this'} by strict priority, then oldest first (w4620, w5860). Start ${first.id} there first (start_agent with work_id "${first.id}" in a FREE sandbox on ${place.id}; override_duplicate when its own worker still runs elsewhere), or drop its leg (decide_work queue drop_leg)`;
   }
 
   /**
@@ -11102,7 +11103,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const kindOf = (t: WorkItem) => (t.timedLeg ? 'any' : needsTimed(t));
     const waiting = [...this.store.work.values()]
       .filter((t) => t.status === 'queued' && t.id !== w?.id && !t.pair && kindOf(t))
-      .filter((t) => rank(t.priority) >= rank(w?.priority))
+      .filter((t) => rank(effectivePriority(t)) >= rank(effectivePriority(w)))
       .filter((t) => {
         const k = kindOf(t);
         if (k === 'win32' || k === 'darwin') {
@@ -11110,7 +11111,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         }
         return roomForWork(facts, t, t.queuedFor?.needs).ids.includes(place.id);
       })
-      .sort((x, y) => rank(y.priority) - rank(x.priority) || since(x) - since(y))[0];
+      .sort((x, y) => rank(effectivePriority(y)) - rank(effectivePriority(x)) || since(x) - since(y))[0];
     if (!waiting) return undefined;
     const self: Pick<WorkItem, 'needs' | 'title' | 'brief' | 'notes' | 'priority' | 'pair'> = w ?? { needs: 'game', title: '', brief: '', priority: 'normal' };
     // w7548: a pair run's room here is its legs' alone, without the ffu slot pass (the review's P3).
@@ -11122,7 +11123,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const lapses = freeSince !== undefined ? freeSince + TIMED_HOLD_MS : undefined;
     if (lapses !== undefined && (this.orchestrators?.now().getTime() ?? Date.now()) >= lapses) return undefined;
     const what = waiting.timedLeg ? `the timed leg of ${waiting.timedLeg.for}` : 'timed work';
-    return `${place.id}'s last free sandbox is held for timed work: ${waiting.id} "${waiting.title.slice(0, 80)}" (${what}, ${waiting.priority}, Queued since ${(waiting.queuedFor?.at ?? waiting.createdAt).slice(11, 16)} UTC) starts there first, as ${place.id} is a small computer (${place.maxAgents} agent slot${place.maxAgents === 1 ? '' : 's'}) ranked for timed and exclusive-lock work (w1872, w1995)${lapses !== undefined ? `; the hold lapses at ${new Date(lapses).toISOString().slice(11, 16)} UTC` : ''}. Start ${waiting.id} there, and ${w ? w.id : 'this'} on another computer with room (${others.slice(0, 4).join(', ')}); work of higher priority than the timed work goes first.`;
+    return `${place.id}'s last free sandbox is held for timed work: ${waiting.id} "${waiting.title.slice(0, 80)}" (${what}, ${effectivePriority(waiting)}, Queued since ${(waiting.queuedFor?.at ?? waiting.createdAt).slice(11, 16)} UTC) starts there first, as ${place.id} is a small computer (${place.maxAgents} agent slot${place.maxAgents === 1 ? '' : 's'}) ranked for timed and exclusive-lock work (w1872, w1995)${lapses !== undefined ? `; the hold lapses at ${new Date(lapses).toISOString().slice(11, 16)} UTC` : ''}. Start ${waiting.id} there, and ${w ? w.id : 'this'} on another computer with room (${others.slice(0, 4).join(', ')}); work of higher priority than the timed work goes first.`;
   }
 
   /**
@@ -11800,7 +11801,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    */
   private reservedProblem(machine: string | undefined, w: WorkItem | undefined): string | undefined {
     if (!machine) return undefined;
-    const priority = w?.priority ?? 'normal';
+    const priority = effectivePriority(w) ?? 'normal';
     const why = reservedReason(machine, this.placement(), priority);
     if (!why) return undefined;
     if (w?.sessionIds.some((id) => onRequest(w, id) && placeId(this.store.sessions.get(id)?.machineId ?? '') === placeId(machine))) return undefined;
@@ -12087,7 +12088,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             const timedPin = this.timedPinProblem(on.toLowerCase(), timedKind(needsTimed(w)));
             if (timedPin) throw new Error(timedPin);
             // Read before it is made: the new sandbox would count as in use (w416).
-            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), w?.priority, w?.id, isFfuCargoWork(w) && !w?.pair);
+            const hint = this.placeNote(on.toLowerCase(), w?.needs ?? 'game', needsLive(w) ? 'live' : needsBuild(w) ? 'build' : timedKind(needsTimed(w)), effectivePriority(w), w?.id, isFfuCargoWork(w) && !w?.pair);
             const made = await this.machines.createSandbox(on, { name: a.name, branch, base: a.base, startUnity: a.start_unity, seedLibrary: a.seed_library });
             this.lastPlaced = on.toLowerCase();
             return `${made}${hint}`;
@@ -16018,8 +16019,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // w10866: both only read, from one reading of the computers.
     const first = needsLive(w, a.prompt) ? 'live' : needsBuild(w, a.prompt) ? 'build' : timedKind(needsTimed(w, a.prompt));
     const { hint, placedLog } = computers.once(() => ({
-      hint: this.placeNote(newOn, needs, first, w?.priority, w?.id, ffuCargo && !w?.pair),
-      placedLog: newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, first, w?.priority, ffuCargo && !w?.pair) : undefined,
+      hint: this.placeNote(newOn, needs, first, effectivePriority(w), w?.id, ffuCargo && !w?.pair),
+      placedLog: newOn ? this.placedLog(w?.id ?? nextId, newOn, needs, first, effectivePriority(w), ffuCargo && !w?.pair) : undefined,
     }));
     // w11141: the checks above and the start below held the loop in one run (0.8 s of a 1.0 s block on 2026-12-25), so others
     // go first here. The request stays claimed (w10922); the plan and finish check the sandbox, seat, pin and workers again.
@@ -16257,7 +16258,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
           pickBest: (ids) => {
             const allowed = new Set(ids.map((x) => placeId(x)));
             const places = heavyLetIn([fresh], this.places()).filter((p) => allowed.has(placeId(p.id)));
-            const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), fresh.priority), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, first);
+            const p = pickComputer(places, this.lastPlaced, forFfu(forWork(forPriority(this.placement(), effectivePriority(fresh)), fresh.id), isFfuCargoWork({ ...fresh, needs: kind }, prompt) && !fresh.pair), kind, first);
             return p ? { id: p.pick.id, why: p.why } : undefined;
           },
           unfitSummary: unfitReasons.slice(0, 4).join('; '),
