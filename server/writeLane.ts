@@ -16,6 +16,7 @@
 //   failure    a whole-file write that fails rejects, as the synchronous one threw. Appended lines and a rewritten transcript have
 //              no newer version to follow them, so they are tried again until they land, before anything asked later of their file.
 //              A lost thread's writes go to the next one, in order.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkLane, LaneLost } from './checkLane.ts';
@@ -52,6 +53,8 @@ interface Entry {
   /** Told once it landed, failed or was refused a first time (landed). */
   lookers: (() => void)[];
   waiters: { resolve: (v: unknown) => void; reject: (e: Error) => void }[];
+  /** Runs in the work that asked for it: whoever's write lets it go, it goes through its own project's fence (w11567). */
+  asker: <T>(run: () => T) => T;
 }
 
 export interface PendingWrites {
@@ -291,7 +294,7 @@ export class WriteLane {
         continue;
       }
       try {
-        const v = runHere(at);
+        const v = at.asker(() => runHere(at));
         this.finish(at, (w) => w.resolve(v));
       } catch (x) {
         this.failed(at, x as Error);
@@ -355,7 +358,7 @@ export class WriteLane {
       process.on('exit', () => this.settleSync());
     }
     return new Promise((resolve, reject) => {
-      this.queue.push({ seq: this.seq++, key, op, args, lines, tries: 0, notBefore: performance.now(), lookers: [], waiters: [{ resolve, reject }] });
+      this.queue.push({ seq: this.seq++, key, op, args, lines, tries: 0, notBefore: performance.now(), lookers: [], waiters: [{ resolve, reject }], asker: AsyncLocalStorage.snapshot() });
       this.pump();
     });
   }
@@ -377,7 +380,7 @@ export class WriteLane {
       if (!first || e.notBefore < first.notBefore) first = e;
     }
     if (first && first.notBefore <= now) {
-      this.post(first);
+      first.asker(() => this.post(first));
       return true;
     }
     if (first) {
@@ -391,7 +394,7 @@ export class WriteLane {
     e.posted = true;
     if (this.holding && this.lostInARow >= LOST_MAX) {
       try {
-        const v = runHere(e);
+        const v = e.asker(() => runHere(e));
         return this.finish(e, (w) => w.resolve(v));
       } catch (x) {
         return this.failed(e, x as Error);
@@ -439,7 +442,7 @@ export class WriteLane {
         this.lostInARow = err.unstarted && this.holding ? LOST_MAX : 0;
         e.posted = true;
         try {
-          const v = runHere(e);
+          const v = e.asker(() => runHere(e));
           return this.finish(e, (w) => w.resolve(v));
         } catch (x) {
           return this.failed(e, x as Error);

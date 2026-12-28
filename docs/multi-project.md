@@ -1078,6 +1078,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     there and cannot be read is no longer replaced by a new one, which shut every running agent out for good: that project's agents
     get no token until the daemon starts again and can read it, and the others' go on. A project that moves inside brings its key file
     and its `rpc.json` with it, so its running agents' tokens stay good.
+  - **What a module remembers for a project** (w11567, `perProject` in `server/projectRun.ts`): the pinned `gh` of the evidence gate, the
+    rule for a portal's redirects, the files that keep GitHub's and a comparison's answers, the mark on the daemon's git and the
+    install flags its hello carries are kept per project. A project that has set none has none: it never gets another's. The threads
+    that check folders and write files are shared, so each ask brings its project's fence, or takes the last one's away; a write that
+    waited in the queue goes out as the project that asked for it.
   - **Whose message is being handled** (w11567, `machine/handling.ts`): a daemon keeps the last 8 messages and workers' calls, each with
     its project, type and time, in `<app dir>/handling/<pid>.json`. The main loop writes them to shared memory and a thread to disk,
     so a slow disk holds nothing. An exit in order removes the file. The next daemon says what a dead one left: `handling: the daemon

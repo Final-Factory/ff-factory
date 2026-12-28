@@ -12,6 +12,8 @@
  * it; delete, or no setting where abandoned git is ended, deletes the unfinished pack files after a first day of its own that only logs.
  * None goes before it is 7 days old; FF_ABANDONED_GIT_DAYS can only keep them longer (server/gitRetention.ts, w11739).
  */
+import { perProject } from './projectRun.ts';
+
 export type AbandonedGitMode = 'off' | 'log' | 'end';
 
 export const ABANDONED_GIT_DEFAULT: AbandonedGitMode = 'end';
@@ -40,12 +42,12 @@ export const gitMark = (cfg: { root?: string; sharedRoot?: boolean; appDir?: str
 /** In the environment of every git a daemon starts itself: that daemon's gitMark. What git starts inherits it. */
 export const DAEMON_GIT_ENV = 'FF_DAEMON_GIT';
 
-let owner: string | undefined;
+const owner = perProject<string>();
 /** The daemon, at start: mark the git programs run() starts as its own (gitMark). undefined: no mark. */
 export function markDaemonGit(mark: string | undefined) {
-  owner = mark;
+  owner.now = mark;
 }
-export const daemonGitOwner = (): string | undefined => owner;
+export const daemonGitOwner = (): string | undefined => owner.now;
 
 /** Ends the process `$id` only if it started at `$ms`: the handle is opened first, so the pid cannot change hands in between. */
 const END_ONE = String.raw`function End-One([int]$id, [long]$ms) {

@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import type { GitRun } from './lightFolders.ts';
+import { perProject } from '../server/projectRun.ts';
 
 const REMEMBERED = 5000;
 /** The first word of every line: another one after a change to the comparison makes every older answer void. */
@@ -22,7 +23,8 @@ export const UNSAVED_MS = 7 * 24 * 60 * 60_000;
 const answers = new Map<string, { inTrunk: boolean; at: number }>();
 /** The commits an answer was ever kept for. */
 const commits = new Set<string>();
-let kept: string | undefined;
+/** Each project's own file, in its own daemon's folder. What is remembered is all's: it is a fact about the commit, whoever asked. */
+const kept = perProject<string>();
 let keeping: Promise<void> = Promise.resolve();
 /** Resolves once every answer so far is in the file, or could not be written. */
 export const comparedKept = (): Promise<void> => keeping;
@@ -41,7 +43,7 @@ const line = (key: string, inTrunk: boolean, at: number): string => `${RULE} ${k
 export function rememberCompared(sha: string, digest: string, inTrunk: boolean, now = Date.now()): void {
   const key = `${sha} ${digest}`;
   add(key, inTrunk, now);
-  const file = kept;
+  const file = kept.now;
   if (!file) return;
   // Starts with a line end too, so a line that a crash cut off spoils no other.
   keeping = keeping.then(() => fs.promises.appendFile(file, `\n${line(key, inTrunk, now)}\n`)).catch(() => undefined);
@@ -64,12 +66,12 @@ export const comparedEver = (sha: string): boolean => commits.has(sha);
 export const forgetCompared = (): void => {
   answers.clear();
   commits.clear();
-  kept = undefined;
+  kept.now = undefined;
 };
 
 /** Reads what an earlier daemon kept in `file`, which belongs in the daemon's own folder (closed to fenced workers), and keeps the rest there from now on. */
 export function keepComparedIn(file: string): void {
-  kept = file;
+  kept.now = file;
   let text: string;
   try {
     text = fs.readFileSync(file, 'utf8');

@@ -22,6 +22,7 @@ import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { trustedAppDir, trustedGh } from './evidenceGate.ts';
 import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
 import { ownGhEnv } from '../server/ownGh.ts';
+import { perProject } from '../server/projectRun.ts';
 
 export { GITHUB_LATER };
 
@@ -88,7 +89,8 @@ export function githubAsker(gh: RunGh = realGh, now: () => number = Date.now, pe
 
 /** `<commit> <tip it is an ancestor of>`, oldest first. */
 const ancestors = new Set<string>();
-let kept: string | undefined;
+/** Each project's own file, in its own daemon's folder. What is remembered is all's: it is a fact about the commit, whoever asked. */
+const kept = perProject<string>();
 /** The appends to `kept`, one after the other, off the event loop: one of 42 characters held BEAST's daemon for 13 s (w11127). */
 let keeping: Promise<void> = Promise.resolve();
 /** Resolves once every pair remembered so far is in the file, or could not be written. */
@@ -102,7 +104,7 @@ const add = (pair: string): void => {
 };
 const remember = (sha: string, tip: string): void => {
   add(`${sha} ${tip}`);
-  const file = kept;
+  const file = kept.now;
   if (!file) return;
   // Starts with a line end too, so a line that a crash cut off spoils no other. One not written is asked again after a restart.
   keeping = keeping.then(() => fs.promises.appendFile(file, `\n${sha} ${tip}\n`)).catch(() => undefined);
@@ -115,12 +117,12 @@ export const cameFromGithub = (sha: string): boolean => ancestors.has(`${sha} ${
 /** Forgets all, and which file it was kept in. */
 export const forgetAncestors = (): void => {
   ancestors.clear();
-  kept = undefined;
+  kept.now = undefined;
 };
 
 /** Reads what an earlier daemon remembered in `file`, which belongs in the daemon's own folder (closed to fenced workers), and keeps the rest there from now on. */
 export function keepAncestorsIn(file: string): void {
-  kept = file;
+  kept.now = file;
   let text: string;
   try {
     text = fs.readFileSync(file, 'utf8');

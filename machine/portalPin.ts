@@ -16,6 +16,7 @@
 // No npm imports: the update job (scripts/worker/linkJob.ts) may load modules from a checkout without node_modules.
 import fs from 'node:fs';
 import path from 'node:path';
+import { perProject } from '../server/projectRun.ts';
 
 export type PortalPinMode = 'warn' | 'enforce';
 
@@ -179,10 +180,10 @@ export function describePortalPin(p: PortalPinStatus | undefined): string {
  * unpinned host, a refusable fetch).
  */
 export type PortalRedirectSink = (from: string, to: string, refusable: boolean) => boolean | void;
-let redirectSink: PortalRedirectSink | undefined;
+const redirectSink = perProject<PortalRedirectSink>();
 
 export function onPortalRedirect(sink: PortalRedirectSink | undefined) {
-  redirectSink = sink;
+  redirectSink.now = sink;
 }
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
@@ -220,7 +221,7 @@ export async function portalFetch(url: string, init: RequestInit = {}, o: { fetc
     }
     const to = hostOf(next);
     const sameHost = !!to && (to === hostOf(cur) || to === first);
-    if (!sameHost && redirectSink?.(cur, next, o.refuse !== false) === false && o.refuse !== false) {
+    if (!sameHost && redirectSink.now?.(cur, next, o.refuse !== false) === false && o.refuse !== false) {
       throw Object.assign(refusedRedirect(url, { url: next }), { final: true });
     }
     const method = (req.method ?? 'GET').toUpperCase();
