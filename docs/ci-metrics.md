@@ -25,7 +25,7 @@ This single cheap query returns:
 - **Recent trend markers** and (when `includeRetired: true`) retained history of retired metrics.
 
 Companion queries on `test_history`:
-- `{ "query": "ci_breaks", "repo": "ffu", "days": 7 }` — distinct main-line break incidents classified into 5 classes (`gate did not run the test`, `clash with a newer merge`, `infrastructure`, `flaky`, `ran out of time`), with culprit PR, failing test/step, break->detect->fix time, red hours, and runner-hours ([how a break is counted](#how-a-main-break-is-counted-and-whose-it-is-w10304)).
+- `{ "query": "ci_breaks", "repo": "ffu", "days": 7 }` — distinct main-line break incidents classified into 6 classes (`gate did not run the test`, `clash with a newer merge`, `compiles on one OS only`, `infrastructure`, `flaky`, `ran out of time`), with culprit PR, failing test/step, break->detect->fix time, red hours, and runner-hours ([how a break is counted](#how-a-main-break-is-counted-and-whose-it-is-w10304)).
 - `{ "query": "ci_mark", "repo": "ffu", "comparePr": 3006, "reason": "w10154 fast recheck gate" }` — marks a merged change on the trend so its before/after impact can be checked in one click on the portal page or via `ci_scoreboard`.
 - `{ "query": "ci_markers", "repo": "ffu" }` — lists saved trend markers.
 - `{ "query": "sql", "sql": "SELECT ..." }` — ad-hoc read-only SQL over `ci_runs`, `ci_jobs`, `ci_steps`, `ci_prs`, `ci_markers`, `ci_metric_history` alongside `runs`, `failures`, `tests`, and `main_verdicts`.
@@ -38,24 +38,34 @@ green on every merge while the full batch stays red):
 - **One break** is a test that goes red and stays red until a batch runs it green, however many batches that takes. It
   belongs to the first red batch. A red batch without the test ends the break only if it ran as many test legs of that size
   as the batch that failed; one cut short does not. Tests that go red in the same batch are one break unless a fix blames
-  different pull requests for them.
+  different pull requests for them. A compile error is always a break of its own, and overlapping breaks of one established
+  pull request are joined. So this is not one break per cause: two unrelated tests that first go red in one batch are one
+  break until a fix blames another pull request for one of them.
 - **Whose it is**, first that applies: the pull request a merged fix or revert of that test names as the cause (its title,
   first lines, or under a "Cause" heading; of two that clash, the last merged; `ci_prs.blames`); the one pull request new in
   the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit. With none of
   these it reads `not established` (w10822): the merge at the head of the batch is never named as the culprit. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
-- **A compile error on main is a clash with a newer merge; an OOM / SIGKILL machine kill with no failed test is infrastructure.**
+- **A compile error on main is a clash with a newer merge (unless it compiled on another OS, below); an OOM / SIGKILL machine kill with no failed test is infrastructure.**
   The collector reads the failed jobs' logs of each red main run of the last 14 days once (`ci_runs.compile_error` and
   `ci_runs.machine_kill`: null = not read yet, empty = none) and the row shows the error or classifies it as infrastructure.
 - **False-positive flakes do not hijack a mixed break.** When a red batch has both `fp`-labelled failures and non-`fp`
   failures, `failedTestsOf` puts the real failures first so an `fp` flake does not replace the headline test or gate check.
-- **A test that passed when the runner ran it again alone is flaky, not a break** (w10822). The collector reads ffu's
-  `rerun alone: <test>: passed|FAILED` and `FFU-FLAKY {json}` lines from the same runs' logs (`ci_runs.reruns`, JSON). It must
-  have passed alone in every red batch, and either have been red in one batch only or have failed before that merge: in a
-  main batch that passed it alone, or on two pull requests. A race that a merge brings in also passes alone, so a test that
-  keeps coming back after one merge with no such past stays a break. A test that failed alone too is flaky only when it was
-  red in one batch and another main batch within 14 days failed it and still went green (which takes a pass alone).
-- **A passed-alone test never fails its job**, so when nothing else accounts for the red batch the row shows what did: a
-  machine kill, or the step that failed.
+- **A failure that passed again alone and blocked nothing is not a break** (w11782). ffu's runner writes `FFU-FLAKY {json}` for
+  each test it ran again; one with `"blocks": false` and a verdict other than `broken` failed no job. The collector keeps those
+  apart (`nonBlocking` in `ci_runs.reruns`, JSON), and they are in neither break count: `ci_breaks` lists them as
+  `flaky (blocked nothing)`, one row per batch they began in with no red hours or runner-hours, and the scoreboard counts them
+  in the flaky figures only. Every leg the test failed on must say so. A failure with no such line, one cut short or one
+  without `blocks` counts as a break. Before 2026-12-28 these counted in the any-cause figure, so do not compare that figure
+  across the change. (Runs read before it kept only `passed`, which stands in for `nonBlocking` there.)
+- **When only such flakes failed by name**, the row shows what else made the batch red: a machine kill, or the step that failed.
+- **A test that failed again alone is flaky only** when it was red in one batch and another main batch within 14 days failed it
+  and still went green (w10822). That one stays in the any-cause count.
+- **A compile error does not hide the flakes beside it** (w11782). ffu's logs are read for reruns past a compile error, the
+  green test jobs' too. Runs of the last 14 days that were read before are read once more.
+- **Code that compiles on one OS only is its own cause** (`compiles on one OS only`, w11782), not a clash: main did not compile
+  in a job on one OS (`check (Linux)`) while the same job on another OS ran its tests. The gate ran on one OS and could not have
+  seen it. It counts as caused by a merge. In run 52235013354 (2026-12-28) a constant used only on Windows failed the Linux
+  build after the gate of ffu #3873 had run on Windows alone.
 - **Gate missed or clash** (w11155). A clash with a newer merge needs main not compiling (a compile error, or a build step
   that failed, not timed out, with no failed test), or an established culprit whose own green gate ran the test (or was stale
   and recorded no tests). An established culprit with a green gate is one too when a build step failed beside the tests. With
@@ -86,7 +96,7 @@ green on every merge while the full batch stays red):
   time. A compile error counts whatever the marker says. A test only the card failed neither starts nor ends a break, so one that
   was broken before stays one break. If a log of the run cannot be read, the result is the one without this rule and the row says
   `log not readable`. This changes blame only: main still counts as red, and no merge gate, hold or alert reads the cause.
-- **Two counts, side by side** (w10822, w11419): `breaks_per_merged_pr_pct` counts every red cause, as before;
+- **Two counts, side by side** (w10822, w11419): `breaks_per_merged_pr_pct` counts every red cause except flakes that blocked nothing (w11782);
   `merge_breaks_per_merged_pr_pct` leaves out flaky tests, infrastructure, and step time-limit hits. The second is lower because of how it counts, not
   because main got better: compare each only with itself.
 - **Covered merges** (w10994): both rates above divide by every merge of the window, also those main was not tested with yet, so

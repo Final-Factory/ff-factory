@@ -400,9 +400,9 @@ test('w10822: rerunVerdictsIn reads the rerun-alone lines and the FFU-FLAKY item
     `${t}run_tests_parallel: rerun alone: a::four: could not run`,
   ].join('\n');
   const v = rerunVerdictsIn(log);
-  assert.deepEqual(v, { passed: { 'a::one': 1, 'a::three': 1 }, failed: ['a::two'] });
+  assert.deepEqual(v, { passed: { 'a::one': 1, 'a::three': 1 }, nonBlocking: { 'a::one': 1, 'a::three': 1 }, failed: ['a::two'] });
   assert.deepEqual(joinReruns([v, v]).passed, { 'a::one': 2, 'a::three': 2 });
-  assert.deepEqual(rerunVerdictsIn('nothing here'), { passed: {}, failed: [] });
+  assert.deepEqual(rerunVerdictsIn('nothing here'), { passed: {}, nonBlocking: {}, failed: [] });
 });
 
 test('w11144: tipVerdictsIn reads whether a failed test passes at the base, and not the line that only announces the look', () => {
@@ -429,7 +429,9 @@ async function redOnce(f: Fixture, o: { failed: string[]; passed?: Record<string
   if (o.kill) f.h.noteMachineKill(FFU_REPO, 2, 1, o.kill);
 }
 const green = (f: Fixture) => f.batch(9, '2026-12-22T20:00:00Z', 2, 'success', { legs: [full()] });
-const causes = async (f: Fixture) => (await f.breaks()).map((b) => ({ test: b.test, cause: b.cause, pr: b.pr }));
+/** Main's breaks; a flake that blocked nothing is none, and `flakes` lists those (w11782). */
+const causes = async (f: Fixture) => (await f.breaks()).filter((b) => !b.nonBlocking).map((b) => ({ test: b.test, cause: b.cause, pr: b.pr }));
+const flakes = async (f: Fixture) => (await f.breaks()).filter((b) => b.nonBlocking).map((b) => ({ test: b.test, cause: b.cause, redRuns: b.redRuns, redHours: b.redHours, runnerHours: b.runnerHours }));
 
 test('w10822: a test that passed alone neither speaks for the break beside it nor makes it flaky', () =>
   withFixture(async (f) => {
@@ -475,24 +477,12 @@ async function redTwice(f: Fixture) {
   green(f);
 }
 
-test('w10822: a race red in two batches after one merge stays a break though it passed alone', () =>
+test('w11782: a race red in two batches that passed alone and blocked nothing in both is one flake, and what else failed is the break', () =>
   withFixture(async (f) => {
     await redTwice(f);
-    assert.deepEqual(await causes(f), [{ test: JOIN, cause: 'gate-missed', pr: null }]);
-  }));
-
-test('w10822: a test already failing on other pull requests before the merge is not that merge\'s race', () =>
-  withFixture(async (f) => {
-    await redTwice(f);
-    const gate = (pr: number, at: string) =>
-      f.h.addRun({ source: 'pr-gate', key: `gate${pr}`, repo: FFU_REPO, ciRun: 100 + pr, attempt: 1, pr, started: at, finished: at }, [{ name: JOIN, outcome: 'fail', ms: 1 }]);
-    gate(2, '2026-12-22T11:00:00Z'); // its own gate says nothing
-    gate(60, '2026-12-22T10:00:00Z');
-    assert.notEqual((await causes(f))[0]!.cause, 'flaky');
-    gate(61, '2026-12-22T10:30:00Z');
-    const [b] = await causes(f);
-    // All of it passed alone and nothing else is recorded as failed, so the batch is red for the machine, not the merge.
-    assert.equal(b!.cause, 'infrastructure');
+    assert.deepEqual(await flakes(f), [{ test: JOIN, cause: 'flaky', redRuns: 2, redHours: 0, runnerHours: 0 }]);
+    // Nothing else is recorded as failed, so the batches are red for the machine, not the merge.
+    assert.deepEqual((await causes(f)).map((b) => b.cause), ['infrastructure']);
   }));
 
 test('w10822: a test that failed alone in one batch is flaky once another main batch failed it and went green', () =>
@@ -549,5 +539,141 @@ test('w10822: the collector reads a red ffu run\'s verdicts from its green test 
     await collector.look();
     await collector.look();
     assert.deepEqual(asked.sort(), [11, 12]);
-    assert.deepEqual(JSON.parse(String(f.h.all('SELECT reruns FROM ci_runs')[0]!.reruns)), { passed: { [JOIN]: 1 }, failed: [PANELS] });
+    assert.deepEqual(JSON.parse(String(f.h.all('SELECT reruns FROM ci_runs')[0]!.reruns)), { passed: { [JOIN]: 1 }, nonBlocking: {}, failed: [PANELS] });
+  }));
+
+const LOAD_GATE = 'ffu-lint/tools::p4_load_gate';
+const RIDE = 'ffu-client/ride_window::the_game_window_gets_on_rides_and_gets_off_a_moving_station';
+const DEAD_CONST = 'error: constant `MAX_BYTES` is never used';
+const rerunLine = (name: string) => `run_tests_parallel: rerun alone: ${name}: passed (flaky)`;
+const flakyItem = (name: string, blocks: boolean) => `FFU-FLAKY ${JSON.stringify({ test: name, verdict: blocks ? 'flaky-in-changed-code' : 'flaky', blocks, where: 'main' })}`;
+
+/** One red batch after a green one, whose only failed test is LOAD_GATE, with what its job log says of the rerun. */
+async function loadGateRed(f: Fixture, log: string) {
+  await redOnce(f, { failed: [LOAD_GATE] });
+  f.h.noteReruns(FFU_REPO, 2, 1, JSON.stringify(rerunVerdictsIn(log)));
+  green(f);
+}
+
+test('w11782: a failure whose job logged FFU-FLAKY with blocks false is in the flaky figure and in neither break count', () =>
+  withFixture(async (f) => {
+    await loadGateRed(f, `${rerunLine(LOAD_GATE)}\n${flakyItem(LOAD_GATE, false)}`);
+    f.h.noteCompileError(FFU_REPO, 2, 1, DEAD_CONST);
+    assert.deepEqual(await causes(f), [{ test: DEAD_CONST, cause: 'merge-clash', pr: null }]);
+    assert.deepEqual(await flakes(f), [{ test: LOAD_GATE, cause: 'flaky', redRuns: 1, redHours: 0, runnerHours: 0 }]);
+    const { snapshot } = await deriveWindowSnapshot(f.h, { repo: FFU_REPO, sinceIso: SINCE, untilIso: UNTIL, read: async (sql, ...args) => f.h.all(sql, ...args) });
+    const m = snapshot.mainHealth;
+    assert.deepEqual([m.breaks, m.mergeBreaks, m.byCause.flaky.breaks, m.nonBlockingFlakes], [1, 1, 1, 1]);
+    const shown = await queryTestHistory(f.h, { query: 'ci_breaks', repo: 'ffu', days: 7 }, Date.parse(UNTIL));
+    assert.match(shown, /1 distinct breaks, 1 of them caused by a merge; and 1 flaky, blocked nothing, not counted as breaks/);
+    assert.match(shown, /flaky \(blocked nothing\)/);
+  }));
+
+for (const [what, log] of [
+  ['failed again alone', `run_tests_parallel: rerun alone: ${LOAD_GATE}: FAILED (broken)\nFFU-FLAKY {"test":"${LOAD_GATE}","verdict":"broken","blocks":true}`],
+  ['passed alone but blocks', `${rerunLine(LOAD_GATE)}\n${flakyItem(LOAD_GATE, true)}`],
+  ['has no FFU-FLAKY line', rerunLine(LOAD_GATE)],
+  ['has an FFU-FLAKY line that is cut', `${rerunLine(LOAD_GATE)}\n${flakyItem(LOAD_GATE, false).slice(0, -25)}`],
+  ['has an FFU-FLAKY line without blocks', `${rerunLine(LOAD_GATE)}\nFFU-FLAKY {"test":"${LOAD_GATE}","verdict":"flaky"}`],
+  ['has a log with nothing about it', 'test result: FAILED'],
+] as const) {
+  test(`w11782: a failure that ${what} still counts as a break`, () =>
+    withFixture(async (f) => {
+      await loadGateRed(f, log);
+      assert.deepEqual(await causes(f), [{ test: LOAD_GATE, cause: 'gate-missed', pr: null }]);
+      assert.deepEqual(await flakes(f), []);
+    }));
+}
+
+test('w11782: a flake beside a break neither ends it nor starts one', () =>
+  withFixture(async (f) => {
+    await redOnce(f, { failed: [JOIN], alone: [JOIN] });
+    f.merged(3, '2026-12-22T15:30:00Z');
+    f.batch(3, '2026-12-22T16:00:00Z', 3, 'failure', { legs: [full([JOIN, PANELS])] });
+    f.h.noteReruns(FFU_REPO, 3, 1, JSON.stringify({ passed: { [JOIN]: 1 }, nonBlocking: { [JOIN]: 1 }, failed: [PANELS] }));
+    f.batch(4, '2026-12-22T18:00:00Z', 2, 'failure', { legs: [full([JOIN])] });
+    f.h.noteReruns(FFU_REPO, 4, 1, JSON.stringify({ passed: {}, nonBlocking: {}, failed: [JOIN] }));
+    green(f);
+    const breaks = (await f.breaks()).filter((b) => !b.nonBlocking);
+    assert.deepEqual(breaks.map((b) => [b.test, b.redRuns]), [[JOIN, 2], [PANELS, 1]]);
+    assert.deepEqual((await flakes(f)).map((b) => [b.test, b.redRuns]), [[JOIN, 1]]);
+  }));
+
+/** A collector over one red ffu main run with these jobs and logs. */
+function collectorOf(f: Fixture, jobs: { id: number; name: string; conclusion: string }[], logs: Record<number, string>, asked: number[]) {
+  f.h.setMeta(`ci_metrics_pr_backfill_done:${FFU_REPO}`, SINCE);
+  return new CiMetricsCollector({
+    cfg: { dataDir: '', testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } },
+    history: f.h,
+    now: () => Date.parse(UNTIL),
+    backfillDays: 2,
+    gh: {
+      runs: async (repo, { page, created }) =>
+        repo === FFU_REPO && page === 1 && !created
+          ? [{ id: 2, runAttempt: 1, workflow: 'ci.yml', name: null, event: 'push', branch: 'main', sha: shaOf(2), pr: null, status: 'completed', conclusion: 'failure', createdAt: '2026-12-22T14:10:00Z', startedAt: null, updatedAt: null, commitMessage: null, url: null }]
+          : [],
+      jobs: async () => jobs.map((j) => ({ ...j, status: 'completed', runnerName: null, createdAt: SINCE, startedAt: SINCE, completedAt: SINCE, steps: [] })),
+      prs: async () => [],
+      jobLog: async (_repo, id) => {
+        asked.push(id);
+        return logs[id];
+      },
+    },
+  });
+}
+
+// ffu run 52235013354 (2026-12-28): a Windows-only constant broke the Linux build, and p4_load_gate, green on its rerun, was
+// counted as a second break because a compile error stopped the reading of the other jobs' logs.
+const RUN_52235013354 = [
+  { id: 21, name: 'check-oracle', conclusion: 'failure' },
+  { id: 22, name: 'check (Linux)', conclusion: 'failure' },
+  { id: 23, name: 'test (Windows)', conclusion: 'success' },
+  { id: 24, name: 'check (Windows)', conclusion: 'failure' },
+];
+const LOGS_52235013354 = {
+  21: `${DEAD_CONST}\nerror: could not compile \`ffu-render\` (lib) due to 1 previous error`,
+  22: `${DEAD_CONST}\nerror: could not compile \`ffu-render\` (lib) due to 1 previous error`,
+  23: `${rerunLine(LOAD_GATE)}\n${flakyItem(LOAD_GATE, false)}`,
+  24: `run_tests_parallel: rerun alone: ${RIDE}: FAILED (broken)`,
+};
+/** Its legs, and the batch before it, red for RIDE already. */
+function legsOf52235013354(f: Fixture) {
+  f.batch(1, '2026-12-22T12:10:00Z', 1, 'failure', { legs: [[326, [RIDE]]] });
+  f.h.noteReruns(FFU_REPO, 1, 1, JSON.stringify({ passed: {}, nonBlocking: {}, failed: [RIDE] }));
+  for (const [mode, tests, failed] of [['test-Windows', 12114, LOAD_GATE], ['check-Windows', 327, RIDE]] as const)
+    f.h.addRun({ source: 'master-batch', key: `2-${mode}`, repo: FFU_REPO, ciRun: 2, attempt: 1, mode, started: '2026-12-22T14:20:00Z', finished: '2026-12-22T14:50:00Z' }, [
+      { name: failed, outcome: 'fail', ms: 1 },
+      ...Array.from({ length: tests - 1 }, (_, i) => ({ name: `ffu/ok::t${i}`, outcome: 'pass' as const, ms: 1 })),
+    ]);
+}
+
+test('w11782: run 52235013354 counts once, for code that compiles on one OS only; its flake is read beside the compile error', () =>
+  withFixture(async (f) => {
+    const asked: number[] = [];
+    legsOf52235013354(f);
+    const collector = collectorOf(f, RUN_52235013354, LOGS_52235013354, asked);
+    await collector.look();
+    await collector.look();
+    green(f);
+    assert.deepEqual(asked.sort(), [21, 22, 23, 24], 'each log once');
+    const began = (await f.breaks()).filter((b) => b.startedAt.startsWith('2026-12-22T14:10'));
+    assert.deepEqual(began.filter((b) => !b.nonBlocking).map((b) => [b.test, b.cause]), [[DEAD_CONST, 'other-os']]);
+    assert.deepEqual(began.filter((b) => b.nonBlocking).map((b) => b.test), [LOAD_GATE]);
+  }));
+
+test('w11782: an ffu run with a compile error read before its reruns were is read once more, and a log that is gone does not loop', () =>
+  withFixture(async (f) => {
+    await collectorOf(f, RUN_52235013354, LOGS_52235013354, []).look();
+    const old = JSON.stringify({ passed: { [PANELS]: 1 }, failed: [] });
+    const unread = () => f.h.unreadRedMainRuns(FFU_REPO, SINCE, 5).map((r) => r.runId);
+    for (const logs of [LOGS_52235013354, {}]) {
+      f.h.noteReruns(FFU_REPO, 2, 1, old);
+      assert.deepEqual(unread(), [2]);
+      const collector = collectorOf(f, RUN_52235013354, logs, []);
+      for (let look = 0; look < 4; look++) await collector.look();
+      assert.deepEqual(unread(), []);
+      const [now] = f.h.all('SELECT reruns, compile_error FROM ci_runs WHERE run_id = 2');
+      assert.deepEqual(JSON.parse(String(now!.reruns)).nonBlocking, 23 in logs ? { [LOAD_GATE]: 1 } : { [PANELS]: 1 });
+      assert.equal(now!.compile_error, DEAD_CONST);
+    }
   }));

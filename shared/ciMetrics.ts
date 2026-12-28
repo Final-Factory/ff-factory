@@ -8,17 +8,18 @@ export type CiMetricUnit = 'pct' | 'hours' | 'min' | 'runner-h' | 'turns' | 'tok
 export type CiMetricDirection = 'lower-is-better' | 'higher-is-better';
 export type CiMetricStatus = 'active' | 'retired';
 
-export type MainBreakCause = 'gate-missed' | 'merge-clash' | 'infrastructure' | 'flaky' | 'timed-out';
-export const MAIN_BREAK_CAUSES = ['gate-missed', 'merge-clash', 'infrastructure', 'flaky', 'timed-out'] as const satisfies readonly MainBreakCause[];
+export type MainBreakCause = 'gate-missed' | 'merge-clash' | 'other-os' | 'infrastructure' | 'flaky' | 'timed-out';
+export const MAIN_BREAK_CAUSES = ['gate-missed', 'merge-clash', 'other-os', 'infrastructure', 'flaky', 'timed-out'] as const satisfies readonly MainBreakCause[];
 export const MAIN_BREAK_CAUSE_LABEL: Record<MainBreakCause, string> = {
   'gate-missed': 'gate did not run the test',
   'merge-clash': 'clash with a newer merge',
+  'other-os': 'compiles on one OS only',
   infrastructure: 'infrastructure',
   flaky: 'flaky',
   'timed-out': 'ran out of time',
 };
 /** The causes a merge is at fault for; main also goes red for a flaky test, a machine fault, or a step time-limit hit (w10822, w11419). */
-export const MERGE_BREAK_CAUSES = ['gate-missed', 'merge-clash'] as const satisfies readonly MainBreakCause[];
+export const MERGE_BREAK_CAUSES = ['gate-missed', 'merge-clash', 'other-os'] as const satisfies readonly MainBreakCause[];
 /** What a break shows as its pull request when no verdict or fix names one. */
 export const NO_CULPRIT_LABEL = 'not established';
 
@@ -246,6 +247,8 @@ export interface MainBreakSummary {
   carriedIn?: boolean;
   /** A failed job's log of one of its red runs could not be read (w11629), so the cause may miss what only the log says. */
   logUnreadable?: boolean;
+  /** The runner said the failure was flaky and blocked nothing (w11782): in the flaky figures, not one of main's breaks. */
+  nonBlocking?: boolean;
 }
 
 export interface CostCauseRow {
@@ -304,6 +307,8 @@ export interface CiWindowSnapshot {
     breakToFixMinP50: number | null;
     breakToFixMinP90: number | null;
     byCause: Record<MainBreakCause, { breaks: number; runnerHours: number }>;
+    /** Of `byCause.flaky`, those that blocked nothing, and so are not in `breaks` (w11782). Absent in a snapshot from before. */
+    nonBlockingFlakes?: number;
     /** Of the scoreboard's today and prev7d only. */
     coverage?: MergeCoverage;
   };

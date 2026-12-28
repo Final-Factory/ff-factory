@@ -66,6 +66,11 @@ test('w10318: every figure of the scoreboard is what it was before its queries w
         delete (w.speed as Partial<typeof w.speed>).heldBackMin;
         assert.deepEqual(w.mainHealth.byCause['timed-out'], { breaks: 0, runnerHours: 0 }, 'timed-out bucket');
         delete (w.mainHealth.byCause as Partial<typeof w.mainHealth.byCause>)['timed-out'];
+        // And w11782 with the one-OS compile error and the flakes that blocked nothing.
+        assert.deepEqual(w.mainHealth.byCause['other-os'], { breaks: 0, runnerHours: 0 }, 'other-os bucket');
+        delete (w.mainHealth.byCause as Partial<typeof w.mainHealth.byCause>)['other-os'];
+        assert.equal(w.mainHealth.nonBlockingFlakes, 0);
+        delete w.mainHealth.nonBlockingFlakes;
       }
       assert.equal(createHash('sha256').update(JSON.stringify(sb)).digest('hex').slice(0, 16), sha, `${repo} comparePr ${comparePr}`);
     }

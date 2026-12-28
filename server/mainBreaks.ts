@@ -5,7 +5,7 @@
 // run that failed with no test named) from the first red run of its workflow to the run that shows it repaired. Episodes that
 // begin in the same run are one break unless a merged fix blames different pull requests for them.
 import type { MainBreakCause, MainBreakSummary } from '../shared/ciMetrics.ts';
-import { readBlames, readEnvironment, readReruns, readStepTimeout, type EnvironmentEvidence, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
+import { isNonBlockingFlake, readBlames, readEnvironment, readReruns, readStepTimeout, type EnvironmentEvidence, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
 
 const HOUR_MS = 3_600_000;
@@ -30,6 +30,8 @@ export function classifyBreakCause(opts: {
   culpritPrGateStale: boolean;
   /** A job log of the red run shows a compile error (ci_runs.compile_error). */
   compileError?: boolean;
+  /** The red run compiled on another OS than the one its compile error is on (w11782). */
+  compilesElsewhere?: boolean;
   /** A job log of the red run shows a machine/OOM kill with no real test/compile failure (ci_runs.machine_kill), or every red run failed only because of its graphics card (ci_runs.environment, w11629). */
   machineKill?: boolean;
   /** A job log of the red run shows a step/suite time-limit hit with no real failure before the limit and no repeated cut-off hang (ci_runs.step_timeout, w11419). */
@@ -41,7 +43,8 @@ export function classifyBreakCause(opts: {
 }): MainBreakCause {
   // w10304: main that does not compile is two merges that do not fit together, whatever else the run or its verdict says:
   // a gate builds everything, so no choice of tests could have missed it.
-  if (opts.compileError) return 'merge-clash';
+  // w11782: unless it compiled on the other OS: then a gate that builds on one OS only let it through.
+  if (opts.compileError) return opts.compilesElsewhere ? 'other-os' : 'merge-clash';
   const v = (opts.verdict ?? '').toLowerCase();
   // 0. Explicit infrastructure / machine-kill / step-timeout verdict or log evidence (w10285, w10546, w11419)
   if (v === 'infrastructure' || v === 'machine failure') return 'infrastructure';
@@ -108,10 +111,12 @@ interface FailedTest {
 /** What a red run says is wrong. */
 interface RedSigns {
   tests: Map<string, FailedTest>;
+  /** Tests whose failure the runner said was flaky and blocked nothing (w11782): not in `tests`, and not why the run is red. */
+  flakes: Map<string, FailedTest>;
   compile: boolean;
   /** Failed with neither a test nor a compile error to name: keyed by cause-kind and failed step name so consecutive identical runs collapse (w11419). */
   other: string | null;
-  /** Failed here only because of the machine's graphics card (w11629): says neither that the test is broken nor that it is repaired. */
+  /** Failed here only because of the machine's graphics card (w11629), or as a flake that blocked nothing (w11782): says neither that the test is broken nor that it is repaired. */
   unjudged: ReadonlySet<string>;
 }
 
@@ -212,7 +217,7 @@ function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => Red
 }
 
 const firstOf = (b: Break) => b.episodes.map((e) => e.reds[0]!).reduce((m, r) => (r.createdAt < m.createdAt ? r : m));
-const fixedOf = (b: Break): MainRunRow | null =>
+const fixedOf = (b: Pick<Break, 'episodes'>): MainRunRow | null =>
   b.episodes.some((e) => !e.fixed) ? null : b.episodes.map((e) => e.fixed!).reduce((m, r) => (r.createdAt > m.createdAt ? r : m));
 const redRunsOf = (b: Break) => [...new Set(b.episodes.flatMap((e) => e.reds))];
 const isCompile = (b: Break) => b.episodes.some((e) => e.key === COMPILE);
@@ -295,7 +300,7 @@ export async function deriveMainBreaks(
     repo,
     repo,
   );
-  const legRowsOf = await perRun(`SELECT ci_run AS run_id, attempt, tests FROM runs WHERE coalesce(repo, ?) = ? AND ci_run IN (${ids}) AND tests > 0`, repo, repo);
+  const legRowsOf = await perRun(`SELECT ci_run AS run_id, attempt, tests, mode FROM runs WHERE coalesce(repo, ?) = ? AND ci_run IN (${ids}) AND tests > 0`, repo, repo);
   const jobsOf = await perRun(`SELECT run_id, attempt, conclusion, name FROM ci_jobs INDEXED BY ci_jobs_run WHERE repo = ? AND run_id IN (${ids}) ORDER BY job_id`, repo);
   const stepsOf = await perRun(
     `SELECT run_id, attempt, category, name FROM ci_steps INDEXED BY ci_steps_run
@@ -327,15 +332,13 @@ export async function deriveMainBreaks(
     const unjudged = env && (env.only || byCard.size < tests.size) ? byCard : new Set<string>();
     for (const t of unjudged) tests.delete(t);
     const isCardOnly = !!env?.only;
+    const flakes = new Map([...tests].filter(([name, t]) => isNonBlockingFlake(r.reruns, name, t.legsFailed)));
+    for (const name of flakes.keys()) tests.delete(name);
+    const notJudged = new Set([...unjudged, ...flakes.keys()]);
     const compile = !!r.compileError || (tests.size === 0 && !isCardOnly && stepsOf(r).some((s) => s.category === 'compile'));
-    // w11419: a test that passed alone on a green job did not fail the run; when a step timeout or machine kill explains the
-    // red run and every recorded test failure passed alone, treat the run as that step/machine failure so consecutive red runs
-    // on the same step collapse into one break.
-    const allPassedAlone =
-      tests.size > 0 &&
-      [...tests.values()].every((t) => !!r.reruns && !r.reruns.failed.includes(t.name) && (r.reruns.passed[t.name] ?? 0) >= t.legsFailed);
-    if (!compile && (tests.size === 0 || (allPassedAlone && (!!r.stepTimeout || !!r.machineKill || isCardOnly)))) {
-      tests.clear();
+    // With no test left to blame, the step that failed is what made the run red: consecutive red runs on the same step are one
+    // break (w11419).
+    if (!compile && tests.size === 0) {
       const stepName = stepsOf(r)[0] ? String(stepsOf(r)[0]!.name) : '';
       const other = isCardOnly
         ? `\0infra:${stepName}`
@@ -344,16 +347,32 @@ export async function deriveMainBreaks(
           : r.machineKill
             ? `\0infra:${stepName}`
             : `\0other:${stepName}`;
-      return { tests, compile, other, unjudged };
+      return { tests, flakes, compile, other, unjudged: notJudged };
     }
-    return { tests, compile, other: null, unjudged };
+    return { tests, flakes, compile, other: null, unjudged: notJudged };
+  };
+  /** A job that failed to compile has a twin on another OS (`check (Linux)`, `check (Windows)`) that ran its tests, so compiled. */
+  const compilesElsewhere = (r: MainRunRow) => {
+    const ran = new Set(legRowsOf(r).map((l) => String(l.mode ?? '')));
+    return jobsOf(r).some((j) => {
+      const m = /^(.+) \((Windows|Linux|macOS)\)$/.exec(String(j.name));
+      if (!m || j.conclusion !== 'failure' || ran.has(`${m[1]}-${m[2]}`)) return false;
+      return ['Windows', 'Linux', 'macOS'].some((o) => o !== m[2] && ran.has(`${m[1]}-${o}`));
+    });
   };
 
   // ------------------------------------------------ episodes
   // Each workflow on its own (w10304): ffu's hash check goes green on every merge while the full batch stays red.
-  const episodes = [...new Set(mainRuns.map((r) => r.workflow))]
-    .flatMap((w) => episodesOf(mainRuns.filter((r) => r.workflow === w), signsOf, legsOf))
-    .filter((e) => e.reds[0]!.createdAt < untilIso && (!e.fixed || (e.fixed.completedAt ?? e.fixed.createdAt) > sinceIso));
+  const episodesBy = (signs: (r: MainRunRow) => RedSigns) =>
+    [...new Set(mainRuns.map((r) => r.workflow))]
+      .flatMap((w) => episodesOf(mainRuns.filter((r) => r.workflow === w), signs, legsOf))
+      .filter((e) => e.reds[0]!.createdAt < untilIso && (!e.fixed || (e.fixed.completedAt ?? e.fixed.createdAt) > sinceIso));
+  const episodes = episodesBy(signsOf);
+  /** The flakes that blocked nothing, apart from the breaks: a real failure of the same test neither starts nor ends one (w11782). */
+  const flakeEpisodes = episodesBy((r) => {
+    const { tests, flakes } = signsOf(r);
+    return { tests: flakes, flakes, compile: false, other: null, unjudged: new Set(tests.keys()) };
+  });
 
   // ------------------------------------------------ whose they are
   const verdictBySha = new Map<string, { verdict: string; pr: number | null }>();
@@ -399,28 +418,19 @@ export async function deriveMainBreaks(
   };
 
   // ------------------------------------------------ which are flaky (w10822)
-  /** The run's own runner ran the test again alone and it passed, on every leg it failed on. */
-  const passedAlone = (r: MainRunRow, test: string) => {
-    const failedOn = signsOf(r).tests.get(test)?.legsFailed ?? 0;
-    return failedOn > 0 && !!r.reruns && !r.reruns.failed.includes(test) && (r.reruns.passed[test] ?? 0) >= failedOn;
-  };
   /**
-   * No merge broke this test. Either it passed alone in every red batch, and was red in one only or was already unreliable before
-   * the merge: a race a merge brought in also passes alone, but keeps coming back and has no such past. Or it failed alone too,
-   * in one batch only, and another main batch it failed in went green, which takes a pass alone.
+   * No merge broke this test though it failed alone too: it was red in one batch only, and another main batch it failed in went
+   * green, which takes a pass alone. (One that passed alone and blocked nothing is no break at all: RedSigns.flakes.)
    */
   const isFlaky = async (e: Episode): Promise<boolean> => {
-    if (!e.last) return false;
     const first = e.reds[0]!;
-    const alone = e.reds.every((r) => passedAlone(r, e.key));
-    if (alone && e.reds.length === 1) return true;
-    if (!alone && (e.reds.length > 1 || !e.fixed || !first.reruns?.failed.includes(e.key))) return false;
+    if (!e.last || e.reds.length > 1 || !e.fixed || !first.reruns?.failed.includes(e.key)) return false;
     const at = Date.parse(first.createdAt);
-    const others = await read(
-      `SELECT r.pr, coalesce(r.started, r.finished) AS at, c.reason, c.conclusion, c.reruns
-         FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
-         LEFT JOIN ci_runs c ON c.repo = ? AND c.run_id = r.ci_run AND c.attempt = coalesce(r.attempt, 1)
-        WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?`,
+    const greens = await read(
+      `SELECT 1 FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
+         JOIN ci_runs c ON c.repo = ? AND c.run_id = r.ci_run AND c.attempt = coalesce(r.attempt, 1)
+        WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?
+          AND c.reason = 'main-batch' AND c.conclusion = 'success' LIMIT 1`,
       repo,
       e.key,
       repo,
@@ -428,15 +438,7 @@ export async function deriveMainBreaks(
       new Date(at - FLAKY_HISTORY_MS).toISOString(),
       new Date(at + FLAKY_HISTORY_MS).toISOString(),
     );
-    const wentGreen = (o: Row) => o.reason === 'main-batch' && o.conclusion === 'success';
-    if (!alone) return others.some(wentGreen);
-    const mergeFrom = e.before?.createdAt ?? first.createdAt;
-    const earlier = others.filter((o) => String(o.at) < mergeFrom && (o.pr === null || !newIn(e, Number(o.pr))));
-    const passedThen = (o: Row) => {
-      const v = o.reason === 'main-batch' ? readReruns(o.reruns) : null;
-      return !!v && !!v.passed[e.key] && !v.failed.includes(e.key);
-    };
-    return earlier.some((o) => wentGreen(o) || passedThen(o)) || new Set(earlier.flatMap((o) => (o.pr === null ? [] : [Number(o.pr)]))).size >= 2;
+    return greens.length > 0;
   };
   const flakyOrNot = await Promise.all(episodes.map(isFlaky));
   const flakyEpisodes = new Set(episodes.filter((_, i) => flakyOrNot[i]));
@@ -500,16 +502,8 @@ export async function deriveMainBreaks(
   }
 
   const isAllFlaky = (b: Break) => b.episodes.some((e) => flakyEpisodes.has(e)) && b.episodes.every((e) => flakyEpisodes.has(e) || (isBinary(e) && e.reds.length === 1 && !!e.fixed));
-  /** Red runs a break that is not flaky already accounts for. */
-  const accounted = new Set(kept.filter((b) => !isAllFlaky(b) && !isHiccup(b)).flatMap(redRunsOf));
-  /**
-   * A test that passed alone does not fail its job. So when all of a break's tests did in its first red run, and no other break
-   * accounts for that run, something else made it red and the break is that.
-   */
-  const redForAnotherReason = (b: Break) => {
-    const first = firstOf(b);
-    return !accounted.has(first) && b.episodes.every((e) => !e.reds.includes(first) || passedAlone(first, e.key));
-  };
+  /** Red only for something other than a test, in runs where a flake that blocked nothing failed too. */
+  const besideFlakes = (b: Break) => b.episodes.every((e) => isOtherKey(e.key)) && redRunsOf(b).some((r) => signsOf(r).flakes.size > 0);
 
   /** The test red in the most batches speaks for the break; flakes and whole-binary deaths come last. */
   const failedTestsOf = (b: Break) =>
@@ -546,16 +540,14 @@ export async function deriveMainBreaks(
   // Asked for all breaks at once: one after another, each answer waited for its own turn of the portal's busy loop (w10318).
   const causes = await Promise.all(
     kept.map(async (b) => {
-      const flaky = isAllFlaky(b);
-      const otherReason = flaky && redForAnotherReason(b);
-      const failedTests = otherReason ? [] : failedTestsOf(b);
+      const failedTests = failedTestsOf(b);
       const test = failedTests[0]?.name ?? null;
       // The merge at the head of the batch is nobody's culprit, so its gate says nothing about the break (w11155).
       const gate = await gateOf(read, repo, b.headOnly ? null : b.pr, lasted(b).first.createdAt, test === null ? null : { name: test, redOn: redOsesOf(b, test), until: fixedOf(b)?.createdAt ?? untilIso, repair: repairOf(b, test) });
-      return { b, failedTests, flaky: flaky && !otherReason, otherReason, gate };
+      return { b, failedTests, flaky: isAllFlaky(b), gate };
     }),
   );
-  for (const { b, failedTests, flaky, otherReason, gate } of causes) {
+  for (const { b, failedTests, flaky, gate } of causes) {
     const { first, startedAt, fixedAt } = lasted(b);
     const redRuns = redRunsOf(b);
     const steps = redRuns.flatMap(stepsOf);
@@ -579,12 +571,13 @@ export async function deriveMainBreaks(
           verdict: b.verdict,
           failedTests,
           failedSteps: steps.map((s) => ({ category: String(s.category), name: String(s.name) })),
-          // The job that failed for the other reason speaks for the run, not those cancelled because of it.
-          jobConclusions: jobs.map((j) => String(j.conclusion ?? '')).filter((c) => !otherReason || c !== 'cancelled'),
+          // The job that failed speaks for the run, not those cancelled because of it.
+          jobConclusions: jobs.map((j) => String(j.conclusion ?? '')).filter((c) => !besideFlakes(b) || c !== 'cancelled'),
           culpritPrGateRanTest: gate.ranTest,
           culpritPrHadGreenGate: gate.green,
           culpritPrGateStale: gate.stale,
           compileError: !!compileError,
+          compilesElsewhere: redRuns.filter((r) => r.compileError).every(compilesElsewhere),
           machineKill,
           stepTimeout,
           failedAlone: failedAlone(b),
@@ -620,6 +613,30 @@ export async function deriveMainBreaks(
       redRuns: redRuns.filter(inWindow).length,
       carriedIn: first.createdAt < sinceIso,
       ...(redRuns.some((r) => r.environment?.unreadable.length) ? { logUnreadable: true } : {}),
+    });
+  }
+  // One row for the flakes that began in the same batch. They cost main nothing: no red hours, no runner time.
+  const flakesByRun = new Map<MainRunRow, Episode[]>();
+  for (const e of flakeEpisodes) flakesByRun.set(e.reds[0]!, [...(flakesByRun.get(e.reds[0]!) ?? []), e]);
+  for (const [first, eps] of flakesByRun) {
+    const lead = [...eps].sort((x, y) => Number(isBinary(x)) - Number(isBinary(y)) || y.reds.length - x.reds.length || (x.key < y.key ? -1 : 1))[0]!;
+    const fixed = fixedOf({ episodes: eps });
+    breaks.push({
+      id: `${repo}#${first.runId}-flaky`,
+      repo,
+      cause: 'flaky',
+      nonBlocking: true,
+      pr: null,
+      test: lead.key,
+      startedAt: first.createdAt,
+      detectedAt: first.completedAt ?? first.createdAt,
+      fixedAt: fixed ? (fixed.completedAt ?? fixed.createdAt) : null,
+      breakToDetectMin: null,
+      breakToFixMin: null,
+      redHours: 0,
+      runnerHours: 0,
+      redRuns: new Set(eps.flatMap((e) => e.reds).filter(inWindow)).size,
+      carriedIn: first.createdAt < sinceIso,
     });
   }
   breaks.sort((a, b) => a.startedAt.localeCompare(b.startedAt));

@@ -24,7 +24,7 @@ import { failureNames, osOfMode, testsOfFailure, type TestFailure, type TestPass
 import { DatabaseSync } from 'node:sqlite';
 import type { GateTuning } from './gateTuning.ts';
 import type { SpendStore } from './spend.ts';
-import { readEnvironment } from './breakEvidence.ts';
+import { readEnvironment, readReruns, type RerunVerdicts } from './breakEvidence.ts';
 import { buildScoreboard, deriveMainBreaks, formatScoreboardText } from './ciMetrics.ts';
 import type { MainCommit } from './mergeCoverage.ts';
 import { MAIN_BREAK_CAUSE_LABEL, MERGE_BREAK_CAUSES, NO_CULPRIT_LABEL } from '../shared/ciMetrics.ts';
@@ -796,7 +796,11 @@ export class TestHistory {
 
   /** w10822: keep what a red main run's logs say of the tests its runner ran again alone (breakEvidence.ts RerunVerdicts as JSON); '' = read, none there (null = not read yet). A later read that finds none (the log is gone) keeps what an earlier one found. */
   noteReruns(repo: string, runId: number, attempt: number, reruns: string) {
-    this.db.prepare("UPDATE ci_runs SET reruns = coalesce(nullif(?, ''), reruns, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(reruns, repo, runId, attempt);
+    const isEmpty = (v: RerunVerdicts | null) => !v || (!v.failed.length && !Object.keys(v.passed).length);
+    const had = readReruns((this.db.prepare('SELECT reruns FROM ci_runs WHERE repo = ? AND run_id = ? AND attempt = ?').get(repo, runId, attempt) as Row | undefined)?.reruns);
+    // Kept from before w11782, and marked as read since, so the run is not read again on every look.
+    const keep = reruns && had && !isEmpty(had) && isEmpty(readReruns(reruns)) ? JSON.stringify({ ...had, nonBlocking: had.nonBlocking ?? had.passed }) : reruns;
+    this.db.prepare("UPDATE ci_runs SET reruns = coalesce(nullif(?, ''), reruns, '') WHERE repo = ? AND run_id = ? AND attempt = ?").run(keep, repo, runId, attempt);
   }
 
   /** noteTempLeak in the writer thread. */
@@ -840,12 +844,13 @@ export class TestHistory {
    * w10304, w10546, w10822, w11419: red main batches since `sinceIso` whose logs no one has read for a compile error, a machine
    * kill, the runner's rerun verdicts, or a step time-limit hit, newest first, with their failed/timed-out jobs and their green
    * ones (a test that failed and then passed alone leaves its job green). w11629: or ffu's for a graphics card's failure, unless
-   * main did not compile, which decides the cause by itself.
+   * main did not compile, which decides the cause by itself. w11782: and ffu's that did not compile, once more, when they were
+   * read before the reruns beside a compile error were.
    */
   unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[]; greenJobs: { id: number; name: string }[] }[] {
     const rows = this.db
-      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL OR temp_leak IS NULL OR (environment IS NULL AND repo = ? AND compile_error = '')) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
-      .all(repo, FFU_REPO, sinceIso, limit) as Row[];
+      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL OR temp_leak IS NULL OR (environment IS NULL AND repo = ? AND compile_error = '') OR (repo = ? AND compile_error <> '' AND instr(reruns, '\"nonBlocking\"') = 0)) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .all(repo, FFU_REPO, FFU_REPO, sinceIso, limit) as Row[];
     const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'timed_out', 'success') ORDER BY job_id");
     return rows.map((r) => {
       const jobs = jobsOf.all(repo, Number(r.run_id), Number(r.attempt)) as Row[];
@@ -2172,12 +2177,13 @@ export async function queryTestHistory(
     const sinceIso = new Date(now - days * DAY).toISOString();
     const { breaks } = await deriveMainBreaks(h, repo, sinceIso, untilIso);
     const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 30)));
+    const counted = breaks.filter((b) => !b.nonBlocking);
     const rows: Row[] = breaks
       .slice(-limit)
       .reverse()
       .map((b) => ({
         started: `${b.startedAt.slice(0, 16)}${b.carriedIn ? ' (before the window)' : ''}`,
-        cause: MAIN_BREAK_CAUSE_LABEL[b.cause],
+        cause: b.nonBlocking ? `${MAIN_BREAK_CAUSE_LABEL[b.cause]} (blocked nothing)` : MAIN_BREAK_CAUSE_LABEL[b.cause],
         pr: b.pr ? `#${b.pr}` : NO_CULPRIT_LABEL,
         test: b.test ?? '',
         detect_m: b.breakToDetectMin,
@@ -2187,7 +2193,7 @@ export async function queryTestHistory(
         red_runs: b.redRuns,
         log: b.logUnreadable ? 'not readable' : '',
       }));
-    return `Main breaks for ${repo} (last ${days} days, ${breaks.length} distinct breaks, ${breaks.filter((b) => MERGE_BREAK_CAUSES.some((c) => c === b.cause)).length} of them caused by a merge):\n${table(rows, '(no main breaks in window)')}`;
+    return `Main breaks for ${repo} (last ${days} days, ${counted.length} distinct breaks, ${counted.filter((b) => MERGE_BREAK_CAUSES.some((c) => c === b.cause)).length} of them caused by a merge${breaks.length > counted.length ? `; and ${breaks.length - counted.length} flaky, blocked nothing, not counted as breaks` : ''}):\n${table(rows, '(no main breaks in window)')}`;
   }
   if (a.query === 'ci_markers') {
     const repo = repoNamed(a.repo) ?? FFU_REPO;
