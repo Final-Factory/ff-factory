@@ -151,7 +151,8 @@ test('w11784: the refusal names the forms for a job inside one command, and is s
 
 test('w11784: the named forms work in the Bash of this computer', (t) => {
   const run = (script: string) => spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 60_000 });
+  // The pause: on Windows a signal sent while Bash is still starting the job can be lost.
   if (run('true').status !== 0) return t.skip('no bash here');
-  assert.match(run('sleep 300 & P=$!; kill -0 "$P" && kill $P; wait $P; echo "ended $?"').stdout, /ended 143/);
-  assert.match(run('sleep 300 & kill %1; wait; echo over').stdout, /over/);
+  assert.match(run('sleep 20 & P=$!; sleep 1; kill -0 "$P" && kill $P; wait $P; echo "ended $?"').stdout, /ended 143/);
+  assert.match(run('sleep 20 & sleep 1; kill %1; wait %1; echo "ended $?"').stdout, /ended 143/);
 });
