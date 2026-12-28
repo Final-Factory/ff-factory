@@ -16,6 +16,9 @@ import { tailnetOnly } from './remoteChat.ts';
 /** Legacy Final-Factory-only authenticated /api/* paths forwarded during the grace period. */
 export const LEGACY_FF_API = /^\/api\/(providers\/ffbox|max|intake|review|reports\/r\d+|timed-runs|builds|test-history|ci-metrics)(\/|$)/;
 
+/** A picture, attachment or review file by its old link (w11647). */
+const MEDIA = /^\/api\/(?:uploads\/[\w-]+\/[\w-]+|attachments\/att_[a-z0-9]{12}(?:\/download)?|image)$/;
+
 const HIT_LOG_INTERVAL_MS = 10 * 60_000;
 const UNBOUND_LOG_INTERVAL_MS = 60 * 60_000;
 
@@ -27,6 +30,8 @@ export interface H4ForwardDeps {
   send: (res: http.ServerResponse, status: number, body: unknown) => void;
   hasHubLiveView: (sid: string) => boolean;
   hasHubReport: (id: string) => boolean;
+  /** For a link MEDIA names: whether this portal has the file, or the words it left when it removed it. Undefined: no file both could have. */
+  hasHubMedia?: (url: URL) => boolean | undefined;
   ownerUserId: () => string | undefined;
   log?: (line: string) => void;
   now?: () => number;
@@ -143,6 +148,17 @@ export class H4Forward {
         user,
         extra: req.headers['x-ff-upload'] === '1' ? { 'x-ff-upload': '1' } : {},
       });
+    }
+
+    // 4. A file only the cell has any more. A login without Final Factory gets this portal's own answer, as before. One that may not
+    // open this portal's files is always sent on, so the answer never tells whether this portal has it.
+    if (req.method === 'GET' && this.d.hasHubMedia && MEDIA.test(url.pathname)) {
+      const user = this.d.auth.user(req);
+      if (!user || !this.d.auth.roleIn(user, HUB_PROJECT)) return false;
+      const has = this.d.hasHubMedia(url);
+      if (has === undefined || (has && this.d.auth.ownsPortal(user))) return false;
+      this.noteHit(`/api/${url.pathname.split('/')[2]}/*`);
+      return this.d.cellProxy.proxyAs(req, res, HUB_PROJECT, `${url.pathname}${url.search}`, 'api', { user });
     }
 
     return false;

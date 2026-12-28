@@ -1281,6 +1281,23 @@ if (cellProxy) {
   }, 15_000).unref();
 }
 /** w8946 (H4 PR 4): grace-period forwarding of legacy Final Factory root routes to /p/final-factory/ when enabled. */
+/** Whether an old link's file is here, or was removed here with its words (server/h4Forward.ts); undefined for a file that is no review media. */
+function hasHubMedia(url: URL): boolean | undefined {
+  const [, , kind, a, b] = url.pathname.split('/');
+  if (kind === 'uploads') return !!store.imagePath(a, b) || !!store.removedImage(a, b);
+  if (kind === 'attachments') {
+    try {
+      const [r] = attachments.resolve([a]);
+      return fs.existsSync(attachments.pathOf(r));
+    } catch (e) {
+      return (e as { status?: number }).status === 410;
+    }
+  }
+  const asked = url.searchParams.get('path');
+  const file = asked ? review.here(asked) : undefined;
+  if (!file || !review.contains(file)) return undefined;
+  return fs.existsSync(file) || !!removedMedia(path.resolve(file));
+}
 const h4Forward = cellProxy
   ? new H4Forward({
       cfg: () => cfg,
@@ -1290,6 +1307,7 @@ const h4Forward = cellProxy
       send,
       hasHubLiveView: (sid) => store.sessions.has(sid),
       hasHubReport: (id) => !!reports.get(id),
+      hasHubMedia,
       ownerUserId: () => identity.owner()?.userId,
     })
   : undefined;

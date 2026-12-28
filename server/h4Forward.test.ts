@@ -51,6 +51,8 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
     await hubAuth.setUser('ben', 'password-123456', { displayName: 'Ben' }, { admin: true, portal: true, projects: { [HUB_PROJECT]: 'owner' } });
     await hubAuth.setUser('scott', 'password-123456', { displayName: 'Scott' }, { portal: false, projects: { wingman: 'owner' } });
 
+    await hubAuth.setUser('mia', 'password-123456', { displayName: 'Mia' }, { portal: false, projects: { [HUB_PROJECT]: 'member' } });
+
     const benKey = hubAuth.createApiKey('ben-mcp', 'ben');
     const scottKey = hubAuth.createApiKey('scott-mcp', 'scott');
 
@@ -62,7 +64,7 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
     cellAuth.writeHubPeople([{ userId: 'ben', displayName: 'Ben', role: 'owner' }]);
     const nightlyKey = cellAuth.createApiKey('nightly', undefined, 'nightly');
 
-    const cellId = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile: cellSecretFile }, (u) => u === 'ben');
+    const cellId = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile: cellSecretFile }, (u) => u === 'ben' || u === 'mia');
     const cellHits: string[] = [];
 
     const cellServer = http.createServer((req, res) => {
@@ -106,6 +108,10 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       send: sendJson,
       hasHubLiveView: () => false,
       hasHubReport: (id) => id === 'r100',
+      hasHubMedia: (url) => {
+        const p = url.searchParams.get('path');
+        return p && !p.startsWith('/review/') ? undefined : `${url.pathname}${p ?? ''}`.includes('here');
+      },
       ownerUserId: () => 'ben',
       log: () => {},
     });
@@ -188,6 +194,23 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       const rRepCell = await fetch(`${base}/api/reports/r441`, { headers: { cookie: benCookie } });
       assert.equal(rRepCell.status, 200);
       assert.deepEqual(await rRepCell.json(), { cell: true, path: '/api/reports/r441', user: 'ben' });
+
+      // 8. w11647: an old link to a file this portal no longer has leads to the cell's; one it has stays here
+      const miaLogin = await hubAuth.login({ headers: {}, socket: { remoteAddress: '127.0.0.1' } } as any, 'mia', 'password-123456');
+      const miaCookie = miaLogin.ok ? miaLogin.cookie.split(';')[0] : '';
+      assert.ok(miaCookie);
+      const get = async (p: string, cookie: string, init: RequestInit = {}) =>
+        (await (await fetch(`${base}${p}`, { ...init, headers: { cookie } })).json()) as { cell?: boolean; hub?: boolean; path: string; user?: string };
+      const gone = ['/api/uploads/s1/gone', '/api/attachments/att_gonegonegone', '/api/attachments/att_gonegonegone/download', '/api/image?path=/review/w1/gone.png'];
+      const here = ['/api/uploads/s1/here', '/api/attachments/att_herehereher1', '/api/image?path=/review/w1/here.png'];
+      for (const p of gone) assert.deepEqual(await get(p, benCookie), { cell: true, path: p.split('?')[0], user: 'ben' }, p);
+      for (const p of here) assert.equal((await get(p, benCookie)).hub, true, p);
+      // A member who may not open this portal's files gets the cell's answer either way, so it does not tell what is here
+      for (const p of [...gone, ...here]) assert.equal((await get(p, miaCookie)).user, 'mia', p);
+      // No Final Factory grant, signed out, a file outside the review folder, a write: this portal's own answer
+      for (const p of [...gone, ...here]) for (const c of [scottCookie, '']) assert.equal((await get(p, c)).hub, true, p);
+      for (const c of [benCookie, miaCookie]) assert.equal((await get('/api/image?path=/etc/gone.png', c)).hub, true);
+      assert.equal((await get(gone[0], benCookie, { method: 'DELETE' })).hub, true);
 
       // Scott never reached the cell at all
       assert.equal(cellHits.some((h) => h.includes('scott')), false);
