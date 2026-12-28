@@ -10,7 +10,7 @@ import { Agents } from './agents.ts';
 import { Identity } from './identity.ts';
 import { HELD_MARK, inPersonWords } from '../shared/conditional.ts';
 import { EXCERPT_CHARS, REACTION_PALETTE, REPLY_MARK, excerptOf, isEmoji, parseReaction, reactionRemovedText, reactionText, reactionsByMessage, replyText, sentText, splitReply, splitSent, type Quoted } from '../shared/replies.ts';
-import { grantCovers, grantWords, mentions, sentencesOf, type ReactionGrant } from '../shared/reactionGrant.ts';
+import { grantCovers, grantWords, mentions, sentencesOf, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import type { Config } from './config.ts';
 import type { Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
@@ -412,6 +412,60 @@ test('w1039: grantCovers wants the request and the action in one sentence of an 
   assert.equal(grantCovers(g('Shall I approve w5?', false), { verb: 'approve', refs: ['w5'] }), undefined);
   assert.equal(grantCovers(g('Shall I decline w5?', false), { verb: 'decline', refs: ['w5'] }), undefined);
   assert.equal(grantCovers(g('Shall I close w5?', false), { verb: 'close_done', refs: ['w5'] }), undefined);
+});
+
+test('w11804: a question or offer to hold back covers no action that another sentence names', () => {
+  const covers = (text: string, verb: GateNeed['verb'], ...refs: string[]) => !!grantCovers({ seq: 7, emoji: '👍', yes: true, at: 0, text, used: [] }, { verb, refs });
+  const no: [string, GateNeed['verb'], ...string[]][] = [
+    ['Should I cancel it? The deploy has w5 in it, which is broken.', 'deploy'],
+    ['w5 still needs your approval. Should I hold it for now?', 'approve', 'w5'],
+    ['**w5 still needs your approval.** Should I hold it for now?', 'approve', 'w5'],
+    ['w5 still needs your approval. Should I **hold** it for now?', 'approve', 'w5'],
+    ['w5 still needs your approval.\nDo you want me to\nskip it?', 'approve', 'w5'],
+    ['w5 still needs your approval. How about holding it for now?', 'approve', 'w5'],
+    ['w5 still needs your approval. Should it be held for now?', 'approve', 'w5'],
+    ['w5 still needs your approval. I suggest we put it off.', 'approve', 'w5'],
+    ['w5 still needs your approval. I will hold it until Ben has looked.', 'approve', 'w5'],
+    ['w5 still needs your approval. My recommendation: leave it for now.', 'approve', 'w5'],
+    ['w5 still needs your approval. Should I decline it?', 'approve', 'w5'],
+    ['w5 still needs your approval. Should I ask Ben first?', 'approve', 'w5'],
+    ['The deploy is ready. I will do it tomorrow.', 'deploy'],
+    ['The deploy is ready. Tomorrow instead?', 'deploy'],
+    ['The deploy is ready. I would rather not do it today, ok?', 'deploy'],
+    ['The deploy is ready. I will wait until the ops worker is free and Ben has looked.', 'deploy'],
+    ['The restart is ready. Shall I skip it?', 'restart'],
+    ['I suggest cancelling the deploy.', 'deploy'],
+    ['w5 is done. Should I cancel it?', 'close_done', 'w5'],
+    ['Should I cancel w5, which is done?', 'close_done', 'w5'],
+    ['w12 asks for main-clone access. Should I hold it?', 'main_clone', 'w12'],
+    ['w5 is on the ops worker. Should I hold it?', 'job', 'w5'],
+    ['w5 is a duplicate. Should I hold it for now?', 'close_cancelled', 'w5'],
+    ['w5 is a duplicate. Should I cancel the deploy?', 'close_cancelled', 'w5'],
+    ['Should I hold off cancelling w5?', 'close_cancelled', 'w5'],
+    ['Should I cancel the deploy with w5 in it?', 'close_cancelled', 'w5'],
+  ];
+  for (const [text, verb, ...refs] of no) assert.equal(covers(text, verb, ...refs), false, `${verb}: ${text}`);
+  const yes: [string, GateNeed['verb'], ...string[]][] = [
+    ['Shall I close w5 as done, since it is not needed?', 'close_done', 'w5'],
+    ['Shall I close w5 as done, since it is not needed?\nShall I close w6 as done, because it is not needed?', 'close_done', 'w5'],
+    ['Shall I close w5 as done? It is not needed any more.', 'close_done', 'w5'],
+    ['Shall I deploy the portal now? The ops worker is busy, so it may have to wait.', 'deploy'],
+    ['Shall I deploy the portal now? I will wait until the ops worker is free.', 'deploy'],
+    ['Shall I deploy the portal now? I will wait for the ops worker to finish, then deploy.', 'deploy'],
+    ['Shall I deploy now? If anything breaks, I will revert it.', 'deploy'],
+    ['I could not deploy yesterday. Shall I deploy now?', 'deploy'],
+    ['The deploy has w5 and w6 in it. Should I go ahead?', 'deploy'],
+    ['w6 was cancelled yesterday. Shall I approve w5?', 'approve', 'w5'],
+    ['Shall I approve w5? I will keep an eye on it.', 'approve', 'w5'],
+    ['Shall I approve w5? I will not touch w6.', 'approve', 'w5'],
+    ['Shall I decline w5? It is a duplicate of w4.', 'decline', 'w5'],
+    ['Should I cancel w5?', 'close_cancelled', 'w5'],
+    ['w5 is a duplicate of w4. Should I cancel it?', 'close_cancelled', 'w5'],
+    ['Shall I close w5 as cancelled, since it is not needed?', 'close_cancelled', 'w5'],
+  ];
+  for (const [text, verb, ...refs] of yes) assert.equal(covers(text, verb, ...refs), true, `${verb}: ${text}`);
+  // Nor is a no to holding it a no to the request.
+  assert.equal(grantCovers({ seq: 7, emoji: '👎', yes: false, at: 0, text: 'w5 still needs your approval. Should I hold it for now?', used: [] }, { verb: 'decline', refs: ['w5'] }), undefined);
 });
 
 test('w1039: mentions, sentencesOf and the words of a click', () => {

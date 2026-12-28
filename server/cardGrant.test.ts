@@ -667,6 +667,21 @@ test('w11794: a thumbs up on a proposal to give the action up is no yes to it', 
   assert.equal(up('Shall I close w5 as done, since it is not needed?', need('close_done', 'w5')), true);
 });
 
+test('w11804: a thumbs up on a question to hold or cancel is no yes to what another sentence names', (t) => {
+  const up = (q: string, n: GateNeed) => {
+    const x = rig(t);
+    x.o.react(x.id, said(x, q), '👍', true, LOTH);
+    return !!x.peek(n);
+  };
+  assert.equal(up('Should I cancel it? The deploy has w5 in it, which is broken.', DEPLOY), false);
+  assert.equal(up('w5 still needs your approval. Should I hold it for now?', need('approve', 'w5')), false);
+  assert.equal(up('The deploy has w5 in it. Should I go ahead?', DEPLOY), true);
+  assert.equal(up('Shall I deploy the portal now? I will wait until the ops worker is free.', DEPLOY), true);
+  assert.equal(up('w5 still needs your approval. Shall I approve w5?', need('approve', 'w5')), true);
+  assert.equal(up('Shall I close w5 as done, since it is not needed?', need('close_done', 'w5')), true);
+  assert.equal(up('w5 is a duplicate. Should I cancel it?', need('close_cancelled', 'w5')), true);
+});
+
 test('w11794: a no on a card that asks about the answer itself takes it back', (t) => {
   for (const [q, a] of [['Are you sure?', 'No'], ['Keep your last answer?', 'No'], ['Does your yes from before still count?', 'No'], ['When should I do it?', 'Tomorrow'], ['Ben found a problem. Go on anyway?', 'No, fix it first']] as const)
     assert.equal(standsAfter(t, 'deploy', (x) => void x.answers(x.card(plainCard(q, a, 'Something else')), a)), false, q);

@@ -5198,6 +5198,10 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     ("Shall I approve w5?" then 👎: `update_work decline`, the only other answer to it); on "decline w5?" it does nothing.
     So "Once w1037 lands, I can close w983 as handled; say if you want that." and a 👍 let the orchestrator record
     `update_work w983 close done when request_done w1037`, and nothing about w984, a cancel, or a reopen.
+    A message that asks or offers, in **any** sentence, to hold, cancel, skip, put off or decline covers none of the actions
+    it names (w11804): a 👍 on "w5 still needs your approval. Should I hold it for now?" approves nothing. Only the close as
+    cancelled that it asks for, or the decline, is covered. When in doubt it refuses, so ask one thing per message. A
+    statement that something waits until the ops worker is free puts nothing off.
   - *What it opens:* `update_work` approve and decline of an intake request, closing another person's request
     (`closeForOther`), a decision for later (`when`), `main_clone` on an existing request, the ops worker's portal deploy
     and restart and a new job for requests the message named (`OpsWorker` `reactionCovers`), and a standing agent's
