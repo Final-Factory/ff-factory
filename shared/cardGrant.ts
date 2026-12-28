@@ -3,7 +3,7 @@
 // forms, what choosing it lets the orchestrator do, FF Factory writes that on the card in its own words (allowsLine, which
 // shared/ask.ts puts in the option's description), and the answer covers exactly that call. Pure text rules, no server.
 import { conditionName, parseCondition } from './conditional.ts';
-import { HOLDS_BACK, mentions, type GateNeed } from './reactionGrant.ts';
+import { asksToHold, HOLDS_BACK, mentions, putsOff, setsAside, type GateNeed } from './reactionGrant.ts';
 import { VOICE_LINE } from './replies.ts';
 
 /** The longest ops job a card may allow: the person reads it whole on the card. */
@@ -187,7 +187,9 @@ export function cardCovers(ask: Card, said: string, need: GateNeed): boolean {
 }
 
 /** Words that take something back, or put it off. */
-export const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|think|second\s+thoughts|take\b.*\bback|sorry|oops|hmm+|rather|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
+const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|think|second\s+thoughts|take\b.*\bback|sorry|oops|hmm+|rather|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
+/** Whether typed words take something back or put it off, in those words or the ones a question to hold is read by (w11806). */
+export const takesBack = (s: string): boolean => TAKES_BACK.test(s) || putsOff(s);
 /** A sentence that offers to do it without asking, except to wait only until the ops worker is free. */
 const OFFERS = /\b(?:i(?:['’]ll| will| would| can| could)|let me|then i|say yes)\b/i;
 /** A wait for the ops worker to be free and for nothing else. */
@@ -198,7 +200,8 @@ export const TAKES_WHOLE = /\btake\b.*\bback\b|\b(?:undo|forget|scratch|ignore)\
 export function holdsBack(asked: string, said: string): boolean {
   if (TAKES_WHOLE.test(said)) return true;
   const first = tokensOf(typedOf(said).replace(/👍\p{Emoji_Modifier}?|✅/gu, ' yes '))[0] ?? '';
-  return (YES.has(first) || YES_PHRASE.test(typedOf(said)) || PRAISE.test(typedOf(said))) && asked.split(/(?<=[.!?])[*_)"'”’`]*\s+|\n/).some((x) => x.includes('?') ? HOLDS_BACK.test(x) : OFFERS.test(x) && HOLDS_BACK.test(x.replace(OPS_FREE, '')));
+  if (!YES.has(first) && !YES_PHRASE.test(typedOf(said)) && !PRAISE.test(typedOf(said))) return false;
+  return asksToHold(asked) || asked.split(/(?<=[.!?])[*_)"'”’`]*\s+|\n/).some((x) => x.includes('?') ? HOLDS_BACK.test(x) : OFFERS.test(x) && HOLDS_BACK.test(x.replace(OPS_FREE, '')));
 }
 /** A question that names nothing of its own: it points at what the person just answered. */
 const POINTS = /\b(?:it|this|that|sure|still|ahead|anyway|now|go on|(?:your|last|previous) (?:answer|yes|click))\b/i;
@@ -242,7 +245,7 @@ export function revokes(typed: string, need: GateNeed, given = ''): boolean {
   const r = read(s);
   if (PRAISE.test(s) || (r?.yes && !r.rest.length)) return false;
   if (STATUS.test(s)) return /^how (?:is|are)\b/i.test(s) && shares(s, need, given);
-  if (TAKES_BACK.test(s)) return true;
+  if (takesBack(s)) return true;
   return !/\bw\d+\b/i.test(s) || /\b(?:this|that|it|rest|others?|all)\b/i.test(s) || touches(s, need) || shares(s, need, given);
 }
 
@@ -254,15 +257,15 @@ export function revokes(typed: string, need: GateNeed, given = ''): boolean {
 export function cardRevokes(asked: string, answer: string, need: GateNeed, given = '', gives?: GateNeed, could: readonly GateNeed[] = []): boolean {
   if (gives && needKey(gives) === needKey(need)) return false;
   // "portal" alone is what half of all cards are about.
-  if (TAKES_BACK.test(answer) && POINTS.test(asked.split('\n')[0]!)) return true;
-  return STOPS.test(answer) || could.some((c) => needKey(c) === needKey(need)) || touches(`${asked}\n${answer}`, need) || shares(`${asked}\n${answer}`, need, given, ['porta']);
+  if (takesBack(answer) && POINTS.test(asked.split('\n')[0]!)) return true;
+  return STOPS.test(answer) || setsAside(answer) || could.some((c) => needKey(c) === needKey(need)) || touches(`${asked}\n${answer}`, need) || shares(`${asked}\n${answer}`, need, given, ['porta']);
 }
 
 /** Whether words written after a click on a card that asked `asked` for request `id` may take that click back. */
 export const unsays = (typed: string, id: string, asked: string): boolean => {
   const r = read(typed);
   if (PRAISE.test(typedOf(typed)) || (r?.yes && !r.rest.length)) return false;
-  return TAKES_BACK.test(typedOf(typed)) || shares(typed, { verb: 'job', refs: [id] }, asked);
+  return takesBack(typedOf(typed)) || shares(typed, { verb: 'job', refs: [id] }, asked);
 };
 
 const short = (s: string, max: number) => {

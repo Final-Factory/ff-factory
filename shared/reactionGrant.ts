@@ -118,12 +118,18 @@ export const HOLDS_BACK = /\b(?:hold|wait|halt|stop|cancel|abort|undo|revert|ski
 
 /** Verbs that give a thing up; for a close as cancelled that is the action itself. */
 const GIVE_UP = "cancel(?:l?ing)?|abort(?:ing)?|stop(?:ping)?|skip(?:ping)?|drop(?:ping)?(?!\\s+(?:a|you|him|her|them)\\s)|withdraw(?:ing)?|abandon(?:ing)?|forget(?:ting)?|scrap(?:ping)?";
-/** Verbs that keep it from happening now. */
+/** Verbs that keep it from happening now, whatever stands behind them. */
+const SETS_ASIDE =
+  "(?:with)?hold(?:ing)?|wait(?:ing)?|halt(?:ing)?|postpon(?:e|ing)|delay(?:ing)?|defer(?:ring)?|paus(?:e|ing)|suspend(?:ing)?|freez(?:e|ing)|shelv(?:e|ing)|park(?:ing)?|undo(?:ing)?|revert(?:ing)?|roll(?:ing)?\\s+(?:[\\w'’-]+\\s+){0,4}back|rethink(?:ing)?|reconsider(?:ing)?|think(?:ing)?\\s+(?:again|about|it over)|put(?:ting)?\\s+(?:[\\w'’-]+\\s+){0,4}(?:off|on\\s+hold)|call(?:ing)?\\s+(?:[\\w'’-]+\\s+){0,4}off|push(?:ing)?\\s+(?:[\\w'’-]+\\s+){1,4}(?:back|(?:to|until)\\s+(?:next|later|tomorrow|\\w+day))|mov(?:e|ing)\\s+(?:[\\w'’-]+\\s+){1,4}to\\s+(?:next|later|tomorrow|\\w+day)|reschedul(?:e|ing)|let(?:ting)?\\s+(?:[\\w'’-]+\\s+){1,5}(?:sit|rest|wait|lie)";
+/** Verbs that do so only with the action behind them: "leave it", not "leave a note". */
+const LEAVES = "leav(?:e|ing)|keep(?:ing)?(?!\\s+(?:an\\s+eye|you|watch|track|going|looking|monitoring))|block(?:ing)?|ignor(?:e|ing)|revisit(?:ing)?|sit(?:ting)?\\s+on";
 const PUT_OFF =
-  "(?:with)?hold(?:ing)?|wait(?:ing)?|halt(?:ing)?|postpon(?:e|ing)|delay(?:ing)?|defer(?:ring)?|paus(?:e|ing)|suspend(?:ing)?|freez(?:e|ing)|shelv(?:e|ing)|park(?:ing)?|block(?:ing)?|ignor(?:e|ing)|undo(?:ing)?|revert(?:ing)?|roll(?:ing)?\\s+(?:[\\w'’-]+\\s+){0,4}back|rethink(?:ing)?|reconsider(?:ing)?|think(?:ing)?\\s+(?:again|about|it over)|put(?:ting)?\\s+(?:[\\w'’-]+\\s+){0,4}(?:off|on\\s+hold)|tak(?:e|ing)\\s+(?:[\\w'’-]+\\s+){1,4}(?:back|out)|leav(?:e|ing)|keep(?:ing)?(?!\\s+(?:an\\s+eye|you|watch|track|going|looking|monitoring))|call(?:ing)?\\s+(?:[\\w'’-]+\\s+){0,4}off|push(?:ing)?\\s+(?:[\\w'’-]+\\s+){1,4}(?:back|(?:to|until)\\s+(?:next|later|tomorrow|\\w+day))|mov(?:e|ing)\\s+(?:[\\w'’-]+\\s+){1,4}to\\s+(?:next|later|tomorrow|\\w+day)|reschedul(?:e|ing)|revisit(?:ing)?|let(?:ting)?\\s+(?:[\\w'’-]+\\s+){1,5}(?:sit|rest|wait|lie)|sit(?:ting)?\\s+on|send(?:ing)?\\s+(?:[\\w'’-]+\\s+){1,3}back|giv(?:e|ing)\\s+(?:[\\w'’-]+\\s+){0,4}(?:another|more|some|a)\\s+(?:\\w+\\s+)?(?:time|while|minutes?|hours?|days?|weeks?)";
+  `${SETS_ASIDE}|${LEAVES}|tak(?:e|ing)\\s+(?:[\\w'’-]+\\s+){1,4}(?:back|out)|send(?:ing)?\\s+(?:[\\w'’-]+\\s+){1,3}back|giv(?:e|ing)\\s+(?:[\\w'’-]+\\s+){0,4}(?:another|more|some|a)\\s+(?:\\w+\\s+)?(?:time|while|minutes?|hours?|days?|weeks?)`;
 /** More of them that also mean other things, so read only right behind "should I". */
+const PUTS_AWAY = 'kill|bin|table|veto|retract|scrub|exclude|remove|pull|disable|avoid|prevent|reverse|unqueue|dequeue|sideline|mothball|bump';
+const BACKS_OUT = 'do\\s+nothing|say\\s+no|give\\s+up|stay\\s+away|do\\s+without|refrain|never\\s+mind|back\\s+(?:out|off)';
 const ALSO_OFF =
-  "kill|bin|table|veto|retract|scrub|exclude|remove|pull|disable|avoid|prevent|refrain|reverse|unqueue|dequeue|sideline|mothball|back\\s+(?:[\\w'’-]+\\s+){0,4}(?:out|off)|turn\\s+(?:[\\w'’-]+\\s+){0,4}off|(?:turn|back)\\s+(?:off|out)|stay\\s+away|do\\s+without|do\\s+nothing|say\\s+no|bump|give\\s+up|reopen|never\\s+mind|schedule|left|kept|come\\s+back\\s+to|against|no";
+  `${PUTS_AWAY}|${BACKS_OUT}|back\\s+(?:[\\w'’-]+\\s+){0,4}(?:out|off)|turn\\s+(?:[\\w'’-]+\\s+){0,4}off|turn\\s+(?:off|out)|reopen|schedule|left|kept|come\\s+back\\s+to|against|no`;
 /** A day it is put off to. */
 const WEEKDAY = '(?:mon|tues|wednes|thurs|fri|satur|sun)day';
 const PART = '(?:morning|afternoon|evening|night)';
@@ -283,6 +289,52 @@ function askedIn(text: string): string[] {
   }
   return out;
 }
+
+// ---- The same wording for a card's answer (shared/cardGrant.ts, w11806) ----
+// There a yes to "should I park it?", or "park it" itself, takes an earlier answer back. That rule does not know the action, so a
+// verb with other everyday meanings counts only with the action, a request or a word that points at it right behind it.
+
+const ACT_NOUN = "(?:the|this|that|your|today['’]s)\\s+(?:[\\w-]+\\s+){0,2}?(?:(?:re-?)?(?:deploy(?:ment)?|start)|release|roll-?out|launch|job|build|approval|answer|yes|go-ahead)";
+const POINTED = `(?:(?:all|both)\\s+(?:of\\s+)?)?(?:it|this|that|them|these|those|everything|${ACT_NOUN})\\b(?!\\s+(?:up\\s+to\\s+date|posted|informed)\\b)`;
+const objectOf = (thing: string) =>
+  `(?:${GIVE_UP}|${LEAVES}|${PUTS_AWAY}|${TURN_DOWN})\\s+${thing}|(?:tak(?:e|ing)|send(?:ing)?|turn(?:ing)?)\\s+${thing}\\s+(?:back|out|off|down)\\b|giv(?:e|ing)\\s+${thing}\\s+(?:another|more|some|a)\\s+(?:\\w+\\s+)?(?:time|while|minutes?|hours?|days?|weeks?)\\b`;
+/** "The freeze", "a delay": a thing, no order. */
+const NO_NOUN = "(?<!\\b(?:the|an?|your|my|its|any|no|car|theme)\\s)";
+/** Verbs in the form of an order: "I am waiting for Ben" puts nothing off. */
+const ORDER = '(?!\\w+ing\\b)';
+const WILLING = `(?:${OFFER}|want|prefer|rather|mind|ok|okay|fine|happy|sense)`;
+const ASIDE = re(`${NO_NOUN}\\b${ORDER}(?:${SETS_ASIDE})\\b`);
+const ASIDE_OBJECT = re(`\\b(?:${objectOf(`(?:${POINTED}|w\\d+\\b)`)})`);
+const ASIDE_WILLING = re(`\\b${WILLING}\\b.*(?:${NO_NOUN}\\b(?:${SETS_ASIDE})|\\b(?:${PAST}))\\b`);
+const ASIDE_LEAD = asksTo(`${SETS_ASIDE}|${BACKS_OUT}|${objectOf(`(?:${POINTED}|w\\d+\\b)`)}`);
+/** Asks what was, or who and why: a yes to it decides nothing. */
+const ASKS_WHAT_WAS = re(`^(?:did|was|were|has|had|who|why)\\b(?!\\s+(?:you|we|i)\\b)(?!.*\\b${OFFER}\\b)`);
+
+/** An offer that names an action or points at one: "I will do it on Monday", not "I will look at the crash that Ben had on Monday". */
+const AN_OFFER = re(`\\b${OFFER}\\b`);
+const ON_THE_ACT = /\b(?:it|this|them|these|those)\b|\bthat\b(?!\s+[a-z])|\b(?:do|start|send|run) that\b|\b(?:re-?)?(?:deploy|start)|\brelease\b|\bapprov|\bclos(?:e|ing)\b/i;
+
+/** Whether a message asks or offers, in any sentence, to hold something back, put it off or give it up, so that a yes to it is a no. */
+export function asksToHold(text: string): boolean {
+  return askedIn(text).some((x) => {
+    const s = x.replace(NOT_LATER, ' ').replace(WAITS_FOR_YOU, ' ');
+    if (s.includes('?')) return !ASKS_WHAT_WAS.test(s) && (ASIDE.test(s) || ASIDE_OBJECT.test(s) || ASIDE_WILLING.test(s) || ASIDE_LEAD.test(s) || LEAD_PASSIVE.test(s) || LEAD_NOT.test(s) || ON_A_DAY.test(s));
+    const rest = harmless(s);
+    return ASIDE_LEAD.test(rest) || LEAD_PASSIVE.test(rest) || (ON_THE_ACT.test(rest) && (LEAD_NOT.test(rest) || (ON_A_DAY.test(rest) && AN_OFFER.test(rest))));
+  });
+}
+
+const NOT_W = "(?!w\\d)[\\w'’-]+\\s+";
+const NAMED_DAY = `(?:${WEEKDAY}|next\\s+(?:week|month|sprint)|(?:the\\s+|this\\s+)?weekend)`;
+/** Their own order to put off what the message names or points at; one that names just another request ("park w9") is about that. */
+const SAYS_ASIDE = re(`${NO_NOUN}\\b${ORDER}(?:${SETS_ASIDE.replaceAll("[\\w'’-]+\\s+", NOT_W)})\\b(?!\\s+(?:off\\s+)?(?:on\\s+|with\\s+)?w\\d)`);
+const SAYS_OBJECT = re(`\\b${ORDER}(?:${objectOf(POINTED)})`);
+const SAYS_DAY = re(`^\\W*(?:(?:ok(?:ay)?|yes|please|maybe|better|but|only|not\\s+(?:before|until))[\\s,]+)*(?:(?:on|over|at)\\s+)?${NAMED_DAY}\\b|\\b(?:do|put|push|move|make|deploy|restart|start|ship|send|run|leave)\\s+(?:${NOT_W}){0,4}?(?:(?:on|to|for|at|over|by)\\s+)?${NAMED_DAY}\\b`);
+
+/** Whether typed words put off, whatever they are about ("shelve it", "put it off"). */
+export const setsAside = (said: string): boolean => SAYS_ASIDE.test(said);
+/** The same, and "drop it", "leave it", "do it on Monday": about what they answer, so for a reader that knows what that is. */
+export const putsOff = (said: string): boolean => setsAside(said) || SAYS_OBJECT.test(said) || SAYS_DAY.test(said);
 
 /**
  * Whether a click covers `need`. Returns the sentence of the proposal it answered (the person's words for the record), or

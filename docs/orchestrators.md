@@ -5256,7 +5256,8 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     request: it names one and shares no word with the card. When in doubt it is taken back: asking again costs one click. The
     answer to another card, and words in the person's other orchestrator chat, take it back when they say stop, wait or
     "everything", or share a subject with it (`cardRevokes`). So do a yes to "should I hold it?" or "take back your last answer?", typed, clicked
-    or as a 👍 (`holdsBack`), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
+    or as a 👍 (`holdsBack`; "park it", "shelve it", "put it off until Monday" and the rest of the wording a 👍 is read by
+    count the same, asked or in their own words: `asksToHold`, `putsOff` in `shared/reactionGrant.ts`, w11806), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
     asks the same. A yes or a 👍 approves or declines a request only when its card or message is newer than the hold it would end
     (`outdated`): one from before its worker proposed a game change answered something else. What was used is kept on the session (`cardUsed`),
     so a restart gives none back.
