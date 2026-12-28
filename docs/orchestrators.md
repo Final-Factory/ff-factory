@@ -134,6 +134,10 @@ With `orchestrator.gemini` set (w8996), every coordinator runs on that Gemini mo
 per-turn switch is not applied; when agy fails it answers on `orchestrator.model` for a while and the chat says so
 (docs/agy-runtime.md "Coordinators on Neon").
 
+A chat that moves between Claude Code and agy stays one conversation (w11755): the new side starts from a hand-off of the last
+compaction summary and everything said and done since. `orchestrator.moveContext: "resume"` brings back the earlier way
+(docs/agy-runtime.md "One conversation across a move").
+
 - **A person's turn**: any message sent as `human`: the person's chat, their words matched by FFBox
   (`[via FFBox: …]`, w831), a remote session (`[via …]`), voice. One that arrives mid-turn moves the rest of that turn
   to `orchestrator.model` at once.
@@ -2542,6 +2546,8 @@ keeps its old shape (their always-loaded tool budget, `coordinatorContext.test.t
 orchestrator's compaction left, 2 the one before, from Claude Code's own transcript on the portal host: each section with
 its size, then the text in pages of 40,000 characters (`offset`). It is how a summary is checked against the chat it
 replaced. The access rule and the masking are the tool's own (`server/compactionSummary.ts`).
+A summary written on agy, or left behind at a move between the runtimes, is kept in `data/coordinator-summaries/` and read
+the same way (w11755).
 
 **Where a request's wall time went** (w4531). A worker whose open request carries the ledger-read grant (transcripts
 are every worker's since w4528, so no second grant) may call `work_timing` (group `ledger`): it measures the last finished (`done`) requests, newest

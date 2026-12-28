@@ -36,7 +36,9 @@ export function standingGuard(opts: { folder: string; groups: StandingToolGroup[
       if (why) return deny(why);
     }
     if (tool === 'Bash' || tool === 'PowerShell') {
-      const reason = checkStandingShell(String(args.command ?? ''), { groups: opts.groups, folder: opts.folder, offLimits: opts.offLimits, secrets, read: ctx });
+      // w11751: on Windows the Antigravity CLI runs its commands in PowerShell (server/agyQuery.ts agyShell).
+      const power = (input as { shell?: string }).shell === 'PowerShell';
+      const reason = (power ? checkStandingPowerShell : checkStandingShell)(String(args.command ?? ''), { groups: opts.groups, folder: opts.folder, offLimits: opts.offLimits, secrets, read: ctx });
       if (reason) return deny(reason);
     }
     return {};
@@ -764,6 +766,67 @@ const OPTION_SENSITIVE = new Set(['git', 'gh', 'sed', 'sort', 'rg', 'find', 'tre
 
 /** A command word that is a path must be a system program: a cloned repo can carry an executable named cat (w5504). */
 const SYSTEM_PROGRAM = /^(\/usr(\/local)?\/s?bin|\/s?bin|\/opt\/homebrew\/bin|[a-z]:\/program files( \(x86\))?\/(git\/(usr\/)?bin|github cli|git\/cmd))\/[^/]+$/i;
+
+/** Commands of READ_UTILS that Windows PowerShell runs as its own cmdlets, whose arguments it reads by its own rules. */
+const POWERSHELL_CMDLETS = new Set(['cat', 'ls', 'dir', 'sort', 'echo', 'pwd', 'cd', 'diff', 'sleep', 'type', 'mkdir']);
+
+/**
+ * w11751: what PowerShell would read another way than the shell reader below does, or undefined. The reader knows Bash, so only
+ * commands both read alike go on to it: plain words, quoted strings, `;`, `|` and `2>&1`.
+ */
+export function powerShellProblem(cmd: string): string | undefined {
+  if (/\r/.test(cmd)) return 'a carriage return';
+  if (/[\u2018-\u201f\u00a0\u0085\u2028\u2029\0]/.test(cmd)) return 'typographic quotes or spaces (PowerShell takes them for plain ones)';
+  if (/--%/.test(cmd)) return '--% (it stops the parsing)';
+  let quote = '';
+  let opensWord = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    const next = cmd[i + 1];
+    if (quote) {
+      if (c === quote) {
+        // PowerShell 5.1 hands a program `""` and a `"` in single quotes unescaped, and starts a new argument after a word that opened with a quote.
+        if (next === c) return 'a doubled quote';
+        if (cmd[i - 1] === '\\') return 'a backslash before a closing quote';
+        if (opensWord && next !== undefined && !/[\s;|]/.test(next)) return 'text right after a closing quote (quote the whole word)';
+        quote = '';
+      } else if (quote === "'" && c === '"') return 'a double quote inside single quotes (put the text in a file)';
+      else if (quote === '"' && c === '`') return 'a backtick';
+      else if (quote === '"' && c === '$' && !/[\s"]/.test(next ?? '"')) return 'a $ in double quotes (use single quotes)';
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      opensWord = i === 0 || /[\s;|]/.test(cmd[i - 1]);
+      continue;
+    }
+    if (c === '>' && cmd.slice(i - 1, i + 3) === '2>&1' && /[\s]/.test(cmd[i - 2] ?? ' ') && !/[^\s;|]/.test(cmd[i + 3] ?? ' ')) {
+      i += 2;
+      continue;
+    }
+    if (/[(){}@$#`<>&]/.test(c)) return `${c} outside quotes`;
+    if (c > '\x7e') return 'a character outside ASCII and quotes';
+  }
+  return undefined;
+}
+
+/** Why a command PowerShell will run is refused for a standing agent, or undefined (w11751). A `\` is only a path's there, so it is judged as `/`. */
+export function checkStandingPowerShell(cmd: string, ctx: Parameters<typeof checkStandingShell>[1]): string | undefined {
+  const lines = cmd.replace(/\r\n/g, '\n');
+  const read = lines.replace(/\\/g, '/');
+  const why = checkStandingShell(read, ctx); // first: a command no shell may run is refused in the usual words
+  if (why) return why;
+  const odd = powerShellProblem(lines);
+  if (odd) return `Not allowed in a standing agent's shell on Windows PowerShell: ${odd}.`;
+  for (const w of scanShell(read).commands) {
+    const exe = w[0].split('/').pop()!.toLowerCase().replace(/\.exe$/, '');
+    if (!POWERSHELL_CMDLETS.has(exe) || exe === 'echo') continue;
+    // A drive of PowerShell's own (env:, function:, cert:, a provider's full name), an option that carries its value, a list.
+    const bad = w.slice(1).find((x) => /^[^/]{2,}:|::|,/.test(x) || /^-[^:]+:/.test(x));
+    if (bad) return `${exe} ${bad}: in PowerShell ${exe} is a cmdlet; give it plain file paths, one per word.`;
+  }
+  return undefined;
+}
 
 /** Why a shell command is refused for a standing agent, or undefined. Exported for tests. */
 export function checkStandingShell(cmd: string, ctx: { groups: StandingToolGroup[]; folder: string; offLimits: string[]; secrets?: SecretRules; read?: ReadCtx }): string | undefined {

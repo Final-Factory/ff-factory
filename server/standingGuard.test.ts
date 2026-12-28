@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkStandingShell, scanShell, standingGuard } from './standingGuard.ts';
+import { checkStandingPowerShell, checkStandingShell, scanShell, standingGuard } from './standingGuard.ts';
 import type { StandingToolGroup } from '../shared/types.ts';
 
 const ctx = (groups: StandingToolGroup[]) => ({ groups, folder: 'F:/ffsb/_agents/reviewer', offLimits: ['F:/ffsb', 'F:/ffsb/_base'] });
@@ -290,4 +290,53 @@ test('w5504: the read-only forms around the refused ones still pass', () => {
   ]) {
     assert.equal(checkStandingShell(cmd, comment), undefined, cmd);
   }
+});
+
+test('w11751: PowerShell (agy on Windows): ordinary read-only commands pass', () => {
+  for (const cmd of [
+    'gh pr list -R example-org/example-game --state open --json number,headRefOid,isDraft',
+    'gh pr diff 42 -R example-org/example-game | head -200',
+    "gh pr view 42 --json body,files --jq '.files[].path'",
+    'git -C F:\\ffsb\\_agents\\reviewer\\repo fetch origin pull/42/head',
+    'git -C "F:/ffsb/_agents/reviewer/repo" log --oneline -5',
+    'git log -3 ; git status',
+    'git fetch origin 2>&1',
+    'cat NOTES.md | grep -n sha',
+    'ls F:\\ffsb\\_agents\\reviewer',
+  ]) assert.equal(checkStandingPowerShell(cmd, read), undefined, cmd);
+});
+
+test('w11751: PowerShell: what it reads another way than Bash, and what Bash may not run either, is refused', () => {
+  for (const cmd of [
+    'git push origin HEAD:develop',
+    'Remove-Item NOTES.md',
+    'git log > out.txt',
+    'cat F:\\ffsb\\other\\x',
+    'git log "a\\" ; rm x ; echo \\"b"',
+    'git log `; rm x',
+    'git log --format="$(rm x)"',
+    'git log (rm x)',
+    'git log @args',
+    'git log {rm x}',
+    'git log --% x',
+    'git log \u201cx\u201d',
+    'git log "a"b',
+    "git log --grep='a\"b'",
+    'git log "a""b"',
+    'git status && git log',
+    'git status & git log',
+    'cat env:GH_TOKEN',
+    'cat Env:\\GH_TOKEN',
+    'ls Microsoft.PowerShell.Core\\Registry::HKLM',
+    'cat NOTES.md,x',
+    'cat -Path:x',
+    'git log\rrm x',
+  ]) assert.ok(checkStandingPowerShell(cmd, read), cmd);
+  assert.ok(checkStandingPowerShell('git log', ctx([])), 'no shell group, no shell');
+});
+
+test('w11751: the guard judges a PowerShell call as PowerShell', async () => {
+  const g = standingGuard({ folder: 'F:/ffsb/_agents/reviewer', groups: ['shell_read'], offLimits: [] } as never) as unknown as (i: unknown) => Promise<{ hookSpecificOutput?: { permissionDecision?: string } }>;
+  const ask = async (shell?: string) => (await g({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'cat Env:/PATH' }, cwd: 'F:/ffsb/_agents/reviewer', ...(shell ? { shell } : {}) })).hookSpecificOutput?.permissionDecision;
+  assert.equal(await ask('PowerShell'), 'deny');
 });

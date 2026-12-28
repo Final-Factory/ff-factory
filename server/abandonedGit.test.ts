@@ -6,14 +6,16 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { psTable, testReaders, testWorker } from './testProcs.ts';
 import { tmpDir } from './testTmp.ts';
+import { orDaemon } from '../machine/procsBroker.ts';
 import { deletable, lightClones, FETCH_DIR, isDownload, leftFiles, removeLeft } from '../machine/gitLeftFiles.ts';
-import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FILES_EVERY_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
+import { AbandonedGitFinder, abandonedGitNotLooked, FIRST_DAY_LOOKS, firstDayCount, FILES_AGAIN_MS, FILES_EVERY_MS, FIRST_SUMMARY_MS, isGit, lookCount, type LookCount, GRACE_MS, endGits, endReads, type EndReads, memoryOf, pickAbandoned, readingGit, SUMMARY_EVERY_MS, type AbandonedGit } from '../machine/abandonedGit.ts';
 import { readEnvs, winEnvScript, type ProcEnv } from '../machine/leftovers.ts';
 import { childConfig, fullChildConfig } from '../machine/childDaemons.ts';
 import type { DaemonConfig } from '../machine/daemon.ts';
 import { cmdlinePartialViewAsync } from '../machine/procView.ts';
-import { realDeps, type Proc } from '../machine/unity.ts';
+import { type Proc, type UnityPlatform } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
 import { abandonedGitFilesMode, abandonedGitMode, DAEMON_GIT_ENV, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys, type AbandonedGitMode } from './gitTree.ts';
 import { MIN_GIT_DAYS } from './gitRetention.ts';
@@ -416,7 +418,7 @@ test('w11147: files: a folder that became a link after the look keeps what is be
 });
 
 test('w11147: off Windows a pid another program has now is not ended', { skip: isWindows }, async () => {
-  const did = await endGits('linux', [{ pid: process.pid, startedAt: 0, sub: 'fetch', cmd: 'git fetch origin' }]);
+  const did = await endGits('linux', [{ pid: process.pid, startedAt: 0, sub: 'fetch', cmd: 'git fetch origin' }], endReadsOf('linux'));
   assert.match(did.get(process.pid)!, /another process/);
 });
 
@@ -610,6 +612,23 @@ test('w11147: which programs count as a git', () => {
 
 // ---- with real programs
 
+/** endGits' own reads, asked of the daemon where the worker fence refuses `ps`. */
+function endReadsOf(platform: UnityPlatform): EndReads {
+  const own = endReads(platform);
+  return { command: (pid) => orDaemon(() => own.command(pid), async () => (await psTable()).find((p) => p.pid === pid)?.cmd ?? ''), inspect: testReaders(platform).inspect };
+}
+
+/** What `t` starts carries this worker's session: a helper whose git is gone is the worker's to the daemon by that alone. */
+function asOwnSession(t: TestContext): void {
+  if (!testWorker) return;
+  const was = process.env.FF_SESSION_ID;
+  process.env.FF_SESSION_ID = testWorker.session;
+  t.after(() => {
+    if (was === undefined) delete process.env.FF_SESSION_ID;
+    else process.env.FF_SESSION_ID = was;
+  });
+}
+
 /** A server that takes a request and never answers it: a fetch from it hangs in its helper. */
 async function silent(t: TestContext) {
   const srv = http.createServer(() => {});
@@ -622,12 +641,12 @@ async function silent(t: TestContext) {
   });
   execFileSync('git', ['init', '-q', dir]);
   const port = (srv.address() as AddressInfo).port;
-  const alive = (): number[] => {
+  const alive = async (): Promise<number[]> => {
     if (isWindows) {
       const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name like 'git%'" | Where-Object { $_.CommandLine -like '*:${port}/*' } | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8' });
       return out.split(/\s+/).filter(Boolean).map(Number);
     }
-    return execFileSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(`:${port}/`) && /git/.test(l)).map((l) => parseInt(l, 10));
+    return (await psTable()).filter((p) => p.cmd.includes(`:${port}/`) && /git/.test(p.cmd)).map((p) => p.pid);
   };
   return { dir, url: `http://127.0.0.1:${port}/x.git`, alive };
 }
@@ -637,7 +656,7 @@ test('w11147: with real git, Windows: a git that ran out of time answers at once
   markDaemonGit(dir);
   assert.equal((await run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 4_000 })).timedOut, true);
   await sleep(1_000);
-  const left = alive();
+  const left = (await alive());
   assert.ok(left.length >= 2, 'the fault: helpers outlive the git that ran out of time');
   const ps = execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; ppid = $_.ParentProcessId; name = $_.Name; cmd = [string]$_.CommandLine } } | ConvertTo-Json -Compress'], { encoding: 'utf8', maxBuffer: 64 << 20 });
   const procs = JSON.parse(ps) as Proc[];
@@ -653,21 +672,21 @@ test('w11147: with real git, Windows: a git that ran out of time answers at once
   assert.equal((await memoryOf('win32', left)).size, left.length);
   const other = await endGits('win32', found.map((g) => ({ ...g, startedAt: g.startedAt - 60_000 })));
   assert.ok([...other.values()].every((v) => /another process has its pid/.test(v)), JSON.stringify([...other]));
-  assert.equal(alive().length, left.length);
+  assert.equal((await alive()).length, left.length);
   const did = await endGits('win32', found);
   assert.ok([...did.values()].every((v) => v === 'ended' || v === 'gone already'), JSON.stringify([...did]));
-  assert.deepEqual(alive(), []);
+  assert.deepEqual((await alive()), []);
 });
 
 test('w11147: with real git, Windows: a call whose git something else ended has failed, whether or not its helpers are ended', { skip: !isWindows }, async (t) => {
   const { dir, url, alive } = await silent(t);
   const call = run('git', ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 60_000 });
-  for (let i = 0; i < 40 && alive().length < 3; i++) await sleep(250);
+  for (let i = 0; i < 40 && (await alive()).length < 3; i++) await sleep(250);
   const top = execFileSync('powershell.exe', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='git.exe' AND ParentProcessId=${process.pid}" | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8' }).trim();
   assert.match(top, /^\d+$/);
   process.kill(Number(top));
   await sleep(1_000);
-  for (const pid of alive()) process.kill(pid);
+  for (const pid of (await alive())) process.kill(pid);
   const r = await call;
   assert.notEqual(r.code, 0);
   assert.notEqual(r.timedOut, true);
@@ -677,6 +696,10 @@ test('w11147: with real git, Windows: a call whose git something else ended has 
 async function foundAndEnded(t: TestContext, git: string) {
   const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
   const { dir, url, alive } = await silent(t);
+  const read = testReaders(platform);
+  const endRead = endReadsOf(platform);
+  const envs = (pids: number[], unread: Set<number>) => testReaders(platform, { ...read, envs: (p) => readEnvs(platform, p, { git: true, unread }) }).envs(pids);
+  asOwnSession(t);
   const mark = gitMark({ root: dir })!;
   markDaemonGit(mark);
   const lines: string[] = [];
@@ -692,14 +715,14 @@ async function foundAndEnded(t: TestContext, git: string) {
       installRoot: '',
       stranger: () => undefined,
       count: 'set',
-      procs: () => realDeps(platform).procs(),
-      freshProcs: () => realDeps(platform).procs(),
+      procs: () => read.procs(),
+      freshProcs: () => read.procs(),
       partial: async () => ({ read: true }),
-      inspect: (pids) => inspectProcs(platform, pids),
+      inspect: (pids) => read.inspect(pids),
       // This test may run in a worker's shell: only its session is left out.
-      envs: async (pids, unread) => new Map([...(await readEnvs(platform, pids, { git: true, unread }))].map(([pid, e]): [number, ProcEnv] => [pid, { git: e.git }])),
+      envs: async (pids, unread) => new Map([...(await envs(pids, unread))].map(([pid, e]): [number, ProcEnv] => [pid, { git: e.git }])),
       memory: (pids) => memoryOf(platform, pids),
-      end: (gits) => endGits(platform, gits),
+      end: (gits) => endGits(platform, gits, endRead),
       clones: async () => [],
       now: () => Date.now() + skew,
       log: (l) => lines.push(l),
@@ -712,42 +735,43 @@ async function foundAndEnded(t: TestContext, git: string) {
   // A timeout first, as run() gives it. Here it is a SIGTERM, on which git may end its own helpers.
   assert.equal((await run(git, ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 3_000 })).timedOut, true);
   await sleep(1_000);
-  t.diagnostic(`left by a timeout: ${alive().length}`);
+  t.diagnostic(`left by a timeout: ${(await alive()).length}`);
   await twice(made(mark));
-  for (let i = 0; i < 40 && alive().length; i++) await sleep(250);
-  assert.deepEqual(alive(), [], lines.join('\n'));
+  for (let i = 0; i < 40 && (await alive()).length; i++) await sleep(250);
+  assert.deepEqual((await alive()), [], lines.join('\n'));
   // Then a git that gets no chance to: killed as by a crash or for want of memory.
   const call = run(git, ['-C', dir, 'fetch', '--quiet', url], { timeoutMs: 120_000 });
-  const top = (): number[] => execFileSync('ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' }).split('\n').map((l) => l.trim().split(/\s+/)).filter((w) => Number(w[1]) === process.pid && w.some((x) => x === url)).map((w) => Number(w[0]));
+  const top = async (): Promise<number[]> => (await psTable()).filter((p) => p.ppid === process.pid && p.cmd.split(/\s+/).includes(url)).map((p) => p.pid);
   let all: number[] = [];
   for (let i = 0, same = 0; i < 60 && same < 6; i++) {
     await sleep(250);
-    const now = alive();
+    const now = (await alive());
     same = now.length >= 2 && now.join() === all.join() ? same + 1 : 0;
     all = now;
   }
   assert.ok(all.length >= 2, `the fetch and its helper run: ${all.join(' ')}`);
   lines.length = 0;
   await twice(made(mark));
-  assert.deepEqual(alive(), all, `a fetch the daemon waits on is kept: ${lines.join('\n')}`);
-  assert.equal(top().length, 1);
-  process.kill(top()[0]!, 'SIGKILL');
+  assert.deepEqual((await alive()), all, `a fetch the daemon waits on is kept: ${lines.join('\n')}`);
+  const tops = await top();
+  assert.equal(tops.length, 1);
+  process.kill(tops[0]!, 'SIGKILL');
   await sleep(1_000);
-  const left = alive();
+  const left = (await alive());
   assert.ok(left.length >= 1, 'a killed git leaves its helpers');
   await twice(made(`${mark}-other`));
-  assert.deepEqual(alive(), left, "another daemon's finder keeps them");
-  const cmds = new Map((await realDeps(platform).procs()).map((p) => [p.pid, p.cmd]));
-  const seen = (await inspectProcs(platform, left)).map((p) => ({ pid: p.pid, startedAt: p.startedAt!, sub: 'remote-http', cmd: cmds.get(p.pid)! }));
+  assert.deepEqual((await alive()), left, "another daemon's finder keeps them");
+  const cmds = new Map((await read.procs()).map((p) => [p.pid, p.cmd]));
+  const seen = (await read.inspect(left)).map((p) => ({ pid: p.pid, startedAt: p.startedAt!, sub: 'remote-http', cmd: cmds.get(p.pid)! }));
   assert.equal(seen.length, left.length);
-  const other = await endGits(platform, seen.map((g) => ({ ...g, startedAt: g.startedAt - 60_000 })));
+  const other = await endGits(platform, seen.map((g) => ({ ...g, startedAt: g.startedAt - 60_000 })), endRead);
   await sleep(500);
-  assert.deepEqual(alive(), left, 'one that started at another time is another process, and is kept');
+  assert.deepEqual((await alive()), left, 'one that started at another time is another process, and is kept');
   assert.ok(other.size === left.length && [...other.values()].every((v) => /^kept: another process has its pid now, or its start/.test(v)), JSON.stringify([...other]));
   await twice(made(mark));
-  for (let i = 0; i < 40 && alive().length; i++) await sleep(250);
+  for (let i = 0; i < 40 && (await alive()).length; i++) await sleep(250);
   t.diagnostic(lines.join('\n'));
-  assert.deepEqual(alive(), [], `what is left is ended: ${lines.join('\n') || 'nothing was found'}`);
+  assert.deepEqual((await alive()), [], `what is left is ended: ${lines.join('\n') || 'nothing was found'}`);
   assert.ok(lines.some((l) => /abandoned git: asked to end: remote-http/.test(l)), lines.join('\n'));
   assert.notEqual((await call).code, 0);
 }

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { agyCleanups, AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText } from './agyQuery.ts';
+import { agyCleanups, AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText, AGY_ASK_ALL, standingCallProblem } from './agyQuery.ts';
 import { turnTroubleOf } from './ledgerRules.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { CATALOG } from './launch.ts';
@@ -788,4 +788,67 @@ test("w11167: at the portal's exit a session stopped before its start does not h
   agyCleanups.get(home)!.now();
   assert.equal(ended, 1);
   await cleaned();
+});
+
+// ---- w11751: a standing agent on agy
+
+const standingRun = (opts: Partial<Options> = {}) => run({ env: { FF_AGY_BUNDLE: BUNDLE, FF_STANDING_AGENT: 'pr-watcher', PATH: process.env.PATH ?? '' }, ...opts });
+const settingsUnder = (dir: string) => fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith(path.join('antigravity-cli', 'settings.json'))).map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')));
+
+test('w11751: a standing agent on agy starts with settings that ask before every tool; another session keeps its own', async () => {
+  const r = standingRun();
+  await r.until((m) => m.type === 'system');
+  assert.deepEqual(settingsUnder(r.dir), [AGY_ASK_ALL]);
+  r.q.close();
+  const other = run();
+  await other.until((m) => m.type === 'system');
+  assert.deepEqual(settingsUnder(other.dir).filter((s) => s.toolPermission === 'request-review'), []);
+  other.q.close();
+});
+
+test('w11751: a tool a standing agent started without asking ends its run', async () => {
+  const r = standingRun();
+  await r.until((m) => m.type === 'system');
+  r.input.push(`unasked ${JSON.stringify({ toolCallId: 'x1', title: 'search_web', kind: 'fetch', status: 'in_progress', rawInput: { query: 'x' } })}`);
+  await assert.rejects(r.until(isResult), /FF Factory ended this standing agent's agy/);
+});
+
+test('w11751: a standing agent never takes an "allow always", which would answer the next call for the guards', async () => {
+  const allow = { canUseTool: (async (_n: string, input: Record<string, unknown>) => ({ behavior: 'allow', updatedInput: input })) as Options['canUseTool'] };
+  const said = async (r: ReturnType<typeof run>) => {
+    await r.until((m) => m.type === 'system');
+    r.input.push(`always ${JSON.stringify({ command: 'git status' })}`);
+    const text = textOf(await r.until(isResult));
+    r.q.close();
+    return text;
+  };
+  assert.equal(await said(run(allow)), 'ran it');
+  assert.equal(await said(standingRun(allow)), 'not allowed');
+});
+
+test("w11751: a standing agent's run ends once agy reports its budget spent", async () => {
+  const r = standingRun({ maxBudgetUsd: 1 });
+  await r.until((m) => m.type === 'system');
+  r.input.push('cost 1.25');
+  await assert.rejects(r.until(isResult), /budget \(\$1\.25 of \$1\.00\)/);
+});
+
+test("w11751: a standing agent does not start beside a folder agy takes settings from", async () => {
+  const cwd = tmpDir('agyq-own-');
+  fs.mkdirSync(path.join(cwd, '.agents'));
+  await assert.rejects(standingRun({ cwd }).until((m) => m.type === 'system'), /\.agents is there/);
+});
+
+test("w11751: a standing agent's calls outside its folder, its tools or its config fence are refused before the guards", () => {
+  const cwd = path.resolve('/agents/watcher');
+  const why = (name: string, input: Record<string, unknown> = {}, at = cwd) => standingCallProblem({ name, input, cwd: at }, cwd, ['machine']);
+  const f = (p: string) => ({ file_path: path.join(cwd, p) });
+  for (const p of [why('Bash'), why('Read', f('NOTES.md')), why('Read', { file_path: path.resolve('/elsewhere/a') }), why('Write', f('NOTES.md')), why('Edit', f('a/b.md')), why('mcp__machine__read_work')]) assert.equal(p, undefined);
+  assert.match(why('mcp__other__x')!, /not among/);
+  assert.match(why('Bash', {}, path.resolve('/agents'))!, /your own folder/);
+  assert.match(why('Bash', {}, path.join(cwd, 'repo'))!, /your own folder/);
+  assert.match(why('Write', { file_path: 'NOTES.md' })!, /whole path/);
+  assert.match(why('Write', { file_path: `${cwd}/../x` })!, /whole path/);
+  for (const d of ['.agents/hooks.json', '.Agents/x', '.gemini/settings.json', 'repo/.antigravity/x', '.agents./x', '.agent /x']) assert.match(why('Write', { file_path: `${cwd}/${d}` })!, /takes settings from/, d);
+  assert.equal(why('Read', f('.agents/x')), undefined, 'reading one is fine');
 });

@@ -92,7 +92,8 @@ import { mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsDeps, type PortalLogsInput } from './portalLogs.ts';
-import { compactionSummaries, describeSummary } from './compactionSummary.ts';
+import { RUNTIME_NAME, handOffNow, keepSummary, keptSummary, readSummary, settleMove } from './moveStart.ts';
+import { sharesContext } from './moveHandOff.ts';
 import { PATH_HEALTH_FILE, filePathHealth } from './pathHealth.ts';
 import { cliTranscriptPath } from './cliTranscript.ts';
 
@@ -157,7 +158,7 @@ import { MOVE_AFTER_MS, MoveGuard, NONE_MARK, ROOM_WAIT, URGENT_MOVE_AGAIN_MS, b
 import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
-import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
+import { isMidTurn, midTurnRefusal, othersMidTurn, snapshotOf, type CompactEnd, type HandOffHook, type OptionsFactory, type QueuedSend, type SessionHandle, type SessionManager, type TurnEndMeta } from './sessions.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
 import { ANOTHER_PROJECT, FLAG_LABEL, SET_BLOCKER_KINDS, WORK_OPEN, WORK_PRIORITIES, asWorkPriority, priorityIndex, priorityRank, atLeast, benchRank, type WorkBlockerKind, type WorkSource, type BenchPriority, type BenchGrant, type BenchAway, type AttachmentRef, type DeliveredAttachment, type ImageInput, type PermissionMode, type Requester, type SessionInfo, type TranscriptEvent, type WorkItem, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { attachmentForMachine, publicRef, publishableFile, publishedFilesBlock, uploadForMachine, type AttachmentStore } from './attachments.ts';
@@ -171,7 +172,7 @@ import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
 import { REPORT_KINDS, questionFor, type HandUpItem, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
 import type { HelperDeps } from './helperRun.ts';
-import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, opsAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
+import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, opsAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, type MachineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, FOLLOW_UP_FILINGS_PER_MESSAGE, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
@@ -239,7 +240,7 @@ import { exclusionText, lastNoteAllowing, textExclusions, type PinConflict, type
 import { notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
-import { StandingAgents } from './standing.ts';
+import { StandingAgents, type StandingEnvAsk } from './standing.ts';
 import type { MachineManager } from './machines.ts';
 import type { CatalogTool, LaunchSpec } from './launch.ts';
 import { EFFORT_LEVELS, appDirOf, benchLockIn, machineKind, platformNoun, type EffortLevel, type Machine, type MachineSandbox } from '../shared/types.ts';
@@ -1287,6 +1288,11 @@ export class Agents {
       if (info.kind === 'ops') this.agyFallback.set(info.id, { until: Date.now() + AGY_FALLBACK_MS, why });
       return info.kind === 'orchestrator' ? this.agyFellBack(info.id, why) : undefined;
     };
+    sessions.handOff = this.handOffNow;
+    // w11755: agy keeps its summary in its own conversation only; Claude Code's is in its transcript, read at a move.
+    sessions.events.on('compactEnd', (s: SessionHandle, e: CompactEnd) => {
+      if (e.ok && e.summary) keepSummary(this.cfg.dataDir, s.info.id, { at: new Date().toISOString(), text: e.summary, runtime: 'agy' });
+    });
     // What each agent waits on between turns (w475): its wake_me and a queued message, on its session for the page.
     this.waker.onChange = () => this.syncWaiting();
     // w6768: a due check-in nothing can deliver (its worker gone, its computer away past the grace) is said on its requests.
@@ -1791,6 +1797,9 @@ export class Agents {
         liveCount: (id) => machines.midTurnTotal(id),
         createSession: (id, opts) => machines.createSession(id, opts),
       },
+      // w11751: the runtime and model of a run, by its person's Account pool; an agy that failed leaves the next runs to Claude for a while.
+      runEnv: (run) => this.standingEnv(run),
+      agyFailed: (sessionId, why) => void this.agyFallback.set(sessionId, { until: Date.now() + AGY_FALLBACK_MS, why }),
     });
     machines.hooks = {
       accountOf: (id) => this.launchedAs.get(id),
@@ -3445,7 +3454,7 @@ export class Agents {
 
   /** Claude Code's own transcript of an orchestrator's conversation, on this host; undefined when it is not here. */
   private coordinatorTranscriptFile(i: SessionInfo): string | undefined {
-    return i.sdkSessionId ? cliTranscriptPath(fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.'), i.sdkSessionId) : undefined;
+    return i.sdkSessionId ? cliTranscriptPath(this.coordinatorCwd(), i.sdkSessionId) : undefined;
   }
 
   /** agent_transcript's answer, for an orchestrator or a worker: masked again as it is read (w1688). */
@@ -3456,8 +3465,9 @@ export class Agents {
       if (s.info.kind !== 'orchestrator') throw new Error("summary reads an orchestrator's compaction summary: another agent's Claude Code transcript is on its own machine");
       const file = this.coordinatorTranscriptFile(s.info);
       const r = file ? await readTranscriptTail(file) : undefined;
-      if (!r) throw new Error('this orchestrator has no Claude Code transcript on the portal host');
-      return redactSecrets(`${head}\n${describeSummary(compactionSummaries(r.text), a.summary, a.offset)}`);
+      const kept = keptSummary(this.cfg.dataDir, s.info.id);
+      if (!r && !kept) throw new Error('this orchestrator has no Claude Code transcript on the portal host, and no summary was kept');
+      return redactSecrets(`${head}\n${readSummary(r?.text, kept, a.summary, a.offset)}`);
     }
     if (a.since || a.until || a.timing) {
       // w5222: a time window (an hour back by default for timing), read by offset so a gigabyte coordinator transcript costs a few reads
@@ -5594,7 +5604,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         const r = this.coordinatorModels(i);
         const runtimeWhy = onAgy ? `its model list picks ${r?.model ?? 'Claude'} now${r?.skipped.length ? ` (${r.skipped.map((x) => `${x.model}: ${x.why}`).join('; ')})` : ''}, so it runs on Claude` : `its model list picks ${gemini} (the Antigravity CLI) now`;
         console.log(`runtime move (w8996): ${i.id} restarts between turns: ${runtimeWhy} (${cause})`);
-        this.store.append(i.id, { kind: 'system', text: `Stopped by FF Factory between turns: ${runtimeWhy}. Its next message starts it there, with the conversation it had there before (w8996).` });
+        this.store.append(i.id, { kind: 'system', text: `Stopped by FF Factory between turns: ${runtimeWhy}. Its next message starts it there${this.goesAlong(i.id, ', with the conversation it had there before (w8996).')}` });
         h.stop(false);
         moved.push(i.id);
         continue;
@@ -15418,7 +15428,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     const hhmm = new Date(until).toISOString().slice(11, 16);
     const next = info ? this.coordinatorModels(info) : undefined;
     const then = next && next.engine === 'claude' && !next.none ? next.model : this.cfg.orchestrator.model;
-    const line = `${model} (the Antigravity CLI) failed for this chat: ${clip(why.replace(/\s+/g, ' '), 240)}. It answers on Claude (${then}) for now and tries ${model} again after ${hhmm} UTC (w8996).`;
+    const line = `${model} (the Antigravity CLI) failed for this chat: ${clip(why.replace(/\s+/g, ' '), 240)}. It answers on Claude (${then}) for now and tries ${model} again after ${hhmm} UTC (w8996).${info?.runtime === 'agy' ? this.goesAlong(sessionId) : ''}`;
     console.warn(`agy fallback (w8996): ${sessionId}: ${line}`);
     return line;
   }
@@ -15446,17 +15456,37 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   /**
-   * w8996: a coordinator moving between Claude and agy keeps each runtime's conversation: the one it leaves waits in
-   * otherRuntimeSession, and the one it goes to resumes from there (or starts new). A Gemini model it ran on is no Claude model.
+   * A coordinator moving between Claude and agy: its next process starts a new conversation from the portal's hand-off (w11755,
+   * server/moveStart.ts), or with orchestrator.moveContext "resume" each runtime resumes its own last one (w8996).
    */
   private settleRuntime(info: SessionInfo, agy: boolean) {
-    if (!!info.runtime === agy) return;
-    const leaving = info.sdkSessionId;
-    info.sdkSessionId = info.otherRuntimeSession;
-    info.otherRuntimeSession = leaving;
-    info.runtime = agy ? 'agy' : undefined;
-    if (!agy && info.model && /^gemini/.test(info.model)) info.model = undefined;
+    const said = this.moveSaid.delete(info.id);
+    if (!settleMove(info, agy, sharesContext(this.cfg.orchestrator))) return;
     this.store.putSession(info);
+    if (info.handOff && !said) this.store.append(info.id, { kind: 'system', text: `This chat goes on with ${RUNTIME_NAME[agy ? 'agy' : 'claude']}, and its conversation goes along (w11755).` });
+  }
+
+  /** w11755: chats whose next move the page has a line about already, so a move shows one. */
+  private readonly moveSaid = new Set<string>();
+
+  /** w11755: a line that announces a move ends with this. */
+  private goesAlong(sessionId: string, before = ''): string {
+    if (!sharesContext(this.cfg.orchestrator)) return before;
+    this.moveSaid.add(sessionId);
+    return `${before ? '.' : ''} Its conversation goes along (w11755).`;
+  }
+
+  private readonly handOffNow: HandOffHook = (info, comingAgain) =>
+    handOffNow(info, comingAgain, {
+      dataDir: this.cfg.dataDir,
+      store: this.store,
+      claudeFile: (c) => cliTranscriptPath(this.coordinatorCwd(), c),
+      ...(info.kind === 'ops' ? { opsSince: this.ops.jobSince ?? info.handOff!.at } : {}),
+    });
+
+  /** The folder a coordinator's Claude Code runs in, which its transcripts are filed under. */
+  private coordinatorCwd(): string {
+    return fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.');
   }
 
   orchestratorEnv(owner: Requester | undefined, sessionId?: string): Record<string, string | undefined> {
@@ -15481,7 +15511,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
           const run = this.coordinatorAgyRun(owner?.userId);
           try {
             const fb = coordinatorAgyEnv({ model, ...run, home: path.join(this.cfg.dataDir, 'agy-home', sessionId) }).env;
-            const line = `Claude pool unavailable (${clip(e.message.replace(/\s+/g, ' '), 180)}): answering on ${model} (the Antigravity CLI) until Claude has room (w9590).`;
+            const line = `Claude pool unavailable (${clip(e.message.replace(/\s+/g, ' '), 180)}): answering on ${model} (the Antigravity CLI) until Claude has room (w9590).${this.sessions.sessions.get(sessionId)?.info.runtime === 'agy' ? '' : this.goesAlong(sessionId)}`;
             console.warn(`claude fallback (w9590): ${sessionId}: ${line}`);
             this.store.append(sessionId, { kind: 'system', text: line });
             return fb;
@@ -15550,7 +15580,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   /** w11734: a pick's environment and model; a Google sign-in lost since the pick falls back to Claude, on `claudeModel`. */
-  private runtimeEnv(run: RuntimePick, claudeModel: string, agy: (() => PoolEnv) | undefined, claude: () => PoolEnv): PoolEnv & { model: string } {
+  private runtimeEnv<T extends Pick<PoolEnv, 'env'>>(run: RuntimePick, claudeModel: string, agy: (() => T) | undefined, claude: () => T): T & { model: string } {
     let geminiOut = run.geminiOut;
     if (run.engine === 'agy' && agy) {
       try {
@@ -15582,6 +15612,33 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       () => coordinatorAgyEnv({ model: run.model, ...this.coordinatorAgyRun(person) }),
       () => poolRunEnv({ role: 'orchestrator', personId: person, claudeOnly: true }),
     );
+  }
+
+  /**
+   * w11751: what a standing agent's run starts on: its own model where its person's Account pool can serve that, else the other
+   * runtime (docs/agy-runtime.md "Standing agents"). Config agentProvider, when set, says which runtime is tried first.
+   */
+  standingEnv(run: StandingEnvAsk): MachineRunEnv & { model: string } {
+    const { machine, model, ...who } = run;
+    const start = (o: { geminiModel?: string; claudeOnly?: boolean }) => machineRunEnv(this.cfg, machine, { role: 'standing', ...who, ...o });
+    const claudeModel = [model, this.cfg.defaultModel].find((m) => m && engineOf(m) === 'claude') ?? OPS_LIMITS.model;
+    let models = this.withOtherRuntime([model ?? claudeModel], claudeModel);
+    if (this.cfg.agentProvider) models = byEngine(models, agentProviderFor(this.cfg, 'standing'));
+    const person = run.tokenUser ?? run.requestedBy?.userId ?? vaultContext()?.payer?.();
+    const id = typeof machine === 'string' ? machine : machine.id;
+    const geminiOut = !person
+      ? 'the run is for nobody'
+      : this.machines.standingAgy(id)
+        ? this.gemini({ person }).out
+        : `${id}'s daemon is older than standing agents on the Antigravity CLI`;
+    let claudeOut: string | undefined;
+    try {
+      start({ claudeOnly: true });
+    } catch (e) {
+      claudeOut = (e as Error).message;
+    }
+    const pick = this.firstThatRuns(models, geminiOut, claudeOut, run.sessionId);
+    return this.runtimeEnv(pick, claudeModel, () => start({ geminiModel: pick.model }), () => start({ claudeOnly: true }));
   }
 
   /** w11737: the helper roles' way to their runtime. An agy that failed for a person leaves their next turns to Claude for a while. */
@@ -15622,9 +15679,12 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     const { env, model } = this.opsEnv(info);
     const agy = isAgyEnv(env);
     // An open job whose runtime can run no more goes on in the other one, which remembers nothing of it: it is told so.
-    const moved = info.sdkSessionId && !!info.runtime !== agy ? opsMovedNote(agy, info.lastResult) : '';
+    const moving = !!(info.sdkSessionId || info.handOff) && !!info.runtime !== agy;
+    // w11755: with a hand-off its first message carries the job so far.
+    const moved = moving && !sharesContext(this.cfg.orchestrator) ? opsMovedNote(agy, info.lastResult) : '';
+    if (moving) this.moveSaid.add(info.id);
     this.settleRuntime(info, agy);
-    if (moved) this.store.append(info.id, { kind: 'system', text: `This job goes on with ${agy ? 'Gemini (the Antigravity CLI)' : 'Claude Code'} (${model}), in another conversation: its first runtime cannot run now (w11734).` });
+    if (moving) this.store.append(info.id, { kind: 'system', text: `This job goes on with ${agy ? 'Gemini (the Antigravity CLI)' : 'Claude Code'} (${model}), in another conversation: its first runtime cannot run now (w11734).` });
     return {
       cwd: OPS_PATHS.scratch,
       model,
@@ -15651,7 +15711,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     // Its own memory folder (docs/orchestrators.md, "Memory"): Claude Code's auto memory there, MEMORY.md loaded at
     // every start; Write and Edit reach only that folder (memoryGuard).
     const memory = memoryDirFor(this.cfg, info);
-    const cwd = fs.existsSync(this.cfg.repo.basePath) ? this.cfg.repo.basePath : path.resolve('.');
+    const cwd = this.coordinatorCwd();
     const env = this.orchestratorEnv(owner, info.id);
     const agy = isAgyEnv(env);
     this.settleRuntime(info, agy);

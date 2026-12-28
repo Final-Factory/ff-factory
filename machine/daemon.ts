@@ -7744,6 +7744,8 @@ export class Daemon {
       ownGithub: true,
       // A message for a running process never starts one (w11735, LaunchSpec.liveOnly).
       liveOnly: true,
+      // w11751: a standing agent on the Antigravity CLI asks before every tool and is held to its rules (server/agyQuery.ts).
+      standingAgy: true,
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
       liveView: true,
       liveIdleClose: true,
@@ -13266,7 +13268,12 @@ export class Daemon {
             // conversation: the new process starts a new one (the portal's message opens with a hand-off).
             // w11548: so does a run this child moved into a folder of its own, whose old conversation is the old folder's.
             const moved = e.s.live ? undefined : this.movedRuns.get(id);
-            if ((msg.fresh || moved) && !e.s.live) delete e.s.info.sdkSessionId;
+            // w11751: a standing agent back on Claude names the conversation it had there: that one, not the other runtime's.
+            const goOn = moved ? undefined : msg.info.sdkSessionId;
+            if ((msg.fresh || moved) && !e.s.live) {
+              if (goOn) e.s.info.sdkSessionId = goOn;
+              else delete e.s.info.sdkSessionId;
+            }
             if (moved) this.copyRunNotes(moved, msg.spec.cwd);
             this.movedRuns.delete(id);
             if (!msg.spec.liveOnly || !e.spec) e.spec = msg.spec; // w11735: a spec with no account never replaces the one it runs on

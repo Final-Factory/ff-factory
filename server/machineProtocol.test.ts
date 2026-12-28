@@ -404,6 +404,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11735 (no bump): `liveOnly` on LaunchSpec, on the daemon's hello, and `uuid` on `failed`, all optional: a message that may only go to a
 // process running there. The portal sends such a spec only to a daemon whose hello says it knows it; for an older daemon the message
 // waits at the portal, as before. An older portal ignores the hello's field and never sends such a spec.
+// w11751 (no bump): `standingAgy` on the daemon's hello, optional: it holds a standing agent on the Antigravity CLI to its rules. The portal
+// starts such a run on Claude only where the hello does not say it; an older portal ignores the field and never starts one on agy.
 // w11747 (no bump): `mcpAllow` on the launch spec, optional; an older daemon ignores it (its workers then load every MCP server
 // their home names, as before), and an older portal never sends it. Its value 'connectors' came before any deploy of the first.
 // w11745 (no bump): `pending?` on `stop` (portal to daemon): a stop on purpose drops the messages still on their way to starting that
@@ -412,7 +414,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11762 (no bump): `rebuildableCaches` on `cleanup_config` (portal to daemon) and `hold`/`keptBy` on `cleanup_log`, all optional. An
 // older daemon ignores the setting and clears nothing under a staleOutput hold, as before; an older portal never sends it (a new
 // daemon then reads `on`) and drops the two fields.
-const DECIDED = { protocol: 9, fingerprint: '665a57ef07ce84a6' };
+const DECIDED = { protocol: 9, fingerprint: 'f6f6d7c3d22a327c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

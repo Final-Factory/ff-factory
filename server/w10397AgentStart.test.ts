@@ -149,7 +149,7 @@ test('w10397: runSpec does not look again at the folders prepared for it, once; 
   };
   t.after(() => {
     d.shutdown();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
   d.fence.allowsSandboxRun = () => true;
   d.shellGroupsOn = true;

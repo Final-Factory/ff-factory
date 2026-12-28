@@ -14,6 +14,7 @@ import { formatHeldNotices, type HeldNotice } from '../shared/heldNotices.ts';
 import { JOINED_MARK, RELAYED_MARK } from '../shared/conditional.ts';
 import { emit } from './store.ts';
 import { accountKeyOf } from './usage.ts';
+import type { HandOffStart } from './moveStart.ts';
 import { senderOf, type SessionSnapshot, type Unanswered } from './restart.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
@@ -79,6 +80,8 @@ export interface QueuedSend {
   bypassGate?: boolean;
   /** w5896: a third party's text relayed (SessionHandle.send's relay). */
   relay?: boolean;
+  /** w11755: the older messages it stands for (SessionHandle.standIn). */
+  standsFor?: string[];
   at: string;
   why: string;
   /**
@@ -144,19 +147,36 @@ export const poolHeld = (e: unknown) => (e as Error)?.name === 'PoolHeldError' &
 
 
 /** The prompt stream for one query(): messages pushed here become user turns, in order. */
+const imageBlock = (i: ImageInput) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.mediaType as 'image/png', data: i.data } });
+
 class InputQueue implements AsyncIterable<SDKUserMessage> {
   private items: SDKUserMessage[] = [];
+  /** w11755: goes ahead of the first message the process takes, in that message: taken late, since those waiting may still change order. */
+  private lead?: HandOffStart;
   private waiter?: (r: IteratorResult<SDKUserMessage>) => void;
   private closed = false;
 
   push(text: string, uuid: string, images: ImageInput[] = []) {
     const content: SDKUserMessage['message']['content'] = images.length
       ? [
-          ...images.map((i) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: i.mediaType as 'image/png', data: i.data } })),
+          ...images.map(imageBlock),
           ...(text ? [{ type: 'text' as const, text }] : []),
         ]
       : text;
     this.pushMessage({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, uuid: uuid as SDKUserMessage['uuid'] });
+  }
+
+  leadWith(lead: HandOffStart) {
+    this.lead = lead;
+  }
+
+  private led(m: SDKUserMessage): SDKUserMessage {
+    const lead = this.lead;
+    if (!lead) return m;
+    this.lead = undefined;
+    const c = m.message.content;
+    const content = [{ type: 'text' as const, text: lead.text }, ...lead.images.map(imageBlock), ...(typeof c === 'string' ? [{ type: 'text' as const, text: c }] : c)];
+    return { ...m, message: { ...m.message, content } };
   }
 
   /** A message built already (one take() handed back, w5931). */
@@ -164,7 +184,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
     if (this.waiter) {
       const w = this.waiter;
       this.waiter = undefined;
-      w({ value: msg, done: false });
+      w({ value: this.led(msg), done: false });
     } else this.items.push(msg);
   }
 
@@ -204,7 +224,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
     return {
       next: () => {
         const item = this.items.shift();
-        if (item) return Promise.resolve({ value: item, done: false });
+        if (item) return Promise.resolve({ value: this.led(item), done: false });
         if (this.closed) return Promise.resolve({ value: undefined, done: true });
         return new Promise((resolve) => (this.waiter = resolve));
       },
@@ -494,7 +514,7 @@ export interface SessionHandle {
    */
   compact?(instructions?: string, by?: Requester, auto?: AutoCompaction): string;
   /** w9038: stop the turn at a tool boundary to compact (SessionHandle.stopToCompact); sessions in this process only. */
-  stopToCompact?(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean;
+  stopToCompact?(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; uuid?: string; requestedBy?: Requester }) => void): boolean;
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
@@ -503,6 +523,8 @@ export interface SessionHandle {
   decide(requestId: string, allow: boolean, message?: string): boolean;
   /** Drop the restart marks once a restart has resumed it, or decided not to. */
   clearRestartMarks?(): void;
+  /** w11755: the message about to be sent under `uuid` carries on or repeats these older ones (uuids): its answer is theirs. */
+  standIn?(uuid: string, of: string[]): void;
   /** Called when the session is removed for good. */
   dispose?(by?: string): void;
   /** What a restart needs to know (server/restart.ts); without it, snapshotOf() works from info alone. */
@@ -544,6 +566,8 @@ export interface TurnEndMeta {
  */
 export interface CompactEnd {
   ok: boolean;
+  /** w11755: what agy wrote, which it keeps in no file the portal reads. */
+  summary?: string;
   why?: string;
   auto: boolean;
 }
@@ -718,6 +742,11 @@ function watchPid(options: Options, gen: SealGen) {
 }
 
 /** A harness message held for the end of a person's turn (w5931); `built` when it was in the input already and taken back. */
+/** w11755: what the process starting now begins a new conversation with after a move between runtimes (server/moveStart.ts), or undefined; it may put `info.sdkSessionId` back. */
+export type HandOffHook = (info: SessionInfo, comingAgain: ReadonlySet<string>) => HandOffStart | undefined;
+
+const withoutImages = ({ images: _images, ...m }: Unanswered & { images?: ImageInput[] }): Unanswered => m;
+
 type Held = { text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images: ImageInput[]; requestedBy?: Requester; attachments: DeliveredAttachment[]; relay?: boolean; built?: { msg: SDKUserMessage; entry: Unanswered & { attachments?: DeliveredAttachment[] } } };
 
 export class AgentSession implements SessionHandle {
@@ -754,7 +783,7 @@ export class AgentSession implements SessionHandle {
   private lastTurnText = '';
   private firstResult = true;
   /** Messages sent but not yet answered by a finished turn, by uuid: what a restart would cut off. */
-  private readonly outstanding = new Map<string, Unanswered & { attachments?: DeliveredAttachment[] }>();
+  private readonly outstanding = new Map<string, Unanswered & { attachments?: DeliveredAttachment[]; images?: ImageInput[] }>();
   /** The message the current turn answers first (w607): its sender is turnFrom. Cleared when the turn ends. */
   private turnStarter?: { uuid: string; from: 'human' | 'orchestrator' | 'system' };
   /**
@@ -762,6 +791,10 @@ export class AgentSession implements SessionHandle {
    * notices (a [worker update], a [dispatch], a [ledger] line, a check-in) join without it. Cleared with turnStarter.
    */
   private relayedInTurn = false;
+  /** w11755: the hand-off this process starts from holds a third party's text nobody answered: the turn that reads it is relayed. */
+  private leadRelayed = false;
+  /** w11755: the older messages a new one stands for, by the new one's uuid (standIn). */
+  private readonly standIns = new Map<string, string[]>();
   /** w11193: this process's results name the messages they answered, so one no result named was not answered. */
   private listsAnswers = false;
   /** w11193: a result came since the last idle (or the process's start). */
@@ -787,7 +820,7 @@ export class AgentSession implements SessionHandle {
   /** The uuids of /compact messages not answered yet: their results are no turn a person reads. */
   private readonly compactUuids = new Set<string>();
   /** Where this session's context tokens go (w859, shared/spend.ts): read per turn into the result event's usage. */
-  private readonly meter = new ContextMeter();
+  private meter = new ContextMeter();
   /** The model call the meter's tally was last saved after (w1484): a call's later content blocks change nothing worth saving. */
   private meterSavedAt?: string;
   /**
@@ -810,16 +843,21 @@ export class AgentSession implements SessionHandle {
   /** w8996: what a failed agy process of this session does (AgyFailed); this process runs on agy (agyRun). */
   private readonly agyFailed?: AgyFailed;
   private agyRun = false;
+  private readonly handOff?: HandOffHook;
+  /** w11755: messages about to be sent again, by the uuid they had: a hand-off written meanwhile says they come again. */
+  private comingAgain: string[] = [];
+  private leadChars = 0;
   /** w9304: the conversation this process was started to resume (undefined: a fresh one). */
   private resumedFrom?: string;
 
-  constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick, agyFailed?: AgyFailed) {
+  constructor(info: SessionInfo, store: SessionSink, makeOptions: OptionsFactory, events: EventEmitter, pickModel?: TurnModelPick, agyFailed?: AgyFailed, handOff?: HandOffHook) {
     this.info = info;
     this.store = store;
     this.makeOptions = makeOptions;
     this.events = events;
     this.pickModel = pickModel;
     this.agyFailed = agyFailed;
+    this.handOff = handOff;
     // A turn left open by a restart is measured from here, not from zero (w1161: the whole session's spend read as one turn).
     this.costAtTurnOpen = info.costUsd;
   }
@@ -851,6 +889,16 @@ export class AgentSession implements SessionHandle {
     this.turnStarter = undefined;
     this.relayedInTurn = false;
     this.unkeep();
+  }
+
+  standIn(uuid: string, of: string[]) {
+    this.standIns.set(uuid, of);
+  }
+
+  private standsFor(uuid: string): { standsFor?: string[] } {
+    const of = this.standIns.get(uuid);
+    this.standIns.delete(uuid);
+    return of?.length ? { standsFor: of } : {};
   }
 
   private unkeep() {
@@ -1002,7 +1050,7 @@ export class AgentSession implements SessionHandle {
     // The message that opens a turn decides whose it is (w607); one sent while it runs joins it without changing that.
     if (opensTurn) {
       this.turnStarter = { uuid, from };
-      this.relayedInTurn = false;
+      this.relayedInTurn = this.leadRelayed;
     }
     // w5507: a third party's text relayed (an FFBox hand-over, another person's message_person) joining a turn they started
     // marks the turn relayed, so a gate reserved for their own words asks for those words (turnRelayed), and says so to
@@ -1013,6 +1061,7 @@ export class AgentSession implements SessionHandle {
       const mark = relay ? RELAYED_MARK : JOINED_MARK;
       if (this.info.kind === 'orchestrator' && text && !text.endsWith(RELAYED_MARK) && !text.endsWith(JOINED_MARK)) text = `${text}\n\n${mark}`;
     }
+    this.leadRelayed = false;
     this.lastFrom = from;
     this.lastUuid = uuid;
     this.stoppedOnPurpose = false;
@@ -1021,10 +1070,10 @@ export class AgentSession implements SessionHandle {
       this.outstanding.set(uuid, built.entry);
       this.input!.pushMessage(built.msg);
     } else {
-      this.outstanding.set(uuid, { text, from, ...(requestedBy ? { requestedBy } : {}), ...(attachments.length ? { attachments } : {}), ...(relay ? { relay } : {}) });
+      this.outstanding.set(uuid, { text, from, ...(requestedBy ? { requestedBy } : {}), ...(attachments.length ? { attachments } : {}), ...(relay ? { relay } : {}), ...(images.length ? { images } : {}) });
       // Images arrive stored already (with an id) or are kept here, so the transcript can show them.
       const refs = images.map((i) => ({ id: i.id ?? this.store.saveImage(this.info.id, i.mediaType, i.data), mediaType: i.mediaType }));
-      this.store.append(this.info.id, { kind: 'user', text, from, uuid, ...(refs.length ? { images: refs } : {}), ...(attachments.length ? { attachments } : {}), ...(requestedBy ? { requestedBy } : {}) });
+      this.store.append(this.info.id, { kind: 'user', text, from, uuid, ...(refs.length ? { images: refs } : {}), ...(attachments.length ? { attachments } : {}), ...(requestedBy ? { requestedBy } : {}), ...(relay ? { relay } : {}), ...this.standsFor(uuid) });
       // A process still being launched (w3855) has not resumed its tally yet: what the message adds goes in after it does.
       if (this.launching) this.launching.userChars.push(text.length + 200 + refs.length * IMAGE_CHARS);
       else this.meter.addUser(text.length + 200 + refs.length * IMAGE_CHARS);
@@ -1074,6 +1123,19 @@ export class AgentSession implements SessionHandle {
     const focus = instructions.replace(/\s+/g, ' ').trim();
     if (focus.length > COMPACT_FOCUS_CHARS) throw new Error(`the focus is ${focus.length} characters; keep it to ${COMPACT_FOCUS_CHARS}`);
     if (!this.q) this.start();
+    // w11755: the runtime changed as it started: the conversation that grew stays behind, and the new one is empty until its next message.
+    if (this.info.handOff) {
+      setImmediate(() => {
+        if (this.info.turnOpenSince) return;
+        this.update({ status: 'idle', statusDetail: undefined });
+        this.compactTurn = auto?.trigger ?? 'person';
+        this.events.emit('compactEnd', this, { ok: true, auto: !!auto } satisfies CompactEnd);
+        this.emitTurnEnd(this.lastTurnText);
+      });
+      const line = 'Nothing to compact: this chat has just moved to its other runtime, and its next message starts a new conversation from the last summary and what was said since.';
+      if (!auto) this.store.append(this.info.id, { kind: 'system', text: line });
+      return line;
+    }
     const uuid = randomUUID();
     this.compacting = { uuid, at: Date.now(), ...(auto ? { auto } : {}) };
     this.compactTurn = auto?.trigger ?? 'person';
@@ -1143,6 +1205,20 @@ export class AgentSession implements SessionHandle {
     this.input = new InputQueue();
     this.abort = new AbortController();
     const base = this.makeOptions(this.info);
+    // w11755: until the new side has answered, each start begins a new conversation from a hand-off written again. Before `resume` below.
+    if (this.info.handOff) {
+      this.info.sdkSessionId = undefined;
+      this.meter = new ContextMeter();
+      this.info.handOffOpen = undefined;
+    }
+    const lead = this.info.handOff ? this.handOff?.(this.info, new Set([...this.comingAgain, ...this.held.map((h) => h.uuid)])) : undefined;
+    if (lead) {
+      this.input.leadWith(lead);
+      this.leadRelayed = !!lead.relayed;
+      if (lead.open?.length) this.update({ handOffOpen: lead.open });
+      // A process started fresh begins its tally after this (launching is unset: nothing is resumed).
+      this.leadChars = lead.text.length + lead.images.length * IMAGE_CHARS;
+    }
     // w8628: the ops worker's process lives one job and takes its model from the job's person (Agents.opsOptions), not the last job's.
     this.liveModel = model ?? (this.info.kind === 'ops' ? base.model : undefined) ?? this.info.model ?? base.model;
     this.liveEffort = base.effort === undefined ? undefined : String(base.effort);
@@ -1196,6 +1272,8 @@ export class AgentSession implements SessionHandle {
     } else this.startClaude(sid, cwd, options);
     // What this process runs on, whatever the config says later (the account meters, docs/accounts.md).
     this.update({ status: 'starting', account: accountKeyOf(options.env ?? process.env) });
+    if (this.leadChars) this.meter.addUser(this.leadChars);
+    this.leadChars = 0;
     void this.consume(this.q!, this.abort);
   }
 
@@ -1282,7 +1360,7 @@ export class AgentSession implements SessionHandle {
    * the CLI until the turn ends, so a crash loses it: w4048's brief, sent to worker 055030a2 the minute its Claude Code
    * exited with 0xC0000409, never reached the model, and the request showed active, then Stalled, for 3 h.
    */
-  private unreadBehindCrash(withStarter = false): [string, Unanswered & { attachments?: DeliveredAttachment[] }][] {
+  private unreadBehindCrash(withStarter = false): [string, Unanswered & { attachments?: DeliveredAttachment[]; images?: ImageInput[] }][] {
     // w8996: after an agy failure the turn it failed in goes again too, on Claude
     const starter = withStarter ? undefined : this.turnStarter?.uuid;
     const out = [...this.outstanding].filter(([uuid]) => uuid !== starter && !this.sentAgain.has(uuid));
@@ -1293,21 +1371,25 @@ export class AgentSession implements SessionHandle {
   /** Messages sent again after a crash (w4067), by their new uuid: sent again once, never twice. */
   private readonly sentAgain = new Set<string>();
 
-  private sendAgainAfterCrash(unread: [string, Unanswered & { attachments?: DeliveredAttachment[] }][], why: string, fellBack = false) {
+  private sendAgainAfterCrash(unread: [string, Unanswered & { attachments?: DeliveredAttachment[]; images?: ImageInput[] }][], why: string, fellBack = false) {
     const note = fellBack
       ? `\n\n[FF Factory] This message reached you on Gemini (agy), which failed (${clip(why, 160)}) before it was answered: it is sent again, now on Claude (w8996). Check what you had already done for it before you repeat a step.`
       : `\n\n[FF Factory] This message reached you once before, just as your agent process ended (${clip(why, 160)}), and you never read it: it is sent again (w4067).`;
     // The crashed turn is over: the first message sent again opens a turn of its own (its sender, its budget, its cost).
     this.turnStarter = undefined;
     this.info.turnOpenSince = undefined;
-    for (const [, m] of unread) {
+    this.comingAgain = unread.map(([uuid]) => uuid);
+    for (const [was, m] of unread) {
       const uuid = randomUUID();
       this.sentAgain.add(uuid);
+      this.standIn(uuid, [was]);
       try {
-        this.send(`${m.text}${note}`, m.from, uuid, [], m.requestedBy, m.attachments ?? [], !!m.relay);
+        this.send(`${m.text}${note}`, m.from, uuid, m.images ?? [], m.requestedBy, m.attachments ?? [], !!m.relay);
       } catch (e) {
         this.store.append(this.info.id, { kind: 'error', text: `A message this agent had not read when its process ended could not be sent again: ${(e as Error).message}` });
         return;
+      } finally {
+        this.comingAgain = [];
       }
     }
     if (!fellBack) this.store.append(this.info.id, { kind: 'system', text: `${unread.length === 1 ? 'A message' : `${unread.length} messages`} sent while the turn that crashed was running ${unread.length === 1 ? 'was' : 'were'} never read: sent again in a new process (w4067).` });
@@ -1351,7 +1433,8 @@ export class AgentSession implements SessionHandle {
             const turns = this.info.turns;
             // Until it is measured, the context is at least the summary (w535): the automatic trigger must not read the old size.
             this.info.contextTokens = meta.post_tokens;
-            this.events.emit('compactEnd', this, { ok: true, auto: !!c.auto } satisfies CompactEnd);
+            const { summary } = meta as { summary?: string }; // agyQuery's
+            this.events.emit('compactEnd', this, { ok: true, auto: !!c.auto, ...(summary ? { summary } : {}) } satisfies CompactEnd);
             const q = this.q;
             void (q ? this.contextNow(q) : Promise.resolve(undefined)).then((after) => {
               this.store.append(id, { kind: 'system', text: compactedLine(meta.pre_tokens, after, meta.post_tokens, meta.duration_ms ?? Date.now() - c.at, c.auto) });
@@ -1402,6 +1485,8 @@ export class AgentSession implements SessionHandle {
             if (mid !== this.meterSavedAt) this.saveMeter(mid);
           }
         }
+        // w11755: the new side has the hand-off and works from it: its conversation is the chat's from here on.
+        if (!sub && this.info.handOff && !m.error && (this.agyRun || isRealModelId(m.message.model))) this.update({ handOff: undefined });
         // A coordinator's turn is counted by call, subagents' too (w2007); the stop comes once this message is recorded.
         const over = this.info.kind === 'orchestrator' ? this.countCall((m.message as { id?: string }).id, (m.message as { usage?: CallUsage }).usage) : undefined;
         for (const b of m.message.content) {
@@ -1497,14 +1582,18 @@ export class AgentSession implements SessionHandle {
         // The CLI goes on with a message that waited behind the one that started this turn: the next turn is that
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).
         if (this.turnStarter && [...answered, ...passed].includes(this.turnStarter.uuid)) this.seatNext();
+        const ok = m.subtype === 'success' && !m.is_error;
+        const settles = ok && !this.info.handOff ? (this.info.handOffOpen ?? []) : [];
+        if (settles.length) this.info.handOffOpen = undefined;
         this.store.append(id, {
           kind: 'result',
-          ok: m.subtype === 'success' && !m.is_error,
+          ok,
           text: clip(text, 2000),
           costUsd: total,
           turns: m.num_turns,
           durationMs: m.duration_ms,
           answers: m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : undefined),
+          ...(settles.length ? { settles } : {}),
           usage: { ...this.turnUsage(m), ...(restarted ? { restarted: true } : {}) },
         });
         this.lastTurnText = text;
@@ -1574,16 +1663,17 @@ export class AgentSession implements SessionHandle {
    * compaction and queues the turn's continuation behind it), before the harness messages held for the turn go, and is
    * handed the message that started the turn. False, and nothing done, when no turn is open or it compacts already.
    */
-  stopToCompact(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean {
+  stopToCompact(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; uuid?: string; requestedBy?: Requester }) => void): boolean {
     if (!this.q || !this.info.turnOpenSince || this.compacting) return false;
-    const first = this.turnStarter ? this.outstanding.get(this.turnStarter.uuid) : undefined;
+    const starter = this.turnStarter?.uuid;
+    const first = starter ? this.outstanding.get(starter) : undefined;
     this.denyAllPending('stopped to compact');
     this.q.interrupt().catch((e) => console.warn(`sessions: the compaction stop of ${this.info.id} failed: ${(e as Error).message}`));
     this.clearOutstanding();
     this.store.append(this.info.id, { kind: 'system', text: `FF Factory stopped this turn ${why} to compact the conversation; it goes on after the compaction (w9038).` });
     this.update({ status: 'idle', turnOpenSince: undefined });
     try {
-      then({ from: first?.from ?? 'system', text: first?.text ?? '', ...(first?.requestedBy ? { requestedBy: first.requestedBy } : {}) });
+      then({ from: first?.from ?? 'system', text: first?.text ?? '', ...(first ? { uuid: starter } : {}), ...(first?.requestedBy ? { requestedBy: first.requestedBy } : {}) });
     } finally {
       this.store.flushSoon?.();
       this.flushHeld();
@@ -2042,7 +2132,7 @@ export class AgentSession implements SessionHandle {
       sandboxId: i.sandboxId,
       machineId: i.machineId,
       status: i.status,
-      unanswered: [...this.outstanding.values(), ...this.held.map((h) => h.built?.entry ?? { text: h.text, from: h.from, ...(h.requestedBy ? { requestedBy: h.requestedBy } : {}) })],
+      unanswered: [...[...this.outstanding.values()].map(withoutImages), ...this.held.map((h) => h.built ? withoutImages(h.built.entry) : { text: h.text, from: h.from, ...(h.requestedBy ? { requestedBy: h.requestedBy } : {}) })],
       lastFrom: this.lastFrom,
       turnOpen: !!i.turnOpenSince,
       backgroundTasks: i.backgroundTasks ?? 0,
@@ -2104,6 +2194,9 @@ export class SessionManager {
   /** w8996: set by Agents: a coordinator's failed agy process falls back to Claude (AgyFailed). */
   agyFailed?: AgyFailed;
   private readonly agyFailedHook: AgyFailed = (info, why) => this.agyFailed?.(info, why);
+  /** w11755: set by Agents: what a chat that changed runtime starts its new conversation with (HandOffHook). */
+  handOff?: HandOffHook;
+  private readonly handOffHook: HandOffHook = (info, comingAgain) => this.handOff?.(info, comingAgain);
   private readonly pickModel: TurnModelPick = (info, from, text, opens) => this.turnModel?.(info, from, text, opens);
   readonly sessions = new Map<string, SessionHandle>();
   /**
@@ -2298,7 +2391,7 @@ export class SessionManager {
         cutOff.push({ ...info });
       }
       if (info.status !== 'stopped') info.status = 'stopped';
-      this.sessions.set(info.id, new AgentSession(info, this.store, f, this.events, this.pickModel, this.agyFailedHook));
+      this.sessions.set(info.id, new AgentSession(info, this.store, f, this.events, this.pickModel, this.agyFailedHook, this.handOffHook));
       this.store.putSession(info);
     }
     return cutOff;
@@ -2325,7 +2418,7 @@ export class SessionManager {
       ...(opts.orchestratorRole ? { orchestratorRole: opts.orchestratorRole } : {}),
       ...(opts.portal ? { portal: true as const } : {}),
     };
-    const s = new AgentSession(info, this.store, opts.options, this.events, this.pickModel, this.agyFailedHook);
+    const s = new AgentSession(info, this.store, opts.options, this.events, this.pickModel, this.agyFailedHook, this.handOffHook);
     this.sessions.set(info.id, s);
     this.store.putSession(info);
     return s;
@@ -2980,6 +3073,7 @@ export class SessionManager {
     }
     try {
       this.lastResumeOf.set(q.id, q.resumeOf);
+      if (q.standsFor) s.standIn?.(q.uuid, q.standsFor);
       this.withHeld(s, q.text, (text) => s.send(text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay));
       drop();
       return true;
@@ -3022,7 +3116,7 @@ export class SessionManager {
    * `hold` (w496: a worker's first prompt, its brief): what would refuse it now (a machine's daemon that is outdated or
    * offline, or its guard) queues it instead, and it goes as soon as it can, before any later message to the session.
    */
-  send(id: string, text: string, from: 'human' | 'orchestrator' | 'system' = 'human', images?: ImageInput[], opts: { bypassGate?: boolean; requestedBy?: Requester; attachments?: DeliveredAttachment[]; hold?: boolean; ops?: OpsPass; resumeOf?: { work: string; note: string }; relay?: boolean; joins?: boolean } = {}): string {
+  send(id: string, text: string, from: 'human' | 'orchestrator' | 'system' = 'human', images?: ImageInput[], opts: { bypassGate?: boolean; requestedBy?: Requester; attachments?: DeliveredAttachment[]; hold?: boolean; ops?: OpsPass; resumeOf?: { work: string; note: string }; relay?: boolean; joins?: boolean; standsFor?: string[] } = {}): string {
     const s = this.get(id);
     // The orchestration worker (w597, server/opsWorker.ts) hears only Lothsahn's and Ben's own orchestrators (through
     // OpsWorker.send), its own wake_me and a restart's resume: no other sender, a harness notice included, reaches it.
@@ -3044,7 +3138,7 @@ export class SessionManager {
       return '';
     }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
-      this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
+      this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
     if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
     // 2026-10-12 every wake-up, gate resume and dispatcher follow-up to lothsahn's workers was refused this way for hours.
@@ -3058,7 +3152,7 @@ export class SessionManager {
     const kept = between && this.queue.some((q) => q.id === id && q.parked && q.keep);
     const poolWait = (between && !s.live ? this.poolWait?.(s) : undefined) ?? (kept ? 'its usage blocker was released without starting it: it waits for its next message (w8685)' : undefined);
     if (poolWait && from === 'system' && this.parked(id).length) {
-      return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: poolWait, on: 'pool', parked: true, ...(kept ? { keep: true } : {}) });
+      return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: poolWait, on: 'pool', parked: true, ...(kept ? { keep: true } : {}) });
     }
     if (this.unpark(id)) this.drainSoon();
     // ANOTHER PERSON'S ACCOUNT (w1076): its process restarts on its requests' person's tokens first; the message waits.
@@ -3070,7 +3164,7 @@ export class SessionManager {
     // w1749: while an orchestrator's automatic compaction runs or is retried, its messages wait in the (saved) send queue,
     // so a stop or a restart in the middle loses none, and each goes after the compaction.
     const compacting = this.compactHold?.(s, true);
-    if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
+    if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
     const move = this.moveFor(s, opts.requestedBy?.userId);
     if (move) return queue(move, 'capacity', true);
     // ALL RUNNING SLOTS BUSY (w384): the message waits and goes when a turn ends, instead of being refused. So does any
@@ -3100,7 +3194,9 @@ export class SessionManager {
     if (waits) return queue(waits, 'machine');
     try {
       this.lastResumeOf.set(id, opts.resumeOf);
-      return this.withHeld(s, text, (said) => s.send(said, from, undefined, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins));
+      const uuid = opts.standsFor && s.standIn ? randomUUID() : undefined;
+      if (uuid) s.standIn!(uuid, opts.standsFor!);
+      return this.withHeld(s, text, (said) => s.send(said, from, uuid, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins));
     } catch (e) {
       if (opts.resumeOf) this.resumeRefused?.(opts.resumeOf.work, id);
       if (pooled(e)) {

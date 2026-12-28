@@ -244,6 +244,14 @@ export interface SessionInfo {
   runtime?: 'agy';
   otherRuntimeSession?: string;
   /**
+   * w11755: it moved between Claude Code and agy (or the ops worker's open job did) and nothing on the new side has answered yet: its
+   * next process starts a new conversation from the portal's hand-off (server/moveStart.ts). `from`: the runtime it left, `leaving`
+   * its conversation there. `back`: it was on this side until `since` and the other side never answered, so that conversation may go on.
+   */
+  handOff?: { at: string; from: 'claude' | 'agy'; leaving?: string; back?: { id: string; since: string } };
+  /** w11755: the messages (uuids) the hand-off its conversation began with shows as not answered, until a turn ends well (HandOffStart.open). */
+  handOffOpen?: string[];
+  /**
    * w9304: the conversation its last resume asked for that its runtime no longer has ("No conversation found with session
    * ID"), set by its process as it cleared sdkSessionId. `heal`: the portal starts it again in a fresh conversation with a
    * hand-off from its transcript (server/conversationHeal.ts); false when one was healed less than an hour before (a loop guard).
@@ -724,13 +732,14 @@ export interface ImageFile {
 export type TranscriptEvent =
   /** requestedBy: the person who wrote it (from 'human'), or for whom the orchestrator or the harness sent it. */
   /** attachments: the files that came with it (docs/attachments.md), with where this agent's copy is. */
-  | { seq: number; t: string; kind: 'user'; text: string; from: 'human' | 'orchestrator' | 'system'; uuid?: string; images?: ImageRef[]; attachments?: DeliveredAttachment[]; requestedBy?: Requester }
+  /** relay: a third party's text (SessionHandle.turnRelayed). standsFor: the earlier messages this one sends or takes up again, by uuid (w11755). */
+  | { seq: number; t: string; kind: 'user'; text: string; from: 'human' | 'orchestrator' | 'system'; uuid?: string; images?: ImageRef[]; attachments?: DeliveredAttachment[]; requestedBy?: Requester; relay?: boolean; standsFor?: string[] }
   /** images: the files it shows (shared/imagePaths.ts), kept once copied, so they outlive their folder. */
   | { seq: number; t: string; kind: 'assistant'; text: string; images?: ImageRef[] }
   | { seq: number; t: string; kind: 'thinking'; text: string }
   | { seq: number; t: string; kind: 'tool_use'; toolUseId: string; name: string; input: unknown; parentToolUseId?: string | null }
   | { seq: number; t: string; kind: 'tool_result'; toolUseId: string; isError: boolean; text: string; images?: ImageRef[] }
-  | { seq: number; t: string; kind: 'result'; ok: boolean; text: string; costUsd: number; turns: number; durationMs: number; answers?: string[]; usage?: TurnUsage }
+  | { seq: number; t: string; kind: 'result'; ok: boolean; text: string; costUsd: number; turns: number; durationMs: number; answers?: string[]; /** w11755: older messages the turn took up from a hand-off. */ settles?: string[]; usage?: TurnUsage }
   | { seq: number; t: string; kind: 'system'; text: string }
   | { seq: number; t: string; kind: 'error'; text: string }
   /** decidedBy: the person who answered it in the portal (w891). */

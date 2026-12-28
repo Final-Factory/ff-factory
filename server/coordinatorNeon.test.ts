@@ -155,8 +155,8 @@ test("w8996: just after a start the portal's agy may still be downloading: the s
   assert.equal(store.readTranscript('ben-chat').length, 0, 'no fall-back line');
 });
 
-test('w8996: moving between Claude and agy keeps each runtime its own conversation to resume', (t) => {
-  const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben' });
+test('w8996: with orchestrator.moveContext "resume", moving between Claude and agy keeps each runtime its own conversation to resume', (t) => {
+  const { agents } = setup(t, { gemini: 'neon', agySignIn: 'agy-ben', moveContext: 'resume' });
   const settle = (info: SessionInfo, agy: boolean) => (agents as unknown as { settleRuntime: (i: SessionInfo, a: boolean) => void }).settleRuntime(info, agy);
   const info = { id: 'ben-chat', sdkSessionId: 'claude-1', model: 'opus' } as SessionInfo;
   settle(info, true);

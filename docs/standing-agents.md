@@ -35,7 +35,10 @@ Stored in `data/state.json` (`StandingAgent` in `shared/types.ts`), in the porta
 
 ## Runs
 
-- Each agent owns one Claude session (kind `standing`) for its whole life. A run resumes that
+- **Runtime (w11751).** A run starts on Claude Code or on Gemini (the Antigravity CLI), whichever its person's account pool
+  gives; its own model comes first. Its tool groups, read-only shell and folder limits hold on both. What differs on Gemini
+  (a new conversation each run, the budget, its shell on Windows): docs/agy-runtime.md, "Standing agents".
+- Each agent owns one session (kind `standing`) for its whole life. A run resumes that
   session with a short `[run]` message (trigger, budget left, "read NOTES.md, do the job, update
   NOTES.md, end with a summary"). When the turn ends, the server stops the process. Between runs
   the agent is asleep and does not count toward its machine's agent limit. During a run it does: the cap counts the

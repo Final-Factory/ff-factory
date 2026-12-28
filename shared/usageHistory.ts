@@ -21,6 +21,9 @@ export interface UsageDisk {
   readBps?: number;
   writeBps?: number;
   busyPct?: number;
+  /** w11756: time with no request outstanding, and the requests waiting at the sample (Windows only). */
+  idlePct?: number;
+  queue?: number;
 }
 
 export interface UsageThermal {
@@ -37,6 +40,16 @@ export interface UsageProc {
   cpuPct: number;
   rssMiB: number;
   cmd: string;
+}
+
+/** w11756: what one process read and wrote per second in the 2 s after the disks were read (Windows only). Files, cached or not, and pipes. */
+export interface UsageProcIo {
+  pid: number;
+  name: string;
+  readBps: number;
+  writeBps: number;
+  readsPerSec: number;
+  writesPerSec: number;
 }
 
 export interface UsageRunner {
@@ -109,6 +122,7 @@ export interface UsageSample {
   thermal?: UsageThermal[];
   topCpu?: UsageProc[];
   topRam?: UsageProc[];
+  topIo?: UsageProcIo[];
   runners?: UsageRunner[];
   agents?: UsageAgents;
   unity?: UsageUnity;
@@ -153,6 +167,8 @@ function sanitizeDisk(raw: unknown): UsageDisk | undefined {
   const readBps = fin(o.readBps, 0);
   const writeBps = fin(o.writeBps, 0);
   const busyPct = fin(o.busyPct, 0, 1000);
+  const idlePct = fin(o.idlePct, 0, 1000);
+  const queue = int(o.queue, 0);
   return {
     drive,
     ...(totalBytes !== undefined ? { totalBytes: Math.round(totalBytes) } : {}),
@@ -160,6 +176,8 @@ function sanitizeDisk(raw: unknown): UsageDisk | undefined {
     ...(readBps !== undefined ? { readBps: Math.round(readBps) } : {}),
     ...(writeBps !== undefined ? { writeBps: Math.round(writeBps) } : {}),
     ...(busyPct !== undefined ? { busyPct: Math.min(100, round1(busyPct)) } : {}),
+    ...(idlePct !== undefined ? { idlePct: Math.min(100, round1(idlePct)) } : {}),
+    ...(queue !== undefined ? { queue } : {}),
   };
 }
 
@@ -192,6 +210,16 @@ function sanitizeProc(raw: unknown): UsageProc | undefined {
   if (pid === undefined || !name || cpuPct === undefined || rssMiB === undefined) return undefined;
   const cmd = cleanStr(o.cmd, USAGE_HISTORY_CMD_MAX) ?? name;
   return { pid, name, cpuPct: round1(cpuPct), rssMiB: Math.round(rssMiB), cmd };
+}
+
+function sanitizeProcIo(raw: unknown): UsageProcIo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const o = raw as Record<string, unknown>;
+  const pid = int(o.pid, 1, 10_000_000);
+  const name = cleanStr(o.name, 48);
+  const [readBps, writeBps, readsPerSec, writesPerSec] = [o.readBps, o.writeBps, o.readsPerSec, o.writesPerSec].map((v) => fin(v, 0));
+  if (pid === undefined || !name || readBps === undefined || writeBps === undefined || readsPerSec === undefined || writesPerSec === undefined) return undefined;
+  return { pid, name, readBps: Math.round(readBps), writeBps: Math.round(writeBps), readsPerSec: Math.round(readsPerSec), writesPerSec: Math.round(writesPerSec) };
 }
 
 function sanitizeRunner(raw: unknown): UsageRunner | undefined {
@@ -291,6 +319,7 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
   const thermal = Array.isArray(o.thermal) ? o.thermal.map(sanitizeThermal).filter((x): x is UsageThermal => !!x).slice(0, 12) : undefined;
   const topCpu = Array.isArray(o.topCpu) ? o.topCpu.map(sanitizeProc).filter((x): x is UsageProc => !!x).slice(0, USAGE_HISTORY_TOP_N) : undefined;
   const topRam = Array.isArray(o.topRam) ? o.topRam.map(sanitizeProc).filter((x): x is UsageProc => !!x).slice(0, USAGE_HISTORY_TOP_N) : undefined;
+  const topIo = Array.isArray(o.topIo) ? o.topIo.map(sanitizeProcIo).filter((x): x is UsageProcIo => !!x).slice(0, USAGE_HISTORY_TOP_N) : undefined;
   const runners = Array.isArray(o.runners) ? o.runners.map(sanitizeRunner).filter((x): x is UsageRunner => !!x).slice(0, 16) : undefined;
 
   let agents: UsageAgents | undefined;
@@ -342,6 +371,7 @@ export function sanitizeUsageSample(raw: unknown): UsageSample | undefined {
     ...(thermal?.length ? { thermal } : {}),
     ...(topCpu?.length ? { topCpu } : {}),
     ...(topRam?.length ? { topRam } : {}),
+    ...(topIo?.length ? { topIo } : {}),
     ...(runners?.length ? { runners } : {}),
     ...(agents ? { agents } : {}),
     ...(unity ? { unity } : {}),
@@ -378,11 +408,15 @@ export function formatUsageSampleLine(machine: string, s: UsageSample): string {
       const free = d.freeBytes !== undefined ? `${Math.round(d.freeBytes / 2 ** 30)}G free` : '';
       const io =
         d.readBps !== undefined || d.writeBps !== undefined || d.busyPct !== undefined
-          ? `${d.busyPct !== undefined ? `${Math.round(d.busyPct)}% ` : ''}r=${fmtMiBs(d.readBps ?? 0)} w=${fmtMiBs(d.writeBps ?? 0)}`
+          ? `${d.busyPct !== undefined ? `${Math.round(d.busyPct)}% ` : ''}r=${fmtMiBs(d.readBps ?? 0)} w=${fmtMiBs(d.writeBps ?? 0)}${d.idlePct !== undefined ? ` idle=${Math.round(d.idlePct)}%` : ''}${d.queue !== undefined ? ` q=${d.queue}` : ''}`
           : '';
       return `${d.drive}[${[free, io].filter(Boolean).join(', ')}]`;
     });
     parts.push(`disk ${ds.join(' ')}`);
+  }
+  // before the long parts: portal_logs cuts a line at 1,000 characters
+  if (s.topIo?.length) {
+    parts.push(`topIo[${s.topIo.map((p) => `${p.name}(${p.pid}) r=${fmtMiBs(p.readBps)} w=${fmtMiBs(p.writeBps)} ${p.readsPerSec + p.writesPerSec}ops/s`).join(', ')}]`);
   }
   if (s.thermal?.length) {
     const th = s.thermal.map((t) => {
