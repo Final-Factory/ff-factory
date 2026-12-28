@@ -177,9 +177,12 @@ let nextId = 0;
 
 const eperm = (what: string, p: string, why: string): Error => Object.assign(new Error(`EPERM: ${what} '${p}': ${why} (w11555)`), { code: 'EPERM', syscall: what, path: p });
 
+const helperNow = () => launchedProgram(process.execPath, ['-e', HELPER]);
+const keyOf = (p: { cmd: string; args: readonly string[] }): string => JSON.stringify([p.cmd, p.args]);
+
 function laneNow(): Lane {
-  const p = launchedProgram(process.execPath, ['-e', HELPER])!;
-  const key = JSON.stringify([p.cmd, p.args]);
+  const p = helperNow()!;
+  const key = keyOf(p);
   const project = projectNow();
   const lane = lanes.get(project);
   if (lane && Atomics.load(lane.flag, 1)) lane.gone = true; // its end is told to the loop, which a run of *Sync calls holds
@@ -557,10 +560,18 @@ async function ask(l: Lane, c: Passed): Promise<Answer> {
   return a;
 }
 
-const isUp = (l: Lane | undefined): boolean => !!l?.up && !l.gone && !Atomics.load(l.flag, 1);
-
 /** Whether the next *Sync call on `at` would first wait for the fence's helper to start. */
-export const fenceCold = (at: string): boolean => undo !== undefined && !isUp(lanes.get(projectNow())) && wayReached(at, true);
+export function fenceCold(at: string): boolean {
+  if (!undo || !wayReached(at, true)) return false;
+  const l = lanes.get(projectNow());
+  if (!l?.up || l.gone || Atomics.load(l.flag, 1)) return true;
+  try {
+    const p = helperNow();
+    return !!p && keyOf(p) !== l.key; // the fence's rules changed: the next call starts another helper
+  } catch {
+    return false; // refused: the call says so without a wait
+  }
+}
 
 /**
  * w11567: the fence's helper started, off the event loop, for the *Sync calls on `at` that follow. It ends after IDLE_MS without a call,
