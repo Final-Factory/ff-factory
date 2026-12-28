@@ -127,10 +127,14 @@ test('w11793: warn holds nothing and changes no approval; off records nothing', 
   assert.deepEqual([off.last().approval, off.last().gameReview], [undefined, undefined]);
 });
 
-test('w11793: a request for another repository is not held', async (t) => {
+test('w11793: a request for another repository is not held at filing; its pull request that changes FF1 is', async (t) => {
   const e = game(t);
   await e.call(e.harness(BEN).info, 'request_work', { title: 'FFU: add a new mining ship', brief: 'In Final-Factory/ffu.', repo: 'Final-Factory/ffu' });
-  assert.deepEqual([e.last().approval, e.last().gameReview], [undefined, undefined]);
+  const w = e.last();
+  assert.deepEqual([w.approval, w.gameReview?.kind, w.gameReview?.held], [undefined, 'other', false]);
+  Object.assign(e.pr, { title: 'Fix the belts', body: `Request: ${w.id}` });
+  assert.equal((await e.check(w.id)).hold, true);
+  assert.match(e.last().approval!.why!, /changes the game .* it started as other: it was filed for Final-Factory\/ffu/);
 });
 
 test('w11793: a start with no request does not skip the hold; a check or a test does start', (t) => {

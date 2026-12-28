@@ -28,7 +28,11 @@ Code: `server/gameReview.ts` (the decisions, no side effects), `server/gameRevie
 
 The rule belongs to a repository, not to a name in the code: `gameReview` on its entry in `server/repoCi.ts` holds the
 default mode, the exemptions and the paths that are not the game. Only `Final-Factory/FinalFactory` has one. FFU, the
-portal and every other repository and project have none and are never looked at.
+portal and every other repository and project have none and are never held at filing.
+
+A request that names no repository is FF1's when its title names FF1, also beside FFU. It is FFU's when its title opens with
+"FFU" or its text reads as FFU work. The game project's work for another repository is recorded as `other`, and held only if
+its pull request changes FF1.
 
 An owner changes it live with `set_app_config`, key `gameReview`; it needs no restart:
 
@@ -45,9 +49,10 @@ An owner changes it live with `set_app_config`, key `gameReview`; it needs no re
 | `trunk`: the server's own request for a trunk that does not build, or a batch revert that conflicts | starts | yes |
 | `tests`, `tooling` (nightly, bench, CI), `docs`, `stills` | starts | no, it is held at the merge |
 | `diagnosis`: a nightly, merge review or FFBox job that finds out why | starts | no, a game fix is handed up |
+| `other`: work for another repository | starts | no, it is held at the merge |
 | `game`, `unclear` | held | after approval |
 
-Every kind but `game` and `unclear` can be switched to held with `exempt: { "<kind>": false }`.
+Every kind but `game`, `unclear` and `other` can be switched to held with `exempt: { "<kind>": false }`.
 
 - **`desync` is not lothsahn's words.** They named crashes, hangs and stalls. Desyncs are exempt by the orchestrators'
   reading of the earlier intake rule. `"desync": false` holds them.
@@ -57,6 +62,9 @@ Every kind but `game` and `unclear` can be switched to held with `exempt: { "<ki
   `diagnosis`, and its fix waits for one approval at the merge.
 - A fix kind comes from the report's own kind or from the title, never from the brief, which often names a crash in passing.
   A title that also adds or rebalances something is not a plain fix and is held.
+- A regression check, a guarding test, a timing, a clip or a "Verify ..." starts, whatever verbs its title holds, unless a
+  later part orders a change ("..., and fix what breaks"). Many of them end in a game fix: that is held at the merge.
+- "Still" is a picture only as a noun ("a still of the menu"). "The card still lists Charge" is a bug in the game, and held.
 - An orchestrator may declare a kind for an unclear request (`change_kind` when it files), but only `tests`, `tooling`,
   `docs`, `stills` or `diagnosis`, which the merge check stands behind. The kind is recorded once, at filing: a worker
   cannot change it, and a new title changes nothing.
@@ -124,7 +132,7 @@ says `would refuse`. Only requests filed after the switch to `on` are bound.
 - An old request that is reopened, by the rule above.
 - A crash fix that also changes the game in the same pull request.
 - A merge outside the portal: a person on GitHub or in their own shell, FFBox's own merges, a GraphQL merge.
-- A pull request with no request in the ledger, or a worker on a portal or other-repository request. Both are logged.
+- A pull request with no request in the ledger, or a worker on a portal request. Both are logged.
 - A reviewer's approval of a diagnosis also covers the fix it leads to.
 - Work started through `/mcp` is checked only at the merge.
 - A machine on older daemon code does not ask until it updates.
