@@ -2881,6 +2881,9 @@ command that names the clone, as before.
 
 ## Pull requests
 
+A pull request that changes the game waits for a reviewer unless its request is approved, asked for in a person's own words,
+or a crash, hang, stall or desync fix (w11793): [game-review.md](game-review.md).
+
 Each request is linked to the pull requests its workers open (`WorkItem.prs`: repo, number, state, merge commit, and
 `via`, the evidence). A PR belongs to a request only on strong evidence (`prsOf`, `server/ledgerRules.ts`):
 

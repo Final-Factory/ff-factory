@@ -728,7 +728,7 @@ export interface MachineHooks {
   /** w9813: the GitHub throttle's calls a session's daemon forwards (server/ghThrottleHub.ts ghRpc); the answer is JSON text. */
   ghRpc?: (info: SessionInfo, method: GhRpcMethod, args: Record<string, unknown>) => Promise<string>;
   /** w11479: `ff-pr merge`'s clash check (server/clashCheck.ts clashRpc); the answer is JSON text. */
-  clashRpc?: (info: SessionInfo, args: Record<string, unknown>) => string;
+  clashRpc?: (info: SessionInfo, args: Record<string, unknown>) => string | Promise<string>;
   /** w6998: a move rescue's publish_attachment for worker `info` (stopped or moved), opened by its move_rescue call (M6). */
   rescuePublish?: (info: SessionInfo, m: Machine, args: Record<string, unknown>) => Promise<string>;
   /** The Claude account the last spec built for a session names, in words safe to show (w1031): kept as SessionInfo.ranAs when a process starts. */
@@ -6300,7 +6300,7 @@ export class MachineManager {
       }
       if (msg.method === 'pr_clash') {
         if (!this.hooks?.clashRpc) throw new Error('pr_clash is not available on this portal');
-        return { type: 'rpc_result', id: msg.id, ok: true, text: this.hooks.clashRpc(s.info, msg.args) };
+        return { type: 'rpc_result', id: msg.id, ok: true, text: await this.hooks.clashRpc(s.info, msg.args) };
       }
       const h = this.hooks?.handlersFor(s.info, this.require(id))[msg.method];
       if (!h) throw new Error(`${msg.method} is not available to this session`);

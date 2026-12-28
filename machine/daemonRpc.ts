@@ -49,6 +49,9 @@ export const rpcKeyFile = (root: string) => path.join(root, 'secrets', 'daemon-r
 export const RPC_ENV = 'FF_DAEMON_RPC';
 export const TOKEN_ENV = 'FF_DAEMON_TOKEN';
 
+/** The clash check's and the game review's channel to the portal. */
+export const CLASH_OP = 'pr/clash';
+
 /**
  * The signing key: made once (32 random bytes, owner-only) and kept, so tokens in running agents outlive a daemon restart. One
  * that is there and cannot be read throws (w11567): a new one in its place would shut every running agent out for good.

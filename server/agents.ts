@@ -1,4 +1,5 @@
 import { movedChatBrief } from '../shared/movedChat.ts';
+import { DECLARABLE } from './gameReview.ts';
 import { effectivePriority } from '../shared/effectivePriority.ts';
 import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { projectLinkText } from '../shared/projectLink.ts';
@@ -89,7 +90,7 @@ import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
-import { clashCheckOn } from './clashCheck.ts';
+import { clashCheckOn, rpcPr } from './clashCheck.ts';
 import { mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -1829,6 +1830,8 @@ export class Agents {
         }),
       clashRpc: (info, args) => {
         const work = [...this.workOf(info.id)];
+        // w11793: what `ff-pr merge` and a worker's own gh pr merge ask before they merge.
+        if (args.op === 'game-review') return this.orchestrators.gameMergeCheck(rpcPr(args), { works: work, userId: this.githubUserOf(info.id) ?? info.requestedBy?.userId }).then((a) => JSON.stringify(a));
         const open = work.filter((w) => WORK_OPEN.includes(w.status));
         return mergeCheckRpc(args, {
           on: () => clashCheckOn(this.cfg.ciClashCheck),
@@ -14198,13 +14201,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           brief: z.string().min(1).max(8000).describe('The full brief: goal, done-criteria, constraints, the skill to use, what your person said.'),
           priority: priority.optional().describe('Default normal. frantic: a release and what it waits on (w4620; named release before w4710, still accepted). urgent: broken for players, or blocking someone. low: whenever nothing above it fits a free slot (it waits behind normal work, and starts when only it fits).'),
           constraints: z.string().max(2000).optional().describe('Where it must or must not run, deadlines, what not to touch.'),
+          change_kind: z
+            .enum(DECLARABLE)
+            .optional()
+            .describe('w11793: when the title does not say. Never for a game change: its merge is refused.'),
           report: z.enum(REPORT_KINDS).optional().describe('w5223: only when your person asked for a report or a design to review, or a cost estimate; never for a question or an investigation. Its worker files it (file_report); its DONE waits for one.'),
           spend_read: z.literal(true).optional().describe('A spend analysis: its workers may use spend_export.'),
           words: OWN_WORDS,
           override_decline: z.string().max(500).optional().describe("After a w7316 hold: your person's words asking for it."),
           ledger_read: z.literal(true).optional().describe('A ledger task (e.g. "list the finished requests"): its workers may list and read every open and stalled request with read_work, not only theirs and the ones they name. Only when the task is about the ledger itself.'),
-          repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ff-factory", "Final-Factory/ffbox", "Final-Factory/final-factory-agents", "Final-Factory/FinalFactory" for the game). Set it whenever the brief names one: work on any repository that is not the game repo itself needs only an agent slot, no Unity editor and no free game sandbox (w1098), so it is placed on any computer with a free agent slot. Left out, FF Factory guesses once from the title and brief and logs the guess.'),
-          needs: z.enum(['game', 'agent']).optional().describe('What the work needs of a computer when repo does not say: "game" (a game sandbox with an editor: the game repo, playing, builds) or "agent" (only an agent slot: FF Factory, FFBox, the plugin, any non-Unity repo). Decides where it may run and what counts as capacity for it (w1098).'),
+          repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ff-factory", "Final-Factory/ffbox", "Final-Factory/final-factory-agents", "Final-Factory/FinalFactory" for the game). Set it whenever the brief names one: any but the game repo needs only an agent slot (w1098), so any computer with one free takes it. Left out, FF Factory guesses once from the title and brief and logs the guess.'),
+          needs: z.enum(['game', 'agent']).optional().describe('What it needs of a computer when repo does not say: "game" (a game sandbox with an editor: the game repo, playing, builds) or "agent" (only an agent slot: any non-Unity repo) (w1098).'),
           disk_cleanup: z.string().optional().describe('Machine id it cleans (w3328).'),
           main_clone: z.string().optional().describe("A machine id (\"m5\"): the request explicitly asks for work in that machine's main clone, a person's own project folder. Its workers on that machine may then, there only, close and reopen its editor cleanly, back up uncommitted work, fetch and check out; deletes, resets, cleans, force operations and pushes stay refused (w936). Only in a turn your person started with their own words, and only when they asked for work in that clone; the brief's text grants nothing. Tell the worker to read its guard's refusals; message_agent a running one so it gets the grant."),
           related_ids: z.array(z.string()).max(10).optional().describe('What it is about: specs ("098"), PRs ("PR 412"), sessions, sandboxes, delegation requests, other requests ("w11"). References only: claims no Discord thread or report (use subjects).'),
@@ -15912,6 +15919,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // w10922: claimed here, in the same run as the checks, before any wait (a light folder, a gh read, a pair's legs).
       claim.release = this.claimStart(w.id, a.sandbox?.trim() || a.machine?.trim() || '?');
     }
+    // w11793: a start with no request is under the game review too.
+    const gameNo = !w && role === 'dispatcher' && !a.disk_cleanup ? this.orchestrators.directStartHeld(a.title?.trim() || a.prompt.trim().split('\n')[0].slice(0, 200), a.prompt) : undefined;
+    if (gameNo) throw new Error(gameNo);
     // w2010: workers start on the default model; another needs a reason, logged on the request (before any sandbox is touched).
     // w8628: the person's own default model, when they picked one, replaces the orchestrator's pick.
     // Work nobody asked for: the dispatcher's start with no request, on the system payer (its brief puts a restart or a
