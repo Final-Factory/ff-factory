@@ -81,18 +81,19 @@ test('the plain fs calls work on in a folder the runs write, each with its own a
 test('w11567: the helper is started off the loop, and the *Sync calls after it find it running', async (t) => {
   const f = fenced(t);
   if ('skip' in f) return t.skip(f.skip);
-  assert.equal(fenceCold(f.inside), false, 'an unguarded process has no helper to wait for');
+  const cwd = path.join(f.inside, 'agent1'); // the folder they stand in is itself open on a Mac alone
+  assert.equal(fenceCold(cwd), false, 'an unguarded process has no helper to wait for');
   const undo = guardFiles();
   t.after(() => (setGitLauncher(undefined), undo()));
   setGitLauncher(() => f.launch);
-  assert.equal(fenceCold(f.inside), true);
+  assert.equal(fenceCold(cwd), true);
   assert.equal(fenceCold(f.outside), false, 'its own folder needs none');
   let turns = 0;
   const loop = setInterval(() => turns++, 1);
-  await warmFence(f.inside);
+  await warmFence(cwd);
   clearInterval(loop);
   assert.ok(turns > 0, 'the loop went on meanwhile');
-  assert.equal(fenceCold(f.inside), false);
+  assert.equal(fenceCold(cwd), false);
   const at = path.join(f.inside, 'note');
   fs.writeFileSync(at, 'x');
   assert.equal(fs.readFileSync(at, 'utf8'), 'x');
@@ -102,8 +103,8 @@ test('w11567: the helper is started off the loop, and the *Sync calls after it f
   undo();
   guardFiles();
   setGitLauncher(() => ({ ...f.launch, cmd: path.join(f.outside, 'no-such-program') }) as typeof f.launch);
-  await warmFence(f.inside);
-  assert.equal(fenceCold(f.inside), true);
+  await warmFence(cwd);
+  assert.equal(fenceCold(cwd), true);
   assert.notEqual(code(() => fs.writeFileSync(at, 'y')), 'done');
 });
 
