@@ -1,0 +1,1 @@
+- Tests: the test files that read real processes with `ps` now also pass in a fenced worker's shell on a Mac. The test-only stand-in for `ps` (`server/fencedPs.py`) knows the columns and options they use and is compared with the real `ps` on CI's Mac (w11768).

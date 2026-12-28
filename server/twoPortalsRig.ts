@@ -107,6 +107,9 @@ export interface RigOptions {
 
 const OLD = new Date(Date.now() - 10 * 24 * 3600_000);
 
+/** How the scratch folder of each of this process's rigs begins: its daemons and workers have it in their arguments. */
+export const RIG_FOLDER = `ff2p${process.pid}-`;
+
 export class Rig {
   readonly scratch: string;
   readonly root: string;
@@ -134,7 +137,7 @@ export class Rig {
     this.env = o.env ?? {};
     this.hosts = o.config?.agentHosts === true;
     // macOS's temp folder is behind a link; a daemon names its folders by their real path.
-    this.scratch = fs.realpathSync.native(tmpDir('ff2p-'));
+    this.scratch = fs.realpathSync.native(tmpDir(RIG_FOLDER));
     this.root = path.join(this.scratch, 'ffw');
     this.childRoot = childRootOf(this.root, PROJECT);
     for (const d of ['daemon', 'secrets', 'tmp', 'sandboxes']) fs.mkdirSync(path.join(this.root, d), { recursive: true });

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { CleanupFacts } from './cleanupFolders.ts';
+import { fencedPs } from './testProcs.ts';
 
 /**
  * w5300: on m5 (w5280, 2026-11-23) `ff-leftovers remove <p1>..<p5>` with five old cached players in one call kept all five,
@@ -38,6 +39,7 @@ function player(root: string, c: string, ageH: number): string {
 }
 
 test('w5300: one remove call with several DELETE paths removes each, and a KEEP path in it stays with its reason', (t) => {
+  fencedPs(t);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffw-w5300-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // The three used last stay (playerCacheRule.ts keepLastUsed); c, d and e are old and nothing uses them.

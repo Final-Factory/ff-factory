@@ -29,6 +29,7 @@ import { tmpDir } from './testTmp.ts';
 import { startCheck } from './startChecks.ts';
 import { raiseEditorTree } from '../machine/sandboxes.ts';
 import { portalConfigSync } from '../shared/machineConfig.ts';
+import { fencedPs } from './testProcs.ts';
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
 process.env.FF_UNITY_SLOTS = tmpDir('ff-slots-');
@@ -2733,6 +2734,7 @@ test('w8913: on the hub a local add_machine is not refused by the cell rule', ()
 });
 
 test('w11194: the daemon erases a said-DONE worker\'s folder only on the word of the portal now, and a message to the worker takes it back', async (t) => {
+  fencedPs(t);
   const { store, mm, daemon, tmp, cleanup } = await setup();
   t.after(cleanup);
   const s = mm.createSession('mx', { kind: 'worker', sandbox: 'sb', title: 'w', permissionMode: 'default' });

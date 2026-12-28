@@ -1768,8 +1768,16 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   dashboard. It never stalls. A request blocked on something else keeps that gate alone, and meets the limit when it clears. A request
   held out of the queue goes back to it on release, for the same computers.
 - **Room** is the limit, less the open pull requests, less the starts whose pull request is still to come: a start under
-  way, a request started in the last 24 hours with no pull request, and one whose pull request is newer than the count. So
-  one merge frees one start. Places go by priority, then age. A request free to start for 30 minutes that found no computer
+  way, a request started in the last 24 hours that is being worked on and has no pull request, and one whose pull request
+  is newer than the count. So one merge frees one start. **Being worked on** (w11769, `atWork`) is a live state of Working,
+  of Queued, or of Blocked on no gate (its computer's queue, a resume on its way) or on an ffu build slot alone; a worker
+  whose computer dropped off for a moment still counts. One that waits on another request,
+  a date or a person, is paused, or sleeps until a check-in with no sandbox kept holds no place, and holds one again when it works again: on
+  2026-12-28 about 16 of the 23 places kept for started requests were held by such ones, by an orchestrator's list, while
+  new work waited. Requests with the same newest worker hold one place, since it works through them in turn, and one that an open pull request names (its `Request:` or
+  `Part of:` line, title or branch) holds none, since that pull request is counted. The states are read once a count, every
+  5 minutes. Several blocked requests that resume together, or one worker with several pull requests, can take a repository over its limit for a while: nothing new
+  starts there until it is under it again. Places go by priority, then age. A request free to start for 30 minutes that found no computer
   stops keeping the next one from trying, and stays Queued itself while there is any room; every start checks the limit
   again, so many Queued never start past it. With no room left all are held again. When there is room
   again, those that had their turn go by priority, then the least recently let go, beside those that had none. Those
@@ -1780,7 +1788,7 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   wakes the dispatcher at its first turn only. One look, each minute, lets at most 25 go, so a raised limit or `"off"` never
   starts everything at once.
 - **The count** is read by the CI metrics collector (`server/ciMetricsCollect.ts`) at its look every 5 minutes, one page
-  after another with ETags, and kept in the test history database. With no count, or one over an hour old, one request
+  after another with ETags, with the requests each pull request names, and kept in the test history database. With no count, or one over an hour old, one request
   starts every 15 minutes until a new count comes: work never stops for good and never all starts at once. The portal's log
   says so and why ("open pull request limit: ..."). A portal without the collector, or with test history off, holds nothing.
 - **Starting one anyway**: a person says to start it, and the dispatcher passes their words as `override_gate` on

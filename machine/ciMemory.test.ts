@@ -6,6 +6,7 @@ import { CiMemory, ciMemoryAvailGB, PLACE_KEPT_MS } from './ciMemory.ts';
 import { memOfPids, parseByteLines, parsePsMem } from './procMemory.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { Proc } from './unity.ts';
+import { fencedPs } from '../server/testProcs.ts';
 
 // w10898: beside a CI job a build starts only when there is memory for it, in order. Marks 8 and 12 GB: 4 GB a build.
 const b = (session: string, heldGB = 0, compiling = true): QuietBuild => ({ session, heldGB, compiling });
@@ -209,7 +210,8 @@ test("BenchQuiet pauses only the build that waits, tells its session why, and re
   assert.deepEqual(await tick(6), []);
 });
 
-test('memory per process reads the answer of each system, and this process', async () => {
+test('memory per process reads the answer of each system, and this process', async (t) => {
+  fencedPs(t);
   assert.deepEqual([...parsePsMem('  12 1048576\n 13  524288\n')], [[12, 1], [13, 0.5]]);
   assert.deepEqual([...parseByteLines('12 1073741824\r\n13 536870912\r\n')], [[12, 1], [13, 0.5]]);
   const own = (await memOfPids(process.platform, [process.pid])).get(process.pid);

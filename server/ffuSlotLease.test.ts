@@ -45,6 +45,7 @@ import { DaemonRpc, RPC_ENV, RpcRefused, RpcTimedOut, RpcUnavailable, TOKEN_ENV,
 import { slotOwnedTop } from '../machine/slotFence.ts';
 import { DaemonWrites } from '../machine/slotCaches.ts';
 import { MEDIUM_AGENT_VAR } from '../machine/mediumFolders.ts';
+import { fencedPs } from './testProcs.ts';
 
 // w5616 (lothsahn: "Lease one ffu slot to an FFU worker when it starts, writable by that worker only"), its first stage:
 // under daemon.json ffuSlotLease "on" the daemon runs a sandbox worker's take, release and sweep (the `ffu/slot` call), and
@@ -831,6 +832,7 @@ test('review w7827: a TERM before the watchdog has recorded its sleep still ends
 });
 
 test('w8999: the trap ends a sleep that does not die on TERM (dash\'s child before its exec), so no sleep outlives its run', { skip: process.platform === 'win32' ? 'no process group on Windows: nothing is armed there' : false }, async (t) => {
+  fencedPs(t);
   const shells = ['/bin/sh', '/bin/dash', '/usr/bin/dash', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s));
   // dash's forked child catches a TERM with dash's own handler until it resets its traps, then execs `sleep` and the TERM is
   // lost (w8999: 12 left in 1,600 TERMs on biscuit). Stand that in for good: a sleep that ignores TERM from its start.

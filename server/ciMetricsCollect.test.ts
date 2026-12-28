@@ -628,14 +628,14 @@ test('w11690: the look counts each limited repository, every page of it, and a f
       openPrs: async (repo, page) => {
         asked.push(`${repo} ${page}`);
         if (down) throw new Error('GitHub said 502');
-        return page === 1 ? Array.from({ length: 100 }, (_, i) => 3200 - i) : [3000, 2990];
+        return page === 1 ? Array.from({ length: 100 }, (_, i) => ({ number: 3200 - i, names: i < 2 ? ['w12'] : [] })) : [{ number: 3000, names: ['w11', 'w12'] }, { number: 2990, names: [] }];
       },
     };
     const make = () => new CiMetricsCollector({ cfg: { dataDir: dir, testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } }, history, gh, now: () => now, log: (s) => void logged.push(s) });
     const collector = make();
     assert.equal(collector.openPrs(FFU_REPO), undefined);
     await collector.look();
-    const counted = { at: '2026-12-27T12:00:00.000Z', open: 102, newest: 3200 };
+    const counted = { at: '2026-12-27T12:00:00.000Z', open: 102, newest: 3200, names: ['w11', 'w12'] };
     assert.deepEqual(collector.openPrs(FFU_REPO), counted);
     assert.deepEqual(asked, [`${FFU_REPO} 1`, `${FFU_REPO} 2`], 'one page after the other, and no repository without a limit');
     down = true;

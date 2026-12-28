@@ -144,12 +144,13 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
-import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
+import { atWork, firstStart, hadWorker, limitedRepoOf, mayOpenPr, OPEN_PR_LIVE_MS, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
 import { waitingItems } from '../shared/waiting.ts';
+import { ownLedgerIds } from './otherLedger.ts';
 import type { WorkLive } from '../shared/workState.ts';
 import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, priorityIndex, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
 import { FOR_YOU_CHARS, FOR_YOU_KEPT, forYouId, splitForYou } from '../shared/forYou.ts';
@@ -613,6 +614,8 @@ export interface OrchestratorsDeps {
   publishedFiles?: (w: WorkItem) => string;
   /** w6872: every request's live state (Agents.workLive), for the Waiting tab's own check (onWaitingTab); absent: no card is taken as shown. */
   workLive?: () => ReadonlyMap<string, WorkLive>;
+  /** w11769: the live state of these requests alone, for the open pull request limit; absent: each started one counts for a day. */
+  workLiveOf?: (of: readonly WorkItem[]) => ReadonlyMap<string, WorkLive>;
   /** w2358: runs `fn` with the computers (Agents.places) computed once, until placesChanged (Agents.withPlacesOnce). */
   placesOnce?: <T>(fn: () => T) => T;
   placesChanged?: () => void;
@@ -12740,6 +12743,29 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   private readonly openPrLast = new Map<string, number>();
   private openPrPassAt?: number;
   private readonly openPrSaid = new Map<string, string>();
+  /** By repository: which started requests were being worked on, as of `at` (w11769). */
+  private readonly openPrAtWork = new Map<string, { at: number; count?: string; is: Map<string, boolean> }>();
+
+  /**
+   * Read once a count, not at each look and start: the held requests' words change only when the count does. A request
+   * started since is not in it, and counts.
+   */
+  private openPrAtWorkIn(key: string, of: readonly WorkItem[], count: string | undefined): (w: WorkItem) => boolean {
+    const now = this.now().getTime();
+    let kept = this.openPrAtWork.get(key);
+    if (!kept || kept.count !== count || now - kept.at >= OPEN_PR_LIVE_MS) {
+      const ask = of.filter((w) => mayOpenPr(w, key, now));
+      const live = ask.length ? this.d.workLiveOf?.(ask) : undefined;
+      const linkDown = (w: WorkItem) => newestFirst(w).some((id) => {
+        const machine = this.store.sessions.get(id)?.machineId;
+        return !!machine && this.d.machineOnline?.(machine) === false && !this.d.machineOfflineLong?.(machine);
+      });
+      kept = { at: now, count, is: new Map(ask.map((w) => [w.id, atWork(w, live?.get(w.id), linkDown(w))])) };
+      this.openPrAtWork.set(key, kept);
+    }
+    const { is } = kept;
+    return (w) => is.get(w.id) ?? true;
+  }
 
   /**
    * What each limited repository may start now, worked out afresh; undefined when nothing counts open pull requests here.
@@ -12776,7 +12802,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const facts = this.trunkFixFacts(limit.repo);
       for (const w of of) exempt.set(w.id, openPrExempt(w, { waitedOn, fixesTrunk: () => this.isTrunkFixWork(w, limit.repo, undefined, undefined, facts) }));
       const candidates = of.filter((w) => !exempt.get(w.id) && (w.id === starting || openPrCandidate(w)) && !underWay(w.id));
-      const plan = planOpenPrs({ key, limit, count: counts.get(key), now: this.now().getTime(), of, candidates, underWay, turns: this.openPrTurns, last: this.openPrLast });
+      const count = counts.get(key);
+      // A number both ledgers used may be the other's (w11742).
+      const names = count?.names && ownLedgerIds(this.d, limit.repo, count.names);
+      const plan = planOpenPrs({ key, limit, count: count && { ...count, names }, now: this.now().getTime(), of, candidates, underWay, atWork: this.openPrAtWorkIn(key, of, count?.at), turns: this.openPrTurns, last: this.openPrLast });
       all.set(key, { plan, candidates });
     }
     return {

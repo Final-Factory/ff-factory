@@ -3,11 +3,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { WorkBlocker, WorkItem } from '../shared/types.ts';
 import { blockerProblem } from '../shared/blockers.ts';
+import type { WorkLive } from '../shared/workState.ts';
 import { BlockerWatch } from './blockerWatch.ts';
 import { LedgerSweep } from './ledgerSweep.ts';
 import {
-  DEFAULT_OPEN_PR_LIMIT, hadWorker, limitedRepoOf, OPEN_PR_COUNT_OLD_MS, OPEN_PR_PENDING_MS, OPEN_PR_TRICKLE_MS, OPEN_PR_TURN_MS,
-  openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, readOpenPrLimit, waitedOnByStarted, type OpenPrCount,
+  atWork, DEFAULT_OPEN_PR_LIMIT, hadWorker, limitedRepoOf, OPEN_PR_COUNT_OLD_MS, OPEN_PR_LIVE_MS, OPEN_PR_PENDING_MS, OPEN_PR_TRICKLE_MS, OPEN_PR_TURN_MS,
+  openPrCandidate, openPrExempt, openPrLimits, openPrNames, planOpenPrs, readOpenPrLimit, waitedOnByStarted, type OpenPrCount,
 } from './openPrLimit.ts';
 import { agentsRoom, BEN, LOTH, putRequests, setup, setupOnMachine, until } from './orchestratorsTestKit.ts';
 
@@ -28,12 +29,12 @@ const started = (id: string, agoMs: number, over: Partial<WorkItem> = {}) =>
 const gate = (kind: WorkBlocker['kind'], ref: string, over: Partial<WorkBlocker> = {}) => ({ kind, ref, what: `${kind} ${ref}`, at: ago(MIN), by: 'test', ...over }) as WorkBlocker;
 const pr = (number: number, state = 'open') => ({ repo: FFU, number, url: '', state, at: ago(0) }) as unknown as NonNullable<WorkItem['prs']>[number];
 
-const plan = (o: { open?: number; count?: OpenPrCount; of: WorkItem[]; limit?: number; underWay?: string[]; turns?: Map<string, number> }) =>
+const plan = (o: { open?: number; count?: OpenPrCount; of: WorkItem[]; limit?: number; underWay?: string[]; turns?: Map<string, number>; idle?: string[] }) =>
   planOpenPrs({
     key: KEY, limit: { repo: FFU, limit: o.limit ?? 25 }, now: NOW, of: o.of,
     count: 'count' in o ? o.count : { at: ago(MIN), open: o.open!, newest: 3000 },
     candidates: o.of.filter((w) => openPrCandidate(w) && !openPrExempt(w, NONE) && !o.underWay?.includes(w.id)),
-    underWay: (id) => !!o.underWay?.includes(id), turns: o.turns ?? new Map(), last: new Map(),
+    underWay: (id) => !!o.underWay?.includes(id), atWork: (w) => !o.idle?.includes(w.id), turns: o.turns ?? new Map(), last: new Map(),
   });
 
 test('w11690: Final-Factory/ffu has 25 by default, no other repository has a limit, and the setting overrides either', () => {
@@ -73,6 +74,54 @@ test('w11690: a start with no pull request yet holds its place, until its pull r
   assert.equal(plan({ open: 24, of: [started('w1', MIN, { prs: [pr(3001, 'merged')] }), ...next] }).room, 1, 'merged');
   assert.equal(plan({ open: 24, of: [started('w1', OPEN_PR_PENDING_MS), ...next] }).room, 1, 'a day old');
   assert.match(plan({ open: 20, of: [started('w1', MIN), ...next] }).what, /20 open pull requests and 1 started request whose pull request is still to come/);
+});
+
+test('w11769: only a started request that is being worked on holds a place', () => {
+  const live = (state: WorkLive['state'], over: Partial<WorkLive> = {}): WorkLive => ({ state, why: '', ...over });
+  const w = started('w1', MIN);
+  const on = (...blockers: WorkBlocker[]) => started('w1', MIN, { status: 'blocked', blocked: blockers[0], alsoBlocked: blockers.slice(1) });
+  for (const state of ['working', 'queued'] as const) assert.equal(atWork(w, live(state), false), true, state);
+  for (const state of ['waiting', 'sleeping', 'paused', 'stalled', 'followup'] as const) assert.equal(atWork(w, live(state), false), false, state);
+  assert.equal(atWork(w, undefined, false), true, 'no live state known: it counts, as before');
+  assert.equal(atWork(w, live('working', { inReview: true }), false), false, 'its question is being checked');
+  assert.equal(atWork(w, live('working', { backlog: true }), false), false, 'its follow-ups wait to be filed');
+  assert.equal(atWork(w, live('blocked'), false), true, "in a computer's queue, or its resume on its way");
+  assert.equal(atWork(w, live('stalled'), true), true, 'its computer dropped off a moment ago: its worker still runs');
+  assert.equal(atWork(on(gate('request', 'w2')), live('blocked'), true), false, 'blocked stays blocked whatever its computer does');
+  assert.equal(atWork(on(gate('ffuslot', 'm3')), live('blocked', { waitsOn: ['an ffu build slot on m3'] }), false), true);
+  assert.equal(atWork(w, live('blocked', { waitsOn: ['m3'] }), false), true, "named by its computer's queue");
+  assert.equal(atWork(on(gate('machine', 'm3')), live('blocked'), true), true, 'gated on its computer, which dropped off a moment ago');
+  assert.equal(atWork(on(gate('machine', 'm3'), gate('request', 'w2')), live('blocked'), true), false, 'that computer and a request');
+  assert.equal(atWork(w, live('blocked', { waitsOn: ['w2 finishing'] }), false), false, 'its worker waits on another request, recorded on a third');
+  for (const kind of ['request', 'time', 'machine', 'deploy', 'usage'] as const) assert.equal(atWork(on(gate(kind, 'x')), live('blocked'), false), false, kind);
+  assert.equal(atWork(on(gate('ffuslot', 'm3'), gate('request', 'w2')), live('blocked'), false), false, 'a slot and a request');
+
+  const of = [started('w1', MIN), started('w2', MIN), item('w9')];
+  assert.equal(plan({ open: 23, of }).room, 0);
+  assert.equal(plan({ open: 23, of, idle: ['w1'] }).room, 1);
+  assert.match(plan({ open: 23, of, idle: ['w1'] }).what, /23 open pull requests and 1 started request whose/);
+  assert.equal(plan({ open: 24, of: [started('w1', MIN, { prs: [pr(3001)] }), item('w9')], idle: ['w1'] }).room, 0, 'an open pull request newer than the count counts, worked on or not');
+});
+
+test('w11769: requests that share one worker hold one place', () => {
+  const shared = { sessionIds: ['s7'], links: { s7: { at: ago(MIN) } } as unknown as WorkItem['links'] };
+  const of = [started('w1', MIN, shared), started('w2', MIN, shared), started('w3', MIN), item('w9')];
+  assert.equal(plan({ open: 20, of }).room, 3);
+  assert.equal(plan({ open: 20, of, idle: ['w1'] }).room, 3, 'the one worked on still holds it');
+  assert.equal(plan({ open: 20, of, idle: ['w1', 'w2'] }).room, 4);
+  const past = (id: string, now: string) => started(id, MIN, { sessionIds: ['s1', now], links: { s1: { at: ago(9 * MIN) }, [now]: { at: ago(MIN) } } as unknown as WorkItem['links'] });
+  assert.equal(plan({ open: 20, of: [past('w1', 's2'), past('w2', 's3'), item('w9')] }).room, 3, 'a worker both had before is not shared now');
+});
+
+test('w11769: a started request that an open pull request names is not counted twice', () => {
+  const count = { at: ago(MIN), open: 24, newest: 3000 };
+  const of = [started('w1', MIN), item('w9')];
+  assert.equal(plan({ count, of }).room, 0);
+  assert.equal(plan({ count: { ...count, names: ['w1'] }, of }).room, 1);
+  assert.equal(plan({ count: { ...count, names: ['w12'] }, of }).room, 0);
+  assert.deepEqual(openPrNames({ title: 'w5: a thing (w6)', body: 'Request: w7\nPart of: W8\nafter w99', branch: 'ben/w9-thing_w10' }), ['w7', 'w8', 'w5', 'w6', 'w9', 'w10']);
+  assert.deepEqual(openPrNames({ title: 'Bots slower since w170', body: null, branch: 'new12-row2' }), []);
+  assert.deepEqual(openPrNames({}), []);
 });
 
 test('w11690: a request free for half an hour that has not started lets the next one try too', () => {
@@ -135,15 +184,17 @@ test('w11690: nobody sets this gate by hand', () => {
 /** The orchestrators with a count the test sets, on a clock it moves. */
 function counted(t: Parameters<typeof setup>[0], open: number | undefined) {
   const e = setup(t, { autoDispatch: 'live' });
-  const at = { now: NOW, open, countAt: NOW };
-  const d = (e.o as unknown as { d: { autoAssessAndRun?: unknown } }).d;
+  const at = { now: NOW, open, countAt: NOW, live: undefined as Record<string, WorkLive['state']> | undefined, liveReads: 0 };
+  const d = (e.o as unknown as { d: { autoAssessAndRun?: unknown; workLiveOf: (of: readonly WorkItem[]) => ReadonlyMap<string, WorkLive> } }).d;
+  const realLive = d.workLiveOf;
+  d.workLiveOf = (of) => (at.liveReads++, new Map(of.flatMap((w) => (at.live?.[w.id] ? [[w.id, { state: at.live[w.id], why: '' }] as const] : []))));
   (e.o as unknown as { now: () => Date }).now = () => new Date(at.now);
   const released: string[] = [];
   d.autoAssessAndRun = async (w: WorkItem) => (released.push(w.id), 'handled');
   e.o.openPrCount = () => (at.open === undefined ? undefined : { at: new Date(at.countAt).toISOString(), open: at.open, newest: 3000 });
   const start = (id: string, over: Partial<WorkItem> = {}) => e.store.putWork({ ...e.store.work.get(id)!, status: 'active', sessionIds: ['s1'], links: { s1: { at: new Date(at.now).toISOString() } } as unknown as WorkItem['links'], blocked: undefined, ...over });
   const status = (id: string) => e.store.work.get(id)!.status;
-  return { ...e, at, released, start, status };
+  return { ...e, at, released, start, status, realLive };
 }
 const row = (n: number, over: Partial<WorkItem> = {}) => ({ id: `w${n}`, repo: FFU, status: 'queued' as const, createdAt: ago(60 * MIN - n * MIN), queuedFor: { at: ago(MIN) }, ...over });
 
@@ -174,6 +225,58 @@ test('w11690: the blocker watch runs the look', async (t) => {
   putRequests(e.store, [row(1)]);
   await new BlockerWatch({ store: e.store, orchestrators: e.o } as unknown as ConstructorParameters<typeof BlockerWatch>[0]).tick();
   assert.equal(e.status('w1'), 'blocked');
+});
+
+test('w11769: blocked starts free their places, count again once they work again, and hold new work until there is room', (t) => {
+  const e = counted(t, 22);
+  putRequests(e.store, [row(1), row(2), row(3), row(4), row(5), row(6)]);
+  for (const id of ['w1', 'w2', 'w3']) e.start(id, { sessionIds: [`s-${id}`], links: { [`s-${id}`]: { at: ago(MIN) } } as unknown as WorkItem['links'] });
+  for (const id of ['w1', 'w2']) e.store.putWork({ ...e.store.work.get(id)!, status: 'blocked', blocked: gate('request', 'w99') });
+  e.at.live = { w1: 'blocked', w2: 'blocked', w3: 'working' };
+  e.o.openPrPass();
+  assert.deepEqual(['w4', 'w5', 'w6'].map(e.status), ['queued', 'queued', 'blocked'], '25 less 22 open less w3');
+  assert.match(e.store.work.get('w6')!.blocked!.what, /22 open pull requests and 1 started request whose/);
+
+  e.at.live = { w1: 'working', w2: 'working', w3: 'working' };
+  e.at.now += MIN;
+  e.o.openPrPass();
+  e.o.openPrPass();
+  assert.equal(e.at.liveReads, 1, 'read once a count, not at each look');
+  e.at.now += OPEN_PR_LIVE_MS;
+  e.at.countAt = e.at.now;
+  e.o.openPrPass();
+  assert.deepEqual(['w4', 'w5', 'w6'].map(e.status), ['blocked', 'blocked', 'blocked'], 'both resumed at once: no new work starts');
+  assert.match(e.store.work.get('w6')!.blocked!.what, /3 started requests whose pull request is still to come/);
+});
+
+test('w11769: a computer that dropped off a moment ago frees no place; one away for long does', (t) => {
+  const e = counted(t, 24);
+  putRequests(e.store, [row(1), row(2)]);
+  const d = (e.o as unknown as { d: { machineOnline?: (id: string) => boolean; machineOfflineLong?: (id: string) => boolean } }).d;
+  let long = false;
+  d.machineOnline = () => false;
+  d.machineOfflineLong = () => long;
+  e.store.putSession({ ...e.dispatcher().info, id: 's1', kind: 'worker', status: 'stopped', machineId: 'm3' });
+  e.start('w1');
+  e.at.live = { w1: 'stalled' };
+  e.o.openPrPass();
+  assert.equal(e.status('w2'), 'blocked');
+  long = true;
+  e.at.now += OPEN_PR_LIVE_MS;
+  assert.deepEqual(e.o.openPrPass().map(([id]) => id), ['w2']);
+});
+
+test("w11769: the portal's own live states are read for the started requests, a running worker's as working", (t) => {
+  const e = counted(t, 24);
+  putRequests(e.store, [row(1), row(2)]);
+  const base = [...e.store.sessions.values()][0] ?? e.dispatcher().info;
+  e.store.putSession({ ...base, id: 's1', kind: 'worker', status: 'running', machineId: undefined });
+  e.start('w1');
+  const w1 = () => e.store.work.get('w1')!;
+  assert.equal(e.realLive([w1()]).get('w1')!.state, 'working');
+  e.store.putSession({ ...e.store.sessions.get('s1')!, status: 'stopped' });
+  e.start('w1', { status: 'blocked', blocked: gate('request', 'w2') });
+  assert.equal(e.realLive([w1()]).get('w1')!.state, 'blocked');
 });
 
 test('w11690: with no count, one request is let go, the rest wait, and the log says why', (t) => {

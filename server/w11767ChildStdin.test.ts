@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 import type { Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { agyQuery } from './agyQuery.ts';
 import { AgyAccounts, AgySignIn } from './agyAccounts.ts';
+import { fencedPs } from './testProcs.ts';
 import { tmpDir } from './testTmp.ts';
+
+fencedPs({ after });
 
 /**
  * w11767: a write to an agy process that has just ended is no uncaught exception (node:test fails a test on one), and one

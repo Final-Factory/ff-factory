@@ -22,6 +22,7 @@ import {
 } from "./playersBroker.ts";
 import { playerWritable, type PlayerFence } from "./playerFence.ts";
 import { FENCED_LAUNCH_SCRIPT } from "./unity.ts";
+import { fencedPs } from "../server/testProcs.ts";
 
 /**
  * w5615: the players broker (machine/playersBroker.ts) and how the daemon starts a broker player (machine/playersLaunch.ts).
@@ -575,6 +576,7 @@ test("w6549 (w6561's review): a player_slots.py lease is judged by its holder's 
 // say so), are the startedAt tests above and the w7716 test below. A query slower than the daemon's bound is still noted
 // here, as a diagnostic in the test's output.
 test("w6549: processStartTimes names this process's start, before now, and leaves a gone pid out", { timeout: 140_000 }, async (t) => {
+  fencedPs(t);
   const before = Date.now() - process.uptime() * 1000;
   const t0 = Date.now();
   const m = await processStartTimes([process.pid, 2_000_000_000], process.platform, 120_000);
