@@ -323,6 +323,46 @@ test('w11789: a pass on Linux never makes a Windows failure of the same CI run a
   assert.equal(labelOf(g, 'ffu-net/net::win')[0]!.label, 'detect');
 });
 
+for (const file of ['.github/workflows/ci.yml', 'crates/ffu-server/tests/owner_term.rs']) test(`w11789: a changed ${file} may have fixed an ffu-lint test, never another`, async () => {
+  const h = history(T0 + 3600_000);
+  const tests = ['ffu-lint/it::tools::gate_select', 'ffu-net/net::flaky'];
+  gate(h, 'red', FAILED, 1, 0, tests.map((t) => tc(t, 'fail')));
+  gate(h, 'green', FIXED, 2, 45, tests.map((t) => tc(t, 'pass')));
+  noteMainLine(h, [-60, 60], { 1: 0, 2: 45 });
+  await labelFailures(h, compares(async () => ({ files: [file], linear: true })), T0 + 86_400_000);
+  assert.deepEqual(tests.map((t) => labelOf(h, t)[0]!.label), ['unknown', 'fp']);
+});
+
+test('w11789: local runs that recorded no commit are unknown, and relabel corrects the old fp', async () => {
+  const h = history(T0 + 3600_000);
+  const local = (key: string, at: number, base: string, outcome: 'pass' | 'fail') =>
+    h.addRun({ source: 'local', key, repo: FFU_REPO, machine: 'm', sandbox: base || 'none', branch: '', sha: base, base, changes: {}, finished: iso(at) }, [tc('ffu-sim/t::a', outcome)]);
+  for (const base of ['', 'abc']) {
+    local(`f${base}`, 0, base, 'fail');
+    local(`p${base}`, 9, base, 'pass');
+  }
+  const labels = () => h.all('SELECT f.label FROM failures f JOIN runs r ON r.id = f.run_id ORDER BY r.sha').map((r) => r.label);
+  await labelFailures(h, compares(async () => undefined), T0 + 86_400_000);
+  assert.deepEqual(labels(), ['unknown', 'fp']);
+  const id = Number(h.all("SELECT f.id FROM failures f JOIN runs r ON r.id = f.run_id WHERE r.sha = ''")[0]!.id);
+  h.label(id, 'fp', 'passed in the next local run that passed with nothing changed', 'auto');
+  await relabelByHand(h, { query: 'relabel', dryRun: false }, T0 + 86_400_000, 'worker:s9');
+  assert.deepEqual(labels(), ['unknown', 'fp']);
+});
+
+test('w11789: relabel makes a local lint fp unknown when files the lint reads changed, and keeps a plain flake', async () => {
+  const h = history(T0 + 3600_000);
+  const tests = ['ffu-lint/repo::floats', 'ffu-lint/repo::same', 'ffu-net/net::flaky'];
+  for (const [key, at, outcome] of [['f', 0, 'fail'], ['p', 9, 'pass']] as const)
+    h.addRun({ source: 'local', key, repo: FFU_REPO, machine: 'm', sandbox: 's', branch: '', sha: 'abc', base: 'abc', changes: {}, finished: iso(at) }, tests.map((t) => tc(t, outcome)));
+  const changed = 'passed in the next local run that passed after only the tests changed (crates/ffu-server/tests/owner_term.rs): the test was fixed, not the game';
+  const reasons = [changed, 'passed in the next local run that passed with nothing changed (flaky, timing or environment)', changed];
+  tests.forEach((t, i) => h.label(Number(h.all('SELECT f.id FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ?', t)[0]!.id), 'fp', reasons[i]!, 'auto'));
+  await relabelByHand(h, { query: 'relabel', dryRun: false }, T0 + 86_400_000, 'worker:s9');
+  assert.deepEqual(tests.map((t) => labelOf(h, t)[0]!.label), ['unknown', 'fp', 'fp']);
+  assert.match(String(labelOf(h, tests[0]!)[0]!.reason), /owner_term\.rs/);
+});
+
 test('w11789: relabel recomputes the CI labels written from a compare with main, and undoes them', async () => {
   const now = T0 + 5 * 86_400_000;
   const h = history(now);

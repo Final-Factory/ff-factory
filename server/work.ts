@@ -6,6 +6,7 @@ import { WORK_LIVE_LABEL, type WorkLive } from '../shared/workState.ts';
 import { sourceTag } from './intakeRules.ts';
 import { WORK_OPEN, priorityRank, type AttachmentRef, type Requester, type WorkItem, type WorkOverlap, type WorkPriority, type WorkStatus } from '../shared/types.ts';
 import { fmtBytes } from '../shared/attachments.ts';
+import { heldForGame } from '../shared/gameHold.ts';
 import { groupLine } from '../shared/workLabels.ts';
 import { latestLine } from '../shared/latestLine.ts';
 import { needsBuild, needsLive, needsTimed } from '../shared/capacity.ts';
@@ -377,6 +378,7 @@ const UNWORKED_REASON = /\b(?:duplicates?|duplicated|repeats|same as|already (?:
 
 /** Requests that may start (or be messaged) for: open, not merged. */
 export function startProblem(w: WorkItem): string | undefined {
+  if (heldForGame(w)) return `${w.id} waits for a reviewer to approve its change to the game (the Intake tab): ${w.approval!.why}`;
   if (w.approval?.state === 'pending') return `${w.id} came in through the intake and waits for a person to approve it (the Intake tab), or for an auto-approve rule`;
   if (w.status === 'merged') return `${w.id} is merged into ${w.mergedInto}; use ${w.mergedInto}`;
   if (!isOpen(w)) return `${w.id} is ${w.status}; its requester can reopen it`;

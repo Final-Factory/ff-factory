@@ -2256,6 +2256,12 @@ export class SessionManager {
    */
   takenOff?: (s: SessionHandle, q: QueuedSend, queued: boolean) => (() => void) | undefined;
   /**
+   * w11797: what becomes of a message for a worker its requests are moving off, or moved off (NoResume.move), asked before its
+   * mark: a string, why it waits here; a function, which sends it on (false: it could not, so it waits); undefined when no
+   * move applies. `brief`: a worker's first prompt. Set by Agents.
+   */
+  movedRoute?: (s: SessionHandle, q: QueuedSend, brief: boolean) => string | (() => boolean) | undefined;
+  /**
    * w5328 (server/deployResume.ts): a gate resume whose request waited for another computer's daemon update goes to that
    * computer: `true` when its work moved there (dropped here), a string while it waits for room or the machine there (the
    * Queued line), undefined when nothing of it applies (it is delivered or held as any message). Set by Agents.
@@ -2573,6 +2579,14 @@ export class SessionManager {
     this.queue = this.queue.filter((q) => q.id !== id);
     this.saveQueue();
     return mine;
+  }
+
+  /** w11797: takes these messages out of the queue: a move carries them, or their worker had them. */
+  unqueue(uuids: ReadonlySet<string>) {
+    const left = this.queue.filter((q) => !uuids.has(q.uuid));
+    if (left.length === this.queue.length) return;
+    this.queue = left;
+    this.saveQueue();
   }
 
   /** Whether the message with this uuid is waiting for a slot. */
@@ -2924,6 +2938,21 @@ export class SessionManager {
         drop();
         continue;
       }
+      // w11797: its requests moved: it waits for the worker that has them now, or goes there.
+      const route = this.movedRoute?.(s, q, false);
+      if (typeof route === 'function' && free(route)) {
+        drop();
+        continue;
+      }
+      if (route) {
+        if (typeof route === 'string' && q.why !== route) {
+          q.why = route;
+          q.on = 'machine';
+          this.saveQueue();
+        }
+        held.add(q.id);
+        continue;
+      }
       // w11621: kept while its worker is marked "do not resume", before every rule below that sends, moves or drops it.
       const marked = noResumeText(s.info);
       if (marked) {
@@ -3123,7 +3152,10 @@ export class SessionManager {
     if (s.info.kind === 'ops' && !opts.ops) throw new Error(OPS_SEND_REFUSED);
     // w11621: a worker marked "do not resume" never starts: a person's or an orchestrator's message is answered at once, and
     // the harness's own (a check-in, a gate's resume, a ledger event, a restart's resume) is kept until the mark is cleared.
-    const marked = noResumeText(s.info);
+    // w11797: one whose requests moved passes a message on instead (its mark may end here, so it is read after).
+    const route = this.movedRoute?.(s, { uuid: randomUUID(), id, text, from, at: new Date().toISOString(), why: 'its request moved', ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}) }, !!opts.hold && from !== 'human');
+    if (typeof route === 'function' && route()) return '';
+    const marked = route ? undefined : noResumeText(s.info);
     if (marked && from !== 'system') throw new Error(`not delivered: ${marked}`);
     // w1128: a gate's resume for a request blocked again (or closed) since does not go; its request keeps it for the new gates.
     const stale = opts.resumeOf ? this.staleResume?.(opts.resumeOf.work, id, opts.resumeOf.note) : undefined;
@@ -3139,6 +3171,7 @@ export class SessionManager {
     }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
       this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
+    if (route) return queue(typeof route === 'string' ? route : 'the worker that has its request now could not take it yet', 'machine');
     if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
     // 2026-10-12 every wake-up, gate resume and dispatcher follow-up to lothsahn's workers was refused this way for hours.

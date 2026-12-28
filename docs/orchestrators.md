@@ -1902,13 +1902,18 @@ groups, each minute, before the open pull request limit.
 - **Never grouped**: urgent or frantic requests; crashes, hangs and desyncs; a fix for a broken or flaky main; large
   requests; requests of different people; a request on any gate but the open pull request limit's, or whose words name a
   date, a hold or a person's go; one that others wait for; one from a player or a bot; reports, pair runs, timed runs,
-  Live views, builds, clean-ups, a pinned computer; one given a grant of its own (the ledger, spend, the main clone, heavy
+  Live views, builds, clean-ups, a pinned computer (the dispatcher may confirm a group whose members all have the same pin); one given a grant of its own (the ledger, spend, the main clone, heavy
   work, a slot or a bench), which a group's worker would carry to the others; requests queued for different computers; one
   that ever had a worker or has a pull request. Urgency, failures and a person's go are read from the brief too, not only
   from the title and the priority.
 - **A confirmed group**: the lead (highest priority, then oldest) takes its own turn. The others are Blocked on a `group`
   gate, and the limit on open pull requests counts the group once. A member that stops fitting leaves by itself; "Start now"
-  starts that one alone. When the lead leaves, the next leads. The row and `list_work` show the group, its members and why.
+  starts that one alone. When the lead leaves, the next leads. A group
+  runs on one computer: `decide_work pin` on any member, before or after the start, pins (or with `"none"` unpins) all of
+  them and says so, and is refused, changing nothing, when one of them cannot go there. A person's words with the
+  lead's start (`pin_words`) do the same. A member's own constraints ("must run on X") pin the others at the next look, and
+  only one that cannot go there leaves. To pin one alone, split it off first. The row and `list_work` show the group, its
+  members and why.
 - **The start** gives the worker each member's request as filed, its notes, related requests and files, and links every
   member to it. The pull request has one `Request:` line for each, and each one's `Discord:` and `Report:` lines, so links,
   reports and notices reach every member as they do for one request.
@@ -2876,6 +2881,9 @@ command that names the clone, as before.
 
 ## Pull requests
 
+A pull request that changes the game waits for a reviewer unless its request is approved, asked for in a person's own words,
+or a crash, hang, stall or desync fix (w11793): [game-review.md](game-review.md).
+
 Each request is linked to the pull requests its workers open (`WorkItem.prs`: repo, number, state, merge commit, and
 `via`, the evidence). A PR belongs to a request only on strong evidence (`prsOf`, `server/ledgerRules.ts`):
 
@@ -3680,7 +3688,9 @@ were obvious bugs merging is fine from sentry investigations"). Its request's co
 directly and never force-pushed, and that its worker merges the PR itself once verified and CI is green when the PR fixes
 a clear, demonstrated bug (a failing-first test or a reproduction) or only adds tests or verdicts (in the game repo, CI is
 green when its required `Test in editmode` check passes; a PR that breaks the whole suite, run after the merge, comes back as an
-urgent revert request, w1180). A PR that changes
+urgent revert request, w1180). In FF1 (`Final-Factory/FinalFactory`) that bug is a crash, hang, stall or desync: the fix
+of any other waits for a person's recorded yes, so the worker hands up a brief instead (w100240,
+[game-review.md](game-review.md#what-workers-are-told)). A PR that changes
 design or behaviour beyond fixing the bug is a judgement call: the worker leaves it open for a person and says so in its
 report. Before w694 the constraints told the worker never to merge ("a person's merge is the review of an agent's
 request", because an agent's text may come from outside the team), and w687, w688 and w689 (the nightly regression

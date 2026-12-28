@@ -26,6 +26,7 @@ import type { RebuildableCachesMode } from './rebuildableCaches.ts';
 import { STALE_OUTPUT_DEFAULTS, staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { poolLimits, poolSettingProblem, weeklyCapsProblem, type PoolConfigKey } from './tokenPool.ts';
 import { dataGuardSettings } from './dataGuard.ts';
+import { readGameReview } from './gameReview.ts';
 import { AUTO_COMPACT_LIMITS, EARLY_COMPACT_MIN_TOKENS } from './autoCompact.ts';
 
 /** The efforts worker.effort takes (w2000, lothsahn's brief: "validated to low, medium, high or max"). */
@@ -152,6 +153,9 @@ export const SETTABLE_KEYS = [
   'ciFreshRecheckMax',
   // w11479: the text check for a changed type the other side's new code uses, before an ffu merge ("on" unset; "off" disables at once).
   'ciClashCheck',
+  // w11793: functional changes to a game wait for a reviewer (server/gameReview.ts, docs/game-review.md): per repository
+  // off, warn or on, and which kinds are exempt; null puts back the default in server/repoCi.ts.
+  'gameReview',
   'ciStaleFilesCheck',
   'lightFolderCap',
   'folderSaves',
@@ -228,6 +232,9 @@ export const SETTABLE_KEYS = [
   // Whether the nightly's requests go to the dispatcher without a reviewer, at most maxPerDay a day (w2142, lothsahn: "Turn
   // on nightly auto-approve, 10 a day"). Anyone may set it, like the switch above. Read live (intakeSettings, every look).
   'intake.nightly.autoApprove',
+  // The Steam lobby test between LothDesktop and BEAST (w11661): "off", "warn" or "on". The owner's only: it uses two
+  // people's computers and Steam sign-ins every night.
+  'intake.nightly.steamPair',
   // The game repo's red master batches handed back to the culprit PR's request (w1180, docs/intake.md "Master batch reds"): the
   // switch and the auto-approve rule. Anyone may set them: they file the team's own CI work, never players' words.
   'masterBatch.enabled',
@@ -321,7 +328,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'orchestrator.moveContext', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'gameReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.nightly.steamPair', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'orchestrator.moveContext', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -828,6 +835,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 5) return value;
       throw new Error('ciFreshRecheckMax is an integer 0..5 (default 2; 0 disables automatic pre-merge freshness rechecks at once); null puts back 2 (w10758)');
     }
+    case 'gameReview':
+      return readGameReview(value);
     case 'ciClashCheck': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'off') return value;
@@ -1187,6 +1196,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       return checkNightlyRun(value, users ?? []);
     case 'intake.nightly.review':
       return checkNightlyReview(value, users ?? []);
+    case 'intake.nightly.steamPair':
+      if (value === 'off' || value === 'warn' || value === 'on') return value;
+      throw new Error('intake.nightly.steamPair is "off", "warn" or "on"');
     case 'intake.nightly.autoApprove':
       return checkNightlyAutoApprove(value);
     case 'masterBatch.enabled': {
@@ -1542,6 +1554,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'ciDeathSpiralAlert') cfg.ciDeathSpiralAlert = v as 'off' | 'on' | undefined;
   else if (key === 'ciEarlyConflictFront') cfg.ciEarlyConflictFront = v as 'off' | 'on' | number | undefined;
   else if (key === 'ciFreshRecheckMax') cfg.ciFreshRecheckMax = v as number | undefined;
+  else if (key === 'gameReview') cfg.gameReview = v as Config['gameReview'];
   else if (key === 'ciClashCheck') cfg.ciClashCheck = v as 'off' | 'on' | undefined;
   else if (key === 'ciStaleFilesCheck') cfg.ciStaleFilesCheck = v as 'off' | 'on' | undefined;
   else if (key === 'privacyGuards') {
@@ -1599,11 +1612,12 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     const bt = cfg.intake?.bugThreads;
     cfg.intake = { ...cfg.intake, bugThreads: { ...bt, coverage: { ...bt?.coverage, file: v as boolean | undefined } } };
   }
-  else if (key === 'intake.nightly.enabled' || key === 'intake.nightly.run' || key === 'intake.nightly.review' || key === 'intake.nightly.autoApprove') {
+  else if (key === 'intake.nightly.enabled' || key === 'intake.nightly.run' || key === 'intake.nightly.review' || key === 'intake.nightly.autoApprove' || key === 'intake.nightly.steamPair') {
     // Live: the intake reads its settings at every look (intakeSettings), the schedule's every minute.
     const nightly = { ...cfg.intake?.nightly };
     if (key === 'intake.nightly.enabled') nightly.enabled = v as boolean | undefined;
     else if (key === 'intake.nightly.run') nightly.run = v as NonNullable<IntakeConfig['nightly']>['run'];
+    else if (key === 'intake.nightly.steamPair') nightly.steamPair = v as NonNullable<IntakeConfig['nightly']>['steamPair'];
     else if (key === 'intake.nightly.autoApprove') nightly.autoApprove = v as NonNullable<IntakeConfig['nightly']>['autoApprove'];
     else nightly.review = v as NonNullable<IntakeConfig['nightly']>['review'];
     cfg.intake = { ...cfg.intake, nightly };

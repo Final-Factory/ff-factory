@@ -55,7 +55,7 @@ export const CI_CHILDREN = ['ffu-runners'];
 // gets on Linux and macOS (gameData.ts workerPlayerHomeDir); left out, a fenced worker's player could not write its prefs.
 export const WORKER_CHILDREN = [
   'agents', 'cache', 'claude', 'ffu-sandboxes', 'gamedata', 'gamedata-home', 'home', 'logs', 'nightly', 'nightly-history',
-  'player-cache', 'players', 'release-records', 'repo', 'sandboxes', 'scratch', 'seed', 'steam-lobby-gate',
+  'player-cache', 'players', 'release-records', 'repo', 'sandboxes', 'scratch', 'seed',
   'test-history', 'tmp', 'tools', 'unity-slots', 'voice',
 ];
 

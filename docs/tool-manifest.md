@@ -30,7 +30,7 @@ The groups (`TOOL_GROUPS`), picked from what the tools are used for together:
 | `workers` | `start_agent`, `message_agent`, `set_agent_title`, `interrupt_agent`, `stop_agent`, `do_not_resume`, `agent_transcript`, `search_transcripts` (every worker has these two with no grant since w4528, refused only on a request quoting players' text) |
 | `sandboxes` | `list_sandboxes`, `create_sandbox`, `delete_sandbox`, `list_branches`, `switch_branch`, `unity`, `live_view` |
 | `machines` | `list_machines`, `system_status`, `clear_token_mark`, `add_machine`, `set_machine_label`, `hold_machine`, `machine_settings`, `machine_daemon`, `convert_machine`, `relocate_machines`, `machine_cleanup`, `firewall_remove_gone`, `cleanup_log`, `disk_usage`, `remove_machine`, `host_recovery`, `ops_worker`, `ops_github`, `portal_logs`, `build_plan`, `timed_run`, `timed_place`, `stop_bench_ticket` |
-| `timers` | `wake_me`, `set_timer`, `list_timers`, `update_timer`, `cancel_timer`, `set_heartbeat`, `cancel_wake`, `blocked_on`, `waiting_on_person` |
+| `timers` | `wake_me`, `set_timer`, `list_timers`, `update_timer`, `cancel_timer`, `set_heartbeat`, `cancel_wake`, `blocked_on`, `waiting_on_person`, `steam_test` |
 | `ffbox` | `ffbox_activity`, `send_to_ffbox`, `reply_to_ffbox`, `fetch_ffbox_report`, `fetch_discord_thread_files`, `fetch_ffbox_history`, `list_ffbox_files`, `fetch_ffbox_symbols` |
 | `max` | `max_activity`, `post_as_max`, `open_bug_threads`, `close_bug_threads` (a person's orchestrator only, w2670) |
 | `spend` | `spend_report` |

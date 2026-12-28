@@ -1199,7 +1199,8 @@ test("w1163: a worker gets the manifest's machine tools, each deferred with its 
   assert.equal(started.isError, false, started.text);
   const id = /Started agent (\w+)/.exec(started.text)![1];
   const spec = machines.hooks!.specFor(store.sessions.get(id)!, store.machines.get('pc')!);
-  assert.deepEqual(spec.mcp!.tools.map((x) => x.name), toolsOf('worker'));
+  // steam_test goes only to the nightly Steam lobby test's two workers (w11661, server/w11661SteamPair.test.ts).
+  assert.deepEqual(spec.mcp!.tools.map((x) => x.name), toolsOf('worker').filter((x) => x !== 'steam_test'));
   for (const x of spec.mcp!.tools) {
     assert.equal(x.alwaysLoad, undefined, `${x.name}: deferred (measured: always-loading it costs workers more than its lookups, docs/tool-manifest.md)`);
     assert.equal(x.searchHint, `group_${(TOOL_MANIFEST as Record<string, { group: string }>)[x.name].group}`, x.name);

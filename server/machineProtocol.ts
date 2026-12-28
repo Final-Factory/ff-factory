@@ -814,8 +814,9 @@ export type FromDaemon =
   | { type: 'failed'; sessionId: string; error: string; reason?: 'host_start'; uuid?: string }
   /** An MCP tool call to be answered by the portal. */
   // w9813: or one of the GitHub throttle's calls (server/ghThrottleHub.ts GH_RPC_METHODS), or ff-pr merge's clash check
-  // (server/staleFiles.ts mergeCheckRpc, w11479 and w11697), which no MCP tool has.
-  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs' | 'pr_clash'; args: Record<string, unknown>; rescue?: string }
+  // (server/staleFiles.ts mergeCheckRpc, w11479 and w11697), or ff-eval moveTrial's sign-in (server/evalAgy.ts, w11759), which no
+  // MCP tool has.
+  | { type: 'rpc'; id: string; sessionId: string; method: CatalogTool | 'gh_permit' | 'gh_done' | 'gh_runs' | 'gh_jobs' | 'pr_clash' | 'eval_agy'; args: Record<string, unknown>; rescue?: string }
   | { type: 'status'; git?: Machine['git'] }
   /** An image a session produced (a tool result), stored by the portal under this id before the event naming it. */
   | { type: 'image'; sessionId: string; id: string; mediaType: string; data: string }

@@ -40,6 +40,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { CrashHoldMark } from '../shared/types.ts';
+import { gameReviewRefusal } from '../machine/gameReviewGate.ts';
 import { ownerOnlyWhy } from './githubAuthority.ts';
 import { FolderTrail, FROM_INPUT, goesBack, shellSteps, startedSteps, type ShellStep } from './shellSteps.ts';
 import { TEXT_FLAG, powershellDir, powershellEnv, powershellReadable, powershellWithoutText, type ShellEnv } from './powershellPaths.ts';
@@ -1253,6 +1254,8 @@ export interface GhEvidenceDeps {
   run?: (cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => Maybe<{ status: number | null; stdout: string; stderr: string; error?: Error }>;
   exists?: (p: string) => boolean;
   log?: (line: string) => void;
+  /** w11793: why the game review refuses the merge (machine/gameReviewGate.ts), or undefined. */
+  gameReview?: (repo: string, pr: number, env: NodeJS.ProcessEnv) => Promise<string | undefined>;
 }
 
 /** w6237: the python check (up to 2 minutes) on the probe thread, never on the portal's loop. */
@@ -1300,7 +1303,9 @@ export function makeGhEvidence(d: GhEvidenceDeps = {}): (...a: Parameters<Eviden
     let c = await check();
     // w4926: a copy behind the released one refuses for a reason no PR edit fixes: fetch the checkout and check once more.
     if (!c.v.ok && STALE_EVIDENCE.test(c.text) && !(await refresh(co, true))) c = await check();
-    return c.v.ok ? undefined : why(evidenceRefusal(m[1], m[2], c.code, c.v));
+    if (!c.v.ok) return why(evidenceRefusal(m[1], m[2], c.code, c.v));
+    // w11793: then the game review, as ff-pr merge asks it.
+    return (d.gameReview ?? gameReviewRefusal)(m[1], Number(m[2]), workerEnv);
   };
 }
 

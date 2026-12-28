@@ -191,6 +191,11 @@ export interface NoResume {
   by: string;
   at: string;
   tookOver?: string;
+  /**
+   * w11797: set by a move of its requests (stop_agent move_to), in the same step. Its messages go to the workers that have them
+   * once those began, and the mark ends by itself when a request is its again.
+   */
+  move?: true;
 }
 
 export interface SessionInfo {
@@ -465,6 +470,11 @@ export interface SessionInfo {
    * Kept by the portal, never by the daemon: no dropped link or restart resumes it until it is sent a message again.
    */
   stoppedOnPurpose?: boolean;
+  /**
+   * w11797: when it was stopped on purpose with a start or a message still on its way to its computer, and sent nothing since.
+   * The stop is said again when that computer says hello (one said while it was offline never arrived). Kept by the portal.
+   */
+  startWithdrawn?: string;
   /** Workers (w11621): marked "do not resume" (do_not_resume). Nothing starts it while set; its messages are kept. */
   noResume?: NoResume;
   /**
@@ -2938,6 +2948,8 @@ export interface PairPlayer {
 }
 
 export interface WorkPair {
+  /** w11661: FF Factory runs this one itself (server/steamPair.ts): only it starts the legs, and they never talk to each other. */
+  portalRun?: true;
   /** Computers at once, one worker on each (1 to PAIR_MAX_LEGS; 1: one computer runs host and client side by side). */
   legs: number;
   /** The request whose worker asked for it with request_pair, and that worker: Blocked on this one's report meanwhile. */
@@ -3333,6 +3345,8 @@ export interface WorkItem {
    * refuses them until then. Absent on requests people filed.
    */
   approval?: WorkApproval;
+  /** w11793: what it asks of the game, and why it waits for a reviewer or need not (server/gameReview.ts). */
+  gameReview?: WorkGameReview;
   /** The fix's way to players: the commit that landed it, the Discord reply and close, the release it shipped in. */
   delivery?: WorkDelivery;
   /** The pull requests of its workers (the ledger links them, docs/orchestrators.md "Pull requests"), oldest first. */
@@ -4561,6 +4575,35 @@ export interface NightlyNight {
   keyGivenAt?: string;
   /** w11425: whether FF Factory posted this night's TL;DR to #dev-chat as Max. */
   devChatPosted?: boolean;
+  /** w11661: the night's Steam lobby test between two computers, which FF Factory runs itself (server/steamPair.ts). */
+  steamPair?: NightSteamPair;
+}
+
+export type SteamPairSide = 'host' | 'client';
+/** How one side of the Steam lobby test ended, as its script says it: fixed words, no free text. */
+export type SteamPairOutcome = 'clean' | 'steam-not-connected' | 'build-failed' | 'lobby-not-created' | 'lobby-not-found' | 'lobby-not-joined' | 'no-client' | 'desync' | 'player-died' | 'timed-out' | 'stopped';
+
+/** One night's Steam lobby test (w11661). The lobby's password is never in it. */
+export interface NightSteamPair {
+  /** intake.nightly.steamPair as it was: warn only says when it would have started. */
+  mode: 'off' | 'warn' | 'on';
+  /** Only passed and failed are an answer about the game; skipped, did-not-run and did-not-finish never count as either. */
+  state: 'waiting' | 'starting' | 'preparing' | 'running' | 'skipped' | 'did-not-run' | 'did-not-finish' | 'failed' | 'passed';
+  reason?: string;
+  since: string;
+  /** The night's packed Windows player (an attachment id). */
+  player?: string;
+  /** The random tag the client finds the lobby by; no secret. */
+  tag?: string;
+  workId?: string;
+  sessions?: Record<SteamPairSide, string>;
+  startedAt?: string;
+  ready?: SteamPairSide[];
+  goAt?: string;
+  results?: Partial<Record<SteamPairSide, { outcome: SteamPairOutcome; at: string; checksums?: string; log?: string }>>;
+  /** Heartbeats both sides reported, compared. */
+  shared?: number;
+  endedAt?: string;
 }
 
 /** One file of an FFBox diagnosis (w361): a report's zip or manifest (by report id) or the diagnosis summary (by conversation). */
@@ -4613,6 +4656,28 @@ export interface WorkTriage {
   class: WorkTriageClass;
   /** Why, in one line: the signals the rules saw ("a crash on 0.50.0.46, no design ask") or what was missing. */
   reason: string;
+}
+
+/** w11793: whether functional changes to a repository's game wait for a reviewer: not looked at, logged only (warn) or held (on). */
+export type GameReviewMode = 'off' | 'warn' | 'on';
+/** What a request asks of the game (server/gameReview.ts). `game` and `unclear` wait for a reviewer. */
+export type GameChangeKind = 'game' | 'unclear' | 'crash' | 'hang' | 'stall' | 'desync' | 'trunk' | 'tests' | 'tooling' | 'docs' | 'stills' | 'diagnosis';
+
+/** w11793: a game request's review record, written by the server at filing; no tool of a worker's changes it. */
+export interface WorkGameReview {
+  kind: GameChangeKind;
+  why: string;
+  /** The rule's mode then: one filed in warn is never held, at the merge either. */
+  mode: 'warn' | 'on';
+  /** It waited for a reviewer (on), or would have (warn). */
+  held: boolean;
+  at: string;
+  /** A person's own words that ask for the change, found in a message of theirs. */
+  asked?: { by: string; words: string; at: string };
+  /** Filed as approved on a relayed word, so that approval lets no pull request through; a reviewer's later one does. */
+  relayed?: boolean;
+  /** Its pull request changes the game without an approval: refused at the merge, and waiting for a reviewer since. */
+  merge?: { ref: string; head: string; at: string; files: string[] };
 }
 
 export interface WorkApproval {

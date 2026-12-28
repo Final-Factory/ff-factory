@@ -128,7 +128,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
       if (isOpenWork(w)) open.push(w);
       else if (w.status === 'stalled') stalled.push(w);
       else closed.push(w);
-      if (w.source && pendingApproval(w)) waiting++;
+      if (pendingApproval(w)) waiting++;
     }
     return { open, stalled, closed, waiting };
   }, [work]);
@@ -540,7 +540,8 @@ function IntakeTab({ app, intake: s, work, live, now }: { app: AppState; intake:
   const [expanded, setExpanded] = useState<string | null>(null);
   const toggleRow = useCallback((id: string) => setExpanded((cur) => (cur === id ? null : id)), []);
   const [busy, setBusy] = useState<string | null>(null);
-  const items = work.filter((w) => w.source);
+  // w11793: a person's own request the game review holds is decided here too.
+  const items = work.filter((w) => w.source || pendingApproval(w));
   const pending = items.filter(pendingApproval);
   const reviewer = !!app.me && s.reviewerIds.some((id) => id.toLowerCase() === app.me!.userId.toLowerCase());
   const auto = items.filter((w) => w.autoClosed).sort((a, b) => b.autoClosed!.at.localeCompare(a.autoClosed!.at));
@@ -659,6 +660,7 @@ function IntakeTab({ app, intake: s, work, live, now }: { app: AppState; intake:
                   {x.sha ? ` (master ${x.sha.slice(0, 9)})` : ''}
                   {x.workId ? ` run ${x.workId}` : ''}
                   {x.work?.length ? `; filed on ${x.work.join(', ')}` : ''}
+                  {x.steamPair ? `; Steam lobby test: ${x.steamPair.state.replaceAll('-', ' ')}${x.steamPair.reason ? ` (${x.steamPair.reason})` : ''}${x.steamPair.workId ? ` ${x.steamPair.workId}` : ''}` : ''}
                 </span>
               </li>
             ))}

@@ -903,13 +903,13 @@ export function pinnedPosixNode(root: string | undefined, d: { platform?: NodeJS
  * daemon's own copy (`daemonNodeDir`, w6603): that sits in `<root>\daemon`, which the read fence closes to Low reads, and its
  * read-back (FENCE_READ_ALLOW) is joined to the daemon's code folder, which on LothDesktop is `D:\workfw\daemon`, not
  * `V:fw\daemon`; there Git Bash answered "node.exe: Is a directory" for every worker. Elsewhere, or before the agent node
- * is in place: the daemon's own node, as before.
+ * is in place: the daemon's own node, as before. A project's daemon places no node of its own, so it takes the main install's
+ * (`parentRoot`, as agentNodePathDir does): without it every shim of a light project on LothDesktop failed that same way (w11567).
  */
-export function shimNode(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, execPath: string = process.execPath): string {
+export function shimNode(root: string | undefined, platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = fs.existsSync, execPath: string = process.execPath, parentRoot?: string): string {
   if (!root || platform !== 'win32') return execPath;
   // agentNodeExe's path, joined the Windows way on any host, as the tests run Windows layouts on Linux too.
-  const exe = path.win32.join(root, 'tools', 'node', 'node.exe');
-  return exists(exe) ? exe : execPath;
+  return [root, parentRoot].flatMap((r) => (r ? [path.win32.join(r, 'tools', 'node', 'node.exe')] : [])).find((p) => exists(p)) ?? execPath;
 }
 
 /** How Windows Firewall shows firewall.ps1's tailnet ($Tailnet: 100.64.0.0/10, fd7a:115c:a1e0::/48) in a rule's RemoteAddress. */

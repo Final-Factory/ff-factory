@@ -75,7 +75,7 @@ test('adds home when missing, extras outside the root, and files not already und
 test("w6947: a root that started fenced gets every missing worker folder made and labelled Low (LothLaptop's V:\\ffw)", async () => {
   // LothLaptop, 2026-11-29: these were missing, and V:\ffw itself is Medium, so a Low worker could make none of them
   // (player_cache.py: WinError 5 on V:\ffw\player-cache; a slot player's every data write refused under gamedata).
-  const lacking = ['agents', 'ffu-sandboxes', 'gamedata', 'gamedata-home', 'logs', 'player-cache', 'release-records', 'steam-lobby-gate'];
+  const lacking = ['agents', 'ffu-sandboxes', 'gamedata', 'gamedata-home', 'logs', 'player-cache', 'release-records'];
   const have = WORKER_CHILDREN.filter((c) => !lacking.includes(c) && !NOT_MADE_CHILDREN.includes(c));
   const t = lowTargets({ root: R, appDir: path.join(R, 'daemon'), children: kids('daemon', 'secrets', ...have), exists: () => false });
   for (const c of lacking) assert.ok(t.dirs.includes(path.join(R, c)), `${c} is made and labelled Low`);
@@ -216,7 +216,9 @@ test("only the folders workers write are labelled Low; BEAST's instances, demos,
   // max: the old worker-writable Max events folder, unused since w5552 (the events file is the daemon's).
   const fenced = ['archives', 'ben-factory', 'demos', 'ffu-runners', 'instances', 'lens-factory', 'max', 'migration', 'scratch-slot3', 'some-new-portal',
     // steamcmd's folder and cached login are the daemon's alone (w5551).
-    'steam'];
+    'steam',
+    // The retired Steam lobby gate's folder (w11798): an existing one is kept Medium.
+    'steam-lobby-gate'];
   for (const n of fenced) {
     assert.ok(!t.dirs.includes(path.join(R, n)), `${n} is not labelled Low`);
     assert.ok(t.medium.includes(path.join(R, n)), `${n} is kept Medium`);

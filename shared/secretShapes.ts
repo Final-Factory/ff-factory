@@ -88,9 +88,12 @@ const base64PemKind = (m: string): string | undefined => {
   }
 };
 
+/** The nightly Steam lobby test's password (server/steamPair.ts, w11661), masked whole. */
+const STEAM_PAIR_PASSWORD_ANYWHERE = /ffsp_[A-Za-z0-9_-]{24}/g;
+
 /** Whether `text` may hold a token this module redacts by shape (a cheap check before the regexes). */
 export const maybeTokenShape = (text: string) =>
-  /sk-ant-|ffpv1_|ffm_|ffsb_|tskey-|AGE-SECRET-KEY-|PRIVATE KEY-----|DISCORD|\.[A-Za-z0-9_-]{6}\.|gh[pousr]_|github_pat_|eyJ|AKIA|ASIA|xox|earer|EARER|:\/\/|ya29\.|1\/\/0|GOCSPX-|AIza|LS0tLS1CRUdJTi/.test(text);
+  /sk-ant-|ffpv1_|ffm_|ffsb_|ffsp_|tskey-|AGE-SECRET-KEY-|PRIVATE KEY-----|DISCORD|\.[A-Za-z0-9_-]{6}\.|gh[pousr]_|github_pat_|eyJ|AKIA|ASIA|xox|earer|EARER|:\/\/|ya29\.|1\/\/0|GOCSPX-|AIza|LS0tLS1CRUdJTi/.test(text);
 
 /**
  * `text` with every token shape masked to its last four characters: `github_pat_[redacted …yVC9]`,
@@ -106,6 +109,7 @@ export function redactTokenShapes(text: string): string {
     .replace(API_KEY_ANYWHERE, (m) => `sk-ant-api-[redacted …${lastFour(m)}]`)
     .replace(OTHER_ANTHROPIC_ANYWHERE, (m) => `sk-ant-[redacted …${lastFour(m)}]`)
     .replace(PORTAL_KEY_ANYWHERE, (m) => `ffsb_[redacted …${lastFour(m)}]`)
+    .replace(STEAM_PAIR_PASSWORD_ANYWHERE, () => 'ffsp_[redacted]')
     .replace(TAILSCALE_KEY_ANYWHERE, (m) => `tskey-[redacted …${lastFour(m)}]`)
     .replace(AGE_KEY_ANYWHERE, () => 'AGE-SECRET-KEY-[redacted]')
     .replace(PRIVATE_KEY_BLOCK, (_m, kind: string) => `[redacted ${kind}private key]`)

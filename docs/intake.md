@@ -270,6 +270,8 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
 
 ## Approval, caps and auto-approve
 
+- **A change to the game** is held here too, from any source and from a person's own orchestrator (w11793), and a second
+  check stands at the merge: [game-review.md](game-review.md).
 - A request that **needs a human** is filed with `approval: pending`. The dispatcher does not hear of it, `start_agent`
   and `decide_work` refuse it (`startProblem`, `Orchestrators.decide`), and the dispatcher's reminders skip it. Only a
   **reviewer** (`intake.reviewers`, default the owner) can approve or decline it: the Intake tab's buttons, `POST
@@ -443,7 +445,9 @@ A hang is worked like a crash. The desync PR policy above and the Discord thread
      puts the request back in the intake for a developer exactly as for a desync PR;
   6. merge through the PR on green CI, with the cause, the red and green runs, `Report: <id>` lines and an
      `## Evidence` section;
-  7. `NOT-A-BUG` or a cause outside the game: check FFBox's reason and end `RESOLVED: <reason, checked>`.
+  7. `NOT-A-BUG` or a cause outside the game: check FFBox's reason and end `RESOLVED: <reason, checked>`;
+  8. the PR description carries `Game change: fixes a crash: <what stopped>` (or a hang, a stall): `pr_evidence.py`
+     refuses the merge without it (w100240). A desync PR carries `Game change: fixes a desync: <what stopped>`.
   The commands and the checklist are in the ff-agents `evidence-gate` skill, `checklists/ffbox-crash-pr.md`.
 - The dispatcher's prompt has the same rule (`server/agents.ts`), with the NOT-A-BUG close.
 
@@ -522,6 +526,7 @@ The worker ends its final message with one line (`parseMarkers`):
 | `FIX-LANDED: <sha>` | closes the request as done, records the commit (`WorkItem.delivery.fixCommit`). Before that, the worker replied in the thread ("fixed, it ships with the next build") and closed it |
 | `RESOLVED: <one line>` | closes it as done (not a bug, already fixed, a duplicate, needs info the worker asked for). Already fixed by a merged PR is written `RESOLVED: already fixed by PR #<number>` (w480): an escalated thread's merge notice then names that PR and its release (`fixedByPr`, below) |
 | `DESIGN-QUESTION: <one line>` | turns it into a question: the reviewers join the request, their orchestrators get an `[intake question]`, they get a notification. Their answer (`update_work` note) reopens it for the dispatcher. A line that asks nothing is ignored (w355: "DESIGN-QUESTION: none — waiting on CI for PR #1018"): empty, none, n/a, no, -, or text starting with none, no question, nothing or waiting on (`noQuestion`) |
+| `DESIGN-QUESTION: game change: <what would change>` | in a repository with a game review ([game-review.md](game-review.md)), asks for the yes a game change needs (w100240): the request becomes a pending approval with one card to the reviewers. Approve sends it back to the dispatcher to make the fix, and clears its merge; Decline closes it. An answer in words is a note, not that yes. Elsewhere, or once approved, it is a plain question |
 
 Max's replies and closes in an intake thread are read back from the ffdiscord events file (docs/max.md) onto the
 request (`delivery.repliedAt`, `closedAt`).
@@ -1058,6 +1063,63 @@ shouldn't assume silence means a successful (or failed) run." The Windows tasks 
   status, counts, cause and requests (`summary().nightly.nights`, kept in `intake.json`, 60 nights); `list_work` with
   `source: "nightly"` lists the run requests with the regressions.
 
+## The nightly Steam lobby test
+
+**Off, and nothing can start it yet** (w11661; report r461). lothsahn, 2026-12-28: "Can you have the portal orchestrate
+starting two workers so we don't have workers talking to each other?" The night's scenario `MP-W3087-steam-lobby-pair`
+needs two computers with two Steam accounts, and the nightly worker may not reach BEAST (`workerSsh` stays `"refuse"`).
+So FF Factory runs it itself, after the night's report (`server/steamPair.ts`): the host on LothDesktop, the client on
+BEAST, both names fixed in the code. No worker reaches another worker or another computer.
+
+1. The night's report names the Windows player it built: `steamPair: { "player": "att_..." }`, a `publish_attachment`
+   player of the night's own commit. Without it the test is skipped ("the night has no finished build"). The night's
+   worker publishes it while the battery plays: `nightly_worker.sh check <date>` prints a `next: publish tonight's
+   player` line, the worker calls `publish_attachment` with the night's full commit as `player`, and
+   `nightly_worker.sh player <date> <att id>` records the id for the report (FinalFactory #4991). A refused publish
+   goes in the worker's report and never fails the night.
+2. Once a minute FF Factory looks for a free sandbox on both computers, with the checks every pair run gets (online, not
+   paused, room, two different Steam accounts signed in). It waits up to 3 hours and never pushes other work aside.
+3. It files one request (`pair.portalRun`) and starts both workers together, or neither. Each gets a fixed brief from
+   the code. Only the commit, a random lobby tag and FF Factory's own ids go into it.
+4. Each worker calls `steam_test` with `ready`. When both have, FF Factory says "go" to both. Not ready in 20 minutes: it
+   did not run.
+5. Each worker calls `steam_test` with one outcome of a fixed list, and the ids of its checksum file and log. FF Factory
+   reads both checksum files and compares them heartbeat by heartbeat. No answer 35 minutes after the go ends it.
+
+`message_pair`, `start_agent` and the pair-run retries refuse a `portalRun` request, so nobody else starts, joins or repeats it.
+
+| Result | When |
+|---|---|
+| Passed | both sides clean, and 960 or more heartbeats compared with no difference |
+| Failed | a checksum difference, a desync, or a client that could not join while the host's lobby was up and Steam was connected on both |
+| Skipped | switched off, only watching, no finished build, or no room, a computer offline or paused, or Steam out for 3 hours |
+| Did not run | a worker did not start or get ready, Steam out on a side, or FF Factory restarted before the go |
+| Did not finish | no result, a player that died or ran out of time, unreadable or too few checksums, or switched off or closed while it ran |
+
+Only "Failed" is filed, like a failing scenario of the night (with `intake.nightly.enabled` off the nightly's person is
+told instead). The others never count as a pass or as a bug of the game. Nothing is repeated the same night. After 3
+nights in a row with no pass and no fail the nightly's person is told once. The state shows in the nights list of the
+Intake tab and on the run request's log.
+
+**The lobby's password** is random for each test. It is kept in the portal's memory only and given to the two workers in
+their launch environment (`FF_STEAM_PAIR_PASSWORD`), like the night's key. It is in no brief, request, report or file,
+and it is masked in transcripts and logs by value, by the variable's name and by its shape (`ffsp_...`). A restart
+before the go loses it, so that night's test does not run.
+
+**The switch**: `intake.nightly.steamPair`, `"off"` (default), `"warn"` (only records when and where it would have
+started) or `"on"`. Only an owner sets it, with `set_app_config`; it is live. Back to `"off"` ends a running test within a
+minute and stops its workers. Before `"on"`: the game repo's part (`steam_pair_leg.py`, the lobby tag and the
+report's player id), Steam signed in on LothDesktop, and lothsahn's yes with the measured cost of a night.
+
+Still to prove or to tell lothsahn before that yes (from FinalFactory's w100249, 2026-12-28):
+
+- One live run must show that a fenced FF1 player can host a Steam lobby and another can join it. So far a fenced FF1
+  player has only been seen to connect to Steam (LothDesktop, 2026-11-23).
+- The lobby is public with a password, so it may show in the game's lobby list, and friends of the two Steam accounts
+  would probably see them playing (from the code and how Steam works, not observed).
+- The night's build takes about 3.5 minutes longer (an estimate, to be measured).
+- Which Steam account BEAST uses is unchecked.
+
 ## The nightly merge review
 
 Lothsahn, 2026-10-10 (w905): "We had a thing where we wanted this to be a standard job sent to a worker on LothDesktop
@@ -1086,8 +1148,8 @@ Sentry, a standing agent (`nightly-regression-sentry`, cron 0 3 on LothDesktop, 
   `RESOLVED: nightly review <date>: ...`.
 - **The jobs** (`onNightlyWorkerTurn`, from `server/agents.ts` `onWorkerTurnEnd` for a worker serving the review, by link
   or title) are filed exactly as the Sentry's delegations were (`Orchestrators.fileDelegation`): the brief verbatim, the
-  delegation constraints (deliver by PR into master, merge your own PR on green when it fixes a demonstrated bug or only
-  adds tests or verdicts, a person for anything that spends, publishes or deploys, the suggested model), auto-approved,
+  delegation constraints (deliver by PR into master, merge your own PR on green when it fixes a demonstrated bug (in FF1 a crash, hang, stall or
+  desync; the fix of any other bug is handed up, w100240) or only adds tests or verdicts, a person for anything that spends, publishes or deploys, the suggested model), auto-approved,
   placed by the dispatcher on any machine, and billed as the Sentry's were (`agentId` `nightly-regression-sentry`, so
   `vault.unattributed.nightly`, lothsahn since w1031: "Yes, move the nightly jobs to me"; it was ben). The same title within two days is the same job, so a resent block
   is not filed twice. No standing-agent cap applies (`uncapped`; lothsahn: "Don't worry about the cost limiting and such");

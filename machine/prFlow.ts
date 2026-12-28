@@ -13,6 +13,8 @@
 // Exit codes: 0 done (pushed and landed, green, merged), 1 the worker must act (a conflict, red CI, a push that did not
 // land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
 // held for one more gate run because a type it uses, or the same source files, changed on the base (machine/clashGate.ts, w11479, w11697).
+import { asksGameReview, GAME_REVIEW_OP, gameGate } from './gameReviewGate.ts';
+import type { GameMergeAnswer } from '../shared/gameHold.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -731,6 +733,21 @@ function redLines(d: PrDeps, pr: Pr, v: CiVerdict): string[] {
   return capLines(runs.flatMap((id) => verdictLines(d.run('gh', ['run', 'view', id, '-R', repoOf(pr.url), '--log-failed']).out)));
 }
 
+/** w11793: whether the portal's game review holds this pull request for a reviewer; it has then said so. */
+function heldByGameReview(d: PrDeps, pr: Pr): boolean {
+  const repo = repoOf(pr.url);
+  if (!d.clashPortal || !asksGameReview(repo, d.env ?? {})) return false;
+  let got: Partial<GameMergeAnswer> | Error;
+  try {
+    got = d.clashPortal({ op: GAME_REVIEW_OP, repo, pr: pr.number }) as Partial<GameMergeAnswer>;
+  } catch (e) {
+    got = e as Error;
+  }
+  const g = gameGate(`${repo}#${pr.number}`, got);
+  if (g.refusal || g.note) d.write(`ff-pr: ${g.refusal ?? g.note}\n`);
+  return !!g.refusal;
+}
+
 export function merge(d: PrDeps, o: Opts): number {
   const got = prAndCi(d, o);
   if (typeof got === 'number') return got;
@@ -759,6 +776,7 @@ export function merge(d: PrDeps, o: Opts): number {
     return v.state === 'red' ? 1 : 3;
   }
   if (!evidencePasses(d, pr)) return 1;
+  if (heldByGameReview(d, pr)) return 1;
   if (v.state === 'green' && heldBeforeMerge(d, { repo: repoOf(pr.url), number: pr.number, head: pr.headRefOid, headRef: pr.headRefName, base: pr.baseRefName }, got.runs)) return 3;
   const m = d.run('gh', ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', pr.headRefOid]);
   if (m.code !== 0) {

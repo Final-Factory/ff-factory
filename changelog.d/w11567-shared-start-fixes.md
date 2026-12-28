@@ -1,0 +1,1 @@
+- Fix: on Windows, a light project's workers got `ff-pr`, `ff-leftovers` and slot commands that could not start ("node.exe: Is a directory"), and making a worker's folder held up its project's daemon for seconds (w11567).

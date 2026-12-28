@@ -45,6 +45,7 @@ import { run as runProc } from './proc.ts';
 import { CiRunnersGithub, READ_EVERY_MS as CI_RUNNERS_READ_EVERY_MS } from './ciRunners.ts';
 import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
+import { readGamePr } from './gameReviewMerge.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
 import { withOtherLedgers } from './otherLedger.ts';
@@ -2204,6 +2205,9 @@ const intake = new IntakeManager({
     addSecretValues([key]);
     return key;
   },
+  // The nightly Steam lobby test (w11661): its two workers, and its password masked wherever FF Factory writes.
+  steamPairHost: agents.steamPairHost(),
+  addSecret: (value) => addSecretValues([value]),
 });
 // w8913 (§4.8): the intake (nightly, FFBox, Discord) and the bug threads are the host's; a cell starts neither.
 if (!projectFeatureSkips('intake')) intake.start();
@@ -2225,6 +2229,7 @@ const bugThreads = new BugThreadWatch({
 });
 if (!projectFeatureSkips('bug threads')) bugThreads.start();
 agents.nightlyKeyFor = (ids, portalUrl) => intake.nightlyRunEnv(ids, portalUrl);
+agents.steamPairs = intake.steamPairs;
 // The nightly merge review's jobs (w905): filed from its worker's final message, as the Sentry's delegations were.
 agents.nightlyWorkerTurn = (ids, text) => intake.onNightlyWorkerTurn(ids, text);
 // The ledger cleanup (docs/orchestrators.md, "Ledger cleanup"): requests whose PRs merged close, quiet ones stall.
@@ -2258,6 +2263,8 @@ const ciQueue = new CiQueueWatch({
 agents.orchestrators.ciQueueListing = () => agents.orchestrators.ciElsewhere ?? ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
+// w11793: what the game review's merge check reads.
+agents.orchestrators.readGamePr = (repo, pr, userId) => readGamePr(ghRunner(userId, `the files of ${repo}#${pr}`), repo, pr);
 const blockerWatch = new BlockerWatch({
   store,
   otherLedgers: (ref, h) => withOtherLedgers({ cfg, store }, ref, h),
@@ -4431,7 +4438,7 @@ route('POST', '/api/sessions', async (req) => {
   if (s.info.status !== 'error') {
     const by = requesterOf(req);
     const where = s.info.machineSandbox ? `in ${s.info.machineId}/${s.info.machineSandbox}` : s.info.machineId ? `on ${s.info.machineId}` : `in ${s.info.sandboxId}`;
-    agents.orchestrators.recordStart(s.info, b.prompt, by, `started by ${by.displayName} from the dashboard: worker ${s.info.id} ${where}`, true);
+    agents.orchestrators.recordStart(s.info, b.prompt, by, `started by ${by.displayName} from the dashboard: worker ${s.info.id} ${where}`, true, true);
   }
   return s.info;
 });

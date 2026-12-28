@@ -179,6 +179,11 @@ export interface IntakeConfig {
     /** More new requests than this from one night become one batched request for the night (default 4). */
     batchOver?: number;
     /**
+     * w11661: the Steam lobby test between LothDesktop and BEAST that FF Factory runs after the night's report
+     * (server/steamPair.ts): off (default), warn (only records when it would have started), on. Live; the owner's to set.
+     */
+    steamPair?: 'off' | 'warn' | 'on';
+    /**
      * The portal's nightly schedule (w864; docs/intake.md, "The nightly run"): every day at `time` in `tz` it files a
      * request to run the lab on `machine`, for `person` (a user id; they hear when a night is missing or broken). No
      * report within `reportWithinHours` of the fire is the alarm. Default off, 03:00 America/New_York, lothdesktop, 5.
@@ -467,6 +472,8 @@ export interface Config {
    * other side's new code costs one more gate run (unset = "on"; "off" turns it off at once on both routes). Read live.
    */
   ciClashCheck?: 'off' | 'on';
+  /** w11793: functional changes to a game wait for a reviewer, per repository: off, warn (logged only) or on, and which kinds are exempt (server/gameReview.ts; docs/game-review.md). Absent: the default in server/repoCi.ts. */
+  gameReview?: import('./gameReview.ts').GameReviewConfig;
   /**
    * w11697 (server/staleFiles.ts, machine/clashGate.ts): before an ffu merge, a trunk that took 3 or more merges since the
    * green gate and changed 2 or more of the pull request's own source files costs one more gate run (unset = "on"; "off"

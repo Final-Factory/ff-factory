@@ -319,7 +319,8 @@ and the probe's closed paths (`daemonOnlyDirs`, machine/readFence.ts). Nothing i
 nobody who needs it: the daemon runs steamcmd, the checks and the uploads itself (machine/steamUpload.ts `run`), unfenced and
 at Medium, and a No-Read-Up label refuses only a lower integrity; the person's own processes are Medium or unfenced too; no
 worker tool reads it (the `steam_upload` tool asks the daemon, and `urgent_release.py` stopped installing steamcmd in w5640).
-`steam-lobby-gate`, which workers write, is another child and stays open. It follows the same mode as the rest: `read-fence-off`
+The retired `steam-lobby-gate` folder, where one is left, is another child: its reads stay open, and workers no longer
+write it (w11798). The read fence follows the same mode as the rest: `read-fence-off`
 takes its label off (Windows) and leaves it out of new runs' rules (macOS, Linux), from the portal with nobody at the machine.
 Tests: server/workerFence.test.ts "w5639", server/writeLock.test.ts (a live Landlock run on Linux CI).
 
