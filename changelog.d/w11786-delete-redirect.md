@@ -1,0 +1,1 @@
+- The worker guard no longer reads a shell redirect as a branch name: `git push origin --delete <branch> 2>&1 | tail -2` passes for a feature branch, and protected, rescue and unclear names stay refused (w11786).
