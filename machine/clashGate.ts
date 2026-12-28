@@ -76,7 +76,7 @@ function moveIn(git: ReturnType<typeof gitOf>, pr: ClashPr, trunk: string, since
 
 /**
  * The trunk's whole history and the pull request's head in a new bare repository at `dir`, without file contents: git
- * fetches those of the files a diff names when it reads them. Measured on ffu: 11 s and 30 MB with both checks' diffs, where
+ * fetches those of the files a diff names when it reads them. Measured on ffu: 11 to 18 s and 30 MB with both checks' diffs, where
  * deepening a shallow clone by 100 commits took 100 s and 435 MB, which stay in the worker's clone.
  */
 function historyCopy(d: Pick<PrDeps, 'run'>, pr: ClashPr, dir: string): void {

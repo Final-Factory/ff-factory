@@ -2372,7 +2372,7 @@ FF Factory now decides when each of **its own** PR gate runs starts (`server/ciQ
     could not tell of. Both routes write both lines. Count the unchecked merges with `grep -c "stale files: not checked"`.
   - *Shallow clones:* a clone made or fetched with `--depth` can lack the trunk's commit at the green gate, or the one the pull
     request left the trunk at (6 of 144 merges in the check's first day went unchecked for it). `ff-pr merge` then reads both
-    checks from a copy of the history without file contents, in its temp folder, removed after (ffu: 11 s, 30 MB; no API call).
+    checks from a copy of the history without file contents, in its temp folder, removed after (ffu: 11 to 18 s, 30 MB; no API call).
   - *Instant-off switch:* config key `ciStaleFilesCheck` (owner-only, read live by both routes): `"on"` (default) or `"off"`.
 - **Never held back:** PRs no request waits on (Ben's own pushes, FFBox, Dependabot, a worker that has not blocked on CI
   yet), the trunk's own runs, releases, tags, schedules and dispatches. Their queued jobs are counted against the room.
