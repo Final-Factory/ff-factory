@@ -45,7 +45,8 @@ const linkOf = (p: string): string | undefined => {
 export function runLinks(input: PlacesInput, ms = LOOK_MS): RunLinks {
   const end = performance.now() + ms;
   const places = { ...runPlaces(input), refuse: 'a look only' };
-  const open = (p: string): boolean => workersReach(p, places);
+  // Only macOS counts an open folder itself as the runs'; a link to it leads to what they write on each.
+  const open = (p: string): boolean => workersReach(path.join(p, 'x'), places);
   const n: RunLinks = { folders: 0, links: 0, gone: 0, unread: 0, found: 0, first: [], cut: false };
   const todo = [...new Set([input.root, input.appDir].filter((d): d is string => !!d).map((d) => realOf(d) ?? path.resolve(d)))];
   const seen = new Set<string>();
