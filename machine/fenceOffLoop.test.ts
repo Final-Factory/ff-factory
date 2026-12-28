@@ -2,6 +2,7 @@
  * w11743: the fence's path checks ask the disk nothing on the event loop once its places are known. No time is measured here: the
  * synchronous calls are counted.
  */
+import { syncLooks } from './syncLooksTestKit.ts'; // first: it counts what the others take hold of as they load
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,24 +11,8 @@ import { guardFiles, readFencedLater } from '../server/fenceGuard.ts';
 import { setGitLauncher, workersReach } from '../server/safeGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { type PlacesInput, runPlaces } from './childGit.ts';
-import { lookLater, Remembered } from './diskLook.ts';
+import { type DiskAsk, LOOK_NOW, lookLater, Remembered, TOO_OLD_LOOKS } from './diskLook.ts';
 import { Daemon } from './daemon.ts';
-
-/** Every synchronous look at a path from here on, until the test ends. */
-function syncLooks(t: TestContext): string[] {
-  const seen: string[] = [];
-  const count = <F extends (...a: any[]) => any>(name: string, f: F): F => Object.assign(((...a: unknown[]) => (seen.push(`${name} ${String(a[0])}`), f(...a))) as F, f);
-  const was = { real: fs.realpathSync, native: fs.realpathSync.native, lstat: fs.lstatSync, stat: fs.statSync, exists: fs.existsSync };
-  fs.realpathSync.native = count('realpath', was.native);
-  fs.lstatSync = count('lstat', was.lstat as never) as never;
-  fs.statSync = count('stat', was.stat as never) as never;
-  fs.existsSync = count('exists', was.exists);
-  t.after(() => {
-    fs.realpathSync.native = was.native;
-    Object.assign(fs, { lstatSync: was.lstat, statSync: was.stat, existsSync: was.exists });
-  });
-  return seen;
-}
 
 function rootOf(t: TestContext): { dir: string; root: string; input: PlacesInput } {
   const dir = fs.realpathSync.native(tmpDir('w11743-', t));
@@ -47,7 +32,7 @@ test('the places looked at off the loop are those looked at in place, links and 
     for (const r of [root, path.join(dir, 'alias')]) {
       const f = { ...input, root: r, platform };
       const now = runPlaces(f);
-      assert.deepEqual(await lookLater((look) => runPlaces(f, look)), now, `${platform} ${r}`);
+      assert.deepEqual((await lookLater((look) => runPlaces(f, look))).value, now, `${platform} ${r}`);
       assert.ok(now.open.includes(far), 'where a link leads is open');
       if (platform === 'win32') assert.ok(!now.shut.includes(path.join(r, 'tools', 'uv')) && now.shut.includes(path.join(r, 'tools', 'node')), 'a link keeps nothing');
     }
@@ -83,7 +68,7 @@ test('a link put in place later counts from the next look, which asks nothing on
   assert.ok(kept.of(input).open.includes(far));
   assert.deepEqual(seen, []);
   // And by itself, with nobody asking.
-  const own = new Remembered((f: PlacesInput, look) => runPlaces(f, look), 5);
+  const own = new Remembered((f: PlacesInput, look) => runPlaces(f, look), { everyMs: 5 });
   own.of(input);
   fs.symlinkSync(dir, path.join(root, 'scratch'), 'junction');
   while (!own.of(input).open.includes(dir)) await new Promise((r) => setTimeout(r, 5));
@@ -125,4 +110,92 @@ test("an fs call that answers later finds a link into a run's folder without a l
   assert.deepEqual(seen, [], 'nothing was looked at on the loop');
   assert.deepEqual(fs.readdirSync(inside), []);
   assert.throws(() => fs.writeFileSync(path.join(link, 'f'), 'x'), 'and one that answers in place refuses as before');
+  assert.ok((seen as string[]).some((x) => x.startsWith('realpathSync.native ') && x.includes('way-in')), "the count sees the fence's own look");
+});
+
+test('a rename is judged whole by the folders as they were when it was made', async (t) => {
+  const { dir, root, input } = rootOf(t);
+  const [from, to] = [path.join(root, 'sandboxes', 'f'), path.join(dir, 'f')];
+  fs.writeFileSync(from, 'x');
+  const places = runPlaces(input);
+  let gone = false;
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => ({ ...places, ...(gone ? { open: [] } : {}), refuse: 'no fence here' }));
+  const call = fs.promises.rename(from, to);
+  gone = true;
+  assert.ok(await call.then(() => false, () => true));
+  assert.ok(fs.existsSync(from) && !fs.existsSync(to));
+});
+
+test('a link whose target is gone does not exist, on the loop and off it', async (t) => {
+  const { dir } = rootOf(t);
+  const [far, link] = [path.join(dir, 'far'), path.join(dir, 'link')];
+  fs.mkdirSync(far);
+  fs.symlinkSync(far, link, 'junction');
+  fs.rmdirSync(far);
+  for (const p of [link, dir, far]) assert.equal((await lookLater((look) => look.exists(p))).value, LOOK_NOW.exists(p), p);
+  assert.equal(LOOK_NOW.exists(link), false);
+});
+
+/** A disk whose answer to `real` a test sets. */
+const disk = (real: DiskAsk['real']): DiskAsk => ({ real, link: async () => false, exists: async () => true });
+const failing = (code: string) => async () => Promise.reject(Object.assign(new Error(code), { code }));
+
+test('an error keeps the answer before it, and only "not there" changes it', async (t) => {
+  const { dir } = rootOf(t);
+  const said: string[] = [];
+  let real: DiskAsk['real'] = failing('EBUSY');
+  const kept = new Remembered((p: string, look) => look.real(p), { everyMs: 1e6, soonMs: 1, ask: disk((p) => real(p)), say: (l) => said.push(l) });
+  assert.equal(kept.of(dir), dir);
+  for (const code of ['EBUSY', 'EPERM', 'UNKNOWN']) {
+    real = failing(code);
+    await kept.again();
+    assert.equal(kept.of(dir), dir, code);
+  }
+  assert.equal(said.length, 1, 'said once');
+  real = async () => 'elsewhere';
+  await kept.again();
+  assert.equal(kept.of(dir), 'elsewhere');
+  real = failing('EBUSY');
+  await kept.again();
+  assert.equal(kept.of(dir), 'elsewhere', 'the newest one');
+  real = async () => undefined;
+  await kept.again();
+  assert.equal(kept.of(dir), undefined);
+});
+
+test('a look that met an error is made again soon, not after a whole period', async (t) => {
+  const { dir } = rootOf(t);
+  const waits: number[] = [];
+  const was = globalThis.setTimeout;
+  t.after(() => (globalThis.setTimeout = was));
+  globalThis.setTimeout = ((f: () => void, ms: number) => (ms >= 1000 && ms <= 7000 ? (waits.push(ms), was(f, 0)) : was(f, ms))) as never; // these waits are over at once, their length kept
+  let left = 3;
+  const kept = new Remembered((p: string, look) => look.real(p), { everyMs: 7000, soonMs: 1000, ask: disk(async () => (left-- > 0 ? failing('EBUSY')() : 'elsewhere')) });
+  kept.of(dir);
+  while (kept.of(dir) !== 'elsewhere') await new Promise((r) => setImmediate(r));
+  assert.deepEqual(waits.slice(0, 4), [7000, 1000, 2000, 4000]);
+});
+
+test('a question that is never answered stops no later look, holds two threads at most, and is too old in the end', async (t) => {
+  const { dir } = rootOf(t);
+  const said: string[] = [];
+  const waiting: ((v: string) => void)[] = [];
+  let real: DiskAsk['real'] = () => new Promise((r) => waiting.push(r));
+  const kept = new Remembered((p: string, look) => look.real(p), { everyMs: 1e6, withinMs: 5, ask: disk((p) => real(p)), say: (l) => said.push(l) });
+  kept.of(dir);
+  for (let i = 1; i <= TOO_OLD_LOOKS; i++) {
+    assert.equal(kept.tooOld(dir), undefined);
+    await kept.again();
+    assert.equal(kept.of(dir), dir);
+  }
+  assert.match(kept.tooOld(dir)!, /has not said/);
+  assert.equal(waiting.length, 2);
+  assert.equal(said.length, 2, said.join('\n'));
+  waiting.forEach((r) => r('late'));
+  await new Promise((r) => setImmediate(r));
+  real = async () => 'elsewhere';
+  await kept.again();
+  assert.deepEqual([kept.of(dir), kept.tooOld(dir)], ['elsewhere', undefined]);
 });
