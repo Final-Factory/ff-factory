@@ -11,6 +11,7 @@ import { scopeUnit } from '../machine/linuxScope.ts';
 import { realDeps, type Proc, type UnityPlatform } from '../machine/unity.ts';
 import { testOwner } from '../shared/testOwner.ts';
 import { finishedRows, runningIn, type CleanupFacts, type SlotContext } from './cleanupFolders.ts';
+import { fencedPs } from './testProcs.ts';
 
 const MIN = 60_000;
 interface P extends Proc {
@@ -604,7 +605,8 @@ test('w11174: the look itself decides the same in every mode', async () => {
   assert.ok(ended > 100 && judged > 30, `the tables exercise both: ${ended} signals, ${judged} would end`);
 });
 
-test('w11174: real processes: a planted orphan and its child are ended, one with a CI marker and one of a live worker stay', { skip: process.platform === 'win32' }, async () => {
+test('w11174: real processes: a planted orphan and its child are ended, one with a CI marker and one of a live worker stay', { skip: process.platform === 'win32' }, async (t) => {
+  fencedPs(t);
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w11174-real-')));
   const node = path.join(root, 'daemon', 'node-v24.0.0', 'bin', 'node');
   fs.mkdirSync(path.dirname(node), { recursive: true });
@@ -895,7 +897,7 @@ test('w11174: the filter a check\'s output goes to is skipped; another program b
   assert.deepEqual(slotProcList(procs, 11).map((p) => p.pid), [13, 14, 15]);
 });
 
-test('w11174: a test run says whose it is, on every OS, and the sweep itself does not read it', async () => {
+test('w11174: a test run says whose it is, on every OS, and the sweep itself does not read it', async (t) => {
   const worker = { FF_SESSION_ID: 'gone1', FF_MACHINE_ID: 'biscuit', FF_WORKER_ROOT: '/Users/a b/ffw', FF_DAEMON_SCOPE: 'hub', FF_TIMED_RUN: 'tr_1', FF_SANDBOX_ID: 'agent6' };
   const owner = testOwner(worker)!;
   assert.doesNotMatch(owner, /\s/);
@@ -911,6 +913,7 @@ test('w11174: a test run says whose it is, on every OS, and the sweep itself doe
   assert.equal(withOwner({ owner: '%zz' }).session, undefined);
   assert.equal(personEnv({ FF_TEST_OWNER: owner, PATH: '/x' }, 'p', 'linux').FF_TEST_OWNER, undefined);
   if (process.platform === 'win32') return;
+  fencedPs(t);
   const kid = spawn(process.execPath, ['-e', "console.log(1); setTimeout(() => 0, 60000)"], { env: { HOME: '/x', PATH: process.env.PATH, FF_TEST_OWNER: owner }, stdio: ['ignore', 'pipe', 'ignore'] });
   try {
     await new Promise((r) => kid.stdout.once('data', r));
