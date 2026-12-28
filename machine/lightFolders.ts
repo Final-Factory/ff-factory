@@ -1566,13 +1566,33 @@ export class LightFolders {
 
   /** Make a light folder (an empty folder; nothing else). Idempotent: one that exists is kept as it is. */
   create(id: string): string {
+    const p = this.mayMake(id);
+    const had = fs.existsSync(p);
+    if (!had && !(this.o.fenced && fencedFilesSync([{ op: 'dir', path: p }]))) fs.mkdirSync(p, { recursive: true });
+    return this.wasMade(id, p, had);
+  }
+
+  /** `create` for the daemon's loop: a project's folder is made by a program inside the worker fence, whose start took 6.6 s on LothDesktop (w11567). */
+  async make(id: string): Promise<string> {
+    if (!this.o.fenced) return this.create(id);
+    const p = this.mayMake(id);
+    if (fs.existsSync(p)) return this.wasMade(id, p, true);
+    if (!(await fencedFiles([{ op: 'dir', path: p }], 60_000))) return this.create(id);
+    this.mayMake(id); // a delete of this number may have begun meanwhile
+    return this.wasMade(id, p, false);
+  }
+
+  /** Where light folder `id` goes; throws when it may not be made now. */
+  private mayMake(id: string): string {
     const p = this.pathOf(id);
     if (!p) throw new Error(this.dir() ? `"${id}" is not a light folder id (agent1, agent2, ...)` : 'this machine has no sandbox_root, so no light folders');
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
     if (this.last.length && !this.read(path.dirname(p))) throw new Error(`the light folders of this computer cannot be read now, so light folder ${id} was not made`);
     this.o.check?.(p);
-    const had = fs.existsSync(p);
-    if (!had && !(this.o.fenced && fencedFilesSync([{ op: 'dir', path: p }]))) fs.mkdirSync(p, { recursive: true });
+    return p;
+  }
+
+  private wasMade(id: string, p: string, had: boolean): string {
     this.changed();
     if (!had) this.made.set(id, Math.floor(fs.statSync(p).mtimeMs));
     this.o.onChange?.();
