@@ -234,25 +234,45 @@ export function needsLetEmptySlot(w: WorkItem, id: string, needs: readonly strin
   const known = facts.computers.map((c) => c.id);
   const words = [w.title, w.brief, w.constraints, ...(w.notes ?? []).map((n) => n.text)];
   if (needs.some((n) => words.some((t) => namesMachine(t, n, known)))) return false;
-  const why = queue.map((q) => q?.why).filter(Boolean).join('\n');
-  if (textExclusions({ ...w, brief: `${w.title}\n${w.brief}\n${why}` }, undefined, known)[at]) return false;
-  if ([...words, why].some((t) => otherSystem(t, facts.computers.find((c) => placeId(c.id) === at)?.platform))) return false;
+  if (textExclusions({ ...w, brief: `${w.title}\n${w.brief}` }, undefined, known)[at]) return false;
+  const platform = facts.computers.find((c) => placeId(c.id) === at)?.platform;
+  if (words.some((t, i) => otherSystem(t, platform, i === 0)) || queue.some((q) => noteTies(q?.why ?? '', needs, at, platform, known))) return false;
   const { [at]: _avoided, ...avoid } = facts.prefs.avoid ?? {};
   return !exclusionReason(id, w, { ...facts, prefs: { ...facts.prefs, avoid } });
 }
 
-/** `windows` in small letters is also what a game's panels are called: it counts beside another word only. */
-const SYSTEM_WORDS: Record<string, RegExp> = {
-  win32: /\b(?:Windows|WINDOWS|on windows|windows[- ](?:only|pc|computer|build|machine)|[Ww]in(?:32|64)|[Mm][Ss][Vv][Cc]|[Dd]irect ?[Xx]|[Dd]3[Dd]1[12]|[Dd][Xx]1[12])\b/,
-  linux: /\b(?:linux|ubuntu|wsl)\b/i,
-  darwin: /\b(?:mac|macs|macos|os ?x|darwin)\b/i,
+/** What names a system, and words that belong to one alone. `windows` in small letters is also what a game's panels are called. */
+const SYSTEMS: Record<string, { name: string; own?: RegExp }> = {
+  win32: {
+    name: String.raw`Windows|WINDOWS|windows(?=[- ](?:only|pc|computer|build|machine)\b)|PCs?|x64|x86(?:[-_]64)?|AVX\d*|NVIDIA|Nvidia`,
+    own: /\b(?:[Ww]in(?:32|64)|[Mm][Ss][Vv][Cc]|[Vv]isual [Ss]tudio|[Dd]irect ?[Xx]|[Dd]3[Dd]1[12]|[Dd][Xx]1[12])\b|\.(?:dll|exe)\b|\bwindows[- ]only\b/,
+  },
+  linux: { name: '[Ll]inux|[Uu]buntu|WSL|wsl' },
+  darwin: { name: String.raw`[Mm]acs?|[Mm]ac ?OS|OS ?X|[Dd]arwin|[Aa]rm64|ARM64|aarch64|[Aa]pple [Ss]ilicon` },
 };
-const NOT_HERE = String.raw`\b(?:not|never|no|cannot|can't|won't|doesn't|except|without)\b[^.\n]{0,40}`;
-/** Whether `text` speaks of a system other than `platform`, or rules `platform` out: too much for an offer nobody asked for (w11648). */
-function otherSystem(text: string | undefined, platform: string | undefined): boolean {
+const NEEDS = String.raw`\b(?:[Nn]eeds?|[Rr]equires?|[Mm]ust|[Oo]nly)\b[^.;,\n]{0,25}?\b`;
+const RULED_OUT = String.raw`\b(?:[Nn]ot|[Nn]ever|[Nn]o|[Cc]annot|[Cc]an't|[Ww]on't|[Dd]oesn't|[Ee]xcept|[Ww]ithout)(?: (?:be|do|run|runs|use|build|builds|built|work|works|start|tested|this|it|for|on|under|in|a|an|the|any))* `;
+/** Part of a queue note that says who has no room now: it ends with the wait, so it ties nothing. */
+const NO_ROOM = /\b(?:full|busy|taken|in use|now|yet|not free|(?:no|has|have|without) (?:\w+ ){0,3}(?:room|slots?|places?))\b/i;
+
+/**
+ * Whether `text` ties work to a system other than `platform`, or rules `platform` out (w11648). A system's name counts beside
+ * a word of need, or alone in a `title`; "red on ubuntu" or "differs between Windows and Mac" ties nothing.
+ */
+function otherSystem(text: string | undefined, platform: string | undefined, title = false): boolean {
   if (!text) return false;
-  if (!platform) return Object.values(SYSTEM_WORDS).some((re) => re.test(text));
-  return Object.entries(SYSTEM_WORDS).some(([p, re]) => (p === platform ? new RegExp(NOT_HERE + re.source, 'i').test(text) : re.test(text)));
+  return Object.entries(SYSTEMS).some(([p, { name, own }]) => {
+    if (p === platform) return new RegExp(`${RULED_OUT}(?:${name})\\b`).test(text);
+    return new RegExp(`${NEEDS}(?:${name})\\b|\\b(?:${name})[- ]only\\b${title ? `|\\b(?:${name})\\b` : ''}`).test(text) || !!own?.test(text);
+  });
+}
+
+/** Whether the notes work was queued with tie it to its `needs` or keep it off `id`; what they say of room now is left out. */
+function noteTies(why: string, needs: readonly string[], id: string, platform: string | undefined, known: readonly string[]): boolean {
+  // A note is about computers, never a game's panels: `windows` is the system there.
+  if (otherSystem(why.replace(/\b(?:needs?|requires?|must|only|for|on) windows\b/gi, 'needs Windows'), platform)) return true;
+  const lasting = why.split(/[.;,:\n]|\b(?:and|but|so)\b/).filter((c) => !NO_ROOM.test(c));
+  return lasting.some((c) => (/\b(?:only|needs?|must|requires?)\b/i.test(c) && needs.some((n) => namesMachine(c, n, known))) || !!textExclusions({ brief: c } as WorkItem, undefined, known)[id]);
 }
 
 /** w6754: config placement.exclusions as the audit reads it (the settings in force); unset is warn. */

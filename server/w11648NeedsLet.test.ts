@@ -48,3 +48,16 @@ test('w11648: roomForWork offers the empty slot beside the needs, and only while
   assert.deepEqual(roomForWork(room(false), work(), ['lothdesktop']).ids, ['lothdesktop']);
   assert.deepEqual(roomForWork(room(true), work({ constraints: 'must run on LothDesktop' }), ['lothdesktop']).ids, ['lothdesktop']);
 });
+
+test('w11648: a queue note or brief ties work only where it says what the work needs, never by who is full', () => {
+  const note = (why: string) => lets({ queuedFor: { at: T, needs: ['lothdesktop'], why } });
+  const full = ['m3 has no free ffu slot now', 'No free slot on the Mac now, queue for lothdesktop', "the Mac's one slot is busy, lothdesktop next", 'm3 is full, both Windows PCs are full too', 'cannot start now: m3 (Mac) and lothdesktop are full', 'not on m3 while its slot is taken', 'only lothdesktop has room'];
+  for (const why of full) assert.equal(note(why), true, why);
+  const tied = ['needs Windows', 'needs windows', 'windows only', 'for windows', 'needs an x64 PC', 'needs x86-64 (AVX2)', 'needs a PC, not arm64', 'needs Visual Studio', 'needs an NVIDIA card', 'only lothdesktop has the save it needs', 'needs Windows, lothdesktop is full', 'it cannot run on the Mac', 'not on m3: its disk is too small'];
+  for (const why of tied) assert.equal(note(why), false, why);
+  const plain = ['CI is red on ubuntu: clippy finds an unused import.', 'The hash differs between Windows and Mac. Make the sum order fixed.', 'The hash is not the same on the Mac.', 'The panel needs two windows side by side.'];
+  for (const brief of plain) assert.equal(lets({ brief }), true, brief);
+  const only = ['Fix the ffu.dll export.', 'The fault needs Linux to show.', 'It must run on a Windows PC.', 'This is Linux-only.', 'It does not matter; do not run it on a Mac.'];
+  for (const brief of only) assert.equal(lets({ brief }), false, brief);
+  assert.equal(lets({ title: 'Crash at start on Windows' }), false, 'a title that names another system');
+});

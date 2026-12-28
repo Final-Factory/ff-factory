@@ -7206,6 +7206,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // lothdesktop or beast, was never started on biscuit, which had room.
       if (pair && !pair.started && !pin) needs.splice(0);
       // w1944: room that queued work ahead of it takes (one free sandbox, older requests that fit it) is not its: it queues.
+      if (input.needs_only && !needs.length) throw new Error('needs_only goes with needs: the only computers that can take it');
       // w11648: judged as it would be queued: with needs_only no other computer's empty ffu slot counts as room for it.
       const tie: QueueNeeds = queueNeedsOf({ needs, only: input.needs_only ? true : undefined, why: clip(note, 300) });
       const asked = { ...w, pair, queuedFor: { at: w.queuedFor?.at ?? w.createdAt, ...tie } };
@@ -7221,7 +7222,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const room = ahead.length ? [] : fitting.ids.filter((id) => !holds.some((h) => h.id === id));
       if (room.length) {
         throw new Error(
-          `queue is for capacity only, and ${room.join(', ')} ${room.length > 1 ? 'have' : 'has'} ${kind === 'agent' ? 'an agent slot (it needs no editor and no game sandbox, w1098)' : 'room'} for ${w.id} now: ${pair ? (pair.legs === 1 ? `start its one leg (start_agent with work_id "${w.id}" and sandbox alone, no pair_sandboxes: one computer runs the host and the client)` : `start its ${pair.legs} legs together (start_agent with work_id "${w.id}", sandbox for leg 1, the host, and pair_sandboxes for the others, each a FREE sandbox on another computer)`) : `start it there (start_agent with work_id "${w.id}")`}, or, if it waits for something else, decide_work block with what it waits for${needs.length ? '' : ' (or queue with needs: the computers that can take it, when only busy ones can)'}${needs.length && !pin && room.some((id) => !needs.includes(id)) ? `. ${room.filter((id) => !needs.includes(id)).join(', ')} is offered past its needs because its ffu slot stands empty (w11648): if only ${needs.join(' or ')} can take ${w.id}, queue it again with needs_only true and say why in the note` : ''}`,
+          `queue is for capacity only, and ${room.join(', ')} ${room.length > 1 ? 'have' : 'has'} ${kind === 'agent' ? 'an agent slot (it needs no editor and no game sandbox, w1098)' : 'room'} for ${w.id} now: ${pair ? (pair.legs === 1 ? `start its one leg (start_agent with work_id "${w.id}" and sandbox alone, no pair_sandboxes: one computer runs the host and the client)` : `start its ${pair.legs} legs together (start_agent with work_id "${w.id}", sandbox for leg 1, the host, and pair_sandboxes for the others, each a FREE sandbox on another computer)`) : `start it there (start_agent with work_id "${w.id}")`}, or, if it waits for something else, decide_work block with what it waits for${needs.length ? '' : ' (or queue with needs: the computers that can take it, when only busy ones can)'}${needs.length && !pin && exclusionMode(this.d.exclusionFacts?.()) !== 'enforce' && room.some((id) => !needs.includes(id)) ? `. ${room.filter((id) => !needs.includes(id)).join(', ')} is offered past its needs because its ffu slot stands empty (w11648): if only ${needs.join(' or ')} can take ${w.id}, queue it again with needs_only true and say why in the note` : ''}`,
         );
       }
       // Held computers, and those placement.minPriority reserves above its priority (w1643), with room it may not use.
@@ -10936,10 +10937,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * w2544: a request that waits on a long-away computer its brief names (its pin) stays: its orchestrator is told once per
    * machine. Returns whether it told now.
    */
-  awayKeptNotice(w: WorkItem, m: string, line: string, pinWhy: string, worker?: string): boolean {
+  awayKeptNotice(w: WorkItem, m: string, line: string, pinWhy: string, worker?: string, ids: string[] = [m]): boolean {
     if (w.awayKept?.machine === m) return false;
     w.awayKept = { machine: m, at: this.now().toISOString() };
-    if (!w.machinePin?.ids.includes(m)) w.machinePin = { ids: [m], why: pinWhy };
+    if (!w.machinePin?.ids.includes(m)) w.machinePin = { ids, why: pinWhy };
     this.stamp(w, `stays waiting for ${line}: it names ${m} (${clip(pinWhy, 160)}), so it is not moved (w2544); its orchestrator was told`);
     this.store.putWork(w);
     const move = worker ? `stop_agent its worker ${worker} with move_to (and pin_words with the person's words if they asked for the new computer)` : "start it elsewhere with start_agent (pin_words with the person's words naming the new computer)";

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { putRequests, until } from './orchestratorsTestKit.ts';
 import { FFU, two } from './w11648TestKit.ts';
+import type { WorkItem } from '../shared/types.ts';
 import type { Computer } from './placement.ts';
 
 const T = new Date().toISOString();
@@ -35,10 +36,32 @@ test('w11648: decide_work queue is refused for the empty slot, says needs_only, 
   const no = await queue({});
   assert.equal(no.isError, true, no.text);
   assert.match(no.text, /pc is offered past its needs because its ffu slot stands empty.*needs_only true/);
+  const alone = await queue({ needs: undefined, needs_only: true });
+  assert.match(alone.text, /needs_only goes with needs/);
   const yes = await queue({ needs_only: true });
   assert.equal(yes.isError, false, yes.text);
   const w = e.store.work.get('w1')!;
   assert.deepEqual([w.status, w.queuedFor?.needs, w.queuedFor?.only], ['queued', ['big'], true]);
   await e.auto();
   assert.deepEqual(e.on(), [], 'and it waits for big');
+});
+
+test('w11648: needs_only holds when its computers are away past the grace, where plain needs are dropped', async (t) => {
+  const e = await two(t);
+  putRequests(e.store, [{ id: 'w1', ...FFU, queuedFor: { at: T, needs: ['big'], only: true, why: 'its save is there' } }, { id: 'w2', ...FFU, ...need }]);
+  const inside = e.agents as unknown as { longAwayOf(m: string): unknown; unpinAwayNeeds(w: WorkItem, now: number): unknown[] };
+  inside.longAwayOf = (m) => ({ line: `${m} (offline)` });
+  for (const id of ['w1', 'w2']) inside.unpinAwayNeeds(e.store.work.get(id)!, Date.now());
+  const [only, plain] = ['w1', 'w2'].map((id) => e.store.work.get(id)!);
+  assert.deepEqual([only!.queuedFor?.needs, only!.queuedFor?.only, only!.machinePin?.ids], [['big'], true, ['big']]);
+  assert.match(only!.machinePin!.why, /needs_only: its save is there/);
+  assert.equal(plain!.queuedFor?.needs, undefined);
+});
+
+test("w11648: a person's words that name the other computer (pin_words) are not refused for the empty slot", async (t) => {
+  const e = await two(t);
+  putRequests(e.store, [{ id: 'w1', ...FFU }]);
+  const r = await e.byHand('big', { pin_words: 'run it on big' });
+  assert.equal(r.isError, false, r.text);
+  assert.deepEqual(e.on(), ['big']);
 });
