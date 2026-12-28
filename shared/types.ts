@@ -4304,6 +4304,8 @@ export interface WorkRaise {
   by: string;
   /** The request between them that waits on it directly, when `by` does not. */
   through?: string;
+  /** The other ledger's name when `by` is a request there (w11773): its number may be another request's here. */
+  ledger?: string;
 }
 
 /** Why a request is stalled, and what kind of stop it was. */

@@ -3,7 +3,7 @@
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
 import { effectivePriority, priorityText, raisedWhy } from '../shared/effectivePriority.ts';
-import { blockerRaises } from './blockerRaises.ts';
+import { blockerRaises, outsideWaiters } from './blockerRaises.ts';
 import { exceptProblem } from './machineDrain.ts';
 import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
@@ -12717,17 +12717,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * Work out which requests go at the priority of what waits on them, and keep it on each (`raised`). Its own priority is
    * never written. Changes no status, gate, hold or approval: a raised request starts only when it could have anyway.
    * The blocker watch calls it each minute and the capacity ping before it orders the queue (`ping: false`: that ping already
-   * goes by the new order, so no second one is due). Off: placement.raiseBlockers.
+   * goes by the new order, so no second one is due). What waits from the other ledger counts too (w11773). Off: placement.raiseBlockers.
    */
   raiseBlockers(o: { ping?: boolean } = {}): [string, string][] {
     const open = [...this.store.openWork.values()];
-    const raises = this.d.cfg.placement?.raiseBlockers === 'off' ? new Map<string, WorkRaise>() : blockerRaises(open, (id) => this.store.work.get(id));
+    const raises = this.d.cfg.placement?.raiseBlockers === 'off' ? new Map<string, WorkRaise>() : blockerRaises(open, (id) => this.store.work.get(id), this.store.peer?.waiters());
     const did: [string, string][] = [];
     let queued: string | undefined;
     for (const w of open) {
       const next = raises.get(w.id);
       const was = w.raised;
-      if (was?.to === next?.to && was?.by === next?.by && was?.through === next?.through) continue;
+      if (was?.to === next?.to && was?.by === next?.by && was?.through === next?.through && was?.ledger === next?.ledger) continue;
       const before = effectivePriority(w);
       if (next) w.raised = next;
       else delete w.raised;
@@ -12741,6 +12741,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const [id, why] of did) console.log(`blockers first: ${id} ${why}`);
     if (queued && o.ping !== false) this.capacityMayHaveFreed(`${queued} goes at a higher priority: others wait on it`);
     return did;
+  }
+
+  /** The highest waiter here of each request that is not in this ledger, for the other one (w11773): by stored priorities alone. Off: placement.raiseBlockers. */
+  outsideWaiters(): Map<string, WorkRaise> {
+    return this.d.cfg.placement?.raiseBlockers === 'off' ? new Map() : outsideWaiters(this.store.openWork.values(), (id) => this.store.work.get(id));
   }
 
   // ---------------------------------------------------------------- the open pull request limit (w11690, server/openPrLimit.ts)

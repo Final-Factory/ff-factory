@@ -1856,8 +1856,14 @@ result on the request as `raised`, each minute (on its own timer) and before eac
 - **The waits that count**: another request finishing or reporting; a lock's holder; a pull request merging, or its CI,
   when another open request owns it; a request's own pair runs and timed legs. Gates that a stall or a CI hold set aside
   count too. Waits on a time, computer, deploy, account, disk or build slot name no request, so they raise nothing. What a
-  worker only says it waits on does not count until it is a gate. Nor does a wait on a request in the other portal's ledger:
-  each portal raises only its own requests.
+  worker only says it waits on does not count until it is a gate.
+- **Across the two ledgers** (w11773): a wait on a request in the other portal's ledger counts there too, within about 15
+  seconds more, when its gate names the request (a pull request gate alone does not). The row says which ledger: "w12
+  (urgent, in the portal's ledger) waits on it". The two portals tell each other every few seconds (`server/peerLedger.ts`,
+  [multi-project.md](multi-project.md)). Each sends only what its own stored priorities and its own waits give, never a
+  raise the other caused, so a loop across both drops back when its reason goes; a raise therefore crosses once, and does
+  not come back through the other ledger to a third request. No word for 2 minutes, or an older release there, raises
+  nothing. A number both ledgers used is this ledger's own request.
 - **Who lends a priority**: every open request, but not a stalled one nor one whose approval is pending. Those still pass
   on what waits on them.
 - **Loops end**: each request is passed once, highest priority first, and nothing rises above the highest in its chain.
@@ -1873,7 +1879,8 @@ result on the request as `raised`, each minute (on its own timer) and before eac
   marks, timed runs, ffu build slots, the CI queue, and places under the open pull request limit.
 - **What stays on its own priority**: broken-main detection (there `frantic` marks a fix, it does not order a queue), the
   portal deploy's quiet window, the time a person's card is under review, and every rule that writes a priority.
-- **Off switch**: `set_app_config placement.raiseBlockers "off"`, live; the next look ends every raise. `"on"` is the default.
+- **Off switch**: `set_app_config placement.raiseBlockers "off"`, live; the next look ends every raise. `"on"` is the default. Off in one portal, it
+  neither raises for the other ledger's waits nor tells the other of its own.
 
 ### Grouping small requests
 

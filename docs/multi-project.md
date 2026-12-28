@@ -1600,6 +1600,7 @@ are Final Factory's, and every portal right is a Final Factory grant. Each step 
   - Every lookup by id (`findWork`, `unreadWork`, `missingWork`) has three outcomes: the request, "that ledger answered: no such request", or not read. Not read (the cell is down, not linked yet after a restart, an older release, or its last answer is over 2 minutes old) keeps the wait, the decision or the setting as it is, and it is looked at again. Only an answered "no such request" stalls a wait ("is not in the ledger (both ledgers were read)").
   - The hub calls the cell every 5 seconds (`POST /internal/ledger`). One call carries both directions: the ids each side asks for, and the answers. An answer has the request's status, merge target, outcome, waits and whether its worker delivered; none of it is stored. Someone who names the id here is told only which ledger has it and its status, since their access to the other project is not checked; a wait that ends passes the outcome to the request that waited.
   - An id in both ledgers means this side's own request.
+  - Each id asked also carries the highest of the asking side's own requests waiting on it, which raises it there (w11773, [orchestrators.md](orchestrators.md#blockers-first)).
 
 ## 9. Rollout: each stage shippable and reversible
 

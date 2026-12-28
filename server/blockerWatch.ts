@@ -32,7 +32,7 @@ import { isOpen } from './work.ts';
 import { GAME_REPO } from './pairRuns.ts';
 import { findWork, unreadWork, type OwnLedger } from './peerLedger.ts';
 import { diskWaitIn, handUpClosedRef, handUpWaitRef, lastOpenLine, personWaitIn, personWaitOn, portalWaitIn, reportAt, requestWaitOf, siblingWaitOf, type WorkLive } from '../shared/workState.ts';
-import type { SessionInfo, WorkBlocker, WorkItem } from '../shared/types.ts';
+import type { SessionInfo, WorkBlocker, WorkItem, WorkRaise } from '../shared/types.ts';
 import type { RoomNow } from './placement.ts';
 import { steamShortIn } from '../shared/capacity.ts';
 import { awayLabels, awayLabelsOf, awayNote, failedNote, isAwayLeg, mergeRunners, nextRunnerPage, runnerListPaths, settleJobs, offlineByMachine, type Leg, type Runner as AwayRunner } from '../machine/awayRunners.ts';
@@ -114,7 +114,7 @@ const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { 
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'raiseBlockers' | 'groupPass' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
+    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'raiseBlockers' | 'outsideWaiters' | 'groupPass' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -1386,7 +1386,17 @@ export class BlockerWatch {
   /** w11534: this ledger as it answers the other half's questions (server/peerLedger.ts): by the same facts a wait here is judged by. */
   ownLedger(): OwnLedger {
     const f = this.facts(new Map(), new Map(), new Map());
-    return { work: this.d.store.work, delivered: (w, since, waiter) => f.deliveredSince!(w, since, waiter), reported: (w, since) => f.reportedSince!(w, since) };
+    return { work: this.d.store.work, delivered: (w, since, waiter) => f.deliveredSince!(w, since, waiter), reported: (w, since) => f.reportedSince!(w, since), waiters: this.outsideWaiters() };
+  }
+
+  /** w11773: a failure here raises nothing there, and never stops the lookups. */
+  private outsideWaiters(): ReadonlyMap<string, WorkRaise> | undefined {
+    try {
+      return this.d.orchestrators.outsideWaiters?.();
+    } catch (e) {
+      console.warn(`blockers first: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
+      return undefined;
+    }
   }
 
   private facts(ci: ReadonlyMap<string, CiState | undefined>, pr: ReadonlyMap<string, PrState | undefined>, health: ReadonlyMap<string, PrHealth | undefined>): BlockerFacts {
