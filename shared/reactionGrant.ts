@@ -123,11 +123,11 @@ const PUT_OFF =
   "(?:with)?hold(?:ing)?|wait(?:ing)?|halt(?:ing)?|postpon(?:e|ing)|delay(?:ing)?|defer(?:ring)?|paus(?:e|ing)|suspend(?:ing)?|freez(?:e|ing)|shelv(?:e|ing)|park(?:ing)?|block(?:ing)?|ignor(?:e|ing)|undo(?:ing)?|revert(?:ing)?|roll(?:ing)?\\s+(?:[\\w'’-]+\\s+){0,4}back|rethink(?:ing)?|reconsider(?:ing)?|think(?:ing)?\\s+(?:again|about|it over)|put(?:ting)?\\s+(?:[\\w'’-]+\\s+){0,4}(?:off|on\\s+hold)|tak(?:e|ing)\\s+(?:[\\w'’-]+\\s+){1,4}(?:back|out)|leav(?:e|ing)|keep(?:ing)?(?!\\s+(?:an\\s+eye|you|watch|track|going|looking|monitoring))|call(?:ing)?\\s+(?:[\\w'’-]+\\s+){0,4}off|push(?:ing)?\\s+(?:[\\w'’-]+\\s+){1,4}(?:back|(?:to|until)\\s+(?:next|later|tomorrow|\\w+day))|mov(?:e|ing)\\s+(?:[\\w'’-]+\\s+){1,4}to\\s+(?:next|later|tomorrow|\\w+day)|reschedul(?:e|ing)|revisit(?:ing)?|let(?:ting)?\\s+(?:[\\w'’-]+\\s+){1,5}(?:sit|rest|wait|lie)|sit(?:ting)?\\s+on|send(?:ing)?\\s+(?:[\\w'’-]+\\s+){1,3}back|giv(?:e|ing)\\s+(?:[\\w'’-]+\\s+){0,4}(?:another|more|some|a)\\s+(?:\\w+\\s+)?(?:time|while|minutes?|hours?|days?|weeks?)";
 /** More of them that also mean other things, so read only right behind "should I". */
 const ALSO_OFF =
-  "kill|bin|table|veto|retract|scrub|exclude|remove|pull|disable|avoid|prevent|refrain|reverse|unqueue|dequeue|sideline|mothball|back\\s+(?:[\\w'’-]+\\s+){0,4}(?:out|off)|turn\\s+(?:[\\w'’-]+\\s+){0,4}off|(?:turn|back)\\s+(?:off|out)|stay\\s+away|do\\s+without|do\\s+nothing|say\\s+no|bump|give\\s+up|reopen|never\\s+mind|schedule|come\\s+back\\s+to|against|no";
+  "kill|bin|table|veto|retract|scrub|exclude|remove|pull|disable|avoid|prevent|refrain|reverse|unqueue|dequeue|sideline|mothball|back\\s+(?:[\\w'’-]+\\s+){0,4}(?:out|off)|turn\\s+(?:[\\w'’-]+\\s+){0,4}off|(?:turn|back)\\s+(?:off|out)|stay\\s+away|do\\s+without|do\\s+nothing|say\\s+no|bump|give\\s+up|reopen|never\\s+mind|schedule|left|kept|come\\s+back\\s+to|against|no";
 /** A day it is put off to. */
 const WEEKDAY = '(?:mon|tues|wednes|thurs|fri|satur|sun)day';
 const PART = '(?:morning|afternoon|evening|night)';
-const A_DAY = `(?:on|next|for|until|till|by|this|it|them|that)\\s+${WEEKDAY}|${WEEKDAY}(?=\\s+${PART}|\\s*(?:[?.,!]|$))|next\\s+(?:week|month|sprint)|(?:over|at|on|after|this)\\s+(?:the\\s+)?weekend|after\\s+the\\s+(?:playtest|release|holidays?)|(?:this|in\\s+the|tomorrow)\\s+${PART}|tomorrow|tonight|at\\s+(?:noon|midnight|\\d{1,2}(?::\\d\\d|\\s*[ap]m))|in\\s+(?:\\d+|an?|one|two|three|a\\s+few|some)\\s+(?:minutes?|hours?|days?|weeks?)`;
+const A_DAY = `(?:on|next|for|until|till|by|this|it|them|that)\\s+${WEEKDAY}|${WEEKDAY}(?=\\s+${PART}|\\s*(?:[?.,!]|$))|next\\s+(?:week|month|sprint)|(?:over|at|on|after|this)\\s+(?:the\\s+)?weekend|after\\s+the\\s+(?:playtest|release|holidays?)|(?:this|in\\s+the|tomorrow)\\s+${PART}|tomorrow|tonight|overnight|(?:at|by)\\s+(?:the\\s+)?end\\s+of|during\\s+the|with\\s+${WEEKDAY}['’]s|${WEEKDAY}\\s+at|in\\s+(?:half\\s+an|a\\s+couple\\s+of)\\s+(?:minutes?|hours?|days?|weeks?)|at\\s+\\d{1,2}(?=\\s*(?:[?.,!]|$))|at\\s+(?:noon|midnight|\\d{1,2}(?::\\d\\d|\\s*[ap]m))|in\\s+(?:\\d+|an?|one|two|three|a\\s+few|some)\\s+(?:minutes?|hours?|days?|weeks?)`;
 const TURN_DOWN = 'declin(?:e|ing)|reject(?:ing)?|refus(?:e|ing)|turn(?:ing)?\\s+(?:\\w+\\s+)?down';
 const PAST = 'held|on\\s+hold|cancell?ed|stopped|skipped|dropped|withdrawn|abandoned|postponed|delayed|deferred|paused|suspended|shelved|parked|blocked|ignored|reverted|undone|put\\s+(?:off|on\\s+hold)|(?:left|kept)\\s+(?:open|waiting|as|for|alone|until|out)|pending|closed\\s+as\\s+cancell?ed';
 const ASKS_I = '(?:shall|should|may|can|could|must)\\s+(?:i|we)';
@@ -166,7 +166,7 @@ const PUTS_NOTHING_OFF = [
   String.raw`\bleave\s+(?:you\s+)?(?:a|the)\s+(?:\w+\s+)?(?:note|comment|link|message)\b`,
   String.raw`\bkeep\s+(?:[\w'’-]+\s+(?:posted|informed|updated)|the\s+(?:\w+\s+)?(?:branch|logs?|backup))\b`,
   // What happens without a yes, and how to say no.
-  String.raw`(?:\bif\s+not|\botherwise|\bif\s+you(?:['’]d|\s+would)\s+rather\s+not)\b${CLAUSE}`,
+  String.raw`(?:\bif\s+not(?=\s*,|\s+(?:i|we|then)\b)|\botherwise|\bif\s+you(?:['’]d|\s+would)\s+rather\s+not)\b${CLAUSE}`,
   String.raw`^(?:say|tell\s+me|let\s+me\s+know)\s+(?:so\s+)?if\s+(?:you(?:['’]d|\s+would)?\s+(?:rather|want|prefer|like)|not)\b${CLAUSE}`,
   String.raw`\bnot\s+(?:be\s+)?needed\b`,
 ].map((x) => new RegExp(x, 'gi'));
@@ -176,17 +176,17 @@ const NOT_LATER = /\b(?:rather\s+than|instead\s+of|not)\s+(?:later|tomorrow|wait
 const UNDOES = '(?:revert|undo|roll\\s+(?:\\w+\\s+)?back)';
 const TROUBLE = '\\bif\\s+(?:(?:it|this|that|anything|something|the\\s+\\w+)\\s+(?:fails|breaks|crashes|goes\\s+wrong)|needed|necessary)\\b';
 const AFTERWARDS = new RegExp(
-  `\\b(?:i|we|you)\\s+can\\s+(?:(?:always|still)\\s+)?(?:${UNDOES}|reopen|stop\\s+it\\s+(?:at\\s+)?any\\s*time)\\b(?:(?!\\b(?:but|so|though|although|and)\\b)[^,;])*|${TROUBLE}(?:(?!\\b(?:but|so|though|although|hold|wait)\\b)[^;])*?\\b${UNDOES}\\b|\\b${UNDOES}\\b[^,;]*?${TROUBLE}`,
+  `\\b(?:i|we|you)\\s+can\\s+(?:(?:always|still)\\s+)?(?:${UNDOES}|reopen|stop\\s+it\\s+(?:at\\s+)?any\\s*time)\\b(?:(?!\\b(?:but|so|though|although|and)\\b|\\s[-–—]\\s)[^,;:(])*|${TROUBLE}(?:(?!\\b(?:but|so|though|although|hold|wait)\\b)[^;])*?\\b${UNDOES}\\b|\\b${UNDOES}\\b[^,;]*?${TROUBLE}`,
   'gi',
 );
 /** "w5 is waiting for your approval" asks for it. */
-const WAITS_FOR_YOU = new RegExp(String.raw`\b(?:waits|wait|waiting|holding|hold|pending)\s+(?:(?:it|this)\s+)?(?:only\s+)?(?:(?:for|on)\s+${YOUR_YES}|(?:until|till)\s+you\s+(?:say|answer|approve|agree|tell))\b`, 'gi');
+const WAITS_FOR_YOU = new RegExp(String.raw`\b(?:waits|wait|waiting|holding|hold|pending)\s+(?:(?:it|this)\s+)?(?:only\s+)?(?:(?:for|on)\s+(?:(?:your|an?|the)\s+)?(?:go-ahead|go|ok|okay|yes|word|answer|approval|reply|confirmation|decision)\b(?!\s+(?:from|by|of|on)\b)|(?:for|on)\s+you\b(?!\s+to\b)|to\s+be\s+approved|(?:until|till)\s+you\s+(?:say|answer|approve|agree|tell|confirm))\b`, 'gi');
 const CANCELS_ACT = re(`\\b(?:${GIVE_UP})\\s+(?:[\\w'’-]+\\s+){0,4}(?:(?:re-?)?(?:deploy|restart)|job|release|build|run)\\b`);
 /** A thing put aside for a time, or taken out of one deploy, is not cancelled. */
 const FOR_A_TIME = /\b(?:for (?:now|today|the moment|a (?:while|bit))|today|tonight|tomorrow|this (?:week|time)|until|till|from (?:the|this|next|today['’]?s?))\b/i;
 const GIVES_IT_UP = re(`\\b(?:${GIVE_UP}|clos(?:e|ing))\\s+(?:it|this|that|them|both|these|those)\\b|\\b(?:it|this|that|they)\\s+be\\s+(?:cancell?ed|dropped|withdrawn|abandoned|closed)\\b`);
 /** The sentence that names the action says no to it, or that it is held. */
-const OWN_NO = /\b(?:do|should|would|ca|must)n['’]?t\b|\bwon['’]?t\b(?! (?:take|hurt|break|need|be)\b)|\bcannot\b|\bdecided against\b|\bnever mind\b|\bon hold\b|\b(?:held|paused|postponed|delayed|suspended|shelved|waits|waiting|holding|skipping|pausing)\b|\btoo (?:early|risky|soon)\b|\b(?:is|are) off\b|^no\b|\b(?:ask|check)\b.*\bbefore\b|\bon hold\b/i;
+const OWN_NO = /\b(?:do|should|would|ca|must)n['’]?t\b|\bwon['’]?t\b(?! (?:take|hurt|break|need)\b)|\bcannot\b|\b(?:am|i['’]m|be|vote|voted|decided|advise|recommend) against\b|\bnever mind\b|\bon hold\b|\b(?:held|paused|postponed|delayed|suspended|shelved|waits|waiting|holding|skipping|pausing)\b|\btoo (?:early|risky|soon)\b|\b(?:is|are) off\b|^no\b|\b(?:ask|check)\b.*\bbefore\b|\bon hold\b/i;
 const OWN_HELD = /\b(?:held|paused|on hold|postponed|waits|holding|skipping|too early|too risky|too soon|reopen|never mind)\b|\b(?:ask|check)\b.*\bbefore\b/i;
 /** The same for a close, whose reason often says "not": only a no right before the close itself. */
 const OWN_NO_CLOSE = /(?:\bnot\b(?! (?:needed|any|longer|only|just))|n['’]t\b|\bagainst\b|\bbefore\b.*\bnot\b)[^,;:]{0,40}\b(?:clos|cancel|drop|withdraw)/i;
@@ -202,7 +202,7 @@ const GOES_BY_VERB: Partial<Record<GateVerb, RegExp>> = {
   cell_start: /\bstart (?:it|that|this)\b/i,
   approve: /\b(?:start|run) (?:it|that|this)\b/i,
   deploy: /\b(?:start|run|ship|launch) (?:it|that|this)\b|\bkick (?:it|that|this) off\b|\b(?:put|roll|push|send) (?:it|this|that) (?:out|live)\b|\bgo live\b/i,
-  job: /\b(?:send|give|hand|pass) (?:it|this|that|them) (?:over )?to the ops worker\b|\b(?:queue|start|run) (?:it|this|that|them)\b/i,
+  job: /\b(?:send|give|hand|pass) (?:it|this|that|them) (?:over )?to the ops worker\b|\b(?:send|hand|pass) (?:it|this|that|them)(?: over| on)?(?=\W*$)|\b(?:queue|start|run) (?:it|this|that|them)\b/i,
 };
 
 const withoutReason = (s: string) => s.replace(/(?<=\S)[\s,]{1,9}(?:since|because|so that)\b[^,;?]*/gi, ' ');
@@ -213,15 +213,15 @@ const harmless = (s: string) => [AFTERWARDS, ...PUTS_NOTHING_OFF].reduce((x, p) 
 /** Whether a sentence of the message, other than the one that names the action, asks or offers to hold it back. */
 function holdsAll(s: string, verb: GateVerb, refs: readonly string[]): boolean {
   const question = s.includes('?');
-  let rest = s.replace(NOT_LATER, ' ').replace(WAITS_FOR_YOU, ' ');
+  let rest = s.replace(NOT_LATER, ' ');
   if (!question) {
     // "I will leave w6 as it is" is about another request.
     if (refs.length && !refs.some((r) => mentions(s, r)) && /\b(?:leav(?:e|ing)|keep(?:ing)?)\s+w\d+\s+(?:as\s+it\s+is|open|alone)\W*$/i.test(s)) return false;
-    rest = harmless(rest);
+    rest = harmless(rest.replace(WAITS_FOR_YOU, ' '));
   }
   if (ORDERS_HOLD.test(rest.trim())) return true;
   if (LEAD_NOT.test(rest) && (question || POINTS_AT.test(rest) || VERBS[verb](rest, []))) return true;
-  if (/\b(?:do|should|would)n['’]t\s+do\s+(?:it|this|that)\b/i.test(rest) || (ON_A_DAY.test(rest) && ASKING.test(rest))) return true;
+  if (/\b(?:do|should|would)n['’]t\s+do\s+(?:it|this|that)\b/i.test(rest) || (ON_A_DAY.test(rest) && ASKING.test(rest) && (question || GOES_AHEAD.test(rest) || VERBS[verb](rest, []) || (verb !== 'approve' && !!GOES_BY_VERB[verb]?.test(rest)) || /\b(?:rather|prefer|better|best|suggest|recommend|propose|plan)\b/i.test(rest)))) return true;
   if (LEAD_PUT_OFF.test(rest) || LEAD_GIVE_UP.test(rest) || LEAD_PASSIVE.test(rest)) return true;
   if (verb !== 'decline' && (LEAD_TURN_DOWN.test(rest) || (question && ASKED_DOWN.test(rest)))) return true;
   // The reason behind a proposal ("..., since it is not needed") is not what it asks.
@@ -240,11 +240,12 @@ const WHAT_HAPPENED = re(`^[^?;]{0,300}?,\\s*so\\s+(?=${ASKS_I}\\b)`);
 /** Whether the sentence that names the action asks to hold it back itself. */
 function holdsOwn(own: string, verb: GateVerb): boolean {
   const s = own.replace(WAITS_FOR_YOU, ' ');
-  if (LEAD_NOT.test(s) || LEAD_PUT_OFF.test(s) || (ON_A_DAY.test(s.replace(WHAT_HAPPENED, '')) && ASKING.test(s))) return true;
+  if (verb !== 'close_cancelled' && (verb === 'close_done' ? PUTS_OFF : HOLDS_BACK).test(s)) return true;
+  if (LEAD_NOT.test(s) || LEAD_PUT_OFF.test(s) || (ON_A_DAY.test(withoutReason(s).replace(WHAT_HAPPENED, '')) && ASKING.test(s))) return true;
   if (verb.startsWith('close') && OWN_NO_CLOSE.test(s)) return true;
   if (verb === 'close_cancelled') return CANCELS_ACT.test(s) || (FOR_A_TIME.test(s) && ASKING.test(s)) || /\bpostponed\b|\btoo (?:early|risky|soon)\b|\b(?:ask|check)\b.*\bbefore\b/i.test(s);
   if (LEAD_GIVE_UP.test(s) || LEAD_PASSIVE.test(s) || (verb !== 'decline' && LEAD_TURN_DOWN.test(s))) return true;
-  return verb === 'close_done' ? OWN_HELD.test(s) : OWN_NO.test(withoutReason(s));
+  return verb === 'close_done' ? OWN_HELD.test(withoutReason(s)) : OWN_NO.test(withoutReason(s));
 }
 
 const YOUR_SAY = new RegExp(String.raw`\b(?:before|once|when|after|until|unless)\s+(?:you|i\s+have\s+your)\b|\bwithout\s+your\b|\b(?:wo|do)n['’]t\b(?=.*\b(?:without|before|until|unless)\s+you)|\bnot\b(?=.*\b(?:without|before|until|unless)\s+you)`, 'gi');
@@ -254,8 +255,9 @@ function saysGo(s: string, verb: GateVerb, refs: readonly string[]): boolean {
   return (verb !== 'job' && VERBS[verb](s.replace(/\bgo ahead\b/gi, ' '), refs)) || GOES_AHEAD.test(s) || !!GOES_BY_VERB[verb]?.test(s);
 }
 
-/** Whether a sentence speaks of a hold in any way, so that a "go ahead" beside it may mean that hold. */
-const speaksOfHold = (s: string) => ASKED.test(harmless(s.replace(NOT_LATER, ' ').replace(WAITS_FOR_YOU, ' '))) || ORDERS_HOLD.test(s);
+
+const HOLD_TOLD = re(`\\b(?:waits|holds|${GIVE_UP}|${PUT_OFF}|held|on\\s+hold|postponed|delayed|deferred|paused|suspended|shelved|parked|clos(?:e|ing))\\b`);
+const tellsHold = (s: string) => HOLD_TOLD.test(harmless(s.replace(NOT_LATER, ' ').replace(WAITS_FOR_YOU, ' '))) || ORDERS_HOLD.test(s);
 
 /** Whether a sentence that gives something up asks for just the close as cancelled of `refs`, which `named` names. */
 function cancelsJust(s: string, refs: readonly string[], named: string): boolean {
@@ -308,7 +310,7 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
   const asked: GateVerb = g.yes ? need.verb : 'approve';
   const all = askedIn(g.text);
   // "Shall I go ahead and close w5?" is a yes to the close, not to an approval.
-  const names = (x: string) => refs.every((r) => mentions(x, r)) && verb(x.replace(/\bgo ahead and\b/gi, ' '), refs);
+  const names = (x: string) => refs.every((r) => mentions(x, r)) && verb(x, refs) && verb(x.replace(/\bgo ahead and\b/gi, ' '), refs);
   const seen = new Map<string, boolean>();
   const holds = (x: string) => {
     if (!seen.has(x)) seen.set(x, holdsAll(x, asked, refs));
@@ -324,10 +326,13 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
     if (rest.some((x) => holds(x) && !(asked === 'close_cancelled' && cancelsJust(x, refs, plain)))) return false;
     // A plain statement ("w5 still needs your approval.") proposes nothing: another sentence must say go to it. When that one
     // does not name the action ("Shall I go ahead?"), a hold told beside it may be what it means.
-    if ((own.length ? own : [plain]).some((x) => ASKING.test(x))) return true;
+    const named = (x: string) => asked !== 'job' && VERBS[asked](x.replace(/\bgo ahead\b/gi, ' '), refs) && !/\bthen\W*$/i.test(x);
+    const told = (x: string) => tellsHold(x) && !(asked === 'close_cancelled' && cancelsJust(x, refs, plain));
     const go = rest.filter((x) => saysGo(x, asked, refs));
-    const named = (x: string) => asked !== 'job' && VERBS[asked](x.replace(/\bgo ahead\b/gi, ' '), refs);
-    return go.some(named) || (go.length > 0 && !rest.some((x) => !go.includes(x) && speaksOfHold(x)));
+    const points = rest.filter((x) => x.includes('?') && GOES_AHEAD.test(x) && !named(x));
+    if (points.length && rest.some((x) => !points.includes(x) && told(x))) return false;
+    if ((own.length ? own : [plain]).some((x) => ASKING.test(x))) return true;
+    return go.some(named) || (go.length > 0 && !rest.some((x) => !go.includes(x) && told(x)));
   });
 }
 
