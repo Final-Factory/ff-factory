@@ -114,7 +114,7 @@ const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { 
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
+    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'raiseBlockers' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -238,6 +238,7 @@ export const BLOCKER_STUCK_MS = 10 * 60_000;
 export class BlockerWatch {
   private timer?: NodeJS.Timeout;
   private slotTimer?: NodeJS.Timeout;
+  private raiseTimer?: NodeJS.Timeout;
   private busy = false;
   private busySince = 0;
   private phase = '';
@@ -317,12 +318,16 @@ export class BlockerWatch {
     this.timer.unref?.();
     this.slotTimer = setInterval(() => this.slotLook(), SLOT_LOOK_MS);
     this.slotTimer.unref?.();
+    // w11770: apart from the tick, which can take minutes: a raise whose reason is gone ends within one.
+    this.raiseTimer = setInterval(() => this.raiseLook(), EVERY_MS);
+    this.raiseTimer.unref?.();
     return this;
   }
 
   close() {
     clearInterval(this.timer);
     clearInterval(this.slotTimer);
+    clearInterval(this.raiseTimer);
   }
 
   /**
@@ -534,6 +539,16 @@ export class BlockerWatch {
     setImmediate(() => void this.tick());
   }
 
+  /** w11770: which requests go at the priority of what waits on them, now. */
+  private raiseLook(): [string, string][] {
+    try {
+      return this.d.orchestrators.raiseBlockers?.() ?? [];
+    } catch (e) {
+      console.warn(`blockers first: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
+      return [];
+    }
+  }
+
   /**
    * w10898: the workers asleep for an ffu build slot, looked at apart from tick(): their wait is judged on what the portal
    * holds in memory, while a tick reads GitHub for every CI and pull request wait first. On 2026-12-25 those ticks took 195
@@ -633,6 +648,8 @@ export class BlockerWatch {
       await breathe();
       // w2433: requests Blocked on a machine offline past ledger.offlineNoticeMinutes under their workers are named to the dispatcher.
       for (const id of this.d.orchestrators.noticeLongOffline?.() ?? []) did.set(id, 'named to the dispatcher: its machine has been offline long');
+      // w11770: what others wait on goes at their priority, before the CI queue and the open pull request limit order their waits.
+      for (const [id, why] of this.raiseLook()) did.set(id, why);
       // w9701: trunk-red holds set or cleared, and held runs cancelled, before the holds are read below.
       this.phase = 'trunkWatch';
       await this.d.trunkWatch?.tick().catch((e: Error) => console.log(`trunk hold: ${e.message}`));

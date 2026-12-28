@@ -1,4 +1,5 @@
 import { machineRunEnv, type MachineRunEnv } from './secrets.ts';
+import { priorityText } from '../shared/effectivePriority.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { sdkExtras, toolsOf } from './toolManifest.ts';
 import { poolHeld } from './sessions.ts';
@@ -1032,7 +1033,7 @@ ${a.charter}
           // Before w527 an approved request had its own worker; now its ledger request carries the status.
           const s = !w && d.sessionId ? this.store.sessions.get(d.sessionId) : undefined;
           const work = w
-            ? `\n  ${w.id} [${w.status}${w.priority !== 'normal' ? `, ${w.priority}` : ''}]${w.prs?.length ? ` PRs ${w.prs.map((p) => `#${p.number} ${p.state}`).join(', ')}` : ''}; last outcome: ${clip(w.outcome ?? '(none yet)', 800)}`
+            ? `\n  ${w.id} [${w.status}${priorityText(w) !== 'normal' ? `, ${priorityText(w)}` : ''}]${w.prs?.length ? ` PRs ${w.prs.map((p) => `#${p.number} ${p.state}`).join(', ')}` : ''}; last outcome: ${clip(w.outcome ?? '(none yet)', 800)}`
             : d.workId
               ? `\n  handled under ${d.workId}`
               : '';

@@ -2,6 +2,7 @@
 // work ledger (filing, the dispatcher's decisions, the replies people's orchestrators get), each chat's budget between
 // its person's messages, and where the harness's messages about work and workers go. server/agents.ts builds their
 // options and tool belts on top of this; the rules that are not the model's to decide live here.
+import { blockerRaises, effectivePriority, priorityText, raisedWhy } from '../shared/effectivePriority.ts';
 import { exceptProblem } from './machineDrain.ts';
 import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
@@ -141,7 +142,7 @@ import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
-import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { firstStart, hadWorker, limitedRepoOf, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
@@ -3824,7 +3825,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
     const agent = needsOf(w) === 'agent';
     const facts = this.roomNow();
-    const room = roomIds(facts, needsOf(w), w.priority, w.id);
+    const room = roomIds(facts, needsOf(w), effectivePriority(w), w.id);
     const where = room.length ? `${agent ? 'Agent slots' : 'Room'} now: ${room.join(', ')}.` : `No computer has ${agent ? 'an agent slot' : 'room'} now: it stays Queued, and the capacity ping names it when one frees.`;
     const on = h.to ? `on ${h.to}` : 'on another computer';
     const how = agent
@@ -7211,7 +7212,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         );
       }
       // Held computers, and those placement.minPriority reserves above its priority (w1643), with room it may not use.
-      const held = [unusableText({ ...facts, held: facts.held.filter((h) => !needs.length || needs.includes(h.id)), reserved: (facts.reserved ?? []).filter((r) => !needs.length || needs.includes(r.id)) }, kind, w.priority, w.id), ...(fitting.short ? [fitting.short] : []), ...fitting.unfit.map((u) => `${u.id} has room but cannot take it: ${u.why}`), ...holds.map((h) => h.why), ahead.length ? `${ahead.join(', ')} ${ahead.length > 1 ? 'have' : 'has'} room, but ${aheadText(share!)}` : ''].filter(Boolean).join('; ');
+      const held = [unusableText({ ...facts, held: facts.held.filter((h) => !needs.length || needs.includes(h.id)), reserved: (facts.reserved ?? []).filter((r) => !needs.length || needs.includes(r.id)) }, kind, effectivePriority(w), w.id), ...(fitting.short ? [fitting.short] : []), ...fitting.unfit.map((u) => `${u.id} has room but cannot take it: ${u.why}`), ...holds.map((h) => h.why), ahead.length ? `${ahead.join(', ')} ${ahead.length > 1 ? 'have' : 'has'} room, but ${aheadText(share!)}` : ''].filter(Boolean).join('; ');
       // w1863: a leg for named computers of a request whose own worker carries on elsewhere ("queued for capacity on m5 … I
       // start a timing worker there when a slot frees"). It was the request's status, so the next message to that worker
       // (linkWorker: active) dropped it, and w1789's and w1785's m5 legs waited 8 hours unseen. Now it is its own entry.
@@ -8210,7 +8211,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const r = repo.toLowerCase();
     const out: { request: string; priority?: WorkPriority; ref: string; pr: number; head?: string; at: string; trunkFix?: boolean; recheck?: boolean; lastRead?: string }[] = [];
     const seen = new Set<string>();
-    const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(b.priority) - priorityIndex(a.priority));
+    const ws = [...this.store.work.values()].filter((w) => w.status === 'blocked' && w.blocked && w.blocked.by !== 'ledger cleanup').sort((a, b) => priorityIndex(effectivePriority(b)) - priorityIndex(effectivePriority(a)));
     const facts = this.trunkFixFacts(repo);
     for (const w of ws) {
       for (const g of gatesOf(w)) {
@@ -8223,7 +8224,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const recheck = !!g.mergeOnGreen?.recheck;
         out.push({
           request: w.id,
-          ...(w.priority ? { priority: w.priority } : {}),
+          priority: effectivePriority(w),
           ref: g.ref,
           pr,
           ...(g.head ? { head: g.head } : {}),
@@ -9861,6 +9862,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     leg.overlaps = findOverlaps({ keys: leg.keys, title: leg.title }, this.pool(leg.id)).filter((o) => o.ref !== w.id);
     this.stamp(leg, `filed by FF Factory for worker ${sessionId} on ${w.id} (w1969 timed_place) from ${x.from}: queued for ${x.needs.join(' > ')}, the computers of the timing order (w2055: idle first, then pre-emption, then by priority): ${x.why}`);
     this.store.putWork(leg);
+    this.raiseBlockers({ ping: false });
     this.gatherForDispatcher(w.requestedBy, requestNotice(leg, this.blockingOverlaps(leg)));
     return leg;
   }
@@ -10239,6 +10241,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     p.overlaps = findOverlaps({ keys: p.keys, title: p.title }, this.pool(p.id)).filter((o) => o.ref !== w.id);
     this.stamp(p, `filed by FF Factory for worker ${sessionId} on ${w.id} (w1945 request_pair): ${pairText(pair)}; counts against no limit`);
     this.store.putWork(p);
+    this.raiseBlockers({ ping: false });
     this.gatherForDispatcher(w.requestedBy, requestNotice(p, this.blockingOverlaps(p)));
     return p;
   }
@@ -12693,6 +12696,38 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!r) return true;
     const game = (repoSlug(this.d.cfg.repo.url) ?? 'Final-Factory/FinalFactory').toLowerCase();
     return (r === game || r.endsWith(`/${game}`) || r.endsWith(`:${game}`) || game.endsWith(`/${r}`));
+  }
+
+  // ---------------------------------------------------------------- blockers first (w11770, shared/effectivePriority.ts)
+
+  /**
+   * Work out which requests go at the priority of what waits on them, and keep it on each (`raised`). Its own priority is
+   * never written. Changes no status, gate, hold or approval: a raised request starts only when it could have anyway.
+   * The blocker watch calls it each minute and the capacity ping before it orders the queue (`ping: false`: that ping already
+   * goes by the new order, so no second one is due). Off: placement.raiseBlockers.
+   */
+  raiseBlockers(o: { ping?: boolean } = {}): [string, string][] {
+    const open = [...this.store.openWork.values()];
+    const raises = this.d.cfg.placement?.raiseBlockers === 'off' ? new Map<string, WorkRaise>() : blockerRaises(open, (id) => this.store.work.get(id));
+    const did: [string, string][] = [];
+    let queued: string | undefined;
+    for (const w of open) {
+      const next = raises.get(w.id);
+      const was = w.raised;
+      if (was?.to === next?.to && was?.by === next?.by && was?.through === next?.through) continue;
+      const before = effectivePriority(w);
+      if (next) w.raised = next;
+      else delete w.raised;
+      this.store.putWork(w);
+      const now = effectivePriority(w);
+      if (now === before) continue;
+      const why = raisedWhy(w);
+      did.push([w.id, why ? `goes at ${now}, its own is ${w.priority}: ${why}` : `goes at its own priority again, ${now}: nothing higher waits on it`]);
+      if (w.status === 'queued' && atLeast(now, before)) queued ??= w.id;
+    }
+    for (const [id, why] of did) console.log(`blockers first: ${id} ${why}`);
+    if (queued && o.ping !== false) this.capacityMayHaveFreed(`${queued} goes at a higher priority: others wait on it`);
+    return did;
   }
 
   // ---------------------------------------------------------------- the open pull request limit (w11690, server/openPrLimit.ts)
@@ -15229,14 +15264,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       parked.sort((a, b) => ledgerOrder(a.w, b.w));
       console.warn(`ledger: pair run blocked on a computer or time while room stands: ${parked.map((f) => `${f.w.id} (${f.on.join(', ')})`).join('; ')}`);
       this.toDispatcher(
-        `[ledger] WRONG STATE: a pair run waits on a named computer or hour while computers it can run on have room (w4925: strict priority, any OS): ${parked.map((f) => `${f.w.id} "${clip(f.w.title, 80)}" (${names(f.w.requesters)}, ${f.w.priority}; ${pairText(f.w.pair!)}; room on ${f.on.join(', ')})`).join('; ')}. Start each now (start_agent with its work_id, sandbox alone for one leg, pair_sandboxes for more), unless a person asked it to wait: then say so with decide_work block and override_gate quoting their words.`,
+        `[ledger] WRONG STATE: a pair run waits on a named computer or hour while computers it can run on have room (w4925: strict priority, any OS): ${parked.map((f) => `${f.w.id} "${clip(f.w.title, 80)}" (${names(f.w.requesters)}, ${priorityText(f.w)}; ${pairText(f.w.pair!)}; room on ${f.on.join(', ')})`).join('; ')}. Start each now (start_agent with its work_id, sandbox alone for one leg, pair_sandboxes for more), unless a person asked it to wait: then say so with decide_work block and override_gate quoting their words.`,
       );
     }
     if (!flagged.length) return parked.map((f) => f.w.id);
     flagged.sort((a, b) => ledgerOrder(a.w, b.w)); // by priority, then oldest (w1099)
     console.warn(`ledger: queued while a computer has room: ${flagged.map((f) => `${f.w.id} (${f.on.join(', ')})`).join('; ')}`);
     this.toDispatcher(
-      `[ledger] WRONG STATE: queued for capacity while a computer that could take it has room: ${flagged.map((f) => `${f.w.id} "${clip(f.w.title, 80)}" (${names(f.w.requesters)}, ${f.w.priority}; ${needsOf(f.w) === 'agent' ? 'an agent slot (it needs no editor)' : 'room'} on ${f.on.join(', ')}${f.leg ? `; its leg there: ${clip(f.leg, 160)}` : ''})`).join('; ')}. Queued means no free place. Start each now (start_agent with its work_id${flagged.some((f) => f.leg) ? '; for a leg, in a FREE sandbox on the computer named, while its own worker carries on' : ''}), or decide_work block it on what it really waits for (another request, a deploy, a machine, a lock, a time, CI), or queue it again with needs naming the only computers that can take it${flagged.some((f) => f.leg) ? ' (a leg nobody needs: decide_work queue with drop_leg and its needs)' : ''}.`,
+      `[ledger] WRONG STATE: queued for capacity while a computer that could take it has room: ${flagged.map((f) => `${f.w.id} "${clip(f.w.title, 80)}" (${names(f.w.requesters)}, ${priorityText(f.w)}; ${needsOf(f.w) === 'agent' ? 'an agent slot (it needs no editor)' : 'room'} on ${f.on.join(', ')}${f.leg ? `; its leg there: ${clip(f.leg, 160)}` : ''})`).join('; ')}. Queued means no free place. Start each now (start_agent with its work_id${flagged.some((f) => f.leg) ? '; for a leg, in a FREE sandbox on the computer named, while its own worker carries on' : ''}), or decide_work block it on what it really waits for (another request, a deploy, a machine, a lock, a time, CI), or queue it again with needs naming the only computers that can take it${flagged.some((f) => f.leg) ? ' (a leg nobody needs: decide_work queue with drop_leg and its needs)' : ''}.`,
     );
     return [...flagged.map((f) => f.w.id), ...parked.map((f) => f.w.id)];
   }
@@ -15284,6 +15319,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       while (this.capacityWakes.length && now - this.capacityWakes[0] > 3_600_000) this.capacityWakes.shift();
       // By priority, then started work that runs only on named computers (w2049), then oldest (capacityOrder): the order the
       // dispatcher should start them in (w1099: a high nightly run first). Low comes after normal, and still starts when it fits.
+      this.raiseBlockers({ ping: false });
       const queued = [...this.store.work.values()].filter(waitsForRoom).sort(capacityOrder);
       // w4620: a higher-priority request ahead of an older lower one is logged once, naming both (strict priority)
       const jumps = priorityJumps(queued);
@@ -15324,7 +15360,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       // Too soon after the last wake, or too many this hour: wait until one is allowed rather than dropping it. w1944: urgent
       // work that fits is not held by the hourly cap, only by the gap.
-      const hourly = this.capacityWakes.length >= CAPACITY.perHour && !usable.some((w) => atLeast(w.priority, 'urgent')) ? this.capacityWakes[0] + 3_600_000 - now : 0;
+      const hourly = this.capacityWakes.length >= CAPACITY.perHour && !usable.some((w) => atLeast(effectivePriority(w), 'urgent')) ? this.capacityWakes[0] + 3_600_000 - now : 0;
       const wait = Math.max((this.capacityWakes.at(-1) ?? 0) + CAPACITY.gapMs - now, hourly);
       if (wait > 0 && usable.length) {
         if (hourly > 0) console.log(`ledger: capacity ping waits ${Math.round(wait / 1000)} s: ${this.capacityWakes.length} this hour (at most ${CAPACITY.perHour}); fitting ${usable.map((w) => w.id).join(', ')}`);
@@ -15353,7 +15389,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         const line = (w: WorkItem) => {
           const rn = roomNeeds(w);
           const legText = w.status !== 'queued' && w.legs?.length ? `; a leg, its own worker elsewhere: ${clip(w.legs.map((l) => l.what).join('; '), 120)}` : '';
-          return `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}${rn?.length ? `; needs ${rn.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${legText}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
+          return `${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${priorityText(w)}${rn?.length ? `; needs ${rn.join(' or ')}` : ''}${needsOf(w) === 'agent' ? '; needs only an agent slot' : ''}${startedPinned(w) ? '; started, runs only there' : ''}${legText}${w.pair ? `; ${pairText(w.pair)}: start its legs together, e.g. on ${pairRoom(w, fit(w).ids, facts.fit).pick?.join(' + ')} (start_agent with pair_sandboxes)${w.pair.warm ? `; ${warmText(w.pair.warm)}` : ''}` : ''})`;
         };
         // w10898: a computer with an agent slot may take no FFU build (its disk, its build slots): said beside its room.
         const noFfu = queued.some((w) => isFfuCargoWork(w)) ? [...new Set([...facts.game, ...facts.agent])].filter((id) => facts.fit?.[id]?.cargoShort || facts.fit?.[id]?.ffuSlotsFull) : [];

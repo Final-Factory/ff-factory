@@ -673,6 +673,7 @@ export class Store {
     if (this.portalOnly) w.ledger = 'portal';
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
+    if (w.raised && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') delete w.raised;
     // w11163: an owner's load-test yes ends with its request, so a reopen needs a new one.
     if (w.loadTestYes && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') {
       delete w.loadTestYes;

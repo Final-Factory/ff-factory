@@ -6,6 +6,7 @@ const PRIORITY_CHOICES: readonly WorkPriority[] = ['frantic', 'urgent', 'high', 
 import { decisionOf } from '../../../shared/decision';
 import { latestLine } from '../../../shared/latestLine';
 import { api } from '../api';
+import { effectivePriority, raisedWhy } from '../../../shared/effectivePriority';
 import { isMine, ledgerOrder } from '../../../shared/workOrder';
 import { WORK_LIVE_LABEL, WORK_LIVE_STATES, liveCounts, type WorkLive, type WorkLiveState } from '../../../shared/workState';
 import { gatesName, gatesOf } from '../../../shared/blockers';
@@ -773,6 +774,8 @@ const WorkRow = memo(function WorkRow({
   const s = w.source;
   const delivery = open ? deliveryLine(w) : '';
   // w4238: another owner's waiting question this owner may answer for them; its card is on the Waiting on input tab.
+  const raised = isOpenWork(w) || w.status === 'stalled' ? raisedWhy(w) : undefined;
+  const goesAt = effectivePriority(w);
   const forOwner = live?.state === 'waiting' || w.question || w.flag ? ownerAnswersFor(w, live, app.me, app.owners)?.join(' and ') : undefined;
   return (
     <div id={workRowId(w.id)} className={`run-row work-row${open ? ' open' : ''}${flash ? ' work-row-flash' : ''}`} data-testid={`work-${w.id}`} data-from-link={fromLink || undefined}>
@@ -827,7 +830,7 @@ const WorkRow = memo(function WorkRow({
             ) : null}
             {isMine(w, app.me?.userId) ? <span className="tone-blue" data-testid="work-yours"> · yours</span> : null}
             {w.triage && w.triage.class !== 'needs-human' ? <span> · {triageLabel[w.triage.class]}</span> : null}
-            {w.priority === 'frantic' || w.priority === 'urgent' || w.priority === 'high' ? <span className="tone-amber"> · {w.priority}</span> : w.priority === 'low' ? <span className="dim" data-testid={`work-low-${w.id}`}> · low</span> : null}
+            {raised ? <span className={goesAt === 'normal' ? undefined : 'tone-amber'} data-testid={`work-raised-${w.id}`}> · {goesAt}: {raised}</span> : w.priority === 'frantic' || w.priority === 'urgent' || w.priority === 'high' ? <span className="tone-amber"> · {w.priority}</span> : w.priority === 'low' ? <span className="dim" data-testid={`work-low-${w.id}`}> · low</span> : null}
             {w.flag ? <span className="tone-amber"> · {FLAG_LABEL[w.flag.kind].toLowerCase()}</span> : null}
             {forOwner ? <span className="tone-blue" data-testid={`work-for-owner-${w.id}`}> · you may answer for {forOwner}</span> : null}
             <CostChip id={w.id} summary={spend} />
@@ -916,6 +919,12 @@ const WorkRow = memo(function WorkRow({
               </select>
               <br />
               <span className="dim">Every queue takes frantic, then urgent, high, normal and low, oldest first within one; low still starts whenever nothing above it fits.</span>
+              {raised && (
+                <>
+                  <br />
+                  <span className="dim">It goes at {goesAt} now, because {raised}. It goes back to {w.priority} by itself when nothing higher waits on it.</span>
+                </>
+              )}
             </p>
           )}
           {w.triage && (

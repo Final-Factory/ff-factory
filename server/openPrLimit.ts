@@ -3,6 +3,7 @@
 // lands before new work begins (lothsahn, 2026-12-27: "Let's do your recommendations including limiting the number of open
 // prs"). This file decides; Orchestrators.openPrPass and openPrStart hold and release.
 
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import { readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, priorityRank, type WorkItem } from '../shared/types.ts';
@@ -216,8 +217,8 @@ export function planOpenPrs(x: {
   const kept = room ? order.filter((w) => had(w) && !heldOn(w)) : [];
   // By priority, then the least recently let go. One kept free takes a place only from those of its priority or lower.
   const again: WorkItem[] = [];
-  for (const w of order.filter((o) => had(o) && heldOn(o)).sort((a, b) => priorityRank(b.priority) - priorityRank(a.priority) || (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0))) {
-    if (kept.filter((k) => atLeast(k.priority, w.priority)).length + again.length < room) again.push(w);
+  for (const w of order.filter((o) => had(o) && heldOn(o)).sort((a, b) => priorityRank(effectivePriority(b)) - priorityRank(effectivePriority(a)) || (x.last.get(a.id) ?? 0) - (x.last.get(b.id) ?? 0))) {
+    if (kept.filter((k) => atLeast(effectivePriority(k), effectivePriority(w))).length + again.length < room) again.push(w);
   }
   const fresh = order.filter((w) => !had(w)).slice(0, room);
   const recent = kept.filter((k) => now - (x.last.get(k.id) ?? 0) < OPEN_PR_TURN_MS).length;

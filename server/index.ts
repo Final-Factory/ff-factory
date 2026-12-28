@@ -1,4 +1,5 @@
 // First (w5525): everything the portal prints reaches the journal redacted (server/journalRedact.ts).
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import './journalRedactStart.ts';
 // Then (w10982): the Node report the Claude SDK asks for with each query is built once, here.
 import './reportStart.ts';
@@ -1494,7 +1495,7 @@ const timedRuns = new TimedRuns({
     r.requests
       .map((id) => store.work.get(id))
       .filter((w): w is WorkItem => !!w && isOpen(w))
-      .reduce((a, w) => (priorityIndex(w.priority) > priorityIndex(a) ? w.priority : a), 'low' as WorkPriority),
+      .reduce((a, w) => (priorityIndex(effectivePriority(w)) > priorityIndex(a) ? effectivePriority(w) : a), 'low' as WorkPriority),
 });
 agents.timedRuns = timedRuns;
 // w4620: a request raised while its run waits on a daemon moves that run up within a minute

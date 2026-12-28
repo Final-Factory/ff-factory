@@ -1,4 +1,5 @@
 import { WORK_PRIORITIES, type AgentIntegrity, type BenchLock, type BenchQueueReport, type PlayerCacheReport, type UnitySlotsReport, type WorkItem, type WorkPair, type WorkPriority } from '../shared/types.ts';
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import type { SteamClient } from '../shared/steam.ts';
 import { windowLacks, type DesktopSession } from '../shared/desktop.ts';
 import { admitsPriority, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, minPriorityText, MIN_PRIORITIES, reservedText, pairRoom, ROOM_STAND_MS, unfitWhy, legacyUnfitWhy, type MinPriority, type ReservedRoom, type RoomFit } from '../shared/capacity.ts';
@@ -241,7 +242,7 @@ const ORDER: readonly WorkPriority[] = WORK_PRIORITIES;
 
 /** The lowest priority among `work` (what a move must let in, w1643), or undefined for none. */
 export const lowestPriority = (work: readonly { priority: WorkPriority }[]): WorkPriority | undefined =>
-  work.reduce<WorkPriority | undefined>((a, w) => (a === undefined || ORDER.indexOf(w.priority) < ORDER.indexOf(a) ? w.priority : a), undefined);
+  work.reduce<WorkPriority | undefined>((a, w) => (a === undefined || ORDER.indexOf(effectivePriority(w)) < ORDER.indexOf(a) ? effectivePriority(w) : a), undefined);
 
 /** The placement settings for work of `priority` (w1643): the same, with the priority minPriority is read against. */
 export const forPriority = (prefs: PlacementPrefs, priority: WorkPriority | undefined): PlacementPrefs => (priority ? { ...prefs, priority } : prefs);
@@ -1258,7 +1259,7 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
   const ids: string[] = [];
   const unfit: { id: string; why: string }[] = [];
   const first = r.ffuAgent?.length && w.needs === 'agent' && !w.pair && isFfuCargoWork(w) ? r.ffuAgent : []; // w11648
-  for (const id of [...roomIds(r, w.needs ?? 'game', w.priority, w.id), ...first]) {
+  for (const id of [...roomIds(r, w.needs ?? 'game', effectivePriority(w), w.id), ...first]) {
     if (want?.length && !want.includes(id.toLowerCase())) continue;
     const why = unfitWhy(w, id, r.fit, needs);
     if (why) unfit.push({ id, why });

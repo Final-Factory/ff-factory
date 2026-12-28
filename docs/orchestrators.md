@@ -1789,6 +1789,36 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
 
 The 24 hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
 
+### Blockers first
+
+A request that open requests wait on goes at the highest priority waiting on it, through chains of any length (w11770,
+lothsahn: "Yes, build all three parts"). `shared/effectivePriority.ts` decides; `Orchestrators.raiseBlockers` keeps the
+result on the request as `raised`, each minute (on its own timer) and before each capacity ping.
+
+- **Its own priority is never changed.** The raise goes by itself, within about a minute, when nothing higher waits. The
+  dashboard row and `list_work` show both: "urgent, raised from normal: w12 (urgent) waits on it through w34".
+- **The waits that count**: another request finishing or reporting; a lock's holder; a pull request merging, or its CI,
+  when another open request owns it; a request's own pair runs and timed legs. Gates that a stall or a CI hold set aside
+  count too. Waits on a time, computer, deploy, account, disk or build slot name no request, so they raise nothing. What a
+  worker only says it waits on does not count until it is a gate. Nor does a wait on a request in the other portal's ledger:
+  each portal raises only its own requests.
+- **Who lends a priority**: every open request, but not a stalled one nor one whose approval is pending. Those still pass
+  on what waits on them.
+- **Loops end**: each request is passed once, highest priority first, and nothing rises above the highest in its chain.
+- **It lifts nothing.** Holds, dates, questions, approvals and gates stay. A raised request starts only when it could have
+  started anyway, sooner in line. A computer that `placement.minPriority` keeps for higher work does take it, as it would
+  after a raise by hand. What a started request waits on is exempt from the open pull request limit as before.
+- **`frantic` passes down too**, as it is kept for releases and what they wait on. In the CI queue a frantic run goes
+  before all others, so many blockers of one frantic request can hold lower runs back; the queue's own limits on that
+  still apply. Replayed on two weeks of ffu's pull requests with made-up priorities, passing it down as `urgent` instead
+  moved no start. `scripts/blockers-first-replay.ts` does this, and replays a saved ledger's own priorities and waits.
+- **What goes by it**: the capacity ping and the ledger's order, computer placement and reservations, pair and timed leg
+  holds, taking a sandbox from lower work and keeping one, messages waiting for an agent slot, bench and Unity slot
+  marks, timed runs, ffu build slots, the CI queue, and places under the open pull request limit.
+- **What stays on its own priority**: broken-main detection (there `frantic` marks a fix, it does not order a queue), the
+  portal deploy's quiet window, the time a person's card is under review, and every rule that writes a priority.
+- **Off switch**: `set_app_config placement.raiseBlockers "off"`, live; the next look ends every raise. `"on"` is the default.
+
 ### A repo-wide CI hold (w7945)
 
 On 2026-12-03 about 30 queued Final-Factory/ffu PR runs were cancelled so that ffu #1605, #1606 and #1607 would go
