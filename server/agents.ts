@@ -92,6 +92,7 @@ import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnl
 import { ghRpc } from './ghThrottleHub.ts';
 import { clashCheckOn, rpcPr } from './clashCheck.ts';
 import { mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
+import { evalAgyRpc } from './evalAgy.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
 import { CONTEXT_PORTAL_EVENTS, readPortalLogs, readTranscriptTail, realJournal, type PortalLogsDeps, type PortalLogsInput } from './portalLogs.ts';
@@ -1845,6 +1846,16 @@ export class Agents {
           log: (line) => console.log(line),
         });
       },
+      // w11759: only the daemon gets this answer, for the one script it runs from its own deployed code (machine/evalRuns.ts).
+      evalAgy: (info, args) =>
+        evalAgyRpc(args, {
+          session: info.id,
+          sandboxWorker: info.kind !== 'standing' && !!info.machineSandbox,
+          open: [...this.workOf(info.id)].filter((w) => isWith(w, info.id) && WORK_OPEN.includes(w.status)).map((w) => w.id),
+          untrusted: this.untrustedWorkOf(info.id),
+          person: this.tokenUserOf(info.id) ?? info.requestedBy?.userId,
+          log: (line) => console.log(line),
+        }),
       handlersFor: (info, m) => {
         if (info.kind === 'standing') return this.standing.handlers(info.standingId ?? '');
         const sb = info.machineSandbox;

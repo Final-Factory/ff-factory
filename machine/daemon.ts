@@ -216,7 +216,7 @@ import { takeSpawnCounts, watchSpawns } from '../server/spawnCount.ts';
 import { POLL_MS as PROCS_POLL_MS, ProcsBroker, procsMailbox } from './procsBroker.ts';
 import { installPrShim } from './prFlow.ts';
 import { installRunsShim } from './ghRuns.ts';
-import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
+import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers, signInRefusalOf } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { SleeperClock } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, slotTakeUnderWay, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
@@ -9386,6 +9386,20 @@ export class Daemon {
     return evalRunsRpcHandlers({
       dir: path.join(appDir, 'eval-runs'),
       credential: (session) => credentialOf(this.entries.get(session)?.spec?.env),
+      // w11759: moveTrial's second sign-in, asked of the portal for this session and held only for the run (server/evalAgy.ts).
+      agySignIn: async (caller, script) => {
+        let text: string;
+        try {
+          text = await this.calls.call({ type: 'rpc', id: randomUUID(), sessionId: caller.session, method: 'eval_agy', args: { script } }, 10_000);
+        } catch (e) {
+          throw new RpcRefused(`eval/run: the portal gives no Google sign-in for this run: ${(e as Error).message}`, 503);
+        }
+        const { bundle } = JSON.parse(text || '{}') as { bundle?: unknown };
+        if (typeof bundle !== 'string' || !bundle) throw new RpcRefused('eval/run: the portal answered with no Google sign-in', 503);
+        return bundle;
+      },
+      signInRefusal: () => signInRefusalOf(process.platform, this.fencesWorkers, this.readFenceEnforced()),
+      agyPath: () => this.pinnedAgyDecision(),
       charge: (caller, r) =>
         this.out({ type: 'eval_cost', sessionId: caller.session, runId: r.id, script: r.script, usd: r.spend.usd, tokens: { in: r.spend.in, out: r.spend.out, cr: r.spend.cr, cw: r.spend.cw }, models: r.spend.models, calls: r.spend.calls, at: Date.now() }),
       mode: () => (this.cfg.evalRuns === 'off' ? 'off' : 'on'),

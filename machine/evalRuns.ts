@@ -18,6 +18,8 @@
  *   when the caller hangs up. What it spent is charged to the session's request (`charge`: the portal's spend ledger, like the
  *   session's own turns) and logged.
  * - One run per session at a time.
+ * - moveTrial (w11759) alone gets a second sign-in: the portal hands this daemon the Google sign-in of the session's person for
+ *   that one script (server/evalAgy.ts decides), and it goes the same way: on the run's stdin, masked in what comes back.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -57,6 +59,8 @@ interface EvalScript {
   /** Takes --arm texts and gives a --json result. */
   arms: boolean;
   json: boolean;
+  /** Gets the Google sign-in of the session's person too, and the path of the machine's pinned agy (w11759). */
+  agy?: boolean;
   build: (args: string[]) => string[];
 }
 
@@ -95,10 +99,21 @@ function ownerAckEvalArgs(args: string[]): string[] {
   return args;
 }
 
+/** moveTrialEval's one optional choice: which way of moving, or how long a first message. */
+function moveTrialArgs(args: string[]): string[] {
+  if (!args.length) return args;
+  const [flag, v] = args;
+  if (args.length !== 2 || (flag !== '--context' && flag !== '--long')) refuse('moveTrial takes --context handOff, --context resume or --long <characters>, one of them');
+  if (flag === '--context' && v !== 'handOff' && v !== 'resume') refuse('--context is handOff or resume');
+  if (flag === '--long' && (!/^[1-9]\d{0,5}$/.test(v) || Number(v) > 200_000)) refuse('--long is a number of characters from 1 to 200000');
+  return args;
+}
+
 /** The scripts this route runs, and nothing else. */
 export const EVAL_SCRIPTS: Record<string, EvalScript> = {
   promptEval: { file: 'scripts/promptEval.ts', arms: true, json: true, build: promptEvalArgs },
   ownerAckEval: { file: 'scripts/ownerAckEval.ts', arms: false, json: false, build: ownerAckEvalArgs },
+  moveTrial: { file: 'scripts/moveTrialEval.ts', arms: false, json: false, agy: true, build: moveTrialArgs },
 };
 
 /** What a caller asks for (the call's body). */
@@ -191,8 +206,8 @@ export interface EvalResult {
   id: string;
   script: string;
   code: number | null;
-  /** Why it ended, when not by itself: "cap", "time" or "caller". */
-  stopped?: 'cap' | 'time' | 'caller';
+  /** Why it ended, when not by itself: "cap", "time", "caller" or "fence" (this machine stopped keeping workers out of the run's folder). */
+  stopped?: 'cap' | 'time' | 'caller' | 'fence';
   stdout: string;
   stderr: string;
   json?: string;
@@ -201,12 +216,33 @@ export interface EvalResult {
   ms: number;
 }
 
+/**
+ * Why a machine may not hold moveTrial's sign-ins in a run's folder (EvalRunsDeps.signInRefusal). Windows only: there the run's
+ * processes end with the daemon (its kill-on-close job) and a kill takes the whole tree. The read fence alone is not enough:
+ * its labels stop a fenced (Low) worker only, and it still reads "on" after `worker_fence off`.
+ */
+export function signInRefusalOf(platform: string, workersFenced: boolean, readFenceOn: boolean): string | undefined {
+  if (platform !== 'win32') return 'it runs on Windows machines only (docs/evals.md)';
+  if (!workersFenced) return 'the worker fence is off on this machine, so a worker could read the sign-ins';
+  if (!readFenceOn) return "this machine's read fence is not enforced, so a worker could read the sign-ins";
+  return undefined;
+}
+
 /** What the route needs from the daemon. */
 export interface EvalRunsDeps {
   /** Where runs keep their folders (the daemon's own, which no worker reads). */
   dir: string;
   /** The credential of the session the caller's token names (its launch spec's), or undefined. */
   credential: (session: string) => ReturnType<typeof credentialOf>;
+  /** The Google sign-in (its vault value) the portal gives `caller`'s session for `script`, or its refusal (RpcRefused). */
+  agySignIn?: (caller: Caller, script: string) => Promise<string>;
+  /**
+   * Why this machine may not hold a Google sign-in in a run's folder, or undefined when it may: a run keeps both sign-ins there
+   * while it goes, so only where no worker can read it. Left out: refused.
+   */
+  signInRefusal?: () => string | undefined;
+  /** This machine's pinned agy, once it is placed. */
+  agyPath?: () => string | undefined;
   /** Charge a run's spend to the session's request (the portal's spend ledger). */
   charge: (caller: Caller, r: EvalResult) => void;
   /** off: refused. Default on. */
@@ -225,6 +261,63 @@ const tail = (s: string, max = OUTPUT_TAIL) => (s.length > max ? `[... ${s.lengt
 
 /** Mask every occurrence of the credential in a text (the run's output is the caller's to read). */
 export const maskSecret = (s: string, secret: string) => (secret.length >= 8 ? s.split(secret).join('[credential]') : s);
+
+/** Everything secret in a Google sign-in's vault value: itself, each file in it as kept and as decoded, and each long text in those. */
+export function signInSecrets(bundle: string): string[] {
+  const out = new Set([bundle]);
+  const leaves = (v: unknown): void => {
+    if (typeof v === 'string') {
+      if (v.length >= 16) out.add(v);
+    } else if (v && typeof v === 'object') Object.values(v).forEach(leaves);
+  };
+  try {
+    for (const b64 of Object.values((JSON.parse(bundle) as { files?: Record<string, unknown> }).files ?? {})) {
+      if (typeof b64 !== 'string') continue;
+      out.add(b64);
+      const text = Buffer.from(b64, 'base64').toString('utf8');
+      out.add(text);
+      try {
+        leaves(JSON.parse(text));
+      } catch {
+        // not JSON: masked whole, above
+      }
+    }
+  } catch {
+    // not the shape the vault keeps: masked whole
+  }
+  return [...out].filter((s) => s.length >= 8);
+}
+
+/** Mask each of `secrets`, the longest first (one can hold another). */
+const maskAll = (s: string, secrets: string[]) => [...secrets].sort((a, b) => b.length - a.length).reduce(maskSecret, s);
+
+/** Remove a run's folder; on Windows a program that is still ending holds its files for a moment. */
+async function removeRunDir(dir: string, tries = 40): Promise<string | undefined> {
+  for (let i = 1; ; i++) {
+    try {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+      return undefined;
+    } catch (e) {
+      if (i >= tries) return (e as Error).message;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+}
+
+/** Remove the run folders no run of this process owns, as listed now. */
+async function sweepRuns(d: EvalRunsDeps, own: Set<string>, tries: number): Promise<void> {
+  let names: string[];
+  try {
+    const all = await fs.promises.readdir(d.dir);
+    names = all.filter((n) => !own.has(n)); // after the read: a run is in `own` before its folder is made
+  } catch {
+    return; // no run yet
+  }
+  for (const n of names) {
+    const why = await removeRunDir(path.join(d.dir, n), tries);
+    if (why) d.log?.(`eval/run: the folder an earlier run left, ${n}, is not removed yet (it may hold a sign-in): ${why}`);
+  }
+}
 
 const defaultKill = (child: ChildProcess) => {
   child.kill('SIGKILL');
@@ -255,6 +348,9 @@ export function addSpend(t: EvalSpend, m: unknown): boolean {
 /** The route: `eval/run`. */
 export function evalRunsRpcHandlers(d: EvalRunsDeps): Record<string, RpcHandler> {
   const running = new Set<string>();
+  const dirs = new Set<string>();
+  // What a daemon that stopped in the middle of a run left may hold its sign-ins: gone at the next start, not at the next eval.
+  void sweepRuns(d, dirs, 40);
   return {
     'eval/run': async (caller, body, signal) => {
       if ((d.mode?.() ?? 'on') === 'off') throw new RpcRefused('eval/run: off on this machine (daemon.json evalRuns)', 403);
@@ -267,7 +363,19 @@ export function evalRunsRpcHandlers(d: EvalRunsDeps): Record<string, RpcHandler>
       if (running.has(caller.session)) throw new RpcRefused('eval/run: this session already has an eval running', 409);
       running.add(caller.session);
       try {
-        return await run(d, caller, req, root, script, cred, signal);
+        const both: Credentials = { ...cred };
+        let agyExe: string | undefined;
+        if (EVAL_SCRIPTS[req.script].agy) {
+          if (!('CLAUDE_CODE_OAUTH_TOKEN' in cred)) throw new RpcRefused(`eval/run: ${req.script} needs a Claude subscription token, and this session runs on an API key`, 403);
+          const no = d.signInRefusal ? d.signInRefusal() : 'this machine does not say who can read its run folders';
+          if (no) throw new RpcRefused(`eval/run: ${req.script} does not run here: ${no}`, 403);
+          agyExe = d.agyPath?.();
+          if (!agyExe) throw new RpcRefused("eval/run: this machine's copy of the Antigravity CLI is not in place yet; try again in a minute", 503);
+          if (!d.agySignIn) throw new RpcRefused(`eval/run: ${req.script} is not available on this machine`, 503);
+          both.FF_TRIAL_AGY_SIGNIN = await d.agySignIn(caller, req.script);
+          if (signal?.aborted) throw new RpcRefused('eval/run: the call was dropped before the run started', 409);
+        }
+        return await run(d, caller, req, root, script, both, agyExe, dirs, signal);
       } finally {
         running.delete(caller.session);
       }
@@ -275,10 +383,16 @@ export function evalRunsRpcHandlers(d: EvalRunsDeps): Record<string, RpcHandler>
   };
 }
 
-async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: string, script: string, cred: NonNullable<ReturnType<typeof credentialOf>>, signal?: AbortSignal): Promise<EvalResult> {
-  const secret = Object.values(cred)[0] as string;
+/** The stdin line: the session's Claude credential, and for moveTrial the Google sign-in (scripts/evalToken.ts). */
+type Credentials = { CLAUDE_CODE_OAUTH_TOKEN?: string; ANTHROPIC_API_KEY?: string; FF_TRIAL_AGY_SIGNIN?: string };
+
+async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: string, script: string, cred: Credentials, agyExe: string | undefined, dirs: Set<string>, signal?: AbortSignal): Promise<EvalResult> {
+  const { FF_TRIAL_AGY_SIGNIN: signIn, ...claude } = cred;
+  const secrets = [...Object.values(claude), ...(signIn ? signInSecrets(signIn) : [])];
+  await sweepRuns(d, dirs, 1);
   const id = `${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`;
   const dir = path.join(d.dir, id);
+  dirs.add(id);
   fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'claude'), { recursive: true });
   const argv = [...req.args];
@@ -294,7 +408,7 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
   d.log?.(`eval/run ${id}: ${req.script} ${argv.join(' ')} for ${caller.session}${caller.sandbox ? ` in ${caller.sandbox}` : ''}, cap $${req.maxUsd}`);
   const child = spawn(d.node ?? process.execPath, ['--import', pathToFileURL(path.join(root, 'scripts', 'evalToken.ts')).href, script, ...argv], {
     cwd: dir,
-    env: evalEnv(d.env ?? process.env, dir, req.maxUsd),
+    env: { ...evalEnv(d.env ?? process.env, dir, req.maxUsd), ...(agyExe ? { FF_TRIAL_AGY: agyExe } : {}) },
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   });
@@ -315,6 +429,8 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
     if (addSpend(spend, m) && spend.usd >= req.maxUsd) stop('cap');
   });
   const timer = setTimeout(() => stop('time'), d.maxRunMs ?? MAX_RUN_MS);
+  // Someone may turn a fence off while the sign-ins are on disk.
+  const fence = signIn ? setInterval(() => d.signInRefusal?.() && stop('fence'), 250) : undefined;
   const onAbort = () => stop('caller');
   signal?.addEventListener('abort', onAbort);
   const code = await new Promise<number | null>((resolve) => {
@@ -325,10 +441,11 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
     child.on('exit', (c) => resolve(c));
   });
   clearTimeout(timer);
+  clearInterval(fence);
   signal?.removeEventListener('abort', onAbort);
   let json: string | undefined;
   try {
-    json = req.json && fs.existsSync(jsonFile) ? maskSecret(fs.readFileSync(jsonFile, 'utf8'), secret) : undefined;
+    json = req.json && fs.existsSync(jsonFile) ? maskAll(fs.readFileSync(jsonFile, 'utf8'), secrets) : undefined;
   } catch {
     json = undefined;
   }
@@ -337,8 +454,8 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
     script: req.script,
     code,
     ...(stopped ? { stopped } : {}),
-    stdout: tail(maskSecret(stdout, secret)),
-    stderr: tail(maskSecret(stderr, secret)),
+    stdout: tail(maskAll(stdout, secrets)),
+    stderr: tail(maskAll(stderr, secrets)),
     ...(json !== undefined ? { json } : {}),
     spend,
     maxUsd: req.maxUsd,
@@ -346,6 +463,8 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
   };
   d.log?.(`eval/run ${id}: ended ${code}${stopped ? ` (${stopped})` : ''} after ${Math.round(result.ms / 1000)} s, ${spend.calls} model call(s), $${spend.usd.toFixed(2)}`);
   if (spend.usd > 0 || spend.calls > 0) d.charge(caller, result);
-  fs.rmSync(dir, { recursive: true, force: true });
+  const left = await removeRunDir(dir);
+  dirs.delete(id);
+  if (left) d.log?.(`eval/run ${id}: its folder ${dir} could not be removed (${left}); the next run removes it`);
   return result;
 }

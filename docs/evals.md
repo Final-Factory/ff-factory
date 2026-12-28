@@ -10,6 +10,7 @@ ff-eval promptEval --trials 5 --json "$TMPDIR/eval.json"                 # today
 ff-eval promptEval --trials 5 --arm today=a.txt --arm new=b.txt --json "$TMPDIR/ab.json"
 ff-eval promptEval --only S1,S5 --trials 2 --model opus --effort medium
 ff-eval ownerAckEval [model]
+ff-eval moveTrial [--context handOff|resume | --long 90000]              # below: "The move trial"
 ff-eval --max-usd 30 promptEval ...                                       # the run's cap: $20 unless named, at most $60
 ```
 
@@ -32,10 +33,32 @@ the old skill whole, the old skill cut to its first 20,000 bytes (what survives 
 ff-eval promptEval --trials 5 --only S7,S14 --arm brief=brief.txt --arm claudemd=with-claude-md.txt --json "$TMPDIR/ctx.json"
 ```
 
+## The move trial: two sign-ins (w11759)
+
+`ff-eval moveTrial` runs `scripts/moveTrialEval.ts`: one scratch chat moved between the real Claude Code and the real agy, to
+measure what a move keeps ([agy-runtime.md](agy-runtime.md), "One conversation across a move"). It needs a Claude and a Google
+sign-in at once, and a session's launch spec holds one. So the daemon asks the portal for the second (`eval_agy`), and
+`server/evalAgy.ts` gives it only:
+
+- for this script, which the daemon runs from its own deployed code with one checked flag;
+- to a sandbox worker with an open request, never a standing agent, and never a session one of whose requests quotes
+  players' text;
+- as the sign-in an agy run for that session's person would get now (their Account pool setting, holds and caps).
+
+It runs on a Windows machine whose worker fence is on and whose read fence is enforced, and nowhere else: both sign-ins are in the run's folder while it goes,
+so no worker may be able to read that folder, and on Windows the run's processes end with the daemon. The daemon checks this
+before it asks the portal, and stops the run if either fence is turned off while it goes.
+
+It goes to the run on its stdin beside the Claude token and is masked in the output in every form it has: the vault's value,
+each file in it, and the tokens in those files. The portal logs each hand-out by account name. The run's folder, which holds the
+sign-ins while it runs, is removed at its end, and one a stopped daemon left is removed when the daemon starts again. The portal does not keep its answer.
+Exit code: 0 everything kept, 1 something lost, 2 the trial did not finish (a side did not run, a stop, a crash), which measures
+nothing. Spend is each turn's own tokens at list price; Gemini has none in `shared/spend.ts`, so its dollars are an estimate. The session itself must run on Claude (its own token is the first sign-in).
+
 ## What the daemon does (`machine/evalRuns.ts`, op `eval/run`)
 
 - **Only listed scripts, only checked arguments.** `EVAL_SCRIPTS` names each script and the flags it may take
-  (promptEval: `--trials` 1 to 10, `--model`, `--effort`, `--only`, `--arm`, `--json`; ownerAckEval: one model name).
+  (promptEval: `--trials` 1 to 10, `--model`, `--effort`, `--only`, `--arm`, `--json`; ownerAckEval: one model name; moveTrial: `--context` or `--long`).
   Anything else is refused with the reason, `--dump` included (it calls no model: run it in your checkout).
 - **From the deployed code, not your checkout.** The script runs from the daemon's installed FF Factory code (the commit
   the portal deployed to the machine), which no worker can write; the deploy ships `scripts/eval*.ts` and
