@@ -26,9 +26,11 @@ test('back before the other side was asked anything new: the old conversation go
   assert.equal(info.sdkSessionId, undefined);
   settleMove(info, false, true, T0 + 40 * 60_000);
   const again = ev(11, { kind: 'user', from: 'human', uuid: 'u2', text: 'coming again' });
-  assert.equal(handOffNow(info, new Set(['u2']), deps(t, [asked, answer, again])), undefined);
+  const gone = structuredClone(info);
+  assert.equal(handOffNow(info, new Set(['u2']), deps(t, [asked, answer, again], { claudeFile: () => '/none/claude-1.jsonl' })), undefined);
   assert.equal(info.sdkSessionId, 'claude-1');
   assert.equal(info.handOff, undefined);
+  assert.match(handOffNow(gone, new Set(['u2']), deps(t, [asked, answer, again]))!.text, /heron/, 'a conversation its runtime lost is never resumed');
 });
 
 test('back after the other side said something or took a message: a new hand-off, never the stale conversation', (t) => {

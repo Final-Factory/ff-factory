@@ -111,7 +111,9 @@ export function handOffNow(info: SessionInfo, comingAgain: ReadonlySet<string>, 
     if (owed.back) {
       const { events, cutShort } = eventsSince(d, info.id, Date.parse(owed.back.since));
       const missed = events.some((e) => Date.parse(e.t) >= Date.parse(owed.back!.since) && (e.kind === 'assistant' || e.kind === 'tool_use' || (e.kind === 'user' && !comingAgain.has(e.uuid ?? ''))));
-      if (!missed && !cutShort) {
+      // One its runtime no longer holds would fail to resume, and the chat with it.
+      const there = runtimeOf(info) === 'claude' ? !!d.claudeFile(owed.back.id) : fs.existsSync(path.join(d.dataDir, 'agy-home', info.id));
+      if (!missed && !cutShort && there) {
         info.sdkSessionId = owed.back.id;
         info.otherRuntimeSession = undefined;
         info.handOff = undefined;
