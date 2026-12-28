@@ -16,6 +16,7 @@ import { PACK_MARK, namedGitDir, packUnchecked, removeTree, renameAway, type Unl
 import { lockVerdict, openWithoutLock } from './staleLock.ts';
 import { clearDeadMounts } from './deadMounts.ts';
 import { isLink, removeLink } from './fsLink.ts';
+import { PLAYER_BUILD_RULES, savedWithPlayersWhy } from './savedInBuild.ts';
 import { startCheck } from './startChecks.ts';
 import { AFTER_BORROWERS, borrowersFirst, type Borrowers } from './borrowers.ts';
 import { boundedDeletes, journaled, passJournal, type DeleteJournal, type JournalItem } from './cleanupJournal.ts';
@@ -2942,11 +2943,14 @@ export function sceneArchiveBusyNow(short: () => Promise<boolean | undefined>, c
  * skipped whole instead of half deleted. A removal that fails after the rename leaves `<name>.ffclean-<n>`,
  * which the next pass removes.
  */
-export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, busyNow?: (it: CleanupItem) => Promise<string | undefined>, failedLeftovers?: FailedLeftoverCache): Promise<CleanupRun> {
+export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, inUseNow?: (it: CleanupItem) => Promise<string | undefined>, failedLeftovers?: FailedLeftoverCache): Promise<CleanupRun> {
+  // w11741: a file saved in a player build after the plan keeps it too, and no caller has to remember to ask.
+  const savedNow: BusyNow = async (it) => (PLAYER_BUILD_RULES.has(it.rule) ? await savedWithPlayersWhy(it.movedTo ?? it.path, path.basename(it.path)) : undefined) ?? (await inUseNow?.(it));
   const out: CleanupRun = { removed: [], failed: [], bytes: 0 };
   await borrowersFirst(items, guard.borrowers, async (it, borrowed) => {
     const g = it.base ? relaxFor(it.base, guard) : guard;
     const was = it.rule === 'leftover' ? leftoverOf(it.path) : undefined;
+    const busyNow = PLAYER_BUILD_RULES.has(it.rule) ? savedNow : inUseNow;
     const no = it.rule === 'leftover' ? was && neverDelete(was, g) : neverDelete(it.path, it.inSession ? sessionRelaxed(it.inSession, g) : g);
     // Under the copy's name nobody sees that it is needed once its worker is gone again, nor that it borrows: put back now.
     const putBack = async () => (was ? await putBackInto(was, it.path).then((b) => (b ? ` (${b})` : '')) : '');
@@ -3032,7 +3036,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
 type BusyNow = (it: CleanupItem) => Promise<string | undefined>;
 /** An item inside a slot or runner that may be busy: the check before the size walk is too old by the rename, so it is asked again (w10356, w10361), as a slot's whole target is (w10337). */
 const NESTED_RULE = 'ffu-slot-nested-target';
-const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'player-cache-old', 'small-leaving', 'leftover']);
+const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-target', 'old-tool-copy', 'small-leaving', 'leftover', ...PLAYER_BUILD_RULES]);
 /**
  * w11194: in the temp folder of a worker that may come back while a pass works through its list, whatever the rule. Not what a rule
  * takes from a running or waiting worker by design (inSession), but for the bulk of a finished one. An ffu slot lies in none: it has its own checks.
@@ -3079,21 +3083,22 @@ export async function putBackInto(p: string, doomed: string): Promise<string | u
  */
 async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
   if (doomed === it.path) return undefined;
+  const mayHoldFiles = inWorkerTemp(it) || PLAYER_BUILD_RULES.has(it.rule);
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
   // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
-  for (let i = 0; (it.saidDone || inWorkerTemp(it)) && i < PUT_BACK_TRIES; i++) {
+  for (let i = 0; (it.saidDone || mayHoldFiles) && i < PUT_BACK_TRIES; i++) {
     if (i) await new Promise((r) => setTimeout(r, PUT_BACK_MS));
     const back = await putBackInto(it.path, doomed);
     if (back) return `kept: ${busy} (${back})`;
   }
   // w11679: what keeps it now (a file no repository has, an edit) is not asked of a leftover, so no later pass may take it for one.
-  if (inWorkerTemp(it)) await fs.promises.writeFile(path.join(doomed, PACK_MARK), '', { flag: 'wx' }).catch(() => {});
+  if (mayHoldFiles) await fs.promises.writeFile(path.join(doomed, PACK_MARK), '', { flag: 'wx' }).catch(() => {});
   // Made again in this moment: the copy may still be what the program runs from, so it stays for a later pass to judge.
   if (await fs.promises.lstat(it.path).catch(() => undefined)) return `renamed, not deleted: ${busy}, and its folder was made again`;
   try {
     await safeRename(doomed, it.path);
-    if (inWorkerTemp(it)) await fs.promises.rm(path.join(it.path, PACK_MARK), { force: true }).catch(() => {});
+    if (mayHoldFiles) await fs.promises.rm(path.join(it.path, PACK_MARK), { force: true }).catch(() => {});
     return `kept: ${busy} (put back after its rename)`;
   } catch (e) {
     // Never deleted here: made again in this moment, or refused. The renamed copy goes as a leftover on a later pass.

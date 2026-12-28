@@ -20,7 +20,7 @@ claude.ai connectors (Gmail, Google Drive and the rest; config `claudeAiConnecto
 - its own `wake_me`, its own timers (`set_timer`, `list_timers`, `update_timer`, `cancel_timer`; [Timers](#timers)), and
   its person's heartbeat (`set_heartbeat`);
 - whose Claude pool all of its person's billing runs on, its own included (`set_pool`, w1717: the choices of
-  their Settings page, "Account pool"; only in a turn its person started, and never over a newer choice they made on the page,
+  their Settings page, "Account pool", one setting for all projects, w11736; only in a turn its person started, and never over a newer choice they made on the page,
   w11462, [vault.md](vault.md) section 4; `account_settings` reads what is set, who set it and when);
 - `message_agent`, only to its person's own workers: one they started, or one any of their requests is on (the
   dispatcher started it for the request, sent it the request with `work_id`, or linked it), whoever started it, while
@@ -2721,6 +2721,16 @@ Each request is linked to the pull requests its workers open (`WorkItem.prs`: re
   other words is not one ("(w170 diagnostics)", "since w170", "(w165 follow-up)"). A title that marks a step (a numbered
   part, a plan, docs only, a design, an investigation, diagnostics, a follow-up, a draft, "do not merge") links the PR as
   a `Part of:` one: its merge leaves the request open.
+
+**A number two ledgers used** (w11742). The main portal and Final Factory's own portal both used some numbers before each
+had its own block (w11590, `usedTwice`), and both read the game's and this app's PRs. For such a number, a PR that only
+names it (`Request:` line or title) counts in the PR's own ledger alone: this app's PRs are the main portal's, every other
+repo's a project's. A link already stored the other way is dropped, with a line in the request's log. A PR the request's own
+worker opened counts wherever it is. In any other project's portal every number outside its own block is treated so, and a
+project's portal that has not heard its numbers yet leaves such a request for a later pass (`otherLedgers`,
+`server/ledgerSweep.ts`). Final Factory's w11540, held and never started, was closed on Final-Factory/ff-factory#2912,
+which said `Request: w11540` for the main portal's w11540. A request no worker started still closes on a PR of its own
+ledger that names it: that is a person's own PR.
 
 It is **never** linked from related ids, from a PR number the brief or a worker's report mentions, or from a worker or
 sandbox the request merely shares, and never when the PR merged before the request was filed. A PR whose description says it

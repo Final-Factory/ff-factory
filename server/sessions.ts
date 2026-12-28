@@ -2525,21 +2525,24 @@ export class SessionManager {
    * past max_sandbox_agents, and w3564, w3567 and w3587 showed Stalled. It is tried again when a turn ends (any session's
    * turn end drains the queue) or after CAP_REFUSED_HOLD_MS, and a resume may move to a computer with room (roomMove, w2046).
    */
-  requeueRefused(id: string, m: Pick<QueuedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>, why: string, now = Date.now(), on: 'capacity' | 'machine' = 'capacity') {
+  requeueRefused(id: string, m: Pick<QueuedSend, 'uuid' | 'text' | 'from' | 'images' | 'requestedBy' | 'attachments'>, why: string, now = Date.now(), as: 'capacity' | 'machine' | 'gone' = 'capacity') {
+    const gone = as === 'gone'; // w11735: no process there took it: it starts at once, held by nothing
+    const on = gone ? 'capacity' : as;
     if (this.queue.some((q) => q.uuid === m.uuid)) return m.uuid;
     m = { ...m, text: this.holdAgain(id, m.text) };
     const resumeOf = this.lastResumeOf.get(id);
     if (resumeOf) this.resumeRefused?.(resumeOf.work, id);
-    const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, capRefusedAt: new Date(now).toISOString(), refusedAt: new Date(now).toISOString() };
+    const q: QueuedSend = { ...m, id, ...(resumeOf ? { resumeOf } : {}), at: new Date(now).toISOString(), why, on, ...(gone ? {} : { capRefusedAt: new Date(now).toISOString() }), refusedAt: new Date(now).toISOString() };
     for (const k of ['images', 'requestedBy', 'attachments'] as const) if (q[k] === undefined || (Array.isArray(q[k]) && !q[k].length)) delete q[k];
-    // Ahead of any later message to it, so its messages keep their order.
-    const at = this.queue.findIndex((x) => x.id === id);
+    // Ahead of any later message to it, so its messages keep their order; after one refused before it (w11735).
+    const at = this.queue.findIndex((x) => x.id === id && !x.refusedAt);
     if (at < 0) this.queue.push(q);
     else this.queue.splice(at, 0, q);
     this.saveQueue();
     // w7656: on 'machine', a refusal while its machine grows its Dev Drive: tried again every CAP_REFUSED_HOLD_MS until it goes.
-    this.store.append(id, { kind: 'system', text: on === 'machine' ? `Its machine refused to start it for now (${why}): the message waits for its machine and goes as soon as it takes it (w7656; nothing to resend).` : `Its machine refused to start it at an agent cap (${why}): the message waits for a free agent slot and goes as soon as one frees (w3597; nothing to resend).` });
-    console.log(`sessions: queued a message for ${id} its machine refused ${on === 'machine' ? 'for now' : 'at an agent cap'}: ${why}`);
+    this.store.append(id, { kind: 'system', text: gone ? `Its process had ended (${why}): the message starts it again (w11735; nothing to resend).` : on === 'machine' ? `Its machine refused to start it for now (${why}): the message waits for its machine and goes as soon as it takes it (w7656; nothing to resend).` : `Its machine refused to start it at an agent cap (${why}): the message waits for a free agent slot and goes as soon as one frees (w3597; nothing to resend).` });
+    console.log(`sessions: queued a message for ${id} its machine refused ${gone ? 'as its process had ended' : on === 'machine' ? 'for now' : 'at an agent cap'}: ${why}`);
+    if (gone) this.drainSoon();
     return q.uuid;
   }
 

@@ -4,6 +4,8 @@
 # The orchestration worker's VM scripts (w597, docs/ops-worker.md), against fakes, no root and no VM: run by lint.sh.
 #   fff-ops-launch: the header's arguments reach claude, the environment is rebuilt from nothing, the credential comes on
 #                   fd 3 and is in no environment, a version mismatch or a missing credential answers ERR.
+#                   On agy (w11734): every tool asks, the sign-in file is 0600, no shell it starts has the proxy.
+#   fff-ops-agy:    only the pinned file is installed; a failure leaves the old one.
 #   fff-ops-ssh:    a machine or user@host only; no ssh option passes through; its own options are fixed.
 #   scp and sftp:   real copies both ways (w612) through fff-ops-scp-ssh and fff-ops-ssh to a fake machine that runs a
 #                   real sftp-server; ssh options, another port and a command that is not a copy are refused.
@@ -56,6 +58,97 @@ printf '%s' "$out" | matches '^ERR .*no Claude credential' || fail "launch: no c
 out=$(echo 'not json' | OPS_LIB=$lib OPS_ROOT=$root bash $G/fff-ops-launch 2>/dev/null || true)
 printf '%s' "$out" | matches '^ERR ' || fail "launch: a bad header is not refused: $out"
 echo "ok: fff-ops-launch refuses another version, no credential and a bad header, with ERR and why"
+
+# ---- fff-ops-launch on the Antigravity CLI (w11734), with a fake agy that prints what it got
+lib=$tmp/agylib
+root=$tmp/agyops
+mkdir -p "$lib" "$root/home/.gemini/config" "$root/home/.agents" "$root/scratch/.agents" "$root/home/.gemini/antigravity-cli"
+echo '{"permissions":{"allow":["command(*)"]}}' >"$root/home/.gemini/antigravity-cli/settings.json"
+cat >"$lib/agy" <<'EOF'
+#!/bin/bash
+printf 'ARGS:'; printf ' [%s]' "$@"; echo
+/usr/bin/env | /usr/bin/sort | /usr/bin/sed 's/^/ENV:/'
+printf 'PWD:%s\n' "$PWD"
+IFS= read -r line && printf 'STDIN:%s\n' "$line"
+EOF
+chmod +x "$lib/agy"
+echo 1.5.30 >"$lib/agy.version"
+proxy="http://ops:$(printf 'a%.0s' {1..48})@127.0.0.1:4567"
+header=$(jq -cn --arg p "$proxy" '{v: 1, runtime: "agy", agyVersion: "1.5.30", args: [], env: {}, proxy: $p, ca: "-----BEGIN CERTIFICATE-----\nx\n", tokenFile: "{\"token\":{}}"}')
+agylaunch() { FFSB_CONFIG=/x SECRET_X=1 OPS_LIB=$lib OPS_ROOT=$root FFF_LIB=$PWD/$G bash $G/fff-ops-launch 2>"$tmp/err"; }
+# This fake is a bash script, so BASH_ENV has already dropped the proxy in it, as in every bash agy starts.
+out=$(printf '%s\n{"id":1}\n' "$header" | agylaunch)
+printf '%s\n' "$out" | head -n 1 | matches -x OK || fail "launch agy: no OK first: $out $(cat "$tmp/err")"
+printf '%s\n' "$out" | matches -xF "ARGS: [acp] [--gemini-dir] [$root/home/.gemini]" || fail "launch agy: other arguments: $out"
+printf '%s\n' "$out" | matches -xF 'STDIN:{"id":1}' || fail "launch agy: the stream after the header did not reach agy"
+printf '%s\n' "$out" | matches -xF "PWD:$root/scratch" || fail "launch agy: it does not start in its scratch folder"
+for bad in HTTPS_PROXY NO_PROXY AGY_CA_CERT BASH_ENV FFSB_CONFIG SECRET_X OPS_LIB; do
+  if printf '%s\n' "$out" | matches -E "^ENV:$bad="; then fail "launch agy: a bash it starts has $bad"; fi
+done
+g=$root/home/.gemini/antigravity-cli
+for f in settings.json antigravity-oauth-token ca.pem; do [ "$(stat -c %a "$g/$f")" = 600 ] || fail "launch agy: $f is not 0600"; done
+jq -e '.permissions | (has("allow") | not) and (.ask | sort) == ["command(*)", "mcp(*)", "read_file(*)", "read_url(*)", "write_file(*)"]' "$g/settings.json" >/dev/null || fail "launch agy: not every tool asks: $(cat "$g/settings.json")"
+[ "$(cat "$g/antigravity-oauth-token")" = '{"token":{}}' ] || fail "launch agy: another sign-in file"
+for d in "$root/home/.gemini/config" "$root/home/.agents" "$root/scratch/.agents"; do [ ! -e "$d" ] || fail "launch agy: a job's own settings in $d outlive it"; done
+# And one that is no bash, as the real agy is none: it has the proxy, and nothing of the launcher's environment.
+printf '#!/bin/sh\nexec /usr/bin/env\n' >"$lib/agy"
+out=$(printf '%s\n' "$header" | agylaunch)
+printf '%s\n' "$out" | matches -xF "HTTPS_PROXY=$proxy" || fail "launch agy: agy does not have the portal's proxy: $out"
+printf '%s\n' "$out" | matches -xF 'PATH=/usr/local/lib/fff/ops-bin:/usr/bin:/bin' || fail "launch agy: PATH is not its own"
+if printf '%s\n' "$out" | matches -E '^(FFSB_CONFIG|SECRET_X|OPS_LIB|OPS_ROOT|FFF_LIB)='; then fail "launch agy: the environment is not built from nothing: $out"; fi
+echo "ok: fff-ops-launch starts agy with every tool asking, its own environment, and no proxy in the shells it starts"
+agybad() { # WHY JQ
+  local got
+  got=$(printf '%s' "$header" | jq -c "$2" | agylaunch || true)
+  printf '%s' "$got" | matches "^ERR .*$1" || fail "launch agy: $2 is not refused ($1): $got"
+}
+agybad 'the portal.s is 1.5.31' '.agyVersion = "1.5.31"'
+agybad 'proxy is not' '.proxy = "http://ops:aa@example.com:80"'
+agybad 'no sign-in file' '.tokenFile = ""'
+agybad 'no sign-in file' 'del(.ca)'
+agybad 'does not know' '.runtime = "other"'
+mv "$lib/agy" "$lib/agy.off"
+agybad 'no Antigravity CLI' '.'
+echo "ok: fff-ops-launch refuses another agy version, proxy, runtime or a missing sign-in, with ERR and why"
+
+# ---- fff-ops-agy, with a fake curl
+ag=$tmp/agyinst
+mkdir -p "$ag/bin" "$ag/src" "$ag/lib"
+printf 'new agy\n' >"$ag/src/antigravity"
+tar -czf "$ag/agy.tar.gz" -C "$ag/src" antigravity
+cat >"$ag/bin/curl" <<EOF
+#!/bin/bash
+echo x >>"$ag/calls"
+while [ \$# -gt 1 ]; do
+  [ "\$1" = -o ] && cp "$ag/agy.tar.gz" "\$2"
+  shift
+done
+EOF
+chmod +x "$ag/bin/curl"
+sha=$(sha256sum "$ag/agy.tar.gz" | cut -d' ' -f1)
+pins() { # SHA
+  sed -E "/^export const PINNED_AGY/,/^};/{s/^  version: '[^']*'/  version: '9.9.9'/;/'linux-x64':/s/sha256: '[0-9a-f]{64}'/sha256: '$1'/;}" server/uvGhPin.ts >"$ag/pins.ts"
+}
+inst() { PATH=$ag/bin:$PATH OPS_LIB=$ag/lib FFF_OPS_AGY_ARCH=x86_64 bash $G/fff-ops-agy "$ag/pins.ts" >"$tmp/err" 2>&1; }
+echo old >"$ag/lib/agy"
+echo 1.0.0 >"$ag/lib/agy.version"
+pins "$(printf '0%.0s' {1..64})"
+if inst; then fail "fff-ops-agy: a file with another SHA-256 was installed"; fi
+matches 'not the pinned file' "$tmp/err" || fail "fff-ops-agy: another reason: $(cat "$tmp/err")"
+[ "$(cat "$ag/lib/agy" "$ag/lib/agy.version")" = "$(printf 'old\n1.0.0')" ] || fail "fff-ops-agy: a refused download changed the installed one"
+pins "$sha"
+inst || fail "fff-ops-agy: $(cat "$tmp/err")"
+[ "$(cat "$ag/lib/agy" "$ag/lib/agy.version")" = "$(printf 'new agy\n9.9.9')" ] || fail "fff-ops-agy: not installed"
+[ -x "$ag/lib/agy" ] || fail "fff-ops-agy: not executable"
+n=$(wc -l <"$ag/calls")
+inst || fail "fff-ops-agy: a second run fails"
+[ "$(wc -l <"$ag/calls")" = "$n" ] || fail "fff-ops-agy: the pinned version is downloaded again"
+[ -z "$(find "$ag/lib" -name '.agy.*')" ] || fail "fff-ops-agy: a temp folder stays"
+for a in x86_64 aarch64; do
+  PATH=$ag/bin:$PATH OPS_LIB=$ag/$a FFF_OPS_AGY_ARCH=$a bash $G/fff-ops-agy server/uvGhPin.ts >"$tmp/err" 2>&1 || true
+  matches 'not the pinned file' "$tmp/err" || fail "fff-ops-agy: cannot read the release's own pins for $a: $(cat "$tmp/err")"
+done
+echo "ok: fff-ops-agy installs only the pinned file, once, and leaves the old one when it cannot"
 
 # ---- fff-ops-ssh, with a fake ssh that prints its arguments
 cat >"$tmp/ssh" <<'EOF'

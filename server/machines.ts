@@ -40,7 +40,7 @@ import type { RemoteVoiceStatus } from '../shared/voice.ts';
 import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
-import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
+import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, NOT_RUNNING, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
 import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
@@ -1476,6 +1476,7 @@ export class MachineManager {
     if (!s.live && MID_TURN.has(s.info.status)) Object.assign(s.info, { status: 'stopped', pendingPermissions: [] });
     for (const c of this.cutOff.values()) c.sessions = c.sessions.filter((sid) => sid !== s.info.id);
     this.unreported.dropAll(s.info.id);
+    this.liveOnlySent.delete(s.info.id);
     this.store.putSession(s.info);
   }
 
@@ -2420,7 +2421,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; projectForce?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; liveOnly?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; projectForce?: boolean; cellSecrets?: boolean }>();
   /** w11573: what each project being disconnected still runs on a computer, by computer and project, as its daemon said last. Not kept: it says it again when asked again. */
   private readonly projectLeavings = new Map<string, Map<string, ProjectLeaving>>();
 
@@ -2872,6 +2873,14 @@ export class MachineManager {
   }
 
   /** Whether a turn this portal just sent `s` counts as mid-turn before its daemon says so (w3597). */
+  /** w11735: the messages handed to a running worker with a spec that may start nothing, until its turn ends: sent again if no process was there. */
+  private readonly liveOnlySent = new Map<string, UnreportedSend[]>();
+
+  /** w11735: whether its daemon starts no process from a spec marked `liveOnly`. */
+  knowsLiveOnly(id: string): boolean {
+    return !!this.hellos.get(id)?.liveOnly;
+  }
+
   isStarting(s: SessionHandle) {
     const st = this.starting.get(s.info.id);
     return !!st && Date.now() - st.at < START_COUNT_MS;
@@ -3826,7 +3835,11 @@ export class MachineManager {
     // A fresh start (w9491) still moved a conversation along: logged as a switch, as one that kept it is.
     if (remodel) this.hooks.modelMoved?.(handOff ? { ...s.info, sdkSessionId: hadConversation } : s.info, hadModel, remodel.why);
     // w3597: it takes a slot from now, and its message is kept in case the daemon refuses it at an agent cap.
-    if (!isMidTurn(s.info)) {
+    // w11735: kept too when it may only go to a running process, in case none runs there.
+    if (spec.liveOnly) {
+      const kept: UnreportedSend = { id: s.info.id, at: Date.now(), again: 0, text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(attachments.length ? { attachments } : {}) };
+      this.liveOnlySent.set(s.info.id, [...(this.liveOnlySent.get(s.info.id) ?? []), kept].slice(-20));
+    } else if (!isMidTurn(s.info)) {
       this.starting.set(s.info.id, { at: Date.now(), text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), attachments });
       const resumeOf = this.sessions.resumeOfLast(s.info.id);
       this.unreported.sent({ id: s.info.id, at: Date.now(), text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(attachments.length ? { attachments } : {}), ...(resumeOf ? { resumeOf } : {}) });
@@ -4597,7 +4610,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.liveOnly ? { liveOnly: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // And one that runs its own git and gh on the vault its token (w11633).
@@ -4801,12 +4814,29 @@ export class MachineManager {
         }
         // A turn ran for what it was handed, whether or not its engine names the message in its transcript (w10691).
         if (s && s.info.machineId === id && msg.name === 'turnEnd') this.unreported.dropAll(s.info.id);
+        if (s && s.info.machineId === id && msg.name === 'turnEnd') this.liveOnlySent.delete(s.info.id); // w11735: its process runs
         if (s && s.info.machineId === id) this.sessions.events.emit(msg.name, s, msg.arg, ...(msg.meta ? [msg.meta] : []));
         return;
       }
       case 'failed': {
         const s = this.handle(msg.sessionId);
         if (!s || s.info.machineId !== id) return;
+        // w11735: its process had ended by the time the message came: the record says so, and the message starts it on an account
+        // its person's setting allows (dispatchSend asks modelFor for a stopped worker). Before the rest: a start sent since is
+        // not what was refused.
+        const live = msg.error.includes(NOT_RUNNING) ? this.liveOnlySent.get(msg.sessionId)?.find((x) => !msg.uuid || x.uuid === msg.uuid) : undefined;
+        if (live) {
+          const left = this.liveOnlySent.get(msg.sessionId)!.filter((x) => x !== live);
+          if (left.length) this.liveOnlySent.set(msg.sessionId, left);
+          else this.liveOnlySent.delete(msg.sessionId);
+          if (!this.starting.has(msg.sessionId)) {
+            if (isMidTurn(s.info)) s.info.status = 'stopped';
+            if (s instanceof RemoteSession) s.liveFlag = false;
+            this.touch(s);
+          }
+          this.sessions.requeueRefused(msg.sessionId, messageOf(live), `${id} no longer runs it`, Date.now(), 'gone');
+          return;
+        }
         const open = this.unreported.of(msg.sessionId)[0];
         const sent = this.starting.get(msg.sessionId) ?? (open && { ...open, images: open.images ?? [], attachments: open.attachments ?? [] });
         this.starting.delete(msg.sessionId);

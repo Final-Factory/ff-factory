@@ -67,6 +67,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { secretEnvNames } from '../shared/secretShapes.ts';
 import { runOffThread } from './hostProbe.ts';
+import { LOW_START_SCRIPT } from './lowStart.ts';
 import { execFileOffThread, type ThreadExecOptions } from './spawnThread.ts';
 import type { RunResult } from './proc.ts';
 import { projectEnv, projectNow } from './projectRun.ts';
@@ -1131,7 +1132,10 @@ export function launchedProgram(cmd: string, args: string[], env: Env = process.
   const l = gitLauncherNow();
   if (!l) return undefined;
   if ('refuse' in l) throw new Error(l.refuse);
-  return { cmd: l.cmd, args: [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...NO_COVERAGE(), ...l.env } };
+  // w11732: on Windows the launcher is already a Low copy of process.execPath (`lowStart`). Spawning process.execPath through
+  // it fails with ENOENT when the daemon runs on `<root>\daemon\node-v...\node.exe`, which `noReadUpTargets` closes to Low reads.
+  const directNode = cmd === process.execPath && l.pre.length === 3 && l.pre[0] === '-e' && l.pre[1] === LOW_START_SCRIPT && l.pre[2] === '--';
+  return { cmd: l.cmd, args: directNode ? args : [...l.pre, cmd, ...args], env: { ...plainEnv(env), ...NO_COVERAGE(), ...l.env } };
 }
 
 /** The launcher's answer for one call: how to start git and the call's environment, or a refused call. */

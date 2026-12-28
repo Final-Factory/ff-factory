@@ -9,6 +9,7 @@ name: Ops socket
 # What the test loads, and so what a change must touch to need it:
 #   deploy/vm/guest/units/fff-ops.socket   its [Socket] settings are copied into a test unit (Accept, MaxConnections)
 #   deploy/vm/guest/fff-ops-launch         the real launcher, started by that unit
+#   deploy/vm/guest/fff-ops-shell-env      what the launcher needs beside it for the Antigravity CLI (w11734)
 #   deploy/vm/test/fff-ops-socket.*        the test and its driver
 #   server/opsWorker.ts                    opsSpawner and opsHeader, the portal's side of the socket
 #   package.json, package-lock.json        the SDK version the launcher compares, and the node_modules the driver runs on
@@ -22,6 +23,7 @@ on:
     paths:
       - 'deploy/vm/guest/units/fff-ops.socket'
       - 'deploy/vm/guest/fff-ops-launch'
+      - 'deploy/vm/guest/fff-ops-shell-env'
       - 'deploy/vm/test/fff-ops-socket.*'
       - 'server/opsWorker.ts'
       - 'package.json'

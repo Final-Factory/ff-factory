@@ -1466,6 +1466,8 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // w11621: not one marked "do not resume": its kept messages hold nothing up.
   const held = serving.filter((s) => !s.noResume).map((s) => ({ s, why: f.queuedSend?.(s.id) ?? s.queuedSend, on: s.queuedOn })).find((x) => x.why);
   if (held?.on === 'machine') return { state: 'blocked', why: `a message to ${held.s.id} waits for its machine (${held.why})`, waitsOn: [/\bexclusive bench ticket \(.*\)/s.exec(held.why ?? '')?.[0] ?? held.s.machineId ?? 'its machine'] };
+  // w11735: held by its person's accounts, not by a slot: the row says so, as the agent's own label does (agentState.ts).
+  if (held?.on === 'pool') return { state: 'blocked', why: `a message to ${held.s.id} waits for an account its person's setting allows (${held.why})`, waitsOn: ["an account its person's setting allows"] };
   // w1094: a worker resumed after its sandbox went to other work waits for a sandbox on its machine: Queued, named so.
   if (held) {
     const why = `a message to ${held.s.id} waits for a ${/^(no sandbox on|being placed again|its branch )/.test(held.why ?? '') ? 'sandbox on its machine' : 'free agent slot'} (${held.why})`;

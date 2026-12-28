@@ -2,9 +2,10 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type Fenced, gitFence, gitStart, isGit, launchedProgram, REFUSED_EXIT, refusedStderr, workersReach } from './safeGit.ts';
+import { type Fenced, gitFence, gitStart, isGit, launchedProgram, REFUSED_EXIT, refusedStderr, splitGlobal, workersReach } from './safeGit.ts';
 import { startProgram } from './pipedChild.ts';
 import { limitDownload } from './gitLimits.ts';
+import { mayPrune, PRUNE_ASK, pruneFloor } from './gitRetention.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { daemonGitOwner, DAEMON_GIT_ENV } from './gitTree.ts';
 import { hasTrickName, presentAt } from './fsLink.ts';
@@ -33,6 +34,11 @@ export interface RunOptions {
 }
 
 export async function run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
+  if (isGit(cmd)) {
+    // w11739: a gc this git may start keeps unfinished downloads for the minimum days, whatever a git config says.
+    const { sub } = splitGlobal(args);
+    if (mayPrune(args[sub], args)) args = [...pruneFloor(await run(cmd, [...args.slice(0, sub), ...PRUNE_ASK], { cwd: opts.cwd, env: opts.env, signal: opts.signal, timeoutMs: 30_000 }), Date.now()), ...args];
+  }
   // w5541: git runs no program the checkout's own config names (server/safeGit.ts).
   const f: Pick<Fenced, 'args' | 'env' | 'refused' | 'launch'> = isGit(cmd) ? await gitFence(args, { cwd: opts.cwd, env: opts.env }) : { args, env: opts.env ?? process.env };
   // w6834: a refused call is answered as git's fatal error, the reason its whole stderr, and git never starts.

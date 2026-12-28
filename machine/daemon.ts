@@ -33,7 +33,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, NOT_RUNNING, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
@@ -52,6 +52,7 @@ import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { guardFiles, readFenced, readPlain, readsPlain } from '../server/fenceGuard.ts';
 import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
+import { gitDays } from '../server/gitRetention.ts';
 import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
 import { cmdlinePartialViewAsync } from './procView.ts';
 import { lightClones } from './gitLeftFiles.ts';
@@ -114,6 +115,7 @@ import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
 import { CloneLedger } from './cloneLedger.ts';
+import { OwnerRecord } from './ownerRecord.ts';
 import { RemovedWorkers } from './removedWorkers.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import { renameAway, type Unlock } from '../server/renameAway.ts';
@@ -1569,7 +1571,7 @@ export class Daemon {
   }
   private lowMake(exe: string): string | undefined {
     const copies = this.lowCopiesNow();
-    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => copies.make(exe)) : undefined;
+    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => readPlain(() => copies.make(exe))) : undefined;
   }
   /**
    * w6479: lowMake with the copy's programs (PowerShell, icacls) run off the event loop (LowCopies.makeAsync), its write to
@@ -1581,7 +1583,7 @@ export class Daemon {
     if (!copies || !this.cfg.root) return undefined;
     const end = this.sharedWrites.begin([lowToolsDir(this.lowRoot)]);
     try {
-      return await copies.makeAsync(exe);
+      return await readPlain(() => copies.makeAsync(exe));
     } finally {
       end?.();
     }
@@ -1589,8 +1591,8 @@ export class Daemon {
   private lowCheck(copy: string): string | undefined {
     const copies = this.lowCopiesNow();
     const passed = this.lowPassed.get(copy);
-    if (passed && Date.now() - passed.at < PREPARED_RUN_MS && copies?.stillThe(passed)) return copy;
-    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => copies.check(copy)) : undefined;
+    if (passed && Date.now() - passed.at < PREPARED_RUN_MS && readPlain(() => copies?.stillThe(passed))) return copy;
+    return copies && this.cfg.root ? this.asLowWrite([lowToolsDir(this.lowRoot)], () => readPlain(() => copies.check(copy))) : undefined;
   }
   /** w10397: the copies lowCheckAsync passed: lowCheck takes one for as long as neither it nor its source was written since. */
   private readonly lowPassed = new Map<string, { path: string; key: string; at: number }>();
@@ -1601,7 +1603,7 @@ export class Daemon {
     const at = Date.now();
     const end = this.sharedWrites.begin([lowToolsDir(this.lowRoot)]);
     try {
-      const passed = await copies.checkAsync(copy);
+      const passed = await readPlain(() => copies.checkAsync(copy));
       if (passed) this.lowPassed.set(copy, { ...passed, at });
       else this.lowPassed.delete(copy);
       return !!passed;
@@ -2113,6 +2115,7 @@ export class Daemon {
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([this.sharedLook(), new Promise<void>((done) => (timer = setTimeout(done, 10_000)))]).finally(() => clearTimeout(timer));
       this.sharedRootTick(true);
+      this.recordLightHere();
     } catch (e) {
       log(`shared root: ${(e as Error).message}`);
     } finally {
@@ -4941,6 +4944,32 @@ export class Daemon {
   private get removedWorkers(): RemovedWorkers {
     return (this.removedRecord ??= new RemovedWorkers(path.join(appDirOfConfig(this.cfg), 'removed-workers.json'), (line) => log(`clean-up: ${line} (w11687)`)));
   }
+  /** w11567 step 4: whose the agents and light folders are that carry no label. */
+  private ownerRecordMemo?: OwnerRecord;
+  private get ownerRecord(): OwnerRecord {
+    return (this.ownerRecordMemo ??= new OwnerRecord(path.join(appDirOfConfig(this.cfg), 'owners.json'), (line) => log(`owners: ${line} (w11567)`)));
+  }
+
+  /** At start: every agent this daemon's folder holds is its own project's, unless its label says otherwise. */
+  private recordAgentsHere(): void {
+    const here = hostFolders(this.hostsRoot).map((h) => ({ id: h.sessionId, scope: hostPlace(h.dir)?.scope }));
+    const unlabelled = here.filter((h) => !h.scope && !this.ownerRecord.agentOf(h.id)).length;
+    for (const h of here) this.ownerRecord.agents([h.id], h.scope ?? scopeOf(this.cfg));
+    this.ownerRecord.prune(new Set(here.map((h) => h.id.toLowerCase())));
+    if (unlabelled) log(`owners: ${unlabelled} agent(s) from before the labels written down as ${scopeOf(this.cfg)}'s (w11567)`);
+  }
+
+  /** The light folders that are this daemon's own: on a root it shares, those it made (ownLight); on its own root, all of them. */
+  private recordLightHere(): void {
+    const scope = scopeOf(this.cfg);
+    const own = new Set(this.rootShared() ? this.ownLight() : this.light.list().map((l) => l.id));
+    const listed = this.light.list();
+    const seen = new Set(listed.map((l) => path.resolve(l.path)));
+    // One not listed may be on a disk that is away: it stays on record until its folder is known to be gone.
+    const away = this.ownerRecord.lightsOf(scope).filter((p) => !seen.has(p) && (this.light.pathOf(path.basename(p)) !== p || this.light.onDisk(path.basename(p)) !== false));
+    this.ownerRecord.lights([...listed.filter((l) => own.has(l.id)).map((l) => l.path), ...away], scope);
+  }
+
   /** The workers whose folder removeSessionTemp is at work on now (lower case). */
   private readonly removing = new Set<string>();
 
@@ -6309,6 +6338,12 @@ export class Daemon {
     this.handling = startHandling(appDirOfConfig(this.cfg), (line) => log(line));
     void this.light.restoreLooked().then((back) => back.length && log(`light folders: put back what a sweep cut short had renamed for its last look: ${back.join(', ')} (w11705)`));
     void this.light.emptyTrash().then((gone) => gone.length && log(`light folders: removed what a delete cut short left: ${gone.join(', ')}`));
+    // Before adoptHosts: it removes the folders of the agents that ended.
+    try {
+      this.recordAgentsHere();
+    } catch (e) {
+      log(`owners: the agents here were not written down: ${(e as Error).message} (w11567)`);
+    }
     // The agents the daemon before this one left running (w605), before the hello names the live ones.
     try {
       this.adoptHosts();
@@ -7638,6 +7673,8 @@ export class Daemon {
       ...(this.ghApp ? { ghApp: true } : {}),
       // Its own git and gh run on a vault token the portal sends (w11633, own_github).
       ownGithub: true,
+      // A message for a running process never starts one (w11735, LaunchSpec.liveOnly).
+      liveOnly: true,
       // It streams a sandbox's running game for a live view (w1398, docs/live-view.md), and says which views run (w1509).
       liveView: true,
       liveIdleClose: true,
@@ -10454,7 +10491,7 @@ export class Daemon {
   }
 
   /** The Windows Low fence once set up (lowSetup): the Low claude and agy copies, the root's Git and Unity junction folder. */
-  private low?: { claude: string; agy?: string; git?: string; unity?: string; gh?: string; editor?: LowEditorFence; transcripts?: boolean };
+  private low?: { claude: string; agy?: string; git?: string; unity?: string; gh?: string; editor?: LowEditorFence; /** w11732: why editors that should start Low cannot. */ editorHeld?: string; transcripts?: boolean };
   private lowStarted = false;
   /** Why lowSetup left the Low fence off (w5555): the fence gate's failure and the portal's alert say it. */
   private lowWhy?: string;
@@ -10608,17 +10645,28 @@ export class Daemon {
     if (process.platform === 'darwin') return this.macEditorFence(sandbox);
     if (process.platform === 'linux') return this.linuxEditorFence(sandbox);
     const ed = this.low?.editor;
-    if (!ed) return undefined;
-    // w5838: the launcher is checked against the daemon's node before each editor start; one that cannot be checked or made
-    // again leaves that editor Medium, as before the fence (warn-only), and never runs the replaced program.
-    const launcher = this.lowCheck(ed.launcher);
-    if (!launcher) {
-      log(`worker integrity: WARNING: the Low node launcher ${ed.launcher} could not be checked or made again; this editor starts Medium (w5838)`);
+    if (!ed) {
+      // w11732: held while the fence is wanted and not there, as sandbox workers are; off on purpose starts them as before.
+      if (this.low?.editorHeld) throw this.editorHold(this.low.editorHeld);
+      const { state, why } = this.fence.state;
+      if (state === 'failed') throw this.editorHold(`the worker fence failed (${why ?? 'no reason given'})`);
+      if (state === 'setting_up') throw this.editorHold('the worker fence is still being set up, so start the editor again in a few minutes');
       return undefined;
     }
+    // w5838: the launcher is checked against the daemon's node before each editor start. w11732: one that cannot be checked or
+    // made again holds that start, as it holds a sandbox run; it was started Medium, outside the fence, with a WARNING alone.
+    const launcher = this.lowCheck(ed.launcher);
+    if (!launcher) throw this.editorHold(`the Low node launcher ${ed.launcher} could not be checked or made again`);
     ed.launcher = launcher;
     const home = this.cfg.root ? this.ownEditorHome(this.cfg.root, sandbox) : undefined;
     return home ? lowEditorFenceIn(ed, home) : ed;
+  }
+
+  /** w11732: why a sandbox editor does not start; the log says it too, for the start's asker may be a worker. */
+  private editorHold(why: string): Error {
+    const line = `worker integrity: ${why}; sandbox editors are held, never started outside the worker fence (w11732). The daemon log says what failed; machine_update editor_fence false starts them outside it`;
+    log(line);
+    return new Error(line);
   }
 
   private editorHomeLogged = new Map<string, string>();
@@ -10899,10 +10947,10 @@ export class Daemon {
       }
       const versions = await lowUnityJunctions(root, found, exec, say);
       const gh = ghConfigDirFor(process.env);
-      const editor = versions.length && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
+      const editor = await this.lowEditors(versions.length > 0, root, exec, say);
       const transcripts = await this.lowTranscripts(root, exec, say);
-      this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(transcripts ? { transcripts } : {}) };
-      log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor ? `start at Low too (launcher ${editor.launcher}), from their next start` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (no Low launcher or no Unity junction)'}`);
+      this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...editor, ...(transcripts ? { transcripts } : {}) };
+      log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor.editor ? `start at Low too (launcher ${editor.editor.launcher}), from their next start` : editor.editorHeld ? `are held (${editor.editorHeld})` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (editorFence is false)'}`);
       await this.lowGhSelfTest(root, gh, exec, say);
       // w5717: the agent Git sits in a folder Low workers write, so its bash runs here with nothing of the daemon's
       // environment (it starts at Low anyway, by its label).
@@ -10939,6 +10987,13 @@ export class Daemon {
     } catch (e) {
       this.lowFail((e as Error).message);
     }
+  }
+
+  /** w11732: how this daemon's sandbox editors start: Low, held with the reason, or neither when editorFence is false (Medium on purpose). */
+  private async lowEditors(junctions: boolean, root: string, exec: Exec, say: (l: string) => void): Promise<{ editor?: LowEditorFence; editorHeld?: string }> {
+    if (this.cfg.editorFence === false) return {};
+    if (!junctions) return { editorHeld: `no Unity install had a junction under ${lowUnityDir(root)} when the daemon started` };
+    return this.lowEditorFence(root, exec, say);
   }
 
   private lowClaudeSource(): string {
@@ -11003,9 +11058,9 @@ export class Daemon {
       const git = this.agentGitDir();
       const unity = fs.existsSync(lowUnityDir(root)) && fs.readdirSync(lowUnityDir(root)).length ? lowUnityDir(root) : undefined;
       const gh = ghConfigDirFor(process.env);
-      const editor = unity && this.cfg.editorFence !== false ? await this.lowEditorFence(root, exec, say) : undefined;
-      this.low = { ...own, ...(git ? { git } : {}), ...(unity ? { unity } : {}), ...(gh ? { gh } : {}), ...(editor ? { editor } : {}), ...(this.cfg.workerTranscriptLabels ? { transcripts: true } : {}) };
-      log(`worker integrity: Low is on for this project's sandbox agents (claude ${own.claude}; agy ${own.agy ?? 'none'}; git ${git ?? 'none'}; Unity ${unity ?? 'none'}; editors ${editor ? 'Low' : 'Medium'}), in the folders the main daemon labelled (w11579)`);
+      const editor = await this.lowEditors(!!unity, root, exec, say);
+      this.low = { ...own, ...(git ? { git } : {}), ...(unity ? { unity } : {}), ...(gh ? { gh } : {}), ...editor, ...(this.cfg.workerTranscriptLabels ? { transcripts: true } : {}) };
+      log(`worker integrity: Low is on for this project's sandbox agents (claude ${own.claude}; agy ${own.agy ?? 'none'}; git ${git ?? 'none'}; Unity ${unity ?? 'none'}; editors ${editor.editor ? 'Low' : editor.editorHeld ? `held: ${editor.editorHeld}` : 'Medium'}), in the folders the main daemon labelled (w11579)`);
       await this.checkMaxEventsAtLow(git);
     } catch (e) {
       this.lowFail((e as Error).message);
@@ -11036,18 +11091,14 @@ export class Daemon {
 
   /**
    * w5540: the fence for sandbox editors: a Low copy of the daemon's node as the launcher (lowCopy), checked to run, and the
-   * editor's environment (machine/unity.ts EditorFence). Undefined, and editors stay Medium, when the copy cannot be made or
-   * run. Its bridge status folder is read by the daemon from now on (addMcpStatusDir), the shared one and (w5616) each sandbox's own
+   * editor's environment (machine/unity.ts EditorFence); why editors are held (w11732) when the copy cannot be made or run. Its bridge status folder is read by the daemon from now on (addMcpStatusDir), the shared one and (w5616) each sandbox's own
    * (ownEditorHome, at each start; the ones already there now).
    */
-  private async lowEditorFence(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<LowEditorFence | undefined> {
+  private async lowEditorFence(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<{ editor?: LowEditorFence; editorHeld?: string }> {
     const launcher = await this.lowMakeAsync(process.execPath);
-    if (!launcher) return undefined;
+    if (!launcher) return { editorHeld: 'no Low copy of node could be made to start them with' };
     const probe = await this.bareProbeAsync([launcher, '-e', '0'], 'the Low node launcher');
-    if (!probe.ok) {
-      log(`worker integrity: the Low node launcher could not run (${probe.why}); sandbox editors stay Medium`);
-      return undefined;
-    }
+    if (!probe.ok) return { editorHeld: `the Low node launcher could not run (${probe.why})` };
     const { APPDATA, LOCALAPPDATA } = lowEnv(root, undefined, 'PATH', undefined);
     const status = path.join(root, 'home', '.unity-mcp');
     fs.mkdirSync(status, { recursive: true });
@@ -11056,7 +11107,7 @@ export class Daemon {
     const user = process.env.USERNAME || process.env.USER || 'worker';
     // w6412: the workers' Git, for a Package Manager fetch from the daemon's git-package mirrors (machine/gitPackages.ts).
     const gitDir = this.agentGitDir();
-    return { launcher, unityDir: lowUnityDir(root), licensingIpc: `LicenseClient-${user}-low`, env: { APPDATA, LOCALAPPDATA, USERPROFILE: path.join(root, 'home'), UNITY_MCP_STATUS_DIR: status }, ...(gitDir ? { gitDir } : {}) };
+    return { editor: { launcher, unityDir: lowUnityDir(root), licensingIpc: `LicenseClient-${user}-low`, env: { APPDATA, LOCALAPPDATA, USERPROFILE: path.join(root, 'home'), UNITY_MCP_STATUS_DIR: status }, ...(gitDir ? { gitDir } : {}) } };
   }
 
   /**
@@ -11546,12 +11597,16 @@ export class Daemon {
       // w10397: hashed again off the loop while it is still the file that passed; one that no longer passes is checked here, next.
       const passed = this.lowPassed?.get(n.copy);
       if (!n.bad && passed && Date.now() - n.at < GIT_NODE_KEEP_MS && this.lowCopies?.stillThe(passed)) {
-        n.again ??= this.lowCheckAsync(n.copy)
-          .catch(() => false)
-          .then((ok) => {
-            n.at = ok ? Date.now() : 0;
-            n.again = undefined;
-          });
+        if (!n.again) {
+          // w11732: set before it starts: the check's thread is asked with the fence as it is now (checkLane.ts), which asks for this node.
+          n.again = Promise.resolve();
+          n.again = this.lowCheckAsync(n.copy)
+            .catch(() => false)
+            .then((ok) => {
+              n.at = ok ? Date.now() : 0;
+              n.again = undefined;
+            });
+        }
         return n.copy;
       }
       // Set first: the check's own file work asks for this node again. One that fails is tried again a minute later.
@@ -11568,6 +11623,10 @@ export class Daemon {
 
   /** w11555: how a light child starts git, with its workers' rules as they are now, or with those of `run` for its agent host (childGit.ts). */
   childGit(run?: LaunchSpec): GitLaunch | GitRefusal {
+    // w11732: how to start in the fence is worked out outside it: a look made through the fence (readFenced) asks for this answer again.
+    return readPlain(() => this.childGitNow(run));
+  }
+  private childGitNow(run?: LaunchSpec): GitLaunch | GitRefusal {
     const root = this.cfg.root!;
     const work = [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])];
     // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
@@ -11867,6 +11926,7 @@ export class Daemon {
       e = { s, seq: lastSeq };
       holder.e = e;
       this.entries.set(info.id, e);
+      this.ownerRecord.agents([info.id], scopeOf(this.cfg));
       this.dropClosed(info.id);
     } else if (!e.s.live) {
       // The portal owns naming, model and mode; a resume id only if this daemon has none (it restarted).
@@ -12642,7 +12702,7 @@ export class Daemon {
   }
 
   private readonly labels: Owners = {
-    session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope,
+    session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope ?? this.ownerRecord.agentOf(id),
     sandbox: (id) => this.pool.scopeOf(id),
     file: (file) => this.pool.scopeAt(file),
     call: (id) => {
@@ -13062,7 +13122,9 @@ export class Daemon {
         // w10894: a live agent with no turn running takes a slot with this message, so it needs a free one too. Only when the portal
         // saw it so as well (msg.info): it keeps the message of such a send, and queues it again on this refusal.
         const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
-        const refusal = () => this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
+        const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
+        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal() : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           try {
             const why = refusal();
@@ -13093,7 +13155,7 @@ export class Daemon {
             if ((msg.fresh || moved) && !e.s.live) delete e.s.info.sdkSessionId;
             if (moved) this.copyRunNotes(moved, msg.spec.cwd);
             this.movedRuns.delete(id);
-            e.spec = msg.spec;
+            if (!msg.spec.liveOnly || !e.spec) e.spec = msg.spec; // w11735: a spec with no account never replaces the one it runs on
             // w7160 (the w7163 review, P2): when this worker was first placed in its sandbox, the move rescue's anchor.
             notePlacement(appDirOfConfig(this.cfg), id, msg.spec.sandbox);
             // The vault's secrets for this run (docs/vault.md): this daemon's log redacts them by value too.
@@ -13116,7 +13178,7 @@ export class Daemon {
             e.s.send(notes ? `${notes}\n\n${text}` : text, msg.from, msg.uuid, msg.images, msg.requestedBy, attachments);
             if (msg.uuid) (e.handed ??= new Map()).set(msg.uuid, now);
           } catch (err) {
-            this.out({ type: 'failed', sessionId: id, error: (err as Error).message });
+            this.out({ type: 'failed', sessionId: id, error: (err as Error).message, ...(msg.spec.liveOnly && msg.uuid ? { uuid: msg.uuid } : {}) });
           }
           this.awake();
         };
@@ -13774,8 +13836,8 @@ function runDaemon(cfg: DaemonConfig): void {
   // w11147: the git helpers a timeout or a restart leaves behind: FF_ABANDONED_GIT=off|log|end, and their files: FF_ABANDONED_GIT_FILES=log|delete (server/gitTree.ts).
   markDaemonGit(gitMark(cfg));
   const notLooked = abandonedGitNotLooked(cfg);
-  log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : `${abandonedGitMode()}${abandonedGitMode() === 'end' && process.env.FF_ABANDONED_GIT !== 'end' ? ` (a daemon's first ${FIRST_DAY_LOOKS} looks, restarts included, only log)` : ''}, files ${abandonedGitFilesMode()}`} (w11147)`);
-  for (const k of strayAbandonedGitKeys(process.env)) log(`abandoned git: ${k} is no setting and changes nothing; FF_ABANDONED_GIT and FF_ABANDONED_GIT_FILES are (w11147)`);
+  log(`abandoned git: ${notLooked ? `not looked for: ${notLooked}` : `${abandonedGitMode()}${abandonedGitMode() === 'end' && process.env.FF_ABANDONED_GIT !== 'end' ? ` (a daemon's first ${FIRST_DAY_LOOKS} looks, restarts included, only log)` : ''}, files ${abandonedGitFilesMode()}, none before it is ${gitDays()} days old`} (w11147)`);
+  for (const k of strayAbandonedGitKeys(process.env)) log(`abandoned git: ${k} is no setting and changes nothing; FF_ABANDONED_GIT, FF_ABANDONED_GIT_FILES and FF_ABANDONED_GIT_DAYS are (w11147)`);
   // A worker root (w513): agents and the scripts they run find the player slots (and the nightly history) in it.
   // w5501: a CARGO_HOME outside the root (the person's ~/.cargo on C:, where a Low worker's `cargo fetch` was refused) moves
   // to <root>/cache/cargo, seeded in the background from the old one, which is only read; one inside the root stays.

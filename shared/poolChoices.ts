@@ -98,3 +98,12 @@ export function poolWords(pool: string | undefined, person: string | undefined, 
   if (v.startsWith(PIN_PREFIX)) return `the account ${whose} setting pins, ${v.slice(PIN_PREFIX.length)}`;
   return `${v}'s Claude pool`;
 }
+
+/** The main portal, as the Account pool setting's "where" names it (PrefChange.where, w11736). */
+export const MAIN_PORTAL = 'the main portal';
+
+/** "Lothsahn on the Settings page", "Lothsahn's orchestrator (set_pool), in Lens Scout": who made a change, by what and where. */
+export function sourceText(s: { name: string; via: string; where?: string }): string {
+  if (s.via === 'hub') return 'the hub (their setting on the main portal)';
+  return `${s.via === 'page' ? `${s.name} on the Settings page` : `${s.name}'s orchestrator (${s.via})`}${s.where ? `, in ${s.where}` : ''}`;
+}

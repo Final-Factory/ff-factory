@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { PLAYER_BUILD_RULES, savedWithPlayersWhy } from './savedInBuild.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { OwnLeftoverPlan } from './ownLeftovers.ts';
@@ -227,9 +228,14 @@ export async function planStaleOutput(opts: {
     }
     return undefined;
   };
+  /** w11741: a file somebody saved in or beside a player build keeps it, and the list says so. */
+  const saved = async (p: string, rule: string) => {
+    const why = PLAYER_BUILD_RULES.has(rule) ? await savedWithPlayersWhy(p) : undefined;
+    return why ? { why, list: true } : undefined;
+  };
   const take = async (p: string, base: string, rule: string, why: string, untouchedMs: number) => {
     if (items.has(p)) return;
-    const b = await blocked(p, base, untouchedMs);
+    const b = (await blocked(p, base, untouchedMs)) ?? (await saved(p, rule));
     if (!b) items.set(p, { path: p, rule, why, base });
     else if (b.list) listed.set(p, b.why);
   };
@@ -270,6 +276,11 @@ export async function planStaleOutput(opts: {
             continue;
           }
           const oldEnough = await blocked(p, place.path, Math.max(s.unattributedBuildDays * DAY, s.untouchedHours * HOUR));
+          const held = oldEnough ? undefined : await saved(p, 'old-unattributed-build');
+          if (held) {
+            listed.set(p, held.why);
+            continue;
+          }
           if (!oldEnough) {
             items.set(p, { path: p, rule: 'old-unattributed-build', why: `unattributed build output in ${place.id}/${d.name} untouched for ${s.unattributedBuildDays} days (w9594)`, base: place.path });
             continue;

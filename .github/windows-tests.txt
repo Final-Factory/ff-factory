@@ -166,6 +166,7 @@ server/w11706HiddenWork.test.ts | machine/closedCloneRescue.ts, machine/closedTe
 server/w11706LastLook.test.ts | machine/daemon.ts, machine/workerFilesLook.ts | the last look before a delete and after its rename, by NTFS change times (w11706)
 server/w11706AfterRename.test.ts | machine/daemon.ts, machine/workerFilesLook.ts | the last look before a delete and after its rename, by NTFS change times (w11706)
 server/w11712PlayerBuilds.test.ts | server/savedInBuild.ts, server/installLeftovers.ts | files saved in a game player build stay and a plain Windows, Linux or Mac build goes (w11712)
+server/w11741SandboxBuilds.test.ts | server/savedInBuild.ts, server/cleanup.ts, server/staleOutput.ts, server/installLeftovers.ts | files saved in a sandbox's player builds stay and a plain build goes, renamed on NTFS (w11741)
 server/w11194Worktrees.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesGone.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
 server/w11194WorktreesKept.test.ts | machine/closedCloneRescue.ts, server/renameAway.ts | a worktree's record names its clone and its folder by Windows paths, and both are renamed on NTFS (w11194)
@@ -199,4 +200,5 @@ server/w11567Handling.test.ts | machine/handling.ts | whose message a killed dae
 server/w11567HostEnv.test.ts | machine/hostEnvList.ts | the names an agent host gets of the daemon's environment, in Windows' upper and lower case, and node started with those alone (w11567)
 server/w11567FolderLock.test.ts | machine/folderLock.ts | the folder lock by Windows' share mode, with a hung and a killed process and a child it left (w11567)
 server/w11567InsideRecord.test.ts | machine/childInside.ts, machine/handoverCode.ts, scripts/worker/codeHeal.ts, machine/childDaemons.ts | the check before a put-back finds app.old's files where Windows keeps them, and refuses before the rollback script runs (w11567)
+server/w11567OwnerRecord.test.ts | machine/ownerRecord.ts | whose the agents and light folders without a label are, by Windows' paths and renames (w11567)
 server/w11567ScopeLabels.test.ts | machine/scopeLabel.ts, machine/sandboxWorkers.ts | whose each folder is, written beside it with Windows' paths and renames (w11567)

@@ -858,8 +858,8 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     - `LowCopies.check` runs before every sandbox agent (`runSpec`) and every fenced editor start (`editorFence`): the copy
       still has its source's bytes (a full SHA-256 every time, about 250 ms for claude.exe; its stat is no proof, since
       whoever can write a file can put its times back, w5877), else it is made again from the source and the
-      log says `WARNING`. A copy that cannot be checked or made again holds the agent (as the fence does) or starts that
-      editor Medium (warn-only, as before the fence).
+      log says `WARNING`. A copy that cannot be checked or made again holds the agent (as the fence does) or that
+      editor (w11732; it started Medium before), and the error and the log say why.
     - The probes of a copy (`claude --version`, the editor launcher, the transcript lock, `gh auth status`) run with
       `bareEnv` (`machine/maxEventsFence.ts`), none of the daemon's tokens; gh gets only its login folder. A probe that
       fails bare is tried once with Windows' own variables (`PROBE_ENV_KEYS`: `PATH`, the profile and temp folders, never a
@@ -1091,9 +1091,12 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
   `-licensingIpc LicenseClient-<user>-low` (w5427) and this environment: APPDATA and LOCALAPPDATA as `lowEnv`,
   `USERPROFILE=<root>\home`, and `UNITY_MCP_STATUS_DIR=<root>\home\.unity-mcp`. The bridge's status file follows that
   variable; the daemon reads it and `~/.unity-mcp` (`mcpStatusDirs`, `server/unityHang.ts`), and the newest file for a
-  project answers. An install with no junction for the editor's version starts it unfenced and says so in the start
-  message ("unfenced (no junction ...)"); every start says "at Low integrity (the worker fence)" when fenced.
-  `daemon.json` `editorFence: false` keeps editors Medium while agents stay Low.
+  project answers. Every start says "at Low integrity (the worker fence)" when fenced.
+  **An editor that cannot start Low is held** (w11732), as a sandbox agent is, and its start's error says why: the launcher
+  could not be checked, made or run, the fence failed or is still being set up, or the editor's version has no junction (the
+  daemon makes them when it starts, so a Unity installed since needs a daemon restart; the version comes from the project,
+  which a worker writes). The way out is `daemon.json` `editorFence: false` (`machine_update editor_fence false`): editors
+  start Medium while agents stay Low.
 - **The fenced editor, measured** (LothDesktop slot1, 2026-11-25, a GUI editor at Low started from a Low agent the same
   way):
   - licensing: the Low licensing client started, the editor resolved its entitlement;

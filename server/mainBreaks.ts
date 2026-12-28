@@ -36,6 +36,8 @@ export function classifyBreakCause(opts: {
   stepTimeout?: boolean;
   /** The red run's own runner ran a failing test again alone and it failed again (ci_runs.reruns). */
   failedAlone?: boolean;
+  /** The tests left files behind and ffu's temp leak check failed the job for it (ci_runs.temp_leak, w11744): a failure of the code. */
+  tempLeak?: boolean;
 }): MainBreakCause {
   // w10304: main that does not compile is two merges that do not fit together, whatever else the run or its verdict says:
   // a gate builds everything, so no choice of tests could have missed it.
@@ -55,9 +57,9 @@ export function classifyBreakCause(opts: {
 
   // 2. Infrastructure: no test failures and failed in setup/checkout/cache/upload/cleanup or timed_out/cancelled
   const hasCompileFail = opts.failedSteps.some((s) => s.category === 'compile');
-  const hasTestFail = opts.failedTests.length > 0 || opts.failedSteps.some((s) => s.category === 'test');
+  const hasTestFail = opts.failedTests.length > 0 || !!opts.tempLeak || opts.failedSteps.some((s) => s.category === 'test');
   if (!hasTestFail && !hasCompileFail) return 'infrastructure';
-  if (opts.failedTests.length === 0 && !hasCompileFail && opts.jobConclusions.some((c) => c === 'timed_out' || c === 'cancelled')) return 'infrastructure';
+  if (opts.failedTests.length === 0 && !opts.tempLeak && !hasCompileFail && opts.jobConclusions.some((c) => c === 'timed_out' || c === 'cancelled')) return 'infrastructure';
 
   // A failed build step with no test to name is main not compiling, as compileError is: no gate's choice of tests missed it (w11155).
   if (hasCompileFail && opts.failedTests.length === 0 && !opts.jobConclusions.includes('timed_out')) return 'merge-clash';
@@ -88,6 +90,8 @@ interface MainRunRow {
   machineKill: string | null;
   reruns: RerunVerdicts | null;
   stepTimeout: StepTimeoutEvidence | null;
+  /** What the temp leak check found left behind, when it failed a job (w11744). */
+  tempLeak: string | null;
   environment: EnvironmentEvidence | null;
 }
 
@@ -239,7 +243,7 @@ export async function deriveMainBreaks(
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
   const lookaheadIso = new Date(untilMs + LOOKAHEAD_MS).toISOString();
   const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns, step_timeout, environment
+    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns, step_timeout, environment, temp_leak
        FROM ci_runs
       WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
       ORDER BY created_at ASC, run_id ASC, attempt ASC`,
@@ -262,6 +266,7 @@ export async function deriveMainBreaks(
     reruns: readReruns(r.reruns),
     stepTimeout: readStepTimeout(r.step_timeout),
     environment: readEnvironment(r.environment),
+    tempLeak: (r.temp_leak as string | null) || null,
   }));
   const inWindow = (r: MainRunRow) => r.createdAt >= sinceIso && r.createdAt < untilIso;
   const redMainRunnerS = runs.filter((r) => inWindow(r) && (r.reason === 'culprit' || isRed(r))).reduce((s, r) => s + r.runnerS, 0);
@@ -583,6 +588,7 @@ export async function deriveMainBreaks(
           machineKill,
           stepTimeout,
           failedAlone: failedAlone(b),
+          tempLeak: redRuns.some((r) => !!r.tempLeak),
         });
 
     const detectedAt = first.completedAt ?? first.createdAt;
@@ -600,6 +606,7 @@ export async function deriveMainBreaks(
       test:
         compileError ??
         failedTests[0]?.name ??
+        redRuns.map((r) => r.tempLeak).find(Boolean) ??
         (steps[0] ? String(steps[0].name).slice(0, 80) : null) ??
         (jobs.find((j) => j.conclusion === 'failure' || j.conclusion === 'timed_out')?.name as string | undefined) ??
         null,
