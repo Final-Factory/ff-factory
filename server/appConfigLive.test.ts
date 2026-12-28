@@ -47,6 +47,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'machines.cleanup.everyMinutes': 45,
   'machines.cleanup.softFreeGB': 70,
   'machines.cleanup.steadySlotTrim': 'off',
+  'machines.cleanup.rebuildableCaches': 'warn',
   'hostGuard.cleanup.staleOutput': { tempHours: 12 },
   'machines.cleanup.staleOutput': { tempHours: 12 },
   usagePollMinutes: 30,

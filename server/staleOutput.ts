@@ -6,6 +6,7 @@ import type { OwnLeftoverPlan } from './ownLeftovers.ts';
 import { boundedSizes, guardedMediaFolder } from './homeWalk.ts';
 import { onInstallDrive } from './rootFence.ts';
 import { runFfuFloor, type FfuFloorStep } from './ffuFloor.ts';
+import type { RebuildableCachesMode } from './rebuildableCaches.ts';
 import { GIT_NOT_RUN, GIT_REFUSED, fenceToRoot, localWorkWhy, neverDelete, reposUnder, runCleanup, sizeOf, sizePlan, touchedSince, within, type CleanupGuard, type CleanupItem, type CleanupRun, type FailedLeftoverCache, type PassOptions } from './cleanup.ts';
 
 /**
@@ -115,7 +116,9 @@ export function staleOutputSettings(raw: unknown): StaleOutputSettings {
 }
 
 /** What a worker's low pass does with superseded scene archives: with the block's `mode` not `on` they are only listed (w10378). */
-export const workerSceneArchives = (s: Pick<StaleOutputSettings, 'mode' | 'sceneArchives'>): StaleOutputSettings['sceneArchives'] => (s.sceneArchives === 'on' && s.mode !== 'on' ? 'warn' : s.sceneArchives);
+/** w11762: rebuildableCaches `on` lifts that hold for them, never their own `sceneArchives` setting. */
+export const workerSceneArchives = (s: Pick<StaleOutputSettings, 'mode' | 'sceneArchives'>, rebuildable?: RebuildableCachesMode): StaleOutputSettings['sceneArchives'] =>
+  s.sceneArchives === 'on' && s.mode !== 'on' && rebuildable !== 'on' ? 'warn' : s.sceneArchives;
 
 /** On the portal host's own pass: listed at most, never removed, since the sandboxes are their own daemon's (w10378). */
 export const hostSceneArchives = (s: Pick<StaleOutputSettings, 'sceneArchives'>): 'off' | 'warn' => (s.sceneArchives === 'off' ? 'off' : 'warn');
@@ -388,6 +391,26 @@ export async function firstAlonePass(o: {
   });
 }
 
+/** w11762: the stale plan's items that go though staleOutput holds, and the rest with the setting that keeps each. One that holds or lies in a kept item stays too. */
+function splitHeld(items: CleanupItem[], holdOf: (it: CleanupItem) => string | undefined): { goes: CleanupItem[]; held: (CleanupItem & { hold: string })[] } {
+  const goes: CleanupItem[] = [];
+  const held: (CleanupItem & { hold: string })[] = [];
+  for (const it of items) {
+    const hold = holdOf(it);
+    if (hold) held.push({ ...it, hold });
+    else goes.push(it);
+  }
+  const kept = [...held];
+  return {
+    goes: goes.filter((it) => {
+      const by = kept.find((h) => within(h.path, it.path) || (!h.members && within(it.path, h.path)));
+      if (by) held.push({ ...it, hold: by.hold });
+      return !by;
+    }),
+    held,
+  };
+}
+
 export async function cleanupPass(o: {
   opts: PassOptions;
   guard: CleanupGuard;
@@ -430,6 +453,12 @@ export async function cleanupPass(o: {
   busyNow?: (it: CleanupItem) => Promise<string | undefined>;
   /** w10985: told of each planned item that did not go, whole and right after its step: the summary keeps 50, and a cut-off pass writes none. */
   notRemoved?: (items: { path: string; why: string }[]) => void;
+  /**
+   * w11762 (server/rebuildableCaches.ts): with `mode` not `on`, the stale plan's items `holdOf` answers undefined for go all the
+   * same, by the same removal and last checks; the rest is said with the setting that keeps it. `busyNow` is asked besides
+   * the pass's own. No stray is ended and no other step of the stale rules (first, cap, idle caches, floor) runs for it.
+   */
+  rebuildable?: { holdOf(it: CleanupItem): string | undefined; busyNow?: (it: CleanupItem) => Promise<string | undefined> };
   /** Wraps each removal (w6314: the daemon counts one inside the shared-lock folders as its own write). */
   removing?: <T>(items: CleanupItem[], f: () => Promise<T>) => Promise<T>;
   endStrays?: (strays: NonNullable<StalePlan['strays']>) => Promise<void>;
@@ -489,7 +518,7 @@ export async function cleanupPass(o: {
     return removeName in resumedDone || laterSteps.some((s) => s in resumedDone);
   };
   const none: OwnLeftoverPlan = { items: [], listed: [] };
-  const remove = (items: CleanupItem[]) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, o.busyNow, o.failedLeftovers)) : runCleanup(items, o.guard, o.busyNow, o.failedLeftovers));
+  const remove = (items: CleanupItem[], busy = o.busyNow) => (o.removing ? o.removing(items, () => runCleanup(items, o.guard, busy, o.failedLeftovers)) : runCleanup(items, o.guard, busy, o.failedLeftovers));
   // What a step's removal has tried so far: own's removal keeps clear of it (withoutOverlap).
   const attempted: CleanupItem[] = [];
   // The first step's items: removed before own was planned, so an own item inside one is dropped outright (withoutOverlap
@@ -539,7 +568,7 @@ export async function cleanupPass(o: {
   }
   // Each step's plan removed at once, not after every step is planned (w5795): LothDesktop's low passes planned for about
   // 55 min, its daemon restarted about hourly, and four passes in a row were cut off having removed nothing.
-  const removeNow = async (name: string, items: CleanupItem[]) => {
+  const removeNow = async (name: string, items: CleanupItem[], busy = o.busyNow) => {
     if (dry || !items.length) return;
     const { first } = withoutOverlap(items, own);
     if (first.length < items.length) {
@@ -547,14 +576,14 @@ export async function cleanupPass(o: {
       notRemoved(items.filter((i) => !goes.has(i)).map((i) => ({ path: i.path, why: 'something in it is judged apart by the low-disk rules, which kept or took only that' })));
     }
     attempted.push(...first);
-    if (first.length) add(await timed(name, () => remove(first)));
+    if (first.length) add(await timed(name, () => remove(first, busy)));
   };
   const regularDone = stepDone('regular', 'remove', ['stale', 'stale (install leftovers)', 'cap', 'removeStale', 'listed']);
   const regular = regularDone ? [] : fence(await timed('regular', o.regular));
   // w10378: a warn-first rule's items are said, never removed.
-  const warned = regular.filter((i) => i.warnOnly);
+  const warned = regular.filter((i) => i.warnOnly).map((i) => ({ ...i, hold: (i.rule === 'sandbox-lib-scene-archives' ? o.rebuildable?.holdOf(i) : undefined) ?? `the warn-first rule ${i.rule}` }));
   if (!regularDone) await removeNow('remove', regular.filter((i) => !i.warnOnly));
-  const staleStep = o.opts.stale && o.mode !== 'off' ? 'stale' : o.mode === 'on' && o.cap ? 'cap' : undefined;
+  const staleStep = o.opts.stale && (o.mode !== 'off' || o.rebuildable) ? 'stale' : o.mode === 'on' && o.cap ? 'cap' : undefined;
   const staleDone = staleStep ? stepDone(staleStep, 'removeStale', ['listed']) : false;
   const planned: StalePlan = staleDone
     ? { items: [], listed: [] }
@@ -568,6 +597,12 @@ export async function cleanupPass(o: {
     // Ends the plan's strays, before its items go (a deleted file's space comes back only when its writer ends).
     if (plan.strays?.length && o.endStrays) await o.endStrays(plan.strays).catch(() => undefined);
     await removeNow('removeStale', plan.items);
+  }
+  // w11762: held in dry-run (or off), what only costs a rebuild goes all the same while the disk is low; the rest is said with its hold.
+  const split = o.mode === 'on' ? { goes: [], held: [] } : splitHeld(plan.items, (it) => (o.rebuildable ? o.rebuildable.holdOf(it) : `staleOutput ${o.mode}`));
+  if (!dry && !staleDone && split.goes.length) {
+    const more = o.rebuildable?.busyNow;
+    await removeNow('removeStale', split.goes, more ? async (it) => (await more(it)) ?? (await o.busyNow?.(it)) : o.busyNow);
   }
   if (o.idleCaches && !dry && o.mode === 'on') await timed('idle slot caches', () => o.idleCaches!().catch(() => undefined));
   // w10337: after everything safer went. A warm target is taken only when nothing else made the room.
@@ -600,10 +635,10 @@ export async function cleanupPass(o: {
   const kept = { ...(held.length ? { held } : {}), phasesMs };
   if (dry) {
     const listed = await measureListed();
-    return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular, ...plan.items, ...own.items])), listed, ...kept };
+    return { removed: [], failed: [], bytes: 0, planned: await timed('size', () => sizePlan([...regular.filter((i) => !i.warnOnly), ...warned, ...(o.mode === 'on' ? plan.items : o.mode === 'off' ? split.goes : [...split.goes, ...split.held]), ...own.items])), listed, ...kept };
   }
   const listed = await measureListed();
-  const said = [...warned, ...(o.mode === 'dry-run' ? plan.items : [])];
+  const said = [...warned, ...(o.mode === 'dry-run' ? split.held : [])];
   return { ...r, ...(said.length ? { planned: await sizePlan(said) } : {}), listed, ...kept };
 }
 

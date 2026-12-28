@@ -4,10 +4,10 @@ import { projectLinkText } from '../shared/projectLink.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OpenPrHeld } from './openPrLimit.ts';
 import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
-import { agentOthersLine } from './machineCensus.ts';
+import { agentOthersLine, mainDaemonLines } from './machineCensus.ts';
 import { capacityOf } from './computerCapacity.ts';
 import { newCost, timedCost, type Cost } from './placeCost.ts';
-import { baselineDrift, driftLine, pinnedToolsLine, projectToolsLine, portalSettings } from '../shared/machineBaseline.ts';
+import { baselineDrift, driftLine, pinnedToolsLine, projectToolsLine, portalSettings, withoutParentRun } from '../shared/machineBaseline.ts';
 import { standardGaps, standardLine } from '../shared/machineStandard.ts';
 import { devDriveDefenderLine, helperBaselineLine, promptRulesLine } from '../machine/helperBaseline.ts';
 import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigLine } from '../shared/machineConfig.ts';
@@ -13254,7 +13254,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ...this.unsetHoldAsks(m.id).map((l) => `  ${l}`),
       // Its main clone's git, from a daemon before w536 only (a current one reports none).
       ...(g ? [`  ${describeGit(g)}`] : []),
-      ...(detail ? [`  last clean-up: ${m.lastCleanup ? describeCleanup(m.lastCleanup) : 'none reported yet'}`] : []),
+      // w11762: a project's daemon neither cleans the shared disk nor runs the computer's switches: the main daemon's are shown.
+      ...(detail ? (this.mainRun(m) ? Object.values(mainDaemonLines(this.machines.mainDaemon?.(m.id), describeCleanup)) : [`  last clean-up: ${m.lastCleanup ? describeCleanup(m.lastCleanup) : 'none reported yet'}`]) : []),
       this.agentsPart(standing).replace(/^ {2}agents/, '  standing agents'),
     ].join('\n');
   }
@@ -13270,9 +13271,20 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return off.length ? [`  setup (warn only): ${off.join(', ')}; machine: "${m.id}" says how`] : [];
   }
 
+  /** w11762: whether the daemon this portal talks to is a project's, beside the computer's main one, which does the machine-wide work. */
+  private mainRun(m: Machine): boolean {
+    return !!this.machines.mainDaemon?.(m.id) || !!this.machines.isChildManaged?.(m.id);
+  }
+
+  /** The baseline it reported, without the switches the computer's main daemon runs (w11762). */
+  private ownBaseline(m: Machine) {
+    const b = m.info?.baseline;
+    return b && this.mainRun(m) ? withoutParentRun(b) : b;
+  }
+
   /** Where a machine differs from the other machines of its OS (w6603): tools, daemon feature keys and the portal's own settings. */
   private baselineLine(m: Machine): string | undefined {
-    const all = this.machines.list().map((x) => ({ id: x.id, platform: x.platform, baseline: x.info?.baseline, portal: portalSettings(poolSettingsOf(x)) }));
+    const all = this.machines.list().map((x) => ({ id: x.id, platform: x.platform, baseline: this.ownBaseline(x), portal: portalSettings(poolSettingsOf(x)) }));
     const drifts = m.platform ? baselineDrift(all).get(m.platform) : undefined;
     const parts = [
       pinnedToolsLine(m.platform, m.info?.baseline),
@@ -13286,8 +13298,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   /** Where a machine is off its OS's standard (w7745): its reported daemon flags and the portal's settings. */
   private standardText(m: Machine): string | undefined {
-    if (!m.info?.baseline) return undefined;
-    return standardLine(standardGaps(m.platform, m.info.baseline.flags, portalSettings(poolSettingsOf(m))));
+    const b = this.ownBaseline(m);
+    if (!b) return undefined;
+    return standardLine(standardGaps(m.platform, b.flags, portalSettings(poolSettingsOf(m))));
   }
 
   /** "  placement: reserved for urgent work only (placement.minPriority urgent) ..." for list_machines (w1643), or undefined. */

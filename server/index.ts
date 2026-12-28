@@ -252,7 +252,7 @@ import { CpuSampler, PAGE_DEFLATE, probePool, timeNextDeflate } from './connectT
 import { PageSockets, PAGE_MAX_PAYLOAD, fromThisMachine } from './pageSockets.ts';
 import { PageOpenQueue } from './pageOpenQueue.ts';
 import { costMark, costSince } from './placeCost.ts';
-import { CellCensusStore, censusFor, checkCensus, labelOthers, type HubMachineFacts } from './machineCensus.ts';
+import { CellCensusStore, censusFor, checkCensus, labelOthers, mainDaemonFacts, type HubMachineFacts } from './machineCensus.ts';
 import { noLoadTestsOf as censusNoLoadTests } from '../shared/workSettings.ts';
 import { Turns } from '../shared/turns.ts';
 import type { MachineStats, OtherProjectCount } from '../shared/types.ts';
@@ -1227,6 +1227,7 @@ const cellUpdater = cfg.cellMode
 if (cellCensus) {
   machines.occupancyFromBeats = false;
   machines.countOthers = false;
+  machines.mainDaemon = (id) => cellCensus.mainOf(id, Date.now());
   machines.elsewhere = () => cellCensus.elsewhereLines((id) => store.machines.has(id), Date.now());
 }
 /** The other projects on machine `id` as `user` may see them (MachineStats.others): a name only with a grant to it. */
@@ -1261,6 +1262,7 @@ function censusFacts(): HubMachineFacts[] {
       ...(m.pause?.paused ? { paused: m.pause.reason ?? 'paused' } : {}),
       ...(s?.personPlay?.who ? { person: s.personPlay.who } : {}),
       ...(noLoad ? { noLoadTests: typeof noLoad === 'string' ? noLoad : 'yes' } : {}),
+      main: mainDaemonFacts(m),
       hubWorkers: machines.midTurnTotal(m.id),
       projects: machines.occupancy.listOn(m.id, now),
     };
@@ -5179,7 +5181,12 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         census: (body) => {
           const c = checkCensus(body);
           if (typeof c === 'string') return { status: 400, body: { error: c } };
-          cellCensus?.put(c, Date.now());
+          if (cellCensus) {
+            // w11762: a page shows the main daemon's last pass (machineView), so a new one sends the machine again.
+            const was = new Map(machines.list().map((m) => [m.id, machines.mainDaemon?.(m.id)?.cleanup?.at]));
+            cellCensus.put(c, Date.now());
+            for (const m of machines.list()) if (machines.mainDaemon?.(m.id)?.cleanup?.at !== was.get(m.id)) machineSends.add(m);
+          }
           return { status: 200, body: { ok: true, machines: c.machines.length } };
         },
       },
@@ -5855,7 +5862,11 @@ function hostForUser(h: HostStatus, user: string): HostStatus {
  * "1/3 sandboxes" counts in use as the agents' tools do and never works it out a second way.
  */
 function machineView(m: Machine): Machine {
-  const { removedSessions: _, ...shown } = m;
+  const { removedSessions: _, ...own } = m;
+  // w11762: on a project's page the disk is cleaned by the computer's main daemon, so its pass shows, never the project daemon's old one.
+  const main = machines.mainDaemon?.(m.id);
+  const { lastCleanup: _own, ...rest } = own;
+  const shown: typeof own = main || machines.isChildManaged(m.id) ? { ...rest, ...(main?.cleanup ? { lastCleanup: main.cleanup } : {}) } : own;
   if (!m.sandboxes?.length) return { ...shown, sessionIds: agentsAtWork(m).machine };
   // w6381: one claims pass for the machine's sandboxes (Agents.sandboxesFree), not one per sandbox.
   const free = agents.sandboxesFree(m.id, m.sandboxes);

@@ -20,6 +20,7 @@ import { MIN_PRIORITIES, type MinPriority } from '../shared/capacity.ts';
 import { DEV_DEFAULTS, type DevRequestsConfig } from './devRequests.ts';
 import { MAX_ATTACHMENTS_RANGE } from '../shared/attachments.ts';
 import { STOP_KINDS } from './intakeRules.ts';
+import type { RebuildableCachesMode } from './rebuildableCaches.ts';
 import { STALE_OUTPUT_DEFAULTS, staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { poolLimits, poolSettingProblem, weeklyCapsProblem, type PoolConfigKey } from './tokenPool.ts';
 import { dataGuardSettings } from './dataGuard.ts';
@@ -66,6 +67,7 @@ export const SETTABLE_KEYS = [
   'machines.cleanup.everyMinutes',
   'machines.cleanup.softFreeGB',
   'machines.cleanup.steadySlotTrim',
+  'machines.cleanup.rebuildableCaches',
   // The stale build and run output rules (w459, server/staleOutput.ts): this host's, and every machine's.
   'hostGuard.cleanup.staleOutput',
   'machines.cleanup.staleOutput',
@@ -1123,6 +1125,9 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'machines.cleanup.steadySlotTrim':
       if (value === 'on' || value === 'off') return value;
       throw new Error(`${key} is "on" (with steady_ffu, a released FFU slot's old build output goes when the disk is low or refused a take, also with staleOutput in dry-run) or "off"`);
+    case 'machines.cleanup.rebuildableCaches':
+      if (value === 'on' || value === 'warn' || value === 'off') return value;
+      throw new Error(`${key} is "on" (caches that are built or downloaded again and hold nobody's work go while the disk is low, also with staleOutput in dry-run or off), "warn" (only said) or "off" (staleOutput alone decides)`);
     case 'hostGuard.cleanup.softFreeGB':
     case 'machines.cleanup.softFreeGB': {
       // The portal's at or below its warn level is fine (w1101: its default is warnFreeGB); above its critical level.
@@ -1441,7 +1446,7 @@ export function readBackSetting(cfg: Config, key: SettableKey, after: unknown): 
 export function setMachineAppConfigFields(file: string, cfg: Config, id: string, key: 'personPlay' | 'activityPause' | 'cleanup', value: Record<string, unknown>): void {
   const was = (key === 'personPlay' ? machinePersonPlay(cfg, id) : key === 'activityPause' ? machineActivityPause(cfg, id) : machineCleanupSettings(cfg, id)) as unknown as Record<string, unknown>;
   for (const [field, v] of Object.entries(value)) {
-    if (key === 'cleanup' && (field === 'staleOutput' || field === 'steadySlotTrim')) continue;
+    if (key === 'cleanup' && (field === 'staleOutput' || field === 'steadySlotTrim' || field === 'rebuildableCaches')) continue;
     if (JSON.stringify(was[field]) === JSON.stringify(v)) continue;
     setAppConfig(file, cfg, `machines.${key}.${field}` as SettableKey, v, { machine: id });
   }
@@ -1679,6 +1684,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   }
   else if (key === 'machines.cleanup.steadySlotTrim') {
     cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, steadySlotTrim: next as 'on' | 'off' | Record<string, 'on' | 'off'> | undefined } };
+  }
+  else if (key === 'machines.cleanup.rebuildableCaches') {
+    cfg.machines = { ...cfg.machines, cleanup: { ...cfg.machines?.cleanup, rebuildableCaches: next as RebuildableCachesMode | Record<string, RebuildableCachesMode> | undefined } };
   }
   else if (key === 'publicGitIdentity.name' || key === 'publicGitIdentity.email') {
     const field = key === 'publicGitIdentity.name' ? 'name' : 'email';

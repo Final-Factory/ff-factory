@@ -149,7 +149,7 @@ export const FULL_LEFT_OUT: Partial<Record<keyof DaemonConfig, string>> = {
 };
 
 /** The machine-wide managers a parent runs for the whole machine (runners, CI hooks, bench quiet): off in a child. */
-const MACHINE_WIDE_OFF = {
+export const MACHINE_WIDE_OFF = {
   runnerPlace: 'off',
   runnerStart: 'off',
   runnerPriority: 'off',

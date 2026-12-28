@@ -16,6 +16,7 @@ import { CLEANUP_SOFT_GB_DEFAULT } from '../shared/types.ts';
 import type { MinPriority } from '../shared/capacity.ts';
 import type { ExclusionMode } from './placement.ts';
 import { checkObject, dataRecoveries, readJsonDurable, writeFileDurable } from './durable.ts';
+import { rebuildableCachesMode, type RebuildableCachesMode } from './rebuildableCaches.ts';
 import { staleOutputSettings, type StaleOutputSettings } from './staleOutput.ts';
 import { checkPoolConfig, type PoolConfig } from './tokenPool.ts';
 
@@ -670,6 +671,12 @@ export interface Config {
        * target goes when the disk is low or refused a take, also with staleOutput in dry-run. "off" stops it. Absent: on.
        */
       steadySlotTrim?: 'on' | 'off' | Record<string, 'on' | 'off'>;
+      /**
+       * w11762 (server/rebuildableCaches.ts): caches that are built or downloaded again by themselves and hold nobody's work go
+       * while the disk is low, also with staleOutput in dry-run or off. "warn" only says them, "off" leaves them to
+       * staleOutput. Absent: on.
+       */
+      rebuildableCaches?: RebuildableCachesMode | Record<string, RebuildableCachesMode>;
     };
     /**
      * Backlog step 2 (docs/beast-machine.md), off by default: a portal restart or update leaves the agents daemons run
@@ -1409,14 +1416,16 @@ export function machinePersonPlay(cfg: Pick<Config, 'machines'>, id: string): { 
 }
 
 /** What machine `id`'s daemon runs its clean-up with (config machines.cleanup, else the defaults). */
-export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings; steadySlotTrim: 'on' | 'off' } {
+export function machineCleanupSettings(cfg: Pick<Config, 'machines'>, id: string): { everyMinutes: number; softFreeGB: number; staleOutput: StaleOutputSettings; steadySlotTrim: 'on' | 'off'; rebuildableCaches: RebuildableCachesMode } {
   const c = cfg.machines?.cleanup;
   const trim = typeof c?.steadySlotTrim === 'object' && c.steadySlotTrim ? (c.steadySlotTrim[id] ?? c.steadySlotTrim['*']) : c?.steadySlotTrim;
+  const caches = typeof c?.rebuildableCaches === 'object' && c.rebuildableCaches ? (c.rebuildableCaches[id] ?? c.rebuildableCaches['*']) : c?.rebuildableCaches;
   return {
     everyMinutes: perMachine(c?.everyMinutes, id) ?? MACHINE_CLEANUP_DEFAULTS.everyMinutes,
     softFreeGB: perMachine(c?.softFreeGB, id) ?? MACHINE_CLEANUP_DEFAULTS.softFreeGB,
     staleOutput: staleOutputSettings(c?.staleOutput),
     steadySlotTrim: trim === undefined || trim === 'on' ? 'on' : 'off',
+    rebuildableCaches: rebuildableCachesMode(caches),
   };
 }
 

@@ -1190,6 +1190,68 @@ the portal too (`data/cleanup/<machine>/cleanup-log.jsonl`); `cleanup_log` shows
 `target/` of those released ffu slots, warm or not, and looks at nothing else ([ffu-sandboxes.md](ffu-sandboxes.md#named-slots-only-w11640)).
 It works while the computer's clean-up is list-only (`staleOutput` `dry-run`) and leaves that setting alone.
 
+**A low disk under the hold** (w11762): `staleOutput` in `dry-run` (or `off`) is there so that nobody loses unsaved work, but it
+also kept what holds nobody's work. `machines.cleanup.rebuildableCaches` (`on` by default, `warn`, `off`; one value or one per
+machine) now decides for that part alone. With `on`, a clean-up pass on a low disk removes the class a items below though
+`staleOutput` is held, with the same plan, guard and last checks (a running job or process, a pin, an open request, the untouched
+time, git work inside); it ends no stray process and runs no other step of the stale rules. `warn` lists them, `off` leaves them to
+`staleOutput`. `playerCacheMode` and `staleOutput.sceneArchives` still decide for their own rules. A slot's class a item goes only from
+inside the target of a slot `slots.json` says is released; a slot whose state cannot be read is kept. A class a folder with a class b
+item inside stays whole. The clean-up line says which setting kept how many GB ("Kept by a setting: staleOutput dry-run, 12.0 GB
+in 4 item(s)"). The classes are `HELD_RULES` in `server/rebuildableCaches.ts`; a rule that is not there is class b, and a test keeps
+this table whole (`server/rebuildableCaches.test.ts`, `machine/rebuildableCaches.test.ts`).
+
+| Rule | Class | Why |
+|---|---|---|
+| `sandbox-lib-scene-archives` | a | a packed scene archive a newer player build replaced; Unity packs it again |
+| `ffu-runner-target` | a | an idle CI runner's build output; its next job builds it again |
+| `ffu-slot-target` | a | old build output inside a released slot's target; the whole target, and anything in a held slot, is class b |
+| `ffu-slot-nested-target` | a | a build target nested inside a released slot's target; one anywhere else is class b |
+| `ffu-slot-gone-target` | a | a slot target already renamed for its delete |
+| `cargo-home-cap` | a | downloaded crates over the cap; cargo downloads them again (a held slot's own are class b) |
+| `old-tool-copy` | a | a tool copy already replaced by a newer one, nothing runs from it |
+| `timing-cache` | a | a build piece a timed run fetched; the next one fetches it again |
+| `player-cache-old` | a | a cached player no pin, run or open request needs, only with playerCacheMode on; else that setting keeps it |
+| `ffu-slot-stray-target` | b | lies in a worker's checkout, and the slot may be held |
+| `ffu-runner-work` | b | a runner's whole job folder: checkout, logs and results |
+| `ffu-runner-temp` | b | a job's temp files: may hold its results |
+| `stale-build` | b | a request's player build: may be the one a person tests |
+| `commit-build` | b | a player build by commit: may be the one a person tests |
+| `old-unattributed-build` | b | whose build it is is not known |
+| `stale-run` | b | the results of a run |
+| `old-run` | b | the results of a run |
+| `unity-temp` | b | an editor's temp folder: may hold a scene's unsaved backup |
+| `old-log` | b | a log |
+| `stale-log-dir` | b | logs |
+| `old-log-dir` | b | logs |
+| `nightly-build` | b | a nightly player a failed night is looked into with |
+| `nightly-run` | b | the results of a night |
+| `nightly-rehearsal` | b | the results of a rehearsal |
+| `nightly-log` | b | a log |
+| `steam-lobby-gate-build` | b | the player a gate judged |
+| `steam-lobby-gate-run` | b | the results of a gate |
+| `build-cache` | b | lies in a sandbox a worker may hold |
+| `bench-build` | b | the player a measurement ran on |
+| `timing-build` | b | the player a measurement ran on |
+| `capture-output` | b | recordings and screenshots |
+| `sandbox-cicd-builds` | b | a player build in a sandbox a worker may hold |
+| `parrelsync-clone` | b | a project folder: may hold unsaved edits |
+| `stale-scratch` | b | scratch files whose owner is not certain |
+| `small-leaving` | b | leavings of several kinds, some whose owner is not certain |
+| `leftover` | b | what a cut-short removal left: the name no longer says what it was |
+| `oversize-output` | b | a worker's output, its writer perhaps still running |
+| `session-old-build` | b | in a worker's temp folder |
+| `session-idle-cache` | b | in a worker's temp folder |
+| `cargo-target-cap` | b | in a worker's temp folder |
+| `library-copy-cap` | b | in a worker's temp folder |
+| `live-session-cargo-target` | b | in a live worker's temp folder |
+| `finished-session-bulk` | b | a finished worker's clones and output: may hold unsaved work |
+| `closed-session-temp` | b | a closed worker's whole folder: may hold unsaved work |
+| `stopped-session-temp` | b | a stopped worker's temp folder: may hold unsaved work |
+
+Also held, as steps rather than rules: stray processes, the FFU first sweep, the worktree build cap, the busy-slot retry, the free-space
+floor and idle slot caches. Not held by `staleOutput`: a worker's own leftovers, dead slot caches (`deadSlotCacheMode`), the steady slot trim.
+
 **Settings**: `hostGuard.cleanup.staleOutput` (this host) and `machines.cleanup.staleOutput` (every machine), with
 `set_app_config`, applied at once: `mode` (`on` default, `dry-run`: measured and reported, nothing removed, or
 `off`), `everyHours` (24), `untouchedHours` (24), `shaBuildDays` (2), `runRetentionDays` (14), `logRetentionDays`

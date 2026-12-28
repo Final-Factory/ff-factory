@@ -18,6 +18,18 @@ export interface MachineBaseline {
 }
 
 /**
+ * w11762: the switches of what the computer's main (parent) daemon does for the whole computer, which it writes `off` into a project
+ * daemon's file (machine/childDaemons.ts MACHINE_WIDE_OFF; a test keeps the two alike). A project daemon's own value of
+ * one says nothing of the computer: what is in force is the main daemon's.
+ */
+export const PARENT_RUN_KEYS = ['winCiFirst', 'runnerPriority', 'runnerFirstMode', 'ffuFirstSweepMode', 'slotGrowthStopMode', 'ffuTakeSweepMode', 'deadSlotCacheMode', 'idleSlotCacheFloorMode', 'runnerTargetMode', 'playerCacheMode', 'smallLeavingsMode', 'benchQuiet', 'ciHookRefresh', 'ciHookInstall', 'ciHookRestart', 'runnerCpuEqual', 'licenseClientHeal', 'runnerEnvHeal', 'runnerListenerHeal', 'runnerPlace', 'runnerStart', 'liveRunGuard', 'helperHeal'] as const;
+
+/** w11762: a project daemon's reported baseline without the main daemon's switches: they are no drift of the computer. */
+export function withoutParentRun<T extends { flags: Record<string, string> }>(b: T): T {
+  return { ...b, flags: Object.fromEntries(Object.entries(b.flags).filter(([k]) => !(PARENT_RUN_KEYS as readonly string[]).includes(k))) };
+}
+
+/**
  * The daemon.json keys that turn features, fences and hardening on or off: the ones every machine of an OS should agree
  * on. Every other DaemonConfig key is in NON_FEATURE_KEYS (a test keeps the two lists covering it exactly).
  */

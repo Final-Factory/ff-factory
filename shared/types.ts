@@ -2503,6 +2503,8 @@ export interface ClosedPacks {
 
 export interface CleanupSummary {
   at: string;
+  /** w11762, on a project's page: the pass of the computer's main daemon, which cleans the disk for every project there (the hub's census). */
+  by?: 'main-daemon';
   /** hourly: the regular pass; low-space: below the soft threshold; critical: the host guard's critical level; asked: by hand. */
   trigger: 'hourly' | 'low-space' | 'critical' | 'asked';
   removed: number;
@@ -2527,8 +2529,10 @@ export interface CleanupSummary {
   /** Only planned, nothing removed (a dry run asked for by hand). */
   dryRun?: boolean;
   /** What it would remove (a dry run, or stale output in dry-run mode), biggest first, with why. */
-  planned?: { path: string; bytes: number; rule: string; why: string }[];
+  planned?: { path: string; bytes: number; rule: string; why: string; hold?: string }[];
   plannedBytes?: number;
+  /** w11762: of all that was planned (not only the ones named), what each setting kept, the biggest first. */
+  keptBy?: { hold: string; items: number; bytes: number }[];
   /** Stale-looking output it could not attribute to a closed request or a commit: kept, for a person. */
   listed?: { path: string; bytes: number; why: string }[];
   /** Rebuildable caches a low pass saw in a worker's temp folder and kept, with the check that kept them (w1813). */

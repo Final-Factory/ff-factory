@@ -193,6 +193,7 @@ import { SteadySlotTrim, steadySlotTrimMode } from './steadySlotTrim.ts';
 import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
 import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
+import { holdOf as holdOfItem, rebuildableCachesMode } from '../server/rebuildableCaches.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
 import { editorFolderOf, ownRecheck, planOwnLeftovers, playerSlotRoots, procNaming, runOwnLeftovers, sandboxVersions, type OwnLeftoverInputs } from '../server/ownLeftovers.ts';
@@ -216,7 +217,7 @@ import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { SleeperClock } from './ffuSlotPlaces.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, slotTakeUnderWay, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -1699,7 +1700,7 @@ export class Daemon {
   private lightSince = new ClosedSince();
   /** w11705: the workers of each light folder here, by its path, with how each is with it: those noted in it, and those the portal's sweep named. */
   private readonly lightWorkers = new Map<string, Map<string, LightHold>>();
-  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
+  private cleanupSettings: { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: unknown; rebuildableCaches?: unknown; checkoutPin?: unknown } = { ...MACHINE_CLEANUP_DEFAULTS };
 
   /**
    * w7100: what a checkout pin's warning does on this machine (server/checkoutPin.ts): the portal's checkoutPin setting, pushed
@@ -3967,7 +3968,7 @@ export class Daemon {
     this.cleaner = new CleanupRunner({
       secondPassMinutes: () => this.closedMinutes() + 5,
       // Below the pool's disk_critical_gb a pass may take a live Unity cache, the last resort (w2752).
-      settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom(), criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput) }),
+      settings: () => ({ everyMinutes: this.cleanupSettings.everyMinutes, softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom(), criticalFreeGB: this.currentPool()?.diskCriticalGB, staleOutput: staleOutputSettings(this.cleanupSettings.staleOutput), rebuildableCaches: rebuildableCachesMode(this.cleanupSettings.rebuildableCaches) }),
       // The portal's one soft threshold for every machine, fitted to this one's drive (w1918: an empty 80 GB V: read as low).
       fitSoftToVolume: true,
       // A timed run defers a pass while the disk keeps disk_warn_gb + 5 GB free; below that the pass runs (w3700).
@@ -4018,6 +4019,7 @@ export class Daemon {
         const root = this.sandboxRoot();
         const floorMode = runnerFirstSettings(this.cfg).ffuFloorMode;
         const settings = staleOutputSettings(this.cleanupSettings.staleOutput);
+        const caches = rebuildableCachesMode(this.cleanupSettings.rebuildableCaches);
         const { openWhole, ...lookOnly } = this.cleanupGuard();
         // A dry run changes no right.
         const guard: CleanupGuard = opts.dryRun || settings.mode === 'dry-run' || !openWhole ? lookOnly : { ...lookOnly, openWhole };
@@ -4027,7 +4029,7 @@ export class Daemon {
         // w5281: old runs in the shared determinism audit folder (<root>/cache/determinism-audit) age out.
         // w5306: playtest sessions in the worker's game data root (<root>/gamedata/PlaytestSessions) age out as in the old folder.
         // w5557: and in each sandbox's own (<root>/gamedata/sandboxes/<id>/PlaytestSessions).
-        const rules = rulesOnInstallDrive(cleanupRules({ ...env, mediumTemp: this.mediumFolders().tempRoot, sandboxRoots: root && settings.mode === 'off' ? [root] : [], cacheRoots: root ? [root] : [], sceneArchives: workerSceneArchives(settings), gameDataRoots: this.cfg.root ? [workerGameDataDir(this.cfg.root), ...sandboxGameDataDirs(workerGameDataDir(this.cfg.root))] : [] }, DEFAULT_CLEANUP), roots, HOME);
+        const rules = rulesOnInstallDrive(cleanupRules({ ...env, mediumTemp: this.mediumFolders().tempRoot, sandboxRoots: root && settings.mode === 'off' ? [root] : [], cacheRoots: root ? [root] : [], sceneArchives: workerSceneArchives(settings, caches), gameDataRoots: this.cfg.root ? [workerGameDataDir(this.cfg.root), ...sandboxGameDataDirs(workerGameDataDir(this.cfg.root))] : [] }, DEFAULT_CLEANUP), roots, HOME);
         // w5281: the shared uv cache (<root>/cache/uv) gets `uv cache prune`, daily (hourly while space is low), in the background.
         if (!opts.dryRun) void this.uvPruner?.maybe(low);
         if (!opts.dryRun) void this.mediumUvPruner?.maybe(low);
@@ -4062,7 +4064,8 @@ export class Daemon {
                 low,
                 ...this.aboveFfuFloor(),
                 // w8507: below the critical line only, a low pass takes an idle FFU runner's whole job folder; above it, its stale units.
-                ...(opts.critical ? { critical: true } : {}),
+                // w11762: that whole folder is held while staleOutput is not on, so its stale units, which may go, are planned instead.
+                ...(opts.critical && (settings.mode === 'on' || caches !== 'on') ? { critical: true } : {}),
                 settings: runnerFirstSettings(this.cfg),
                 // Finished workers' clones, Library copies and test output go too, published evidence with them (w2223).
                 finished: this.finishedSessionDirs(),
@@ -4117,10 +4120,18 @@ export class Daemon {
           // w9564: dead slot caches pruned right after ownRemove and before the long regular/stale walks (when deadSlotCacheMode is "on").
           deadSlotCaches: this.slotCachesMemo ? () => this.slotCachesMemo!.runGoneNow() : undefined,
           busyNow: this.cleanupBusyNow(),
+          rebuildable: this.rebuildableStep(low),
           notRemoved: (items) => this.noteNotRemoved(items),
           // w6314: removals inside the shared-lock folders (a player slot nobody holds, a cache seed) are the daemon's writes.
           // w6316 finding 3: only the batch's locked items are marked, each its own path.
-          removing: (items, f) => asDaemonWrite(this.sharedWrites, this.cfg.root, items.map((i) => i.path), f),
+          removing: async (items, f) => {
+            this.removingItems = true;
+            try {
+              return await asDaemonWrite(this.sharedWrites, this.cfg.root, items.map((i) => i.path), f);
+            } finally {
+              this.removingItems = false;
+            }
+          },
           endStrays: async (strays) => {
             for (const st of strays) {
               const stranger = this.hostStranger(path.basename(st.dir).replace(/^ffa-/i, '').replace(/(?:\.ffclean-\d+)+$/i, ''));
@@ -4295,8 +4306,8 @@ export class Daemon {
       root,
       off: () => this.steadyTrimOff(),
       waits: async () => {
-        // In dry-run a pass removes nothing of a slot, and one can run for an hour: only one that removes is waited for.
-        if (this.clearingFfuSlots || this.ffuRetry?.busy || (this.cleaner.inPass && staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'on')) return true;
+        // In dry-run a pass plans for up to an hour and takes only rebuildable caches (w11762): it is waited for while it removes, not before.
+        if (this.clearingFfuSlots || this.removingItems || this.ffuRetry?.busy || (this.cleaner.inPass && staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'on')) return true;
         const hold = this.timedHoldBytes();
         return hold !== undefined && ((await this.sandboxFree()) ?? 0) >= hold;
       },
@@ -4333,6 +4344,8 @@ export class Daemon {
   }
 
   private clearingFfuSlots = false;
+  /** A clean-up pass is removing what it planned right now. */
+  private removingItems = false;
   /** w11640: the target folders of named, released ffu slots (machine/ffuSlotClear.ts): no pass, so staleOutput and the timed passes' settings are not read. */
   private async clearFfuSlots(o: { slots: string[]; dryRun?: boolean; by: string }): Promise<FfuSlotClearResult> {
     if (!this.cleansRoot()) throw new Error("this computer's disk is cleaned by its main daemon, for every project on it: ask for the pass in the main portal (w11545)");
@@ -4362,6 +4375,38 @@ export class Daemon {
     } finally {
       this.clearingFfuSlots = false;
     }
+  }
+
+  /** w11762: which of the stale plan's items may go though staleOutput holds, asked for the plan and again right before each removal (server/rebuildableCaches.ts). */
+  private rebuildableStep(low: boolean) {
+    const root = this.cfg.root;
+    const slotKept = (id: string): string | undefined => {
+      try {
+        const s = root ? readSlotStateStrict(root).slots.find((x) => x.id.toLowerCase() === id) : undefined;
+        if (!s) return 'slots.json does not name it';
+        return s.holder ? 'a worker holds it' : s.freedContended ? 'freed from a worker that may still build there' : undefined;
+      } catch (e) {
+        return `which slots are held could not be read (${(e as Error).message})`;
+      }
+    };
+    const holdOf = (it: CleanupItem) => {
+      const st = staleOutputSettings(this.cleanupSettings.staleOutput);
+      return holdOfItem(it, { stale: st.mode, mode: rebuildableCachesMode(this.cleanupSettings.rebuildableCaches), low, playerCacheMode: runnerFirstSettings(this.cfg).playerCacheMode, sceneArchives: st.sceneArchives, slotKept });
+    };
+    return {
+      holdOf,
+      busyNow: async (it: CleanupItem) => {
+        if (!it.movedTo) {
+          const slot = root && inFolder(slotsBase(root), it.path);
+          // The minute's own trim (w11648) or an asked clear works in the same slots; a take reads its slot before it says so in slots.json.
+          if (slot && (this.clearingFfuSlots || this.steadySlotTrim?.busy)) return 'another clean-up works in the ffu slots';
+          const take = slot ? await slotTakeUnderWay(root) : undefined;
+          if (take) return take;
+        }
+        const hold = holdOf(it);
+        return hold ? `kept by ${hold}` : undefined;
+      },
+    };
   }
 
   /** Asked right before each removal (runnerBusyNow, ffuSlotBusyNow): a runner's job or a slot taken since the plan keeps it. */
@@ -4403,7 +4448,7 @@ export class Daemon {
       return v && v.free < passLineBytes({ softFreeGB: this.cleanupSettings.softFreeGB, ...this.ffuRoom() }, v.total);
     };
     const cmds = async () => (await (this.freshProcs ?? this.procs)()).map((p) => p.cmd);
-    return anyBusyNow((it) => this.saidDoneBusyNow(it), async (it) => this.workerBusyNow(it), ...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
+    return anyBusyNow((it) => this.saidDoneBusyNow(it), async (it) => this.workerBusyNow(it), ...(shared ? [playerCache] : []), ...(this.cfg.root ? [small] : []), sceneArchiveBusyNow(short, cmds, () => workerSceneArchives(staleOutputSettings(this.cleanupSettings.staleOutput), rebuildableCachesMode(this.cleanupSettings.rebuildableCaches)) === 'on'), runnerBusyNow(() => (this.freshProcs ?? this.procs)().catch(() => undefined), Date.now, undefined, () => procPlaces()), runnerTargetLinksNow(this.cfg.root, { playerCache: shared }), ffuSlotBusyNow(this.cfg.root, () => this.procs().catch(() => undefined), () => this.cleanupGuard(), Date.now, () => procPlaces(), () => (this.freshProcs ?? this.procs)().catch(() => undefined)));
   }
 
   /** The free space of the sandbox drive, by the same volume the portal's placement judges (the pool's disk check). */

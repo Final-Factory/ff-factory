@@ -746,8 +746,8 @@ export function portalStoredValue(k: string, v: unknown): unknown {
     return kept.length ? kept : undefined;
   }
   if (k === 'cleanup' && isObject(v)) {
-    // steadySlotTrim (w11648) is set on the portal only, as staleOutput is: a machine's file neither keeps nor sets it.
-    const { staleOutput: _, steadySlotTrim: _trim, ...own } = v;
+    // steadySlotTrim (w11648) and rebuildableCaches (w11762) are set on the portal only, as staleOutput is: a machine's file neither keeps nor sets it.
+    const { staleOutput: _, steadySlotTrim: _trim, rebuildableCaches: _caches, ...own } = v;
     return own;
   }
   return v;
@@ -830,7 +830,7 @@ export function portalValueProblem(k: string, v: unknown): string | undefined {
         return isObject(v) && typeof v.enabled === 'boolean' && isInt(v.idleMinutes, 1, 1440) && Object.keys(v).every((x) => ['enabled', 'idleMinutes'].includes(x));
       case 'cleanup':
         // Its staleOutput is every machine's (config machines.cleanup.staleOutput), so the plan reports it apart.
-        return isObject(v) && (v.everyMinutes === 0 || isInt(v.everyMinutes, 15, 1440)) && isInt(v.softFreeGB, 10, 2000) && (v.staleOutput === undefined || (isObject(v.staleOutput) && Object.keys(v.staleOutput).every((x) => STALE_OUTPUT_KEYS.includes(x)))) && (v.steadySlotTrim === undefined || v.steadySlotTrim === 'on' || v.steadySlotTrim === 'off') && Object.keys(v).every((x) => ['everyMinutes', 'softFreeGB', 'staleOutput', 'steadySlotTrim'].includes(x));
+        return isObject(v) && (v.everyMinutes === 0 || isInt(v.everyMinutes, 15, 1440)) && isInt(v.softFreeGB, 10, 2000) && (v.staleOutput === undefined || (isObject(v.staleOutput) && Object.keys(v.staleOutput).every((x) => STALE_OUTPUT_KEYS.includes(x)))) && (v.steadySlotTrim === undefined || v.steadySlotTrim === 'on' || v.steadySlotTrim === 'off') && (v.rebuildableCaches === undefined || ['on', 'warn', 'off'].includes(v.rebuildableCaches as string)) && Object.keys(v).every((x) => ['everyMinutes', 'softFreeGB', 'staleOutput', 'steadySlotTrim', 'rebuildableCaches'].includes(x));
       default:
         return false;
     }

@@ -80,7 +80,7 @@ export function describe(c: Computer): string {
     s.diskFreeBytes !== undefined ? `Disk ${fmtBytes(s.diskFreeBytes)} free` : '',
     // Its Unity editors and game players, each player with its owner and age; an orphan says so (w1196).
     s.unity ? `Unity ${unitySlotsLine(s.unity)}` : '',
-    c.cleanup ? `Last clean-up ${fmtClock(c.cleanup.at)}: ${fmtBytes(c.cleanup.freedBytes ?? 0)} freed (${c.cleanup.removed} item(s))${c.cleanup.listed?.length ? `, ${c.cleanup.listed.length} stale-looking item(s) kept for a person` : ''}` : '',
+    c.cleanup ? `Last clean-up${c.cleanup.by ? " (by the computer's main daemon)" : ''} ${fmtClock(c.cleanup.at)}: ${fmtBytes(c.cleanup.freedBytes ?? 0)} freed (${c.cleanup.removed} item(s))${c.cleanup.listed?.length ? `, ${c.cleanup.listed.length} stale-looking item(s) kept for a person` : ''}` : '',
   ]
     .filter(Boolean)
     .join('\n');

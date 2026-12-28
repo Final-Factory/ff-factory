@@ -1,7 +1,10 @@
 import { PROJECT_ID } from './auth.ts';
 import { MACHINE_ID } from './machineTokens.ts';
 import type { ProjectOccupancy } from './machineProtocol.ts';
-import type { OtherProjectCount } from '../shared/types.ts';
+import type { CleanupSummary, OtherProjectCount } from '../shared/types.ts';
+import { PARENT_RUN_KEYS } from '../shared/machineBaseline.ts';
+import { effectiveFlag } from '../shared/machineStandard.ts';
+import type { MachinePlatform } from '../shared/types.ts';
 
 /**
  * w8913 S4 (docs/multi-project.md §6): the machine census. Every project sees what every machine is doing, without
@@ -132,8 +135,68 @@ export interface CensusMachine {
   person?: string;
   /** Why it takes no load tests (w8509). */
   noLoadTests?: string;
+  /** w11762: what the computer's main daemon does for every project there: its last clean-up pass, and its switches in force. */
+  main?: MainDaemonFacts;
   /** Every project's agents there, Final Factory's included; the cell leaves out its own. */
   projects: { project: string; workers: number; cap?: number }[];
+}
+
+/** w11762: numbers and setting names only: a path in a pass can name another project's folders. */
+export interface MainDaemonFacts {
+  cleanup?: CleanupSummary;
+  /** PARENT_RUN_KEYS by the value the main daemon runs by; one it does not report is left out. */
+  modes: Record<string, string>;
+}
+
+/** The main daemon's facts, from what the hub last heard of it. */
+export function mainDaemonFacts(m: { platform?: MachinePlatform; lastCleanup?: CleanupSummary; info?: { baseline?: { flags: Record<string, string> } } }): MainDaemonFacts {
+  const flags = m.info?.baseline?.flags ?? {};
+  const modes: Record<string, string> = {};
+  for (const k of PARENT_RUN_KEYS) if (Object.hasOwn(flags, k)) modes[k] = effectiveFlag(m.platform, k, flags[k]!);
+  const c = m.lastCleanup && cleanupFacts(m.lastCleanup);
+  return { ...(c ? { cleanup: c } : {}), modes };
+}
+
+const TRIGGERS = ['hourly', 'low-space', 'critical', 'asked'];
+/** A pass's numbers, checked (the hub's own words go the same way); undefined when it is no pass. */
+function cleanupFacts(v: unknown): CleanupSummary | undefined {
+  if (!isObj(v) || typeof v.at !== 'string' || !Number.isFinite(Date.parse(v.at)) || !TRIGGERS.includes(v.trigger as string)) return undefined;
+  const n = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) && x >= 0 && x <= 1e16 ? Math.round(x) : undefined);
+  const keptBy = Array.isArray(v.keptBy) ? v.keptBy.slice(0, 20).flatMap((k) => (isObj(k) && typeof k.hold === 'string' ? [{ hold: k.hold.slice(0, 120), items: n(k.items) ?? 0, bytes: n(k.bytes) ?? 0 }] : [])) : [];
+  const [failed, freeBytes] = [n(v.failed), n(v.freeBytes)];
+  return {
+    at: v.at.slice(0, 40),
+    by: 'main-daemon',
+    trigger: v.trigger as CleanupSummary['trigger'],
+    removed: n(v.removed) ?? 0,
+    freedBytes: n(v.freedBytes) ?? 0,
+    ...(failed ? { failed } : {}),
+    ...(freeBytes !== undefined ? { freeBytes } : {}),
+    softFreeGB: n(v.softFreeGB) ?? 0,
+    ...(v.belowSoft === true ? { belowSoft: true } : {}),
+    ...(v.cutOff === true ? { cutOff: true } : {}),
+    ...(keptBy.length ? { keptBy } : {}),
+  };
+}
+
+function mainFactsOf(v: unknown): MainDaemonFacts | undefined {
+  if (!isObj(v)) return undefined;
+  const modes: Record<string, string> = {};
+  if (isObj(v.modes)) for (const k of PARENT_RUN_KEYS) if (Object.hasOwn(v.modes, k) && typeof v.modes[k] === 'string') modes[k] = (v.modes[k] as string).slice(0, 80);
+  const cleanup = cleanupFacts(v.cleanup);
+  return { ...(cleanup ? { cleanup } : {}), modes };
+}
+
+/**
+ * w11762: a project page's lines on what the computer's main daemon does there: until this it showed the project daemon's
+ * last pass (LothDesktop's was three days old) and its switches, all `off` by design, as if they were the computer's.
+ */
+export function mainDaemonLines(f: MainDaemonFacts | undefined, describe: (s: CleanupSummary) => string): { cleanup: string; modes: string } {
+  const values = Object.entries(f?.modes ?? {});
+  return {
+    cleanup: `  last clean-up: by the computer's main daemon, which cleans this disk for every project on it: ${f?.cleanup ? describe(f.cleanup) : f ? 'none reported yet' : 'not known now (the main portal has not said in the last minute)'}`,
+    modes: `  run by the computer's main daemon, in force here${values.length ? `: ${values.map(([k, v]) => `${k} ${v.replace(/^"(.*)"$/, '$1')}`).join(', ')}` : ': values not known now'} (this project's own daemon has them off by design)`,
+  };
 }
 
 export interface CellCensus {
@@ -173,6 +236,7 @@ export function checkCensus(raw: unknown): CellCensus | string {
       ...opt('paused', text(m.paused)),
       ...opt('person', text(m.person, 80)),
       ...opt('noLoadTests', text(m.noLoadTests)),
+      ...opt('main', mainFactsOf(m.main)),
       projects,
     });
   }
@@ -196,6 +260,7 @@ export interface HubMachineFacts {
   paused?: string;
   person?: string;
   noLoadTests?: string;
+  main?: MainDaemonFacts;
   /** Final Factory's own agents mid-turn there. */
   hubWorkers: number;
   /** The other projects there (the parent daemon's beat). */
@@ -247,6 +312,11 @@ export class CellCensusStore {
 
   current(now: number): CellCensus | undefined {
     return this.last && now - this.last.at <= CELL_CENSUS_FRESH_MS ? this.last.census : undefined;
+  }
+
+  /** w11762: what the hub last said of the computer's main daemon; undefined when it said nothing in the last minute. */
+  mainOf(machine: string, now: number): MainDaemonFacts | undefined {
+    return this.current(now)?.machines.find((m) => m.id === machine)?.main;
   }
 
   /** The others on `machine` as `user` may see them. */

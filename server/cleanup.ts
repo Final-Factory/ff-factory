@@ -10,6 +10,7 @@ import { gitExecFile, isScanTimeout, NO_GIT_REWRITES, workersReach } from './saf
 import type { CleanupPolicy } from './config.ts';
 import { CLEANUP_SOFT_GB_DEFAULT, type CleanupSummary, type MediaSummary } from '../shared/types.ts';
 import type { StaleOutputSettings } from './staleOutput.ts';
+import { keptByHold, type RebuildableCachesMode } from './rebuildableCaches.ts';
 import { inNeverGames, installDrive, onInstallDrive } from './rootFence.ts';
 import { archiveHeld, idleJitEntries, JIT_IDLE_DAYS, LIBRARY_CACHES, projectOpen, SCENE_ARCHIVES, staleCacheEntries, supersededArchives } from './cacheTrim.ts';
 import { fencedFiles, safeRename, safeUnlink } from './fencedFiles.ts';
@@ -216,6 +217,8 @@ export interface CleanupItem {
   saidDone?: true;
   /** Of a warn-first rule (w10378): said as planned, never removed. */
   warnOnly?: boolean;
+  /** w11762: the setting that keeps this planned item (server/rebuildableCaches.ts holdOf). */
+  hold?: string;
   /** A superseded scene archive's write time: they go last, oldest first, whichever sandbox they are in. */
   archiveAt?: number;
 }
@@ -225,7 +228,7 @@ export interface CleanupRun {
   failed: { path: string; why: string }[];
   bytes: number;
   /** A dry run (or stale output in dry-run mode): what would go, measured, nothing removed. */
-  planned?: { path: string; bytes: number; rule: string; why: string }[];
+  planned?: { path: string; bytes: number; rule: string; why: string; hold?: string }[];
   /** Stale output it could not attribute: kept, for a person to look at (w459). */
   listed?: { path: string; bytes: number; why: string }[];
   /** Rebuildable caches a low pass saw in a worker's temp folder and kept, with the check that kept them (w1813). */
@@ -3351,13 +3354,13 @@ export async function biggestConsumers(env: CleanupEnv, extra: string[] = [], op
 }
 
 /** What a plan would remove, measured, removing nothing: a dry run's answer. */
-export async function sizePlan(items: CleanupItem[]): Promise<{ path: string; bytes: number; rule: string; why: string }[]> {
-  const out: { path: string; bytes: number; rule: string; why: string }[] = [];
+export async function sizePlan(items: CleanupItem[]): Promise<NonNullable<CleanupRun['planned']>> {
+  const out: NonNullable<CleanupRun['planned']> = [];
   for (const it of items) {
     let bytes = 0;
     if (it.members) for (const m of it.members) bytes += await sizeOf(m);
     else bytes = await sizeOf(it.path);
-    out.push({ path: it.members ? `${it.path} (${it.members.length} entries inside)` : it.path, bytes, rule: it.rule, why: it.why });
+    out.push({ path: it.members ? `${it.path} (${it.members.length} entries inside)` : it.path, bytes, rule: it.rule, why: it.why, ...(it.hold ? { hold: it.hold } : {}) });
   }
   return out.sort((a, b) => b.bytes - a.bytes);
 }
@@ -3672,6 +3675,8 @@ export interface CleanupSettings {
   criticalFreeGB?: number;
   /** Stale build and run output (server/staleOutput.ts, w459): its own schedule; absent: never looked at. */
   staleOutput?: StaleOutputSettings;
+  /** w11762: `on` lets a low pass run the stale rules for rebuildable caches though staleOutput is off (server/rebuildableCaches.ts). */
+  rebuildableCaches?: RebuildableCachesMode;
 }
 
 /** What one pass covers: the stale-output rules too (their daily turn, low space, asked), and whether it only plans. */
@@ -4024,11 +4029,13 @@ export class CleanupRunner {
       if (!dryRun && low) this.aloneAt = this.now();
       this.lowDecided = true;
       const st = s.staleOutput;
-      const withStale = !!st && st.mode !== 'off' && (dryRun || low || !!resume?.stale || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
+      // w11762: with staleOutput off, a low pass plans them for the rebuildable caches alone; that is no daily turn.
+      const cachesOnly = !!st && st.mode === 'off' && s.rebuildableCaches === 'on' && low;
+      const withStale = cachesOnly || !!st && st.mode !== 'off' && (dryRun || low || !!resume?.stale || staleDue(this.now(), this.lastStaleAt, st.everyHours, this.d.localHour?.(this.now())));
       if (!dryRun) {
         this.passes++;
         this.lastPassAt = this.now();
-        if (withStale) {
+        if (withStale && !cachesOnly) {
           this.lastStaleAt = this.now();
           this.d.staleAt?.save(this.lastStaleAt);
         }
@@ -4089,7 +4096,7 @@ export class CleanupRunner {
         top: [...r.removed].sort((a, b) => b.bytes - a.bytes).slice(0, 5),
         ...(withStale ? { stale: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
-        ...(r.planned?.length ? { planned: r.planned.slice(0, 200), plannedBytes: r.planned.reduce((n, x) => n + x.bytes, 0) } : {}),
+        ...(r.planned?.length ? { planned: r.planned.slice(0, 200), plannedBytes: r.planned.reduce((n, x) => n + x.bytes, 0), ...(r.planned.some((x) => x.hold) ? { keptBy: keptByHold(r.planned) } : {}) } : {}),
         ...(r.listed?.length ? { listed: listedFirst(r.listed, this.d.root?.()).slice(0, 50) } : {}),
         ...(r.held?.length ? { held: r.held.slice(0, 50) } : {}),
         ...(packs ? { packs } : {}),
@@ -4297,7 +4304,9 @@ export function describeCleanup(s: CleanupSummary): string {
   if (s.cutOff) return `${s.at.slice(0, 16).replace('T', ' ')} (${s.trigger}, cut off by a restart): ${s.text ?? 'the pass was cut off before it ended (w5795).'} Removed before then: ${s.removed} item(s), ${gb(s.freedBytes ?? 0)}.`;
   const free = s.freeBytes === undefined ? '' : `, ${gb(s.freeBytes)} free on disk${volumeOf(s)}${s.belowSoft ? ` (below the soft ${s.softFreeGB} GB)` : ''}`;
   const temp = s.temp?.length ? ` Temp, apart from the disk: ${s.temp.map((t) => `${t.path} ${t.freeBytes === undefined ? '?' : gb(t.freeBytes)} free of ${t.totalBytes === undefined ? '?' : gb(t.totalBytes)} (${t.ram ? 'RAM, tmpfs' : 'a disk volume of its own'})`).join(', ')}.` : '';
-  const planned = s.planned?.length ? ` ${s.dryRun ? 'Would remove' : 'Warn-first or dry-run rules, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.` : '';
+  // w11762: which setting kept how much; an older daemon's summary names none.
+  const keptBy = s.keptBy?.length ? ` Kept by a setting: ${s.keptBy.map((k) => `${k.hold}, ${gb(k.bytes)} in ${k.items} item(s)`).join('; ')}.` : '';
+  const planned = keptBy && !s.dryRun ? keptBy : !s.planned?.length ? '' : ` ${s.dryRun ? 'Would remove' : 'Warn-first or dry-run rules, would remove'} ${s.planned.length} item(s), ${gb(s.plannedBytes ?? 0)}.${keptBy}`;
   const listed = s.listed?.length ? ` ${s.listed.length} stale-looking item(s) it kept for a person: not attributable to a request, or outside the worker install folder.` : '';
   const held = s.held?.length ? ` Rebuildable caches it kept in worker folders: ${s.held.length} place(s), ${gb(s.held.reduce((n, h) => n + h.bytes, 0))}, each with the check that kept it.` : '';
   const alone = s.ffuFirstAlone ? `, the released ffu slots' first step alone beside a ${s.duringLow ? 'low pass' : 'pass that is not low'}` : '';
@@ -4329,7 +4338,7 @@ export function describeCleanupLog(file: string, o: { passes: number; onlyRemova
 
 /** A pass in full: every item it removed (or would remove) and every item it listed, with sizes and why. */
 export function describeCleanupItems(s: CleanupSummary, removed: { path: string; bytes: number; why?: string; rule: string }[] = s.top ?? []): string {
-  const line = (x: { path: string; bytes: number; why?: string; rule?: string }) => `- ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule})`;
+  const line = (x: { path: string; bytes: number; why?: string; rule?: string; hold?: string }) => `- ${x.path}  ${gb(x.bytes)}  (${x.why ?? x.rule})${x.hold ? ` [kept by ${x.hold}]` : ''}`;
   const parts = [describeCleanup(s)];
   if (!s.dryRun && removed.length) parts.push(`Removed (biggest first):`, ...removed.map(line));
   if (s.planned?.length) parts.push(`${s.dryRun ? 'Would remove' : 'Would remove (warn-first or dry-run rules)'} (biggest first):`, ...s.planned.map(line));
