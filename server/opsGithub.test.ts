@@ -10,14 +10,15 @@ const SHA = 'a'.repeat(39) + '1';
 const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '' });
 
 /** A gh that answers by its arguments, and what it was asked, for whom. */
-function fake(answer: (args: string[]) => RunResult, o: { owner?: boolean } = {}) {
+function fake(answer: (args: string[]) => RunResult, o: { owner?: boolean; token?: string } = {}) {
   const calls: { person: string; args: string[] }[] = [];
   const logged: string[] = [];
   const st = { now: 1_000 };
   const call = (ask: OpsGithubAsk, job = LOTH_JOB) =>
     opsGithub(ask, job, {
-      runner: (person) => async (cmd, args) => {
+      runner: (person, _what, used) => async (cmd, args) => {
         assert.equal(cmd, 'gh');
+        if (o.token) used(o.token);
         calls.push({ person, args });
         return answer(args);
       },
@@ -146,4 +147,19 @@ test('w11641: a delete is refused for a protected branch, a moved one, a read-on
   const gone = fake(() => ({ code: 1, stdout: '{"message":"Not Found"}', stderr: 'gh: Not Found (HTTP 404)' }));
   await assert.rejects(gone.call({ action: 'delete_branch', repo: 'Final-Factory/ffu', branch: 'w1-x' }), /has no branch w1-x/);
   assert.equal(gone.calls.length, 1);
+});
+
+test('w11641: every answer, page, GitHub error and delete says whose token was used', async () => {
+  const token = "vault-lothsahn-github …abcd (lothsahn's)";
+  const said = `\n[asked GitHub on ${token}]`;
+  const f = fake((a) => ok(a.includes('DELETE') ? '' : SHA), { token });
+  const read: OpsGithubAsk = { action: 'read', path: 'repos/Final-Factory/ffu/pulls/77' };
+  assert.equal(await f.call(read), SHA + said);
+  assert.equal(await f.call({ ...read, offset: 39 }), `1${said}`);
+  assert.equal(f.calls.length, 1, 'the next page costs no call and still names it');
+  assert.ok((await f.call({ action: 'delete_branch', repo: 'Final-Factory/ffu', branch: 'w1-x' })).endsWith(said));
+  assert.match(f.logged.join('\n'), /for lothsahn's job, on vault-lothsahn-github …abcd \(lothsahn's\)$/);
+  const bad = fake(() => ({ code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }), { token });
+  await assert.rejects(bad.call(read), (e: Error) => e.message.endsWith(said));
+  await assert.rejects(bad.call({ action: 'delete_branch', repo: 'Final-Factory/ffu', branch: 'w1-x' }), (e: Error) => e.message.endsWith(said));
 });
