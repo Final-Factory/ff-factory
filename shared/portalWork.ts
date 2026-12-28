@@ -39,16 +39,22 @@ export const NAMES_PORTAL = /\bff[\s._-]*factory\b|\bfffactory\b/i;
 /** Whether a text names FF Factory, any dash read as "-". */
 export const namesPortal = (text: string) => NAMES_PORTAL.test(plain(text));
 
+/** The repository's own name in a text ("ff-factory", "ff.factory", "fffactory"), not the product's ("FF Factory"). */
+const NAMES_PORTAL_REPO = /\bff[._-]*factory\b/i;
+
 /**
  * Whether a filing is portal-wide: its repo is FF Factory's; or its title, brief or constraints name FF Factory and its
  * repo is not another repository of ours (Final-Factory/<name>, or `gameRepo`, the game's). So a filing cannot slip past
  * by leaving repo out or giving one that is no repository of ours ("n/a", "none", a made-up one); one that names the
- * game's or another of our repositories is judged by that repository.
+ * game's or another of our repositories is judged by that repository. `noRepo` (w11802): it is filed in a project that has
+ * no repository, so it has none to give and its text always decides: there a brief or constraints that only mention the
+ * product ("FF Factory") do not make it portal-wide; its title naming FF Factory, or the repository named anywhere, does.
  */
-export function isPortalWork(o: { repo?: string; title: string; brief: string; constraints?: string }, gameRepo?: string): boolean {
+export function isPortalWork(o: { repo?: string; title: string; brief: string; constraints?: string }, gameRepo?: string, noRepo = false): boolean {
   const slug = repoSlugOf(o.repo);
   if (slug === PORTAL_REPO.toLowerCase()) return true;
   if (slug && (slug.startsWith('final-factory/') || slug === repoSlugOf(gameRepo))) return false;
+  if (noRepo) return namesPortal(o.title) || NAMES_PORTAL_REPO.test(plain(`${o.brief}\n${o.constraints ?? ''}`));
   return namesPortal(`${o.title}\n${o.brief}\n${o.constraints ?? ''}`);
 }
 
@@ -67,10 +73,11 @@ export function portalWorkProblem(
   const slug = repoSlugOf(o.repo);
   if (portalChat && slug && slug !== PORTAL_REPO.toLowerCase() && (slug.startsWith('final-factory/') || slug === repoSlugOf(gameRepo)))
     return `This chat is the portal's (FF Factory's own work, w8945), and ${o.repo} is a project's repository, not FF Factory's. Tell ${who.displayName}: a project's work is sent from that project's own chat (its tab, or its entry in the All projects view). If it is FF Factory's own work, file it again with repo ${PORTAL_REPO}.`;
-  if (!portalChat && !isPortalWork(o, gameRepo)) return undefined;
+  const noRepo = who.cell && !gameRepo?.trim();
+  if (!portalChat && !isPortalWork(o, gameRepo, noRepo)) return undefined;
   const what = `portal-wide work (FF Factory itself: ${PORTAL_REPO}, its web app, the hub, project cells, logins and machines)`;
   if (who.cell)
-    return `This is ${what}, and that is filed only at the hub, in the portal's own ledger, never from a project cell (w8931, w8945). Tell ${who.displayName}: a portal owner sends it from the All projects chat (its FF Factory entry). If it is this project's own work, file it again with repo set to this project's repository.`;
+    return `This is ${what}, and that is filed only at the hub, in the portal's own ledger, never from a project cell (w8931, w8945). Tell ${who.displayName}: a portal owner sends it from the All projects chat (its FF Factory entry). If it is this project's own work, file it again ${noRepo ? `without FF Factory in its title or ${PORTAL_REPO.split('/')[1]} in its text (this project has no repository to name)` : "with repo set to this project's repository"}.`;
   if (who.role !== 'owner')
     return `This is ${what}, and only a portal owner (the portal grant, or the portal's admin) files that (w8931, w8945); ${who.displayName} holds no portal grant. Tell ${who.displayName} so, and that a portal owner can file it. If it is game work, file it again with repo set to the game's repository.`;
   return undefined;

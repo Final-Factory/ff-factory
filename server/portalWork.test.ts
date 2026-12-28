@@ -142,6 +142,45 @@ test('request_work in a project cell refuses portal-wide work even for an owner'
   assert.equal(store.work.size, 0);
 });
 
+test('w11802: a project cell with no repository address files its own work; portal-wide work stays refused there', async (t) => {
+  const { cfg, store, call, human } = setup(t);
+  (cfg as { cellMode?: unknown }).cellMode = { project: 'shared-worker-test', hubPeer: 'loopback', secretFile: '/x' };
+  const own = { title: 'Test worker A: write and read one file', brief: "Checks FF Factory's one worker program per computer. Write hello.txt and read it back." };
+
+  // A normal address: unchanged. The text decides without a repo, and the project's own repo is the way out.
+  cfg.repo.url = 'https://github.com/Final-Factory/wingman.git';
+  const unnamed = await call(human(BEN), 'request_work', own);
+  assert.ok(unnamed.isError);
+  assert.match(unnamed.text, /with repo set to this project's repository/);
+  const named = await call(human(BEN), 'request_work', { ...own, title: 'Named repo', repo: 'Final-Factory/wingman' });
+  assert.ok(!named.isError, named.text);
+
+  // No address: there is no repo to give, so a mention in the brief is not enough to refuse it.
+  cfg.repo.url = '';
+  const before = store.work.size;
+  const filed = await call(human(BEN), 'request_work', own);
+  assert.ok(!filed.isError, filed.text);
+  assert.equal(store.work.size, before + 1);
+  assert.equal([...store.work.values()].at(-1)!.ledger, undefined, "the project's own ledger");
+
+  for (const args of [
+    { title: 'Nicer chat box', brief: 'x', repo: 'Final-Factory/ff-factory' },
+    { title: 'FF Factory: nicer chat box', brief: 'x' },
+    { title: 'Nicer chat box', brief: 'In Final-Factory/ff-factory, the composer' },
+    { title: 'Nicer chat box', brief: 'x', constraints: 'only touch ff\u2011factory' },
+  ]) {
+    const r = await call(human(BEN), 'request_work', args);
+    assert.ok(r.isError, `refused: ${JSON.stringify(args)}`);
+    assert.match(r.text, /only at the hub.*this project has no repository to name/);
+  }
+  assert.equal(store.work.size, before + 1);
+});
+
+test('w11802: at the hub an empty address changes nothing: a mention in the brief is still portal-wide', () => {
+  const w = { title: 'Show my machines', brief: 'On FF Factory, the Machines tab' };
+  for (const url of [undefined, '', 'https://github.com/Final-Factory/FinalFactory.git']) assert.match(portalWorkProblem(w, { displayName: 'Juggler', role: 'member', cell: false }, url)!, /only a portal owner/);
+});
+
 test("the orchestrator's brief tells an owner to file portal-wide work and a member that they cannot", (t) => {
   const { agents } = setup(t);
   const brief = (r: Requester) => (agents as unknown as { personalBrief: (o: Requester) => string }).personalBrief(r);
