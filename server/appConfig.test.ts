@@ -6,6 +6,7 @@ import path from 'node:path';
 import { tmpDir } from './testTmp.ts';
 import { OWNER_ONLY_KEYS, SETTABLE_KEYS, checkReviewers, normalizeSetting, readBackSetting, setAppConfig, setMachineAppConfigFields, toggleNightly } from './appConfig.ts';
 import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
+import { intakeSettings } from './intakeRules.ts';
 import { FFBOX_HASH_FILE, ffboxTokenHash } from './configMigration.ts';
 import { tokenSha256 } from './providerProtocol.ts';
 import { autoCompactSettings } from './autoCompact.ts';
@@ -844,4 +845,15 @@ test('app config (w7100): checkoutPin is settable by an admin (not owner-only, s
   assert.deepEqual(cfg.checkoutPin, { machines: { lothdesktop: 'warn' } });
   setAppConfig(file, cfg, 'checkoutPin', null);
   assert.equal(cfg.checkoutPin, undefined);
+});
+
+test('intake.nightly.steamPair (w11661): off by default, "warn" or "on" by an owner only, live, and nothing else accepted', (t) => {
+  const { file, cfg } = setup(t);
+  assert.equal(intakeSettings(cfg).nightly.steamPair, 'off');
+  setAppConfig(file, cfg, 'intake.nightly.steamPair', 'warn');
+  assert.equal(intakeSettings(cfg).nightly.steamPair, 'warn');
+  for (const bad of ['yes', true, 1, {}]) assert.throws(() => setAppConfig(file, cfg, 'intake.nightly.steamPair', bad), /"off", "warn" or "on"/);
+  setAppConfig(file, cfg, 'intake.nightly.steamPair', null);
+  assert.equal(intakeSettings(cfg).nightly.steamPair, 'off');
+  assert.equal(OWNER_ONLY_KEYS.has('intake.nightly.steamPair'), true);
 });

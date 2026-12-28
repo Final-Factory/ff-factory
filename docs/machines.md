@@ -3971,6 +3971,9 @@ LothDesktop and Beast, not just when BEAST is full").
     sync run for PR #2340, was filed with `file_work` and so carried no `pair`: after the w1945 deploy it was still
     flagged WRONG for each single free computer. Queued with `pair_legs`, a request gets `WorkItem.pair` and from then on
     its room, WRONG flag, capacity ping and hold read all its legs; a refused queue marks nothing.
+  - **FF Factory's own pair run** (`pair.portalRun`, w11661): the nightly Steam lobby test is started, told "go", judged
+    and closed by FF Factory alone; `message_pair`, `start_agent` and the retries below refuse it
+    ([intake.md](intake.md#the-nightly-steam-lobby-test)).
   - **Talking: `message_pair`** (a worker tool, `Agents.messagePair`): a leg's message reaches every other leg's worker of
     its started pair run, as a message that resumes a leg that ended its turn (where the host listens and on which commit,
     that a client joined, that a leg failed).

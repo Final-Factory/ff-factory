@@ -256,7 +256,7 @@ export function toolCauseOf(name: string, input: unknown, isError: boolean): Wor
   if (/refresh_unity$/.test(name)) return 'compile';
   if (/(^|__)unity$|set_active_instance$/.test(name)) return 'editor';
   if (/run_tests$|get_test_job$/.test(name)) return 'tests';
-  if (/request_pair$|message_pair$/.test(name)) return 'pair';
+  if (/request_pair$|message_pair$|steam_test$/.test(name)) return 'pair';
   if (/timed_run$|timed_place$/.test(name)) return 'bench';
   if (name !== 'Bash' && name !== 'PowerShell') return 'think';
   const c = cmdOf(input);

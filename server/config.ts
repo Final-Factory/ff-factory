@@ -179,6 +179,11 @@ export interface IntakeConfig {
     /** More new requests than this from one night become one batched request for the night (default 4). */
     batchOver?: number;
     /**
+     * w11661: the Steam lobby test between LothDesktop and BEAST that FF Factory runs after the night's report
+     * (server/steamPair.ts): off (default), warn (only records when it would have started), on. Live; the owner's to set.
+     */
+    steamPair?: 'off' | 'warn' | 'on';
+    /**
      * The portal's nightly schedule (w864; docs/intake.md, "The nightly run"): every day at `time` in `tz` it files a
      * request to run the lab on `machine`, for `person` (a user id; they hear when a night is missing or broken). No
      * report within `reportWithinHours` of the fire is the alarm. Default off, 03:00 America/New_York, lothdesktop, 5.

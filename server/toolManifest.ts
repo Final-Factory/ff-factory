@@ -148,6 +148,8 @@ export const TOOL_MANIFEST = {
   // w1945: a check on several computers at once, and its legs talking to each other.
   request_pair: { group: 'timers', kinds: [W] },
   message_pair: { group: 'timers', kinds: [W] },
+  // w11661: the two workers of the nightly Steam lobby test answer FF Factory, never each other.
+  steam_test: { group: 'timers', kinds: [W] },
   // w2969: follow-up requests a worker wrote, handed to its requester's orchestrator to file.
   hand_up_requests: { group: 'ledger', kinds: [W] },
   waiting_on_person: { group: 'timers', kinds: [W] },

@@ -79,13 +79,14 @@ import { brokenNightDraft, isCurrentNight, loadedRerunDraft, mentionsScenario, N
 import { NIGHTLY_SENTRY, unattributedPerson } from './vault.ts';
 import { nextDaily } from './timers.ts';
 import type { NightlyReviewSettings, NightlyRunSettings } from './intakeRules.ts';
+import { STEAM_PAIR_SCENARIO, STEAM_PAIR_SIDES, steamPairLine, SteamPairs, type SteamPairHost } from './steamPair.ts';
 import { isOpen } from './work.ts';
 import { linkedClosed, linkedDone, mergeCandidates, mergedBy, mergedText, parseLog, prNumberOf, type MergeRecord } from './mergedIntake.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { escalationCatchUp, escalationRef, fixLearnable, fixedByPr, followed, reportFixesOf, reportIdsOf, reportLines, reportObsoletesOf, reportSweep, type BoardWatch, type CatchUpLine, type ReportFix, type ReportObsolete, type ReportSweep } from './boardFollow.ts';
-import type { IntakeEntry, IntakeSummary, MaxEvent, NightlyNight, NightlyReview, ProviderConversation, ProviderConversationView, WorkAutoClosed, WorkItem, WorkSource, WorkSourceKind } from '../shared/types.ts';
+import type { IntakeEntry, IntakeSummary, MaxEvent, NightlyNight, NightlyReview, NightSteamPair, ProviderConversation, ProviderConversationView, WorkAutoClosed, WorkItem, WorkSource, WorkSourceKind } from '../shared/types.ts';
 import { ffboxConversationHref } from '../shared/ffboxLinks.ts';
 import { digestOfConversation } from '../shared/intakeDigest.ts';
 
@@ -183,6 +184,10 @@ export interface IntakeDeps {
    * its newest turn's summary and run verification become an FFBox request's card summary (w3602). Unset: none is read.
    */
   conversation?: (id: string) => Promise<ProviderConversationView | undefined>;
+  /** What the nightly Steam lobby test asks of the workers and the ledger (w11661; server/index.ts: Agents.steamPairHost). */
+  steamPairHost?: SteamPairHost;
+  /** Masks a value in everything FF Factory writes or shows (server/index.ts: addSecretValues). */
+  addSecret?: (value: string) => void;
   now?: () => number;
 }
 
@@ -241,6 +246,8 @@ export class IntakeManager {
   private polling = false;
   /** The night's key, in memory only (its hash is in the API key store): never written to disk, a brief or a log. */
   private runKey?: { date: string; key: string };
+  /** The nightly Steam lobby test that FF Factory runs itself (w11661). */
+  readonly steamPairs: SteamPairs;
   private checking = false;
   private resolving = false;
   private closing = false;
@@ -253,6 +260,19 @@ export class IntakeManager {
     this.now = d.now ?? Date.now;
     this.file = path.join(d.cfg.dataDir, 'intake.json');
     this.data = this.load();
+    this.steamPairs = new SteamPairs({
+      now: this.now,
+      mode: () => this.settings.nightly.steamPair,
+      nights: () => this.nights(),
+      changed: () => this.changed(),
+      host: () => this.d.steamPairHost,
+      note: (n, text) => {
+        if (n.workId) this.d.orchestrators.noteIntake(n.workId, text);
+      },
+      tell: (text) => this.tellNightly(text),
+      failed: (n, p) => this.steamPairFailed(n, p),
+      ...(d.addSecret ? { secret: d.addSecret } : {}),
+    });
     // Oldest first, so the cap drops the oldest (watchBoard).
     for (const [ref, b] of Object.entries(this.data.boards ?? {}).sort((x, y) => x[1].at - y[1].at)) {
       if (b && Array.isArray(b.q?.keys) && typeof b.at === 'number') this.boards.set(ref, { q: b.q, last: typeof b.last === 'string' ? b.last : '', at: b.at, ...(typeof b.follow === 'string' ? { follow: b.follow } : {}) });
@@ -279,6 +299,8 @@ export class IntakeManager {
     if (s.release.enabled) every(RELEASE_EVERY_MS, () => void this.checkReleases(), 60_000);
     // The nightly e2e lab's run, fired by the portal every night, and its missing-night alarm (w864).
     every(NIGHTLY_RUN_EVERY_MS, () => this.checkNightlyRun(), 15_000);
+    // The Steam lobby test between two computers, after the night's report (w11661); off by default.
+    every(NIGHTLY_RUN_EVERY_MS, () => this.steamPairs.check(), 25_000);
     // The nightly merge review (w905): the Nightly Regression Sentry's duties, fired as an ordinary job.
     every(NIGHTLY_RUN_EVERY_MS, () => this.checkNightlyReview(), 20_000);
     // Requests whose branch or PR merged some other way close themselves (docs/intake.md, "Closed when it merged").
@@ -1443,7 +1465,37 @@ export class IntakeManager {
     this.changed();
   }
 
-  private fileNightly(rep: NightlyReport): { scenario: string; action: 'filed' | 'attached' | 'skipped'; workId?: string; why?: string }[] {
+  /** A failed Steam lobby test is filed like a failing scenario of the night; with nightly filing off, its person is told. */
+  private steamPairFailed(n: NightlyNight, p: NightSteamPair) {
+    const reason = steamPairLine(p);
+    if (!this.settings.nightly.enabled) return this.tellNightly(`The nightly Steam lobby test of ${n.date} (${p.workId}): ${reason}`);
+    const files = STEAM_PAIR_SIDES.flatMap((s) => [p.results?.[s]?.checksums, p.results?.[s]?.log].filter((x): x is string => !!x).map((id) => `${s} ${id}`));
+    this.fileNightly(
+      {
+        v: 1,
+        date: n.date,
+        lab: n.lab ?? 'ff-factory',
+        sha: n.sha!,
+        results: [
+          {
+            scenario: STEAM_PAIR_SCENARIO,
+            title: 'Steam lobby between two computers',
+            class: 'new',
+            step: 'the two-computer Steam lobby test, run by FF Factory',
+            reason: `${reason} (test request ${p.workId}${files.length ? `; attachments: ${files.join(', ')}` : ''})`,
+          },
+        ],
+      },
+      false,
+    );
+  }
+
+  private tellNightly(text: string) {
+    this.d.orchestrators.toPeople([this.d.identity.requester(this.settings.nightly.run.person) ?? this.d.identity.systemPayer()], `[nightly] ${text}`);
+  }
+
+  /** `tonight`: false for a failure FF Factory found itself, which leaves the lab's own last report as the last one. */
+  private fileNightly(rep: NightlyReport, tonight = true): { scenario: string; action: 'filed' | 'attached' | 'skipped'; workId?: string; why?: string }[] {
     const s = this.settings;
     const now = this.now();
     const lookbackMs = s.lookbackDays * 86_400_000;
@@ -1492,7 +1544,7 @@ export class IntakeManager {
         else out.push({ scenario: r.scenario, action: res.repeat ? 'attached' : 'filed', workId: res.item?.id, ...(g.length > 1 ? { why: `the night's batch of ${g.length}` } : {}) });
       }
     }
-    this.lastNightly(rep, out);
+    if (tonight) this.lastNightly(rep, out);
     return out;
   }
 
@@ -1622,8 +1674,7 @@ export class IntakeManager {
   /** The person the nightly run is for hears it (their orchestrator), and the run request's log has it. */
   private nightAlarm(n: NightlyNight, text: string) {
     n.alarmAt = iso(this.now());
-    const r = this.settings.nightly.run;
-    this.d.orchestrators.toPeople([this.d.identity.requester(r.person) ?? this.d.identity.systemPayer()], `[nightly] ${text}`);
+    this.tellNightly(text);
     if (n.workId) this.d.orchestrators.noteIntake(n.workId, `nightly: ${text}`);
     this.changed();
   }
@@ -1656,6 +1707,7 @@ export class IntakeManager {
       if (n.workId) this.d.orchestrators.noteIntake(n.workId, `nightly: ${line}`);
       if (status === 'broken' || late) this.nightAlarm(n, late ? `The report of the nightly e2e run of ${n.date} came after all, late: ${line}` : line);
     }
+    if (!rep.recordOnly && isCurrentNight(rep.date, now)) this.steamPairs.onReport(n, rep.steamPair?.player);
     this.changed();
   }
 

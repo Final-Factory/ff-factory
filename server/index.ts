@@ -2204,6 +2204,9 @@ const intake = new IntakeManager({
     addSecretValues([key]);
     return key;
   },
+  // The nightly Steam lobby test (w11661): its two workers, and its password masked wherever FF Factory writes.
+  steamPairHost: agents.steamPairHost(),
+  addSecret: (value) => addSecretValues([value]),
 });
 // w8913 (§4.8): the intake (nightly, FFBox, Discord) and the bug threads are the host's; a cell starts neither.
 if (!projectFeatureSkips('intake')) intake.start();
@@ -2225,6 +2228,7 @@ const bugThreads = new BugThreadWatch({
 });
 if (!projectFeatureSkips('bug threads')) bugThreads.start();
 agents.nightlyKeyFor = (ids, portalUrl) => intake.nightlyRunEnv(ids, portalUrl);
+agents.steamPairs = intake.steamPairs;
 // The nightly merge review's jobs (w905): filed from its worker's final message, as the Sentry's delegations were.
 agents.nightlyWorkerTurn = (ids, text) => intake.onNightlyWorkerTurn(ids, text);
 // The ledger cleanup (docs/orchestrators.md, "Ledger cleanup"): requests whose PRs merged close, quiet ones stall.

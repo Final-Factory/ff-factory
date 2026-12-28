@@ -65,7 +65,7 @@ export interface IntakeSettings {
     reports: { enabled: boolean; maxPerDay: number };
   };
   release: { enabled: boolean; delayMinutes: number };
-  nightly: { enabled: boolean; autoApprove: { enabled: boolean; maxPerDay: number }; dailyCap: number; flakyNights: number; batchOver: number; run: NightlyRunSettings; review: NightlyReviewSettings };
+  nightly: { enabled: boolean; autoApprove: { enabled: boolean; maxPerDay: number }; dailyCap: number; flakyNights: number; batchOver: number; steamPair: 'off' | 'warn' | 'on'; run: NightlyRunSettings; review: NightlyReviewSettings };
   reviewers: string[];
   lookbackDays: number;
 }
@@ -167,6 +167,7 @@ export function intakeSettings(cfg: Pick<Config, 'intake' | 'providers'>): Intak
       dailyCap: int(n.dailyCap, 10, 0, 100),
       flakyNights: int(n.flakyNights, 3, 1, 30),
       batchOver: int(n.batchOver, 4, 1, 50),
+      steamPair: n.steamPair === 'warn' || n.steamPair === 'on' ? n.steamPair : 'off',
       run: {
         enabled: n.run?.enabled === true,
         time: typeof n.run?.time === 'string' && HHMM.test(n.run.time) ? n.run.time : '03:00',
