@@ -205,6 +205,10 @@ export function doorRefusal(msg: ToDaemon, link: DoorLink, owners: Owners, gone:
   return unknown && !link.main && !makesIt(msg) && !(msg.type === 'fs' && known) ? no(unknown) : undefined;
 }
 
+/** Whether `msg` names something the labels say is `scope`'s. */
+export const namesOwn = (msg: ToDaemon, scope: string, owners: Owners): boolean =>
+  thingsOf(msg).some((t) => (t.kind !== 'session' || SESSION_ID.test(t.id)) && owners[t.kind](t.id) === scope);
+
 /** FF_LINK_DOOR (daemon.json `env`): "warn" (unset, or a word it does not know) only logs, "computer" refuses all but the owned things, "on" those too, "off" looks at nothing. */
 export type DoorMode = 'off' | 'warn' | 'computer' | 'on';
 export function doorMode(v: string | undefined): DoorMode {

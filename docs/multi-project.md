@@ -1041,7 +1041,10 @@ the page used to show a login form for it, a second sign-in that could not work.
     a line `door: ...` says once what would be. `computer` refuses all but the owned things, `on` those too, `off` looks at
     nothing. A sender that waits for an answer gets one. While each daemon has one portal, only a thing labelled as another
     project's can be refused; a project's own daemon logs which types it still gets that the main daemon would refuse, and those
-    need another way before a project moves inside. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
+    need another way before a project moves inside. That daemon also keeps `<app folder>/door.json` (`machine/doorRecord.ts`): what
+    of its own work the door would refuse, and when a message to an agent, a stop and a clean-up of its own first went through.
+    `notReady` reads it: a project may move inside only once all three went through and nothing was unclear since. A start after an
+    unclear one begins again; the log says `door: ... it may move into the shared daemon`. What a light child refuses (`lightChildRefusal`) stays refused in every mode.
   - **What each portal said** (w11567, `machine/portalFacts.ts`): its lists of workers, check-ins, owners and closed workers, its
     limits and pool settings, what is not sent to it yet and the tool calls that wait for it are one record per project. A
     question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
