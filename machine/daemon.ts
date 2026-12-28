@@ -6669,7 +6669,8 @@ export class Daemon {
     this.timers.push(setTimeout(this.timerFn('runnerStart.first', () => void this.runnerStart.tick()), 150_000).unref());
     this.timers.push(setInterval(this.timerFn('runnerStart.tick', () => void this.runnerStart.tick()), 10 * 60_000));
     this.timers.push(setInterval(this.timerFn('hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
-    if (this.cfg.root) this.timers.push(setTimeout(this.timerFn('runLinks', () => void this.lookForRunLinks()), FIRST_LOOK_MS).unref());
+    // w11777: one look a start; asked again each time so that a pause only puts it off
+    if (this.cfg.root) this.timers.push(setInterval(this.timerFn('runLinks', () => void this.lookForRunLinks()), FIRST_LOOK_MS).unref());
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
     this.timers.push(setTimeout(this.timerFn('licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
     if (process.platform !== 'win32') this.timers.push(setInterval(this.timerFn('licenseHeal.tick', () => void this.licenseHeal.tick()), LICENSE_LOOK_EVERY_MS));
@@ -11732,7 +11733,10 @@ export class Daemon {
     };
   }
   /** w11777: once a start, for the log alone (runLinks.ts). */
+  private runLinksLooked = false;
   private async lookForRunLinks(): Promise<void> {
+    if (this.runLinksLooked) return;
+    this.runLinksLooked = true;
     try {
       for (const line of runLinksLines(await startCheck('sweep', 'runLinks', this.placesInput()))) log(line);
     } catch (e) {

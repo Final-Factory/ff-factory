@@ -63,6 +63,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   'runnerStart.first': 'skip-when-paused',
   'runnerStart.tick': 'skip-when-paused',
   'hookRefresh.tick': 'skip-when-paused',
+  runLinks: 'skip-when-paused',
   'licenseHeal.first': 'skip-when-paused',
   'licenseHeal.tick': 'skip-when-paused',
   'ciFirst.tick': 'skip-when-paused',
