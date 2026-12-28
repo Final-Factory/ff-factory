@@ -37,7 +37,7 @@ function world(t: { after: (fn: () => void) => void }) {
     for (const d of [dir, path.dirname(dir), lib]) age(d, 2);
     return { project: path.join(sandboxes, name), lib, dir, left: () => fs.readdirSync(dir).filter((n) => /^[0-9a-f]{32}/.test(n)).sort(), at: (n: string) => path.join(dir, n) };
   };
-  const guard: CleanupGuard = { home, keep: [sandboxes], inUse: [] };
+  const guard: CleanupGuard = { home, keep: [sandboxes], inUse: [], testRoot: root };
   // Only the sandbox Library rules: the others look at this computer's real temp folders.
   const plan = (sceneArchives?: 'off' | 'warn' | 'on', low = true, cmds?: string[]) => {
     const rules = cleanupRules({ platform: 'linux', home, tmp: path.join(root, 'tmp'), cacheRoots: [sandboxes], ...(sceneArchives ? { sceneArchives } : {}) }, DEFAULT_CLEANUP).filter((r) => r.id.startsWith('sandbox-lib-'));
