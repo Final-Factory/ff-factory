@@ -28,7 +28,7 @@ const CLAUDE = 'sk-ant-oat01-loth-1-' + 'a'.repeat(50);
 const BUNDLE = JSON.stringify({ v: 1, files: { [AGY_TOKEN_FILE]: Buffer.from(JSON.stringify({ token: { access_token: 'a', refresh_token: 'r' } })).toString('base64') } });
 const GEMINI = 'gemini-4-neon';
 
-function world(t: { after: (fn: () => void | Promise<void>) => void }, o: { pool: ('claude' | 'agy')[]; list?: string[]; config?: Record<string, unknown>; gemini?: string; installed?: boolean; claudeUsedUp?: boolean }) {
+function world(t: { after: (fn: () => void | Promise<void>) => void }, o: { pool: ('claude' | 'agy')[]; list?: string[]; config?: Record<string, unknown>; gemini?: string; moveContext?: string; installed?: boolean; claudeUsedUp?: boolean }) {
   const dir = tmpDir('ffsb-opsrun-');
   const keyFile = path.join(dir, 'vault.key');
   fs.writeFileSync(keyFile, newKeyText(), { mode: 0o600 });
@@ -52,7 +52,7 @@ function world(t: { after: (fn: () => void | Promise<void>) => void }, o: { pool
     defaultModel: 'opus',
     protectedPaths: [],
     limits: { maxSessions: 30, maxUnity: 2, maxSandboxes: 4, minFreeGB: 0, minFreeRamGB: 0 },
-    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, ...(o.gemini ? { gemini: o.gemini } : {}) },
+    orchestrator: { model: 'opus', effort: 'low', notifyOnWorkerEvents: true, ...(o.gemini ? { gemini: o.gemini } : {}), ...(o.moveContext ? { moveContext: o.moveContext } : {}) },
     worker: { permissionMode: 'bypassPermissions', effort: 'low' },
     unity: {},
     ...o.config,
@@ -144,11 +144,20 @@ test('w11734: the process options are the same on both: the sandbox spawner, gua
   assert.match(JSON.stringify(a.systemPrompt), /run_command/);
 });
 
-test('w11734: an open job that must change runtime is told its earlier conversation is gone', (t) => {
+test('an open job that must change runtime takes its hand-off along; with moveContext "resume" it is told its earlier conversation is gone (w11734, w11755)', (t) => {
+  const info = () => ({ id: OPS_ID, kind: 'ops', requestedBy: LOTH, sdkSessionId: 'c1', lastResult: 'deployed abc1234' }) as SessionInfo;
+  const lines = (w: ReturnType<typeof world>) => w.store.readTranscript(OPS_ID, 5).flatMap((e) => (e.kind === 'system' && /goes on with/.test(e.text) ? [e.text] : []));
   const w = world(t, { pool: ['agy'] });
-  const info = { id: OPS_ID, kind: 'ops', requestedBy: LOTH, sdkSessionId: 'c1', lastResult: 'deployed abc1234' } as SessionInfo;
-  assert.match(JSON.stringify(w.agents.opsOptions(info)!.systemPrompt), /deployed abc1234/);
-  assert.match(w.store.readTranscript(OPS_ID, 5).map((e) => ('text' in e ? e.text : '')).join('\n'), /goes on with Gemini/);
+  const job = info();
+  assert.doesNotMatch(JSON.stringify(w.agents.opsOptions(job)!.systemPrompt), /deployed abc1234/);
+  assert.equal(job.handOff?.from, 'claude');
+  assert.equal(lines(w).length, 1);
+  assert.match(lines(w)[0], /goes on with Gemini/);
+  const old = world(t, { pool: ['agy'], moveContext: 'resume' });
+  const was = info();
+  assert.match(JSON.stringify(old.agents.opsOptions(was)!.systemPrompt), /deployed abc1234/);
+  assert.equal(was.handOff, undefined);
+  assert.match(lines(old).join(), /goes on with Gemini/);
 });
 
 test('w11734: with neither, the start fails with both reasons', (t) => {
