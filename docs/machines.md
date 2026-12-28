@@ -4399,6 +4399,22 @@ LothDesktop and Beast, not just when BEAST is full").
       if the new worker has not begun, else the refusal names that worker and says to push to a branch and end. A worker
       taken off by a person's or an orchestrator's choice (no `movedAway` mark) is refused as before.
     - Journal lines: `stray start (w11745): …`, `machine <id>: <sid> was stopped before it started (w11745)`.
+    - **`stop_agent move_to` withdraws a start too** (w11797, lothsahn, 2026-12-27). It stopped its worker only when that one was
+      live, and a start handed to the daemon is not yet: w100252 moved from lothdesktop to m3, and its old worker began there
+      two minutes later beside the new one. In one step the move now stops the worker (`Agents.endBeforeMove`, `pending`),
+      takes back what it had not been given, and marks it "do not resume" (`noResume.move`) and `movedAway`. A worker that began
+      is moved as before: its turn ends, then its work is saved or rescued (w6998), and only then does the request move.
+      - Its messages (`Agents.movedRoute`): while the move runs, all wait. Then its first prompt goes with the hand-off, its
+        own check-ins and waits are dropped with a line, and every other message (a person's, an orchestrator's) stays in the
+        saved queue until the new worker began, and goes there. A move that fails gives the worker its messages back.
+      - A computer that is offline, or a portal that restarted: `startWithdrawn` is saved, and the stop is said again at that
+        computer's hello for 24 h. A start that arrives all the same (an older daemon) is refused: stopped at once
+        (`refuseMovedStart`). A turn that began before the move, or over 2 min ago, may have work: `settleStray` decides.
+      - The mark ends by itself when a request is the worker's again. `do_not_resume list` only counts these marks, unless one
+        keeps a message.
+      - The duplicate-worker check (`movedAwayWorkers`, w5942) is unchanged: "warn" only reports.
+      - Journal lines: `move: <sid>'s start on <id> was withdrawn before it began (w11797)`, `machine <id>: <sid>'s start was
+        withdrawn at …: its daemon is told again (w11797)`, `stray start (w11797): … refused, stopped at once`.
   - **A request moves at most once per wait, and a warm worker waits for its seat** (w5942, lothsahn, 2026-11-25). That
     morning beast's daemon was stuck mid-update (job 977d56f7 answered 13 min late and failed; it went offline at 06:04:45Z,
     06:20:37Z, 06:23:31Z and 06:37:50Z). Biscuit sat at its agent limit of 4, and the portal counted beast at 2 of 6 mid-turn

@@ -191,6 +191,11 @@ export interface NoResume {
   by: string;
   at: string;
   tookOver?: string;
+  /**
+   * w11797: set by a move of its requests (stop_agent move_to), in the same step. Its messages go to the workers that have them
+   * once those began, and the mark ends by itself when a request is its again.
+   */
+  move?: true;
 }
 
 export interface SessionInfo {
@@ -460,6 +465,11 @@ export interface SessionInfo {
    * Kept by the portal, never by the daemon: no dropped link or restart resumes it until it is sent a message again.
    */
   stoppedOnPurpose?: boolean;
+  /**
+   * w11797: when it was stopped on purpose with a start or a message still on its way to its computer, and sent nothing since.
+   * The stop is said again when that computer says hello (one said while it was offline never arrived). Kept by the portal.
+   */
+  startWithdrawn?: string;
   /** Workers (w11621): marked "do not resume" (do_not_resume). Nothing starts it while set; its messages are kept. */
   noResume?: NoResume;
   /**
