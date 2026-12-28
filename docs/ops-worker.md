@@ -1134,6 +1134,25 @@ job, no worker.
   went offline **without fetching its bundle** (w2005: m3 went dark 17 s before its update was sent, on 2026-10-24) never
   reached it, since the daemon fetches the bundle before it changes anything: it stays pending ("offline before the update
   reached it"), nothing is put back over ssh, and it is updated after its next hello like any machine offline at the deploy.
+- **An update its daemon never answered is sent again by itself** (w11776; m5, 2026-12-28 02:29Z: its link stalled under the
+  update, the rollout failed it after 12 silent minutes, and nothing was sent in the seven short wakes that followed). What
+  counts is what the link did, and the count is in `linkLost` of `data/machine-rollout.json`, so it outlives a portal restart:
+  - **Its link dropped** (a laptop that sleeps): the wait ends 3 s after the daemon is back, or after 60 s without it
+    (`LINK_LOST_MS`), unless the daemon had asked for its bundle: then the full 12 minutes, since a job may be starting. The
+    update is sent again **on the daemon's hello itself** (`Machines.onHello`), not at the next 30 s pass, as such a wake can
+    last seconds. There is no limit on these, because none of them shows a fault; from the 4th on they are at least 10 minutes
+    apart (`linkQuickResends`, `linkResendMs`), so a daemon the send itself brings down is not sent it in a loop.
+  - **It stayed connected and silent** for the 12 minutes: 3 more tries, 5, 10 and 20 minutes later or at once when its link
+    comes back (`linkSilentResends`, `linkSilentMs`), then FAILED until the next deploy: look at that daemon's log.
+  - **A job of the first try still running** is never doubled: the daemon refuses the second one, and the rollout looks again
+    each minute as for any running job (w9562). A machine that turns out to be on the commit after all gets its Claude check.
+  - **A newer deploy**: once the portal itself runs newer code the old commit is not sent any more; the newer rollout, after
+    its verification, sends its own.
+  - A canary in this state holds the other machines while it is online or may have been cut off by its own update, and halts
+    them once it is failed.
+  - `list_machines` shows it as `rollout: update to <commit> still due: <why>. <when it is sent>`, and the report's line says
+    the same. `ops_worker machine_update` sends once and never again by itself; when it is lost or put off, its answer says
+    whether the rollout still updates that machine or it must be asked again (`machineUpdateNext`).
 - **The report** is one `[machine updates]` message to the orchestrator of the person whose `ops_worker deploy` it was
   (`OpsWorker.deployRequester`: the last deploy asked for within 3 hours before the verification), else to the dispatcher (a
   deploy by hand at the VM, or an automatic one, w1634, whose people hear of their pull requests in their own line). Per machine: updated, already current, skipped (with why), failed (with the installer's own lines and the

@@ -512,6 +512,7 @@ reach its port 22 (desktop-coosego) can now be updated, restarted and unloaded a
    A stall check that comes over 10 s late (the daemon's own event loop was blocked) is not a stall and gives
    the stream another 30 s (w5938), but 5 late checks in a row with nothing read between are one, and a late check past the
    8 minutes says it came late, past the limit (w5987). The portal waits 12 minutes for that answer (`LINK_ACK_MS`), and logs one that comes later with its reason.
+   A link that drops in that wait ends it sooner, and a rollout's update is then sent again by itself (w11776, [ops-worker.md](ops-worker.md#after-a-verified-deploy-w887)).
    An answer the link could not carry (it was down, or it was sent less than a minute before a drop, since a dead link
    looks open for up to 45 s) is kept 30 minutes and sent again after the next hello (`ANSWERS`; w1641: at the 450f7d53c
    rollout the portal VM's Tailscale restarted 4.5 minutes into beast's update). The portal ignores a repeat, takes a
