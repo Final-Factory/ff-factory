@@ -1469,6 +1469,8 @@ export class Agents {
     sessions.placementPass = (fn) => this.machines.withLiveCounts(() => this.withPlacesOnce(() => this.placeAgain.withClaimsMemo(fn)));
     sessions.placementFree = (fn) => this.unmemoized(fn);
     sessions.placementChanged = () => this.placementChanged();
+    // w11776: an update the machine never answered is sent again the moment it links.
+    machines.onHello = (id) => this.rollout.linked(id);
     // w1944: a daemon that connects (every one after a portal restart, which drops a capacity ping still waiting) is room news.
     machines.onOnline = (id) => {
       this.orchestrators.capacityMayHaveFreed(`${id}'s daemon connected`);
@@ -1702,6 +1704,7 @@ export class Agents {
       },
       // w1596: a machine whose daemon updates over its own link is updated by the portal itself, not over ssh.
       linkUpdate: (id, flags) => (machines.canLink(id) ? machines.linkUpdate(id, { flags }) : undefined),
+      rolloutDue: (id) => this.rollout.due(id),
       // w5616: the agent tools publish after an update that turns slotClaudeHome to warn or on, with the rollout's wait.
       linkTools: (id) => (machines.canLink(id) ? machines.linkUpdate(id, { form: 'tools', timeoutMs: ROLLOUT_LIMITS.toolsLinkMs }) : undefined),
       // w10760: restart the daemon after an explicit tools step so it picks up newly installed pinned binaries (e.g. agy).
@@ -13229,6 +13232,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return [
       `- "${displayName(m)}" (machine ${m.id}${m.name ? ` "${m.name}"` : ''}, ${machineKind(m)}, ${m.local ? "this host itself (the portal's own computer), no ssh" : m.noSsh ? 'no ssh (joined with -NoSsh: updated over its link, w4674)' : `ssh ${m.host}`}): ${this.machines.isOnline(m.id) ? (m.pause?.paused ? PAUSED_STATE : 'online') : `offline${m.lastSeen ? ` since ${m.lastSeen}` : ''}${projectLinkText(m.projectLink) ? ` (${projectLinkText(m.projectLink)})` : ''}`}${m.daemonStopped ? ' (daemon stopped on purpose; machine_daemon start brings it back)' : ''}${this.machines.isOnline(m.id) && m.pause?.paused ? ` (${pauseHold(m.pause, Date.now())}): nothing is placed, queued or planned here, and what waits here moves, as for an offline computer; only work pinned here waits, Blocked. Its updates still reach it: the deploy rollout and ops_worker machine_update run on a paused computer and leave it paused (w6873), so an update never needs an unpause` : `; ${m.status}`}${m.statusDetail ? ` (${m.statusDetail})` : ''}`,
       `  repo ${m.repoPath || '?'}; ${m.info ? `${m.info.os}, node ${m.info.node}, claude ${m.info.claude ?? '?'}` : 'no daemon report yet'}; ${vaultGithubLine(githubTokens()?.daemonToken(m.id) ?? { missing: 'the portal has no vault' })}${githubFromVault(this.cfg, m.id) ? ' for its own fetches; each run uses its person\'s' : ''}; Steam: ${steamLabel(m.steam)}; screen: ${desktopLabel(m.desktop)}; ${pool ? 'workers in its sandboxes' : 'no workers (no sandbox_root)'}; up to ${agentCap(m)} agents in all, standing agents included; Claude account of its agents: ${MACHINE_ACCOUNT}`,
+      ...(this.rollout.due(m.id) ? [`  rollout: ${this.rollout.due(m.id)}`] : []),
       // w8913 S4: the other projects' agents there, counts only (docs/multi-project.md §6).
       ...(this.othersLine(m.id) ? [this.othersLine(m.id)!] : []),
       // w11595: always shown, not only in detail: work placed there would have no compiler or run the computer's own versions.

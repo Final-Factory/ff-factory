@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { jobSection, settingsOfLog, trimLog } from './updateLog.ts';
 import { linkReportSummary, toolsResult } from './machineRollout.ts';
-import { linkUpdateMessage } from './opsWorker.ts';
+import { linkUpdateMessage, machineUpdateNext } from './opsWorker.ts';
 import { jobLog } from '../scripts/worker/linkJob.ts';
 
 // w5394: update-job.log as m5 had it on 2026-11-24 (update job 6ddf0065): earlier jobs said "none changed", this one added
@@ -130,4 +130,10 @@ test('w11146: trimLog leaves a short log alone, never passes its limit, and keep
   assert.ok(got.length <= 12_000);
   assert.match(got, /Agent tools before: ff-agents 1\.0\.0/);
   assert.doesNotMatch(got, /Agent tools before: old/);
+});
+
+test('w11776: a machine_update that did not go through says whether anything sends it again', () => {
+  assert.match(machineUpdateNext('m5', '', undefined), /^Nothing sends this update again by itself: ask machine_update again once list_machines shows m5 online/);
+  assert.match(machineUpdateNext('m5', '', 'update to abc still due: offline.'), /updates m5 by itself \(update to abc still due: offline\), so nothing needs to be asked again\.$/);
+  assert.match(machineUpdateNext('m5', 'maxUnity 2', 'update to abc still due: offline.'), /without the settings asked for here \(maxUnity 2\): for those, ask machine_update again/);
 });

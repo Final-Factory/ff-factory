@@ -254,6 +254,76 @@ export async function updateBundleFor(pathname: string, machineOf: () => string 
 export class UpdateNotReached extends Error {}
 
 /**
+ * w11776: an update sent over the link that the daemon never answered. `dropped`: its link went down while the portal waited
+ * (a laptop that sleeps), so the send or its answer was lost with it; false: the daemon stayed connected and silent.
+ * `unsure`: the daemon had asked for the bundle, so an update job may have started; its own refusal of a second job
+ * (machine/selfUpdate.ts jobInFlight) makes another send safe. m5 on 2026-12-28 02:29Z: failed after 12 silent minutes with
+ * nothing changed, and not sent again in any of its next seven wake windows.
+ */
+export class UpdateUnanswered extends Error {
+  readonly dropped: boolean;
+  readonly unsure: boolean;
+  constructor(message: string, o: { dropped: boolean; unsure: boolean }) {
+    super(message);
+    this.dropped = o.dropped;
+    this.unsure = o.unsure;
+  }
+}
+
+/** A call whose wait ran out (PendingCalls), told apart from an answer that is a refusal. */
+export class NoAnswer extends Error {}
+
+/** w5593: the daemon gave up on the bundle's download and changed nothing (machineRollout.ts CUT_DOWNLOAD says more). */
+export const CUT_DOWNLOAD = /the bundle's download (did not finish in|stalled|broke)/i;
+
+/**
+ * w11776: how long an update's send is still waited for after its link dropped, when the daemon has not asked for the bundle:
+ * goneMs while the link stays down, backMs once the daemon has said hello again. It asks for the bundle as soon as it has the
+ * send, and sends an answer it still holds right after its hello, so more silence means the send was lost. m5 was awake for
+ * about 5 to 35 s at a time (portal journal, 2026-12-28), so backMs is short. A send given up too early costs nothing: the
+ * daemon refuses the next one while it works on the first.
+ */
+export const LINK_LOST_MS = { goneMs: 60_000, backMs: 3_000 };
+
+/** The updates sent over the links and not answered yet (w11776): notices a link that drops under one, and ends its wait early. */
+export class UnansweredSends {
+  private readonly sends = new Map<string, { machineId: string; dropped: boolean; fetched: () => boolean; giveUp: (e: Error) => void; timer?: NodeJS.Timeout }>();
+
+  begin(callId: string, machineId: string, o: { fetched: () => boolean; giveUp: (e: Error) => void }) {
+    this.sends.set(callId, { machineId, dropped: false, ...o });
+  }
+
+  /** The send was answered or given up; whether its link dropped meanwhile. */
+  end(callId: string): boolean {
+    const s = this.sends.get(callId);
+    clearTimeout(s?.timer);
+    this.sends.delete(callId);
+    return !!s?.dropped;
+  }
+
+  linkDropped(machineId: string) {
+    this.arm(machineId, LINK_LOST_MS.goneMs, `${machineId}'s link dropped before it asked for the update bundle, and stayed down`, true);
+  }
+
+  helloAgain(machineId: string) {
+    this.arm(machineId, LINK_LOST_MS.backMs, `${machineId}'s link dropped and came back, and its daemon neither asked for the update bundle nor answered`);
+  }
+
+  private arm(machineId: string, ms: number, why: string, dropped = false) {
+    for (const s of this.sends.values()) {
+      if (s.machineId !== machineId) continue;
+      if (dropped) s.dropped = true;
+      if (!s.dropped) continue;
+      clearTimeout(s.timer);
+      s.timer = setTimeout(() => {
+        if (!s.fetched()) s.giveUp(new NoAnswer(why));
+      }, ms);
+      s.timer.unref?.();
+    }
+  }
+}
+
+/**
  * w10940: the daemon refused the update because the git fence's scan of its checkout's config ran into its time limit. Nothing
  * on it changed, and the same update can pass once the computer is less busy (BEAST 2026-12-24 09:04Z: the scan passed
  * before and after in the same checkout), so the rollout sends it again.
@@ -320,7 +390,7 @@ export class PendingCalls<T> {
       const timer = setTimeout(() => {
         this.calls.delete(id);
         this.remember(id, { machineId, what, since, gaveUp: this.now() });
-        reject(new Error(`${machineId} did not answer ${what} in ${Math.round(ms / 60_000) || 1} minute(s)`));
+        reject(new NoAnswer(`${machineId} did not answer ${what} in ${Math.round(ms / 60_000) || 1} minute(s)`));
       }, ms);
       timer.unref?.();
       this.calls.set(id, { resolve, reject, timer, machineId });

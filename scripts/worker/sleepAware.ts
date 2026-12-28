@@ -130,7 +130,7 @@ export function asleepBeforeStart(p: PowerState, now: number): string | undefine
   if (!p.onBattery || p.lastSleepAt === undefined) return undefined;
   const ago = now - p.lastSleepAt;
   if (ago < 0 || ago > SLEEP_RECENT_MS) return undefined;
-  return `machine asleep on battery, update deferred: it runs on battery and slept ${Math.round(ago / 60_000)} min ago (it sleeps on and off; the update would count that sleep as a dead daemon), so nothing was changed and the portal sends it again later (w9199)`;
+  return `machine asleep on battery, update deferred: it runs on battery and slept ${Math.round(ago / 60_000)} min ago (it sleeps on and off; the update would count that sleep as a dead daemon), so nothing was changed; an update of the rollout after a deploy is sent again later (w9199)`;
 }
 
 /** The note of an update whose wait saw the machine sleep. Exported for tests. */

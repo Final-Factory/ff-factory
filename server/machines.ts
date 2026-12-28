@@ -42,7 +42,7 @@ import type { ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import type { UsageSample } from '../shared/usageHistory.ts';
 import { AnsweredCalls } from './answeredCalls.ts';
 import { ATTACHMENT_PROTOCOL, BATCH_CLEAR_PROTOCOL, MAIN_CLONE_NO_AGENTS, NOT_RUNNING, RELOCATE_FALLBACK_MINUTES, RELOCATE_PROTOCOL, SANDBOX_PROTOCOL, STOPPED_BEFORE_START, protocolProblem, relocateProblem, type DaemonLiveView, type DaemonSandbox, type FromDaemon, type LinkUpdateFlags, type SignalPos, type LinkUpdateReport, type ToDaemon } from './machineProtocol.ts';
-import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, THIN_REFUSED, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
+import { LINK_ACK_MS, linkControlWaitMs, PendingCalls, CUT_DOWNLOAD, NoAnswer, THIN_REFUSED, UnansweredSends, type UpdateBundle, UpdateBundles, UpdateNotReached, UpdateUnanswered, UpdateScanTimedOut, unwaitedAnswer, updateRefused } from './machineLink.ts';
 import type { OutsideWatchConfig } from '../machine/outsideWatch.ts';
 import type { PortalPinStatus } from '../machine/portalPin.ts';
 import { claudeSmokeBudgetMs, type ClaudeSmokeResult } from './claudeSmoke.ts';
@@ -2641,8 +2641,13 @@ export class MachineManager {
     return this.linkUpdateWith(id, full, o);
   }
 
+  /** w11776: the updates sent and not answered, so a link that drops under one is noticed. */
+  private readonly unanswered = new UnansweredSends();
+
   /** linkUpdate with this bundle. */
   private async linkUpdateWith(id: string, b: UpdateBundle, o: { form?: 'update' | 'tools'; flags?: LinkUpdateFlags; timeoutMs?: number }): Promise<LinkUpdateReport> {
+    // w11776: the link may have dropped while the bundle was made.
+    if (!this.canLink(id)) throw new UpdateNotReached(`${id}'s link dropped before the update was sent, so nothing on it changed`);
     this.bundles.offer(id, b);
     const callId = randomUUID();
     const form = o.form ?? 'update';
@@ -2651,15 +2656,28 @@ export class MachineManager {
     // Longer than the daemon's own limits before it answers (the bundle's download, machine/selfUpdate.ts DOWNLOAD.totalMs,
     // then git), so its refusal arrives while this still waits (w1641: beast's came 16 s after a 5-minute wait).
     const ack = this.linkAcks.wait(callId, id, LINK_ACK_MS, `the ${form} over its link`);
+    const fetched = () => this.bundles.fetched(id, b.sha256);
+    this.unanswered.begin(callId, id, { fetched, giveUp: (e) => void this.linkAcks.settle(callId, e) });
     this.post(id, { type: 'self_update', id: callId, form, commit: b.commit, bundle: { sha256: b.sha256, size: b.size }, ...(o.flags && Object.keys(o.flags).length ? { flags: o.flags } : {}) });
     console.log(`machine ${id}: ${form} over its link to ${b.commit.slice(0, 12)} (${b.from ? `incremental bundle from ${b.from.map((c) => c.slice(0, 12)).join(', ')}` : 'bundle'} ${b.size} bytes, sha256 ${b.sha256.slice(0, 12)}…), job ${callId.slice(0, 8)}`);
     try {
       await ack;
+      this.unanswered.end(callId);
       // w2313: its job restarts the daemon: the agents a dropped link cuts off mid-turn are resumed saying why.
       if (form === 'update' && !this.dropWhy.has(id)) this.dropWhy.set(id, 'was updated over its link');
     } catch (e) {
       // w2005: gone quiet before it even asked for the bundle, so nothing on it changed: the update is still due, not failed.
-      const err = !this.isOnline(id) && !this.bundles.fetched(id, b.sha256) ? new UpdateNotReached(`${(e as Error).message}; it went offline without fetching the update bundle, so nothing on it changed`) : (e as Error);
+      const dropped = this.unanswered.end(callId) || !this.isOnline(id);
+      const text = (e as Error).message;
+      let err = e as Error;
+      if (e instanceof NoAnswer) {
+        if (fetched()) err = new UpdateUnanswered(`${text}; it had asked for the update bundle, so whether its job started is not known`, { dropped, unsure: true });
+        else if (!this.isOnline(id)) err = new UpdateNotReached(`${text}; it went offline without fetching the update bundle, so nothing on it changed`);
+        else err = new UpdateUnanswered(`${text}; it never asked for the update bundle, so nothing on it changed`, { dropped, unsure: false });
+      } else if (dropped && CUT_DOWNLOAD.test(text)) {
+        // w11776: a download the sleep cut off is the link's loss too, and uses up none of a slow link's few resends (w5593).
+        err = new UpdateUnanswered(`${text}; its link dropped meanwhile, and nothing on it changed`, { dropped, unsure: false });
+      }
       this.linkReports.settle(callId, err);
       throw err;
     }
@@ -4011,6 +4029,8 @@ export class MachineManager {
   onLiveStaged?: (machineId: string, msg: Extract<FromDaemon, { type: 'live_staged' }>) => void;
   /** A daemon that streams live views said hello (w1509): the views it runs now, or undefined from an older one. */
   onLiveHello?: (machineId: string, running: DaemonLiveView[] | undefined) => void;
+  /** w11776: a daemon said hello, at once (onOnline comes RESUME_DELAY_MS later, long for a laptop awake for seconds). */
+  onHello?: (machineId: string) => void;
   /** A daemon's hello has been handled (its resumes started, w1944): the capacity ping hears its room. */
   onOnline?: (machineId: string) => void;
   /** w4468: a person's game there ended, so its play hold lifted: Queued work may be placed there again. */
@@ -4533,6 +4553,7 @@ export class MachineManager {
       if (touched) this.store.putSession(s.info);
       if (was) this.sessions.events.emit('ended', s);
     }
+    this.unanswered.linkDropped(id);
     console.log(`machine ${id} disconnected`);
   }
 
@@ -4745,6 +4766,8 @@ export class MachineManager {
           this.movedAwayCheck(id, lived, 'live', 'still runs');
         }
         if (why || behind) this.checkOutdated();
+        this.unanswered.helloAgain(id);
+        this.onHello?.(id);
         // After the daemon's own session reports (sent right after its hello), so a resume starts from its state.
         // Only for this connection: if it drops first, the next hello tries again.
         const link = this.links.get(id);

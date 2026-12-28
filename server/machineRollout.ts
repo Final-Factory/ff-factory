@@ -9,7 +9,7 @@ import { AGENT_PLUGINS, EXIT, LINE, parseVersions, type Versions } from './agent
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import { jobSection, settingsOfLog } from './updateLog.ts';
 import { DEV_DRIVE_REPORT, parseDevDriveReport, type ParsedDevDriveReport } from './devDriveReport.ts';
-import { UpdateNotReached, UpdateScanTimedOut } from './machineLink.ts';
+import { CUT_DOWNLOAD, UpdateNotReached, UpdateScanTimedOut, UpdateUnanswered } from './machineLink.ts';
 import { diskAboveLine, sameCommit } from '../shared/blockers.ts';
 import type { ClaudeSmokeResult } from './claudeSmoke.ts';
 
@@ -95,6 +95,17 @@ export const ROLLOUT_LIMITS = {
    * agent-tools publish) is retried every inFlightRetryMs up to inFlightWaitMs instead of failing immediately. */
   inFlightRetryMs: 60_000,
   inFlightWaitMs: 20 * 60_000,
+  /**
+   * w11776: an update its daemon never answered is sent again. A daemon that stayed connected and silent: linkSilentResends
+   * times, linkSilentMs after the first, each later one after twice the wait before it (5, 10, 20 min; at once when its link
+   * comes back), then it is failed. One whose link dropped (a laptop that sleeps): at every return without end, since each
+   * one was a send that could not arrive, but from the linkQuickResends-th on no sooner than linkResendMs after the last, so
+   * a daemon that the send itself brought down is not sent it in a tight loop.
+   */
+  linkSilentResends: 3,
+  linkSilentMs: 5 * 60_000,
+  linkQuickResends: 3,
+  linkResendMs: 10 * 60_000,
 };
 
 /** w9562: the daemon refused because another update job (commonly a previous deploy's tools job) is still running. */
@@ -109,7 +120,7 @@ export const DISK_FULL = /ENOSPC|no space left on (the )?device|not enough space
  * link, and every other machine waited for the next deploy; on 2026-11-25 06:27Z a send two minutes after such a cut went out
  * at 8048 KB/s. A link's slow spell passes, so the same update is sent again.
  */
-export const CUT_DOWNLOAD = /the bundle's download (did not finish in|stalled|broke)/i;
+export { CUT_DOWNLOAD };
 
 export interface RolloutMachine {
   id: string;
@@ -237,6 +248,9 @@ export interface MachineOutcome {
   inFlight?: { since: string; retryAt: string; attempts: number };
   /** w9562: tools publish refused because another update job is still running; retried boundedly until inFlightWaitMs. */
   toolsInFlight?: { since: string; retryAt: string; attempts: number };
+  /** w11776: its daemon never answered the update: pending, and sent again from retryAt once it is linked. `silent`: tries it
+   * stayed connected through; `drops`: tries its link dropped in; `unsure`: an update job may have started in the last one. */
+  linkLost?: { silent: number; drops: number; retryAt: string; unsure?: boolean };
   /** w10137: post-update Claude Code smoke session result (CLI version and resolved model id). */
   smoke?: { ok: boolean; cliVersion?: string; modelId?: string; error?: string; skipped?: boolean };
 }
@@ -300,6 +314,8 @@ export function timedRunText(bench: BenchState | undefined, at: number, now = Da
 const SHA = /^[0-9a-f]{7,40}$/i;
 /** How the note of a machine skipped by a halt starts (w10137). */
 const HALTED = 'halted: canary ';
+/** w11776: the note of an unanswered update the portal no longer sends, because it runs newer code itself. */
+const NEWER_DEPLOY = 'the portal already runs a newer deploy, which is not verified yet';
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
@@ -376,6 +392,8 @@ export class MachineRollout {
   private readonly marker: string;
   state: RolloutState = { machines: {} };
   private busy = false;
+  /** w11776: a machine linked while a tick ran: another follows it at once. */
+  private again = false;
   private timer?: NodeJS.Timeout;
   private firstTick?: NodeJS.Timeout;
   /**
@@ -404,7 +422,7 @@ export class MachineRollout {
         const why = 'the portal restarted during it';
         Object.assign(o, { status: 'failed', rollback: 'failed', rollbackError: why, recheck: { at: new Date(this.now()).toISOString(), tries: 0 }, note: `Claude smoke check failed (${o.smoke.error ?? 'unknown error'}); its rollback was not seen through: ${why}` });
         delete o.checkDue;
-      } else if (o.status === 'updating' || o.checkDue) Object.assign(o, { status: 'pending', checkDue: true, note: 'the portal restarted during its update; looked at again' });
+      } else if (o.status === 'updating' || (o.checkDue && !o.linkLost)) Object.assign(o, { status: 'pending', checkDue: true, note: 'the portal restarted during its update; looked at again' });
       if (o.tools?.status === 'publishing') delete o.tools;
     }
   }
@@ -536,7 +554,11 @@ export class MachineRollout {
         } else if (!this.viaLink(m.id) && !this.isLinkOnly() && (!SAFE_TARGET.test(m.target) || !SAFE_ROOT.test(m.root) || /\s/.test(m.root))) {
           Object.assign(o, { status: 'skipped', note: 'its ssh target or root folder has characters this will not pass to a shell' });
         } else if (!this.d.host.online(m.id)) {
-          if (!o.note?.startsWith('offline')) o.note = 'offline';
+          if (!o.note?.startsWith('offline')) o.note = o.linkLost ? 'offline: its link dropped before it answered the update' : 'offline';
+          // w11776: its time asleep is no time its running job was waited for.
+          if (o.linkLost) delete o.inFlight;
+          // A canary that may have been cut off by its own update holds the others, as its failure would.
+          if (this.isCanary(m.id) && o.linkLost?.unsure) break;
           continue;
         } else if (!this.d.host.hello(m.id)) {
           // Connected, but its hello (which carries its commit) has not come yet: w970, beast was read as "unknown" and skipped.
@@ -556,8 +578,12 @@ export class MachineRollout {
           // w9562: another update job was still running on this machine; wait until retryAt without blocking other machines.
           if (this.isCanary(m.id)) break;
           continue;
+        } else if (o.linkLost && this.needsUpdate(m.id, sha) && !(await this.linkRetryDue(o, sha))) {
+          if (this.isCanary(m.id)) break;
+          continue;
         } else if (!this.needsUpdate(m.id, sha)) {
           delete o.inFlight;
+          if (!o.checkDue || !this.d.host.smokeClaude) delete o.linkLost;
           if (o.checkDue && this.d.host.smokeClaude) {
             // Not while a timed run holds the machine, nor once the portal runs newer code: its next rollout checks that.
             const held = this.heldBack(m.id);
@@ -569,6 +595,7 @@ export class MachineRollout {
             }
             delete o.held;
             delete o.diskFull;
+            delete o.linkLost;
             // w11146: its update ended while the portal restarted: it counts once its check passes.
             Object.assign(o, { status: 'ok', after: this.d.host.daemon(m.id), note: undefined });
             await this.checkClaude(m, o, sha, o.before);
@@ -607,6 +634,10 @@ export class MachineRollout {
       console.warn('machine rollout:', (e as Error).message);
     } finally {
       this.busy = false;
+    }
+    if (this.again) {
+      this.again = false;
+      void this.tick();
     }
     // w5967: the tools publishes run beside the next machines' updates, never in front of them, and the next tick runs while
     // they do (each is a machine of its own: its 'publishing' keeps it from being started twice). This tick's report waits
@@ -714,6 +745,77 @@ export class MachineRollout {
       : `its ${this.lim.cutRetries} resends were cut too: its link to the portal is slow, stalls or drops, so it waits for the next deploy (needs a look)`;
   }
 
+  /**
+   * w11776: a daemon said hello. An update it never answered is sent again now, not at the next tick: m5 was awake for about
+   * 5 to 35 s at a time (2026-12-28), and a tick comes every 30 s.
+   */
+  linked(id: string): void {
+    const o = this.state.machines[id];
+    if (!o) return;
+    if (o.status === 'updating') {
+      if (this.busy) this.again = true;
+      return;
+    }
+    if (o.status !== 'pending' || !o.linkLost) return;
+    if (o.linkLost.drops <= this.lim.linkQuickResends) o.linkLost.retryAt = new Date(this.now()).toISOString();
+    if (this.busy) this.again = true;
+    else void this.tick();
+  }
+
+  /** w11776: whether an unanswered update is sent again now: past its wait, and the portal still runs the verified commit. */
+  private async linkRetryDue(o: MachineOutcome, sha: string): Promise<boolean> {
+    if (o.note?.startsWith('offline')) o.note = 'its link dropped before it answered the update';
+    if (Date.parse(o.linkLost!.retryAt) > this.now()) return false;
+    // A newer deploy not verified yet: its own rollout updates this machine, and the portal hands out no older commit.
+    const portal = await this.d.host.portalCommit?.();
+    if (!portal || sameCommit(portal, sha)) return true;
+    o.note = NEWER_DEPLOY;
+    return false;
+  }
+
+  /** w11776: its daemon never answered the update: due again, or failed once it stayed silent on a live link too often. */
+  private linkLost(o: MachineOutcome, e: UpdateNotReached | UpdateUnanswered, why: string, online: boolean): void {
+    const { silent, drops } = o.linkLost ?? { silent: 0, drops: 0 };
+    const dropped = !online || !(e instanceof UpdateUnanswered) || e.dropped;
+    delete o.inFlight;
+    if (!dropped && silent >= this.lim.linkSilentResends) {
+      delete o.linkLost;
+      Object.assign(o, { status: 'failed', note: `${why}; its daemon stayed connected and silent through ${silent + 1} sends, so it waits for the next deploy (needs a look at its daemon log)` });
+      return;
+    }
+    const wait = !dropped ? this.lim.linkSilentMs * 2 ** silent : drops < this.lim.linkQuickResends ? 0 : this.lim.linkResendMs;
+    o.linkLost = {
+      silent: silent + (dropped ? 0 : 1),
+      drops: drops + (dropped ? 1 : 0),
+      retryAt: new Date(this.now() + wait).toISOString(),
+      ...(e instanceof UpdateUnanswered && e.unsure ? { unsure: true } : {}),
+    };
+    Object.assign(o, { status: 'pending', note: `${!online ? 'offline before the update reached it' : dropped ? 'its link dropped before it answered the update' : 'its daemon did not answer the update'} (${why})` });
+  }
+
+  /** w11776: when a waiting machine's update is sent, for people. */
+  private nextSend(o: MachineOutcome): string {
+    if (o.note === NEWER_DEPLOY) return 'The rollout of that deploy updates it.';
+    if (o.inFlight) return `It is sent again by itself from ${o.inFlight.retryAt.slice(11, 16)}Z.`;
+    if (!o.linkLost || o.note?.startsWith('offline')) return 'It is updated when it next comes online.';
+    const at = Date.parse(o.linkLost.retryAt);
+    const n = o.linkLost.silent;
+    return `It is sent again by itself ${at > this.now() ? `from ${new Date(at).toISOString().slice(11, 16)}Z` : 'as soon as its daemon is linked'}${n ? ` (resend ${n} of ${this.lim.linkSilentResends} to a silent daemon)` : ''}.`;
+  }
+
+  /** w11776: what this rollout still owes a machine and sends by itself, for list_machines and machine_update; else undefined. */
+  due(id: string): string | undefined {
+    const o = this.state.machines[id];
+    if (!this.state.sha || this.state.halted || !o || !this.d.enabled()) return undefined;
+    const to = `update to ${this.state.sha.slice(0, 9)}`;
+    if (o.status === 'pending') return `${to} still due: ${o.held ? `${o.note}.` : `${o.note ?? 'not sent yet'}. ${this.nextSend(o)}`}`;
+    const left =
+      (o.diskFull && o.diskFull.retries < this.lim.diskFullRetries) ||
+      (o.cutDownload && CUT_DOWNLOAD.test(o.note ?? '') && o.cutDownload.retries < this.lim.cutRetries) ||
+      (o.scanTimeout?.update && o.scanTimeout.retries < this.lim.scanRetries);
+    return o.status === 'failed' && left ? `${to} failed and is sent again by itself: ${o.note}` : undefined;
+  }
+
   /** A commit that is not known counts as outdated (w970), unlike the nag in machines.ts that leaves it alone: the update fixes it. */
   private needsUpdate(id: string, sha: string): boolean {
     const daemon = this.d.host.daemon(id);
@@ -763,10 +865,8 @@ export class MachineRollout {
       const why = `over its daemon's link: ${(e as Error).message}`;
       // w2005: it went quiet before the update reached it (an asleep or hung Mac): nothing to put back, and it is updated when
       // it next comes online, as a machine offline at the deploy is.
-      if (e instanceof UpdateNotReached && !host.online(m.id)) {
-        Object.assign(o, { status: 'pending', note: `offline before the update reached it (${why})` });
-        return;
-      }
+      // w11776: so is one whose link dropped, or stayed up in silence, before it answered.
+      if (e instanceof UpdateNotReached || e instanceof UpdateUnanswered) return this.linkLost(o, e, why, host.online(m.id));
       if (e instanceof UpdateScanTimedOut) {
         const retries = o.scanTimeout?.retries ?? 0;
         o.scanTimeout = { ...o.scanTimeout, at: new Date(this.now()).toISOString(), retries, update: true };
@@ -774,6 +874,7 @@ export class MachineRollout {
         Object.assign(o, { status: 'failed', note: `${why}; nothing was changed, and the daemon keeps working; ${this.scanNext(retries)}` });
         return;
       }
+      if (!IN_FLIGHT.test(why)) delete o.linkLost;
       if (/refused it:/.test(why)) {
         // w9562: if the machine refused because a prior update/tools job is still running, keep it pending and retry
         // boundedly (every inFlightRetryMs up to inFlightWaitMs) instead of permanently failing the daemon rollout.
@@ -786,6 +887,7 @@ export class MachineRollout {
             return;
           }
           delete o.inFlight;
+          delete o.linkLost;
           Object.assign(o, { status: 'failed', note: `${why}; still running after waiting ${Math.round(this.lim.inFlightWaitMs / 60_000)} min; nothing was changed, and the daemon keeps working` });
           return;
         }
@@ -798,6 +900,7 @@ export class MachineRollout {
       return;
     }
     delete o.inFlight;
+    delete o.linkLost;
     // Only this job's settings (w5394): an older daemon's log holds earlier jobs' too.
     const own = linkReportSummary(r);
     o.summary = own.summary;
@@ -1072,6 +1175,8 @@ export class MachineRollout {
     else await this.updateOverSsh(m, o, sha, before);
     if (o.status === 'ok') await this.checkEnded(m.id, o, sha);
     delete o.checkDue;
+    // w11776: an unanswered update may have been taken after all: a machine then found on the commit gets its Claude check too.
+    if (o.status === 'pending' && o.linkLost) o.checkDue = true;
     if (o.status === 'ok' && this.d.host.smokeClaude) await this.checkClaude(m, o, sha, before);
     o.at = new Date(this.now()).toISOString();
     // A failed Claude check (w11146) is no failed update: it is looked at again (recheckSmoke), not sent again.
@@ -1298,7 +1403,7 @@ export class MachineRollout {
       : o.status === 'skipped' ? `skipped: ${o.note}.`
       : o.status === 'updating' ? 'updating now.'
       : o.held ? `waiting: ${o.note}.`
-      : `waiting: ${o.note ?? 'not online'}. It is updated when it next comes online.`;
+      : `waiting: ${o.note ?? 'not online'}. ${this.nextSend(o)}`;
     const t = o.tools;
     const toolSums = t && (t.status === 'failed' || t.status === 'not-published') ? (t.summary ?? []).map((l) => `    tools: ${l}`) : [];
     const all = [...sums, ...toolSums];
