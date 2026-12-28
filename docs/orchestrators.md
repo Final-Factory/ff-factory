@@ -5201,7 +5201,9 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     A message that asks or offers, in **any** sentence, to hold, cancel, skip, put off or decline covers none of the actions
     it names (w11804): a 👍 on "w5 still needs your approval. Should I hold it for now?" approves nothing. Only the close as
     cancelled that it asks for, or the decline, is covered. When in doubt it refuses, so ask one thing per message. A
-    statement that something waits until the ops worker is free puts nothing off.
+    statement that something waits until the ops worker is free puts nothing off. An action that only a plain statement
+    names ("The deploy is ready.") is covered only when another sentence says go to it ("Should I go ahead?"), and a
+    message of 6,000 characters or more covers nothing.
   - *What it opens:* `update_work` approve and decline of an intake request, closing another person's request
     (`closeForOther`), a decision for later (`when`), `main_clone` on an existing request, the ops worker's portal deploy
     and restart and a new job for requests the message named (`OpsWorker` `reactionCovers`), and a standing agent's

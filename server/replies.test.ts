@@ -439,6 +439,30 @@ test('w11804: a question or offer to hold back covers no action that another sen
     ['Should I cancel w5, which is done?', 'close_done', 'w5'],
     ['w12 asks for main-clone access. Should I hold it?', 'main_clone', 'w12'],
     ['w5 is on the ops worker. Should I hold it?', 'job', 'w5'],
+    ['w5 still needs your approval. Should I call it off?', 'approve', 'w5'],
+    ['w5 still needs your approval. OK if it waits until Monday?', 'approve', 'w5'],
+    ['w5 still needs your approval. Should I let it sit?', 'approve', 'w5'],
+    ['w5 still needs your approval. Should I close it?', 'approve', 'w5'],
+    ['w5 still needs your approval. I am holding it back until Ben answers. Is that OK?', 'approve', 'w5'],
+    ['The deploy is ready. I think it should wait until Monday. Agree?', 'deploy'],
+    ['The deploy is ready. Do you want me to:\n- Hold it until Monday\n- Ping Ben', 'deploy'],
+    ['Should I call it off? The deploy has w5 in it, which is broken.', 'deploy'],
+    ["I don't think we should deploy yet. OK?", 'deploy'],
+    ['I recommend against deploying now. OK?', 'deploy'],
+    ['Should I roll the deploy back?', 'deploy'],
+    ['The deploy is ready. Shall I do it on Monday?', 'deploy'],
+    ['w5 still needs your approval. Should I do it once Ben is back?', 'approve', 'w5'],
+    ["w5 still needs your approval. I wouldn't do it yet. OK?", 'approve', 'w5'],
+    ['w5 needs your approval, but I am holding it for now. OK?', 'approve', 'w5'],
+    ['Should I ask Ben before deploying?', 'deploy'],
+    ['The deploy is paused. Is that fine?', 'deploy'],
+    ['I would not close w5 as done yet. OK?', 'close_done', 'w5'],
+    ['**Do not deploy yet.** The deploy has w5 in it, which is broken. OK?', 'deploy'],
+    ['**Status: on hold until Monday.** The deploy has w5 in it, which is broken. OK?', 'deploy'],
+    ['w5 looks obsolete. Should I skip it for now?', 'close_cancelled', 'w5'],
+    ['Should I drop w5 from the next deploy?', 'close_cancelled', 'w5'],
+    ['Should I cancel the ops job for w5?', 'close_cancelled', 'w5'],
+    [`Shall I approve w5? ${'It is small. '.repeat(460)}`.padEnd(6000, 'x'), 'approve', 'w5'],
     ['w5 is a duplicate. Should I hold it for now?', 'close_cancelled', 'w5'],
     ['w5 is a duplicate. Should I cancel the deploy?', 'close_cancelled', 'w5'],
     ['Should I hold off cancelling w5?', 'close_cancelled', 'w5'],
@@ -459,13 +483,28 @@ test('w11804: a question or offer to hold back covers no action that another sen
     ['Shall I approve w5? I will keep an eye on it.', 'approve', 'w5'],
     ['Shall I approve w5? I will not touch w6.', 'approve', 'w5'],
     ['Shall I decline w5? It is a duplicate of w4.', 'decline', 'w5'],
+    ["Shall I deploy now? I'll wait for the ops worker to finish its current job, then start it.", 'deploy'],
+    ["Shall I deploy now? I'll wait until the ops worker is available.", 'deploy'],
+    ["The deploy is ready. I'll wait for your go-ahead.", 'deploy'],
+    ["Shall I deploy now? I'll roll it back if anything breaks.", 'deploy'],
+    ["Shall I approve w5? I'll keep Ben posted.", 'approve', 'w5'],
+    ["Shall I approve w5? If not, I'll leave it open.", 'approve', 'w5'],
+    ["Shall I approve w5? I won't do it without your OK.", 'approve', 'w5'],
+    ['Shall I deploy now? The ops worker is busy with w6, so I will wait until it is done.', 'deploy'],
+    ['Shall I deploy now? I can roll it back at any time.', 'deploy'],
+    ['Shall I approve w5? I will leave w6 as it is.', 'approve', 'w5'],
+    ['w5 still needs your approval. Shall I approve it?', 'approve', 'w5'],
+    ['w5 is done. Should I close it?', 'close_done', 'w5'],
+    ['w12 asks for main-clone access. Should I grant it?', 'main_clone', 'w12'],
+    ['Shall I cancel w5?\nShall I cancel w6?', 'close_cancelled', 'w5'],
     ['Should I cancel w5?', 'close_cancelled', 'w5'],
     ['w5 is a duplicate of w4. Should I cancel it?', 'close_cancelled', 'w5'],
     ['Shall I close w5 as cancelled, since it is not needed?', 'close_cancelled', 'w5'],
   ];
   for (const [text, verb, ...refs] of yes) assert.equal(covers(text, verb, ...refs), true, `${verb}: ${text}`);
-  // Nor is a no to holding it a no to the request.
-  assert.equal(grantCovers({ seq: 7, emoji: '👎', yes: false, at: 0, text: 'w5 still needs your approval. Should I hold it for now?', used: [] }, { verb: 'decline', refs: ['w5'] }), undefined);
+  // Nor is a no to holding or declining it a no to the request.
+  for (const q of ['Should I hold it for now?', 'Should I decline it?', 'Shall I turn it down?', 'Should I send it back to Ben?'])
+    assert.equal(grantCovers({ seq: 7, emoji: '👎', yes: false, at: 0, text: `w5 still needs your approval. ${q}`, used: [] }, { verb: 'decline', refs: ['w5'] }), undefined, q);
 });
 
 test('w1039: mentions, sentencesOf and the words of a click', () => {
