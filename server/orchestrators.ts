@@ -143,8 +143,9 @@ import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
-import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, WorkGroup, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
+import { AreaIndex, GROUP_CORPUS_MS, GROUP_MAX, GROUP_MIN, GROUP_PLAN_MS, GROUP_TELL_MS, GROUPS_PER_NOTICE, groupBucket, groupNeeds, groupExcluded, groupingMode, groupRepoOf, membersOf, planGroups, ungroupLines, type GroupFacts, type GroupingMode, type PlannedGroup } from './requestGroups.ts';
 import { adjustOpenPrLimit, endOpenPrAdjust, openPrAdjusts, openPrLimitNow, type OpenPrAdjustState, type OpenPrReadings } from './openPrAdjust.ts';
 import { atWork, firstStart, hadWorker, limitedRepoOf, mayOpenPr, OPEN_PR_LIVE_MS, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
@@ -3837,7 +3838,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       ? `start_agent with work_id "${w.id}" in a FREE sandbox ${on}${h.branch ? `, and say in your text that it continues from the pushed branch ${h.branch} of its repository (in its own clone)` : ''}`
       : `start_agent with work_id "${w.id}"${h.branch ? ` and branch "${h.branch}"` : ''} in a FREE sandbox ${on}${h.branch ? ' (it switches the sandbox to the pushed branch while you go on, w5278)' : ''}`;
     const head = h.to ? `[ledger] MOVED (w1600): ${w.id}` : `[ledger] HANDED BACK (w1532): ${w.id}`;
-    const place = h.to ? `Place it on ${h.to}` : 'Place it on a computer that is not paused';
+    const mates = w.group?.state === 'started' ? w.group.members.filter((id) => id !== w.id && h.siblingIds?.includes(id)) : [];
+    const place = `${mates.length ? `It is one job with ${mates.join(', ')} (group ${w.group!.id}): one start_agent, on any of them, starts all that were handed back. ` : ''}${h.to ? `Place it on ${h.to}` : 'Place it on a computer that is not paused'}`;
     this.toDispatcher(
       `${head} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) was taken off worker ${s.id} on ${from}, because ${because} (${h.how}). ${h.branch ? `Its work is on the branch ${h.branch}` : 'Its branch is unknown'}${h.saved ? `; ${h.saved}` : ''}. ${place}: ${how}. The new worker's handover carries the branch, its note${h.message ? ' and the message that was waiting for it' : ''}. ${where} Its note: ${clip(h.note, 300)}`,
     );
@@ -9302,6 +9304,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   gateProblem(w: WorkItem, override?: string, others: readonly WorkBlocker[] = []): string | undefined {
     const open = gatesOf(w).filter((g) => !others.includes(g) && this.gateOpen(g));
     if (!open.length || override?.trim()) return undefined;
+    const lead = open.find((g) => g.kind === 'group')?.ref;
+    if (lead) return `${w.id} is in one job with ${lead} (group ${w.group?.id ?? '?'}): start_agent with work_id "${lead}" starts them all on one worker. To start ${w.id} alone, take it out first: group_work split.`;
     if (open.every((g) => g.kind === 'openprs')) return `${w.id} is held: ${open[0].what} (w11690). It starts by itself, by priority then age, when there is room. Start it now only on a person's own word to start this request: override_gate, with their words.`;
     // w11654: nothing clears a named hold by itself, so the refusal says how it is cleared.
     if (open.every(clearedByHand)) return `${w.id} is held on ${gatesName(open, this.now().getTime())} (${open.map((g) => g.what).join('; ')}), which nothing clears by itself. Once what it names has happened (for a person's go: that person said so), start it with override_gate saying who cleared it and why; otherwise leave it blocked (decide_work block with no new blocker blocks it again on these).`;
@@ -11451,7 +11455,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** A worker was started, messaged or approved for a request: link it, mark the request active, tell its requesters. */
-  linkWorker(workId: string, s: Pick<SessionInfo, 'id' | 'title' | 'machineId'>, what: string, opts: { reply?: boolean; overrideGate?: string; moved?: boolean } = {}) {
+  linkWorker(workId: string, s: Pick<SessionInfo, 'id' | 'title' | 'machineId'>, what: string, opts: { reply?: boolean; overrideGate?: string; moved?: boolean; withGroup?: boolean } = {}) {
     const w = this.requireWork(workId);
     const problem = startProblem(w);
     if (problem) throw new Error(problem);
@@ -11482,6 +11486,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // to the check: without an override a non-pair request gated on another worker's wait is still refused.
     const gated = gatesOf(w).length > exempt.length ? this.gateProblem(w, opts.overrideGate, exempt) : undefined;
     if (gated) throw new Error(gated);
+    // w11771: started by itself, past its group's gate or as a lead given to a worker of other work: the group goes on without it.
+    if (w.group && w.group.state !== 'started' && !opts.withGroup) this.leaveGroup(w, 'it was given to a worker on its own', false);
     if (opts.overrideGate?.trim() && gatesOf(w).length) what += ` (gate overridden: "${clip(opts.overrideGate.trim(), 200)}")`;
     // w2566: a new worker started over the wait of one stopped on its paused or offline computer is the request's move: that
     // one is taken off it, so it no longer counts as still on it (w2542's e6d3dfe1, left on LothLaptop when c59d84ed started).
@@ -11629,6 +11635,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.unfiledInReport(s, text, served);
     // w3248: before its DONE lines, so a request said to be superseded closes as that, not as done.
     this.supersededMarkers(s, text);
+    // w11771: before its DONE lines: the member it gives back is no longer its to close.
+    this.ungroupMarkers(s, text);
     this.doneMarkers(s, text);
     this.legDoneMarkers(s, text);
     this.noteSaidDone(s, text, began, o.mergedOnGreen);
@@ -13020,6 +13028,436 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return did;
   }
 
+  // ---------------------------------------------------------------- groups of small requests (w11771, server/requestGroups.ts)
+
+  private groupPlannedAt = 0;
+  private groupToldAt = 0;
+
+  groupingMode(): GroupingMode {
+    return groupingMode(this.d.cfg.placement?.grouping);
+  }
+
+  /** What groupExcluded cannot read off the request itself, worked out once for one look over many. */
+  private groupFacts(): GroupFacts {
+    const open = [...this.store.openWork.values()];
+    const trunk = new Map<string, TrunkFixFacts>();
+    const waits = new Set<string>();
+    for (const w of open) {
+      for (const g of gatesOf(w)) for (const id of [g.kind === 'request' ? g.ref : undefined, g.holder]) if (id) waits.add(id.toLowerCase());
+      for (const id of [w.pair?.for, w.timedLeg?.for]) if (id) waits.add(id.toLowerCase());
+    }
+    return {
+      underWay: (id) => !!this.d.startUnderWay?.(id),
+      waitedOn: (w) => waits.has(w.id),
+      fixesTrunk: (w) => {
+        const repo = groupRepoOf(w);
+        if (!repo) return false;
+        if (!trunk.has(repo)) trunk.set(repo, this.trunkFixFacts(repo));
+        return this.isTrunkFixWork(w, repo, undefined, undefined, trunk.get(repo));
+      },
+    };
+  }
+
+  /** Why `w` may not be in a group with `mates`, or undefined: groupExcluded, and work in flight it may repeat (the start would refuse it). */
+  private groupProblem(w: WorkItem, facts: GroupFacts): string | undefined {
+    const no = groupExcluded(w, facts);
+    if (no) return no;
+    const mates = new Set(w.group?.members ?? []);
+    const repeats = this.blockingOverlaps(w).filter((o) => {
+      const other = o.kind === 'work' ? this.store.work.get(o.ref) : undefined;
+      return !other || (!mates.has(other.id) && hadWorker(other));
+    });
+    return repeats.length ? `it may repeat work in flight: ${repeats.map(overlapLine).join('; ')}` : undefined;
+  }
+
+  private groupMembers(w: Pick<WorkItem, 'group'>): WorkItem[] {
+    return membersOf(w, (id) => this.store.work.get(id));
+  }
+
+  /** `w` waits for its group's lead: its place in the queue is kept (groupHeld), and the open pull request limit counts the lead alone. */
+  private holdForGroup(w: WorkItem) {
+    const g = w.group!;
+    const had = gatesOf(w).find((x) => x.kind === 'group');
+    if (had?.ref === g.lead) return;
+    const gate = this.makeGate({ kind: 'group', ref: g.lead, what: `${g.lead} starts, and its worker does ${w.id} with it as one job (group ${g.id}: ${g.why})` }, had?.at ?? this.now().toISOString(), 'FF Factory');
+    if (!had) {
+      const queued = w.status === 'queued' ? { queued: true as const, ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs } : {}) } : w.openPrHeld;
+      w.groupHeld = queued;
+      w.openPrHeld = undefined;
+      w.queuedFor = undefined;
+      w.stalled = undefined;
+      w.undecided = undefined;
+    }
+    w.blocked = gate;
+    w.alsoBlocked = undefined;
+    w.status = 'blocked';
+    this.roomFlags.delete(w.id);
+    this.store.putWork(w);
+  }
+
+  /** `w` loses its group gate and is Queued or New as before; whether it had one. */
+  private dropGroupGate(w: WorkItem): boolean {
+    const gates = gatesOf(w);
+    const rest = gates.filter((g) => g.kind !== 'group');
+    if (rest.length === gates.length) return false;
+    const held = w.groupHeld;
+    w.groupHeld = undefined;
+    w.blocked = rest[0];
+    w.alsoBlocked = rest.length > 1 ? rest.slice(1) : undefined;
+    if (!rest.length && w.status === 'blocked') {
+      w.status = held?.queued ? 'queued' : 'new';
+      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
+      else w.undecided = { since: this.now().toISOString() };
+      w.gateEndedAt = this.now().getTime();
+    }
+    return true;
+  }
+
+  /**
+   * `w` leaves its group, which goes on without it: the next member leads when it led, and a group of one is none. An
+   * unstarted one gets its own turn again (`dispatch`: placed now, as a request whose gate cleared).
+   */
+  private leaveGroup(w: WorkItem, why: string, dispatch = true) {
+    const g = w.group;
+    if (!g) return;
+    const rest = this.groupMembers(w).filter((m) => m.id !== w.id);
+    const freed: WorkItem[] = [];
+    const free = (m: WorkItem, reason: string) => {
+      m.group = undefined;
+      const gated = this.dropGroupGate(m);
+      m.groupHeld = undefined;
+      // A proposal held nothing and is said nowhere but on the row, so its end is no news.
+      if (g.state !== 'proposed') this.stamp(m, `left group ${g.id}: ${reason}`);
+      this.store.putWork(m);
+      if (gated && isOpen(m) && !gatesOf(m).length) freed.push(m);
+    };
+    free(w, why);
+    if (rest.length < GROUP_MIN && g.state !== 'started') for (const m of rest) free(m, `${w.id} left it (${why}), so it has no other member`);
+    else {
+      const next = { ...g, members: rest.map((m) => m.id), lead: rest.some((m) => m.id === g.lead) ? g.lead : [...rest].sort(capacityOrder)[0]?.id };
+      for (const m of rest) {
+        m.group = { ...next };
+        // The new lead takes its own turn; the others wait for it instead.
+        if (g.state === 'confirmed' && m.id === next.lead && this.dropGroupGate(m) && !gatesOf(m).length) freed.push(m);
+        this.store.putWork(m);
+        if (g.state === 'confirmed' && m.id !== next.lead) this.holdForGroup(m);
+      }
+    }
+    for (const m of dispatch ? freed : freed.filter((x) => x.id !== w.id)) this.placeFromGroup(m, `it no longer waits for group ${g.id}`);
+  }
+
+  private placeFromGroup(w: WorkItem, why: string) {
+    this.dispatchOrSend(w, w.status === 'queued' ? 'capacity_freed' : 'start_now', w.requestedBy, `[ledger] ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) can start on its own: ${why}. Place it now: start_agent with work_id "${w.id}", or queue it (decide_work queue).`);
+  }
+
+  private setGroup(members: readonly WorkItem[], g: Omit<WorkGroup, 'members' | 'lead' | 'at' | 'id'>): WorkGroup {
+    const order = [...members].sort(capacityOrder);
+    const group: WorkGroup = { ...g, id: `g${order[0].id.slice(1)}`, members: order.map((m) => m.id), lead: order[0].id, at: this.now().toISOString() };
+    for (const m of order) {
+      m.group = { ...group };
+      if (g.state !== 'proposed') this.stamp(m, `grouped by ${g.by} into one job with ${group.members.filter((id) => id !== m.id).join(', ')} (${group.id}, w11771): ${g.why}`);
+      this.store.putWork(m);
+      if (g.state === 'confirmed' && m.id !== group.lead) this.holdForGroup(m);
+    }
+    console.log(`request group ${group.id}: ${g.state} by ${g.by}: ${group.members.join(', ')}: ${g.why}`);
+    return group;
+  }
+
+  /**
+   * The blocker watch's minute look (w11771): groups that may not start as they are lose the members that no longer fit, and
+   * every GROUP_PLAN_MS new ones are proposed to the dispatcher (or made, in auto mode). Off: every group not started is
+   * undone and its members take their own turns; one already started goes on to its end, since its worker is on it.
+   */
+  groupPass(): [string, string][] {
+    const did: [string, string][] = [];
+    const mode = this.groupingMode();
+    const facts = this.groupFacts();
+    const now = this.now().getTime();
+    const open = [...this.store.openWork.values()];
+    for (const w of open) {
+      if (!w.group) {
+        // A gate whose group is gone would hold it for good.
+        if (gatesOf(w).some((g) => g.kind === 'group') && this.dropGroupGate(w)) {
+          this.store.putWork(w);
+          if (!gatesOf(w).length) this.placeFromGroup(w, 'its group is gone');
+          did.push([w.id, 'its group is gone']);
+        }
+        continue;
+      }
+      if (w.group.state === 'started' || this.groupMembers(w).some((m) => facts.underWay!(m.id))) continue;
+      // Queued or taken up past the group's gate on a person's word (override_gate): it goes on by itself.
+      const past = w.group.state === 'confirmed' && w.group.lead !== w.id && !gatesOf(w).some((g) => g.kind === 'group');
+      const why = mode === 'off' ? 'grouping is switched off (placement.grouping)' : past ? 'it no longer waits for the group' : this.groupProblem(w, facts);
+      const alone = this.groupMembers(w).length < GROUP_MIN;
+      if (!why && !alone) continue;
+      const was = w.group.state;
+      this.leaveGroup(w, why ?? 'the others are gone');
+      if (was === 'confirmed') did.push([w.id, `left its group: ${why ?? 'the others are gone'}`]);
+    }
+    // Members that closed or were merged away while grouped: the ones left must not wait for them.
+    for (const w of [...this.store.work.values()]) if (w.group && w.group.state !== 'started' && !isOpen(w)) this.leaveGroup(w, `it is ${w.status}`, false);
+    if (mode === 'off' || now - this.groupPlannedAt < GROUP_PLAN_MS) return did;
+    this.groupPlannedAt = now;
+    this.planRequestGroups(mode, facts);
+    if (mode === 'propose') this.tellGroups(now);
+    return did;
+  }
+
+  /**
+   * Plans afresh over every request in no confirmed group; a proposal that comes out the same stays as it is. One the
+   * dispatcher was told of stands until a member leaves it, so the same requests are not told of again in another mix.
+   */
+  private planRequestGroups(mode: GroupingMode, facts: GroupFacts) {
+    const told = (w: WorkItem) => mode === 'propose' && w.group?.state === 'proposed' && !!w.group.toldAt;
+    const free = [...this.store.openWork.values()].filter((w) => (!w.group || w.group.state === 'proposed') && !told(w) && !hadWorker(w) && !this.groupProblem(w, facts));
+    const repos = new Set(free.map(groupRepoOf).filter((r): r is string => !!r));
+    const since = this.now().getTime() - GROUP_CORPUS_MS;
+    const planned: PlannedGroup[] = [];
+    for (const repo of repos) {
+      const corpus = [...this.store.work.values()].filter((w) => Date.parse(w.createdAt) >= since && groupRepoOf(w) === repo);
+      planned.push(...planGroups(free.filter((w) => groupRepoOf(w) === repo), new AreaIndex(corpus), mode === 'auto'));
+    }
+    const same = (p: PlannedGroup) => p.members.every((m) => m.group?.state === 'proposed' && m.group.members.length === p.members.length && p.members.every((x) => m.group!.members.includes(x.id)));
+    const kept = new Set(mode === 'propose' ? planned.filter(same).flatMap((p) => p.members.map((m) => m.id)) : []);
+    for (const w of free) {
+      if (!w.group || kept.has(w.id)) continue;
+      w.group = undefined;
+      this.store.putWork(w);
+    }
+    for (const p of planned) {
+      if (p.members.some((m) => kept.has(m.id))) continue;
+      this.setGroup(p.members, { state: mode === 'auto' ? 'confirmed' : 'proposed', why: p.why, repo: p.repo, by: 'FF Factory' });
+    }
+  }
+
+  /** The proposals the dispatcher has not been told of, together and at most once per GROUP_TELL_MS. */
+  private tellGroups(now: number) {
+    if (now - this.groupToldAt < GROUP_TELL_MS) return;
+    const fresh = [...this.store.openWork.values()].filter((w) => w.group?.state === 'proposed' && w.group.lead === w.id && !w.group.toldAt).sort(capacityOrder).slice(0, GROUPS_PER_NOTICE);
+    if (!fresh.length) return;
+    const lines = fresh.map((w) => `- ${w.group!.members.join(', ')} (${w.group!.why}): ${this.groupMembers(w).map((m) => `${m.id} "${clip(m.title, 90)}"`).join('; ')}`);
+    const sent = this.toDispatcher(
+      `[request groups] ${fresh.length === 1 ? 'A set' : `${fresh.length} sets`} of small unstarted requests may be one job each: one worker, one pull request (w11771). Nothing waits on your answer; each starts alone at its turn until you confirm.\n${lines.join('\n')}\n` +
+        `For each: group_work confirm (its ids, and why they belong together) when the same person reading the same files would do them all in one sitting; leave out one that does not belong; group_work split when they do not. Same words are not the same area: read the briefs (list_work id) when the titles leave doubt.`,
+    );
+    if (!sent) return;
+    this.groupToldAt = now;
+    const at = this.now().toISOString();
+    for (const w of fresh) for (const m of this.groupMembers(w)) {
+      m.group = { ...m.group!, toldAt: at };
+      this.store.putWork(m);
+    }
+  }
+
+  /** The dispatcher's group_work: make (or confirm) a group, or take members out of one, before or after its start. */
+  groupWork(a: { action: 'confirm' | 'split'; ids: string[]; why: string }): string {
+    const items = [...new Set(a.ids.map((id) => id.trim().toLowerCase()))].map((id) => this.requireWork(id));
+    const why = a.why.replace(/\s+/g, ' ').trim().slice(0, 400);
+    if (a.action === 'split') {
+      const none = items.filter((w) => !w.group);
+      if (none.length) throw new Error(`${none.map((w) => w.id).join(', ')} ${none.length === 1 ? 'is' : 'are'} in no group`);
+      // Naming the whole of an unstarted group undoes it; of a started one, its lead keeps the worker. All are looked at
+      // before the first is split, so a refusal leaves everything as it was.
+      const problems = items.map((w) => (w.group!.state === 'started' ? this.splitStartedProblem(w, items) : undefined)).filter((p) => !!p);
+      if (problems.length) throw new Error([...new Set(problems)].join('; '));
+      return items.map((w) => this.splitFromGroup(w, `dispatcher: ${why}`, items)).join('\n');
+    }
+    if (this.groupingMode() === 'off') throw new Error('grouping is switched off (placement.grouping)');
+    if (items.length < GROUP_MIN || items.length > GROUP_MAX) throw new Error(`a group is ${GROUP_MIN} to ${GROUP_MAX} requests`);
+    const facts = this.groupFacts();
+    for (const w of items) {
+      if (w.group && w.group.state !== 'proposed') throw new Error(`${w.id} is in group ${w.group.id} already (${w.group.members.join(', ')}): group_work split it first`);
+      const no = this.groupProblem(w, facts);
+      if (no) throw new Error(`${w.id} is not grouped: ${no}. Confirm the others without it, or start each alone.`);
+    }
+    const nowhere = items.filter((w) => !groupRepoOf(w));
+    if (nowhere.length) throw new Error(`${nowhere.map((w) => w.id).join(', ')} name${nowhere.length === 1 ? 's' : ''} no repository: a group is for one`);
+    const buckets = new Set(items.map(groupBucket));
+    const needs = new Set(items.map(groupNeeds));
+    if (needs.size > 1) throw new Error(`a group runs on one computer, and these are queued for different ones (${items.map((w) => `${w.id}: ${groupNeeds(w) || 'any'}`).join(', ')})`);
+    if (buckets.size > 1) throw new Error('a group is for one repository, the same people and the same kind of place (game or agent seat): these differ');
+    for (const w of items) {
+      if (w.group) this.leaveGroup(w, 'another group', false);
+      const apart = w.groupApart?.filter((id) => !items.some((x) => x.id === id));
+      w.groupApart = apart?.length ? apart : undefined;
+    }
+    const g = this.setGroup(items, { state: 'confirmed', why, repo: groupRepoOf(items[0])!, by: 'dispatcher' });
+    return `Group ${g.id}: ${g.members.join(', ')} are one job. ${g.lead} leads: start it as usual (start_agent with work_id "${g.lead}") and its worker gets every member's request, files and links; the others start with it. Each closes on its own DONE.`;
+  }
+
+  /** Takes `w` out of its group for good, before or after the start; `with_`: the others leaving in the same call. */
+  private splitFromGroup(w: WorkItem, why: string, with_: readonly WorkItem[] = []): string {
+    const g = w.group;
+    if (!g) return `${w.id}: its group ended with the last split; it is on its own.`;
+    if (g.state === 'started') {
+      const problem = this.splitStartedProblem(w, with_);
+      if (problem) throw new Error(problem);
+    }
+    const others = g.members.filter((id) => id !== w.id);
+    w.groupApart = [...new Set([...(w.groupApart ?? []), ...others])].slice(-40);
+    if (g.state === 'started') return this.splitStarted(w, why);
+    this.leaveGroup(w, why);
+    return `${w.id} is out of ${g.state === 'proposed' ? 'the proposed group' : `group ${g.id}`} (${others.join(', ')}) and starts on its own.`;
+  }
+
+  private groupWorker(w: WorkItem): string | undefined {
+    const mates = this.groupMembers(w).filter((m) => m.id !== w.id);
+    return w.sessionIds.findLast((sid) => onRequest(w, sid) && mates.some((m) => m.sessionIds.includes(sid))) ?? latestWorker(w);
+  }
+
+  private splitStartedProblem(w: WorkItem, with_: readonly WorkItem[]): string | undefined {
+    if (!isOpen(w) && w.status !== 'stalled') return `${w.id} is ${w.status} already: there is nothing left to split off`;
+    const merged = w.prs?.find((p) => p.via && p.state === 'merged');
+    if (merged) return `${w.id}'s part merged in #${merged.number}: what is left of it is said by its worker's report (still open), not split off`;
+    const staying = this.groupMembers(w).filter((m) => (isOpen(m) || m.status === 'stalled') && !with_.some((x) => x.id === m.id));
+    return !staying.length && this.groupMembers(w).filter((m) => isOpen(m)).length > 0 && with_.length > 1 ? `one member stays with the worker: leave out the one its work is furthest on` : undefined;
+  }
+
+  /**
+   * A member goes back to the queue from a started group: the worker is off it and told to move its commits out of the shared
+   * pull request; its next worker gets, as a note, who had it, where the work is and what was last reported.
+   */
+  private splitStarted(w: WorkItem, why: string, fromWorker?: string, doneNow: readonly string[] = []): string {
+    const g = w.group!;
+    const sid = fromWorker ?? this.groupWorker(w);
+    const s = sid ? this.store.sessions.get(sid) : undefined;
+    const prs = [...new Map(this.groupMembers(w).flatMap((m) => m.prs ?? []).filter((p) => p.via && p.state === 'open').map((p) => [`${p.repo.toLowerCase()}#${p.number}`, p])).values()];
+    const last = w.outcome ? ` Its last report: "${clip(w.outcome.replace(/\s+/g, ' ').trim(), 500)}".` : '';
+    const at = this.now().toISOString();
+    const note = `Split off group ${g.id} (${g.members.filter((id) => id !== w.id).join(', ')}), which goes on without it: ${why}.${sid ? ` Worker ${sid} had it with them.` : ''}${prs.length ? ` Work done so far may be in ${prs.map((p) => `${p.url} (branch ${p.head})`).join(', ')}, or on a branch that worker names: look there first, take over the commits for ${w.id} and open a pull request of its own.` : ' No pull request was open yet; ask its report and branch before starting over.'}${last}`;
+    if (sid) {
+      this.moveOff(w, sid, `split off group ${g.id}: ${why}`);
+      const gates = gatesOf(w).filter((x) => gateSetter(x) !== sid);
+      // The worker's own wait (its CI, say) may be for all it has and stand on this one alone: it wakes the worker for the rest.
+      if (fromWorker) this.keepWorkerWaits(w, sid, doneNow);
+      w.blocked = gates[0];
+      w.alsoBlocked = gates.length > 1 ? gates.slice(1) : undefined;
+    }
+    w.groupLeft = { at, ...(sid ? { worker: sid } : {}), prs: [...new Set([...(w.groupLeft?.prs ?? []), ...prs.map((p) => `${p.repo.toLowerCase()}#${p.number}`)])], why };
+    w.prs = w.prs?.filter((p) => !w.groupLeft!.prs.includes(`${p.repo.toLowerCase()}#${p.number}`));
+    w.notes = [...(w.notes ?? []), { at, by: 'FF Factory', text: note.slice(0, 2000) }].slice(-20);
+    this.leaveGroup(w, why, false);
+    // Another worker on it (moved there by hand) carries on; only one with nobody left goes back to the queue.
+    const left = w.sessionIds.some((x) => onRequest(w, x));
+    if (!left && !gatesOf(w).length) {
+      w.stalled = undefined;
+      w.status = 'new';
+      w.undecided = { since: at };
+    }
+    this.store.putWork(w);
+    if (s && !fromWorker) {
+      try {
+        this.sessions.send(s.id, `[ledger] ${w.id} "${clip(w.title, 80)}" is split off your job (group ${g.id}): ${why}. Stop work on it. If you made commits for it, move them to a pushed branch of their own, take them and its \`Request: ${w.id}\` line out of the shared pull request, and name that branch in your next report; its next worker carries on from there. The others are unchanged: finish and report each as before.`);
+      } catch (e) {
+        console.warn(`request group ${g.id}: worker ${s.id} was not told that ${w.id} left: ${(e as Error).message}`);
+      }
+    }
+    this.toPeople(w.requesters, dispatchNotice(w, `it was split off a group of small requests done together (${why}); it gets its own worker, with what was done so far`));
+    if (!left && !gatesOf(w).length) this.placeFromGroup(w, `it was split off started group ${g.id} (${why}); its notes say where the work so far is`);
+    return `${w.id} is split off group ${g.id}: ${left ? 'its other worker carries on' : 'back in the queue with a note on the work so far'}${s ? `; worker ${s.id} keeps ${g.members.filter((id) => id !== w.id).join(', ')}` : ''}.`;
+  }
+
+  /** The waits worker `sid` set on `w`, which leaves it, go to another request it still has, if none there has them. */
+  private keepWorkerWaits(w: WorkItem, sid: string, doneNow: readonly string[]) {
+    const its = gatesOf(w).filter((x) => gateSetter(x) === sid);
+    const rest = this.groupMembers(w).filter((m) => m.id !== w.id && isOpen(m) && onRequest(m, sid) && !doneNow.includes(m.id));
+    if (!its.length || !rest.length) return;
+    const had = rest.flatMap((m) => gatesOf(m));
+    const moved = its.filter((x) => !had.some((y) => gateSetter(y) === sid && y.kind === x.kind && y.ref === x.ref && y.what === x.what));
+    if (!moved.length) return;
+    const to = rest[0];
+    const gates = [...gatesOf(to), ...moved];
+    to.blocked = gates[0];
+    to.alsoBlocked = gates.length > 1 ? gates.slice(1) : undefined;
+    to.status = 'blocked';
+    this.stamp(to, `waits on ${gatesName(moved)}, its worker's wait, which stood on ${w.id} until that left the group`);
+    this.store.putWork(to);
+  }
+
+  /** `UNGROUP: w12: why` in a group worker's report: that member goes back to the queue, the others go on. */
+  private ungroupMarkers(s: SessionInfo, text: string) {
+    const refused: string[] = [];
+    for (const { id, why } of ungroupLines(text)) {
+      const w = this.store.work.get(id);
+      if (!w || w.group?.state !== 'started' || !onRequest(w, s.id)) {
+        refused.push(`UNGROUP: ${id}: it is not a member of a group you are on`);
+        continue;
+      }
+      const open = this.groupMembers(w).filter((m) => isOpen(m) && onRequest(m, s.id));
+      const problem = open.length < 2 ? `${id} is the last one you have of its group: finish it, or report it still open` : this.splitStartedProblem(w, [w]);
+      if (problem) {
+        refused.push(`UNGROUP: ${problem}`);
+        continue;
+      }
+      w.groupApart = [...new Set([...(w.groupApart ?? []), ...w.group.members.filter((m) => m !== id)])].slice(-40);
+      w.outcome = why;
+      this.splitStarted(w, why, s.id, doneIdsIn(text));
+    }
+    this.tellRefused(s, refused);
+  }
+
+  /**
+   * The members that start with `lead` now, itself first, looked at once more: one that no longer fits (raised to urgent,
+   * held, started, closed) is taken out before it can start. One alone, a request in no group, or a member started past its
+   * lead: just itself. A started group whose worker is gone starts again as one.
+   */
+  groupToStart(lead: WorkItem): WorkItem[] {
+    if (lead.group?.state === 'started') return [lead, ...this.groupLeftWith(lead)];
+    if (lead.group?.state !== 'confirmed' || lead.group.lead !== lead.id) return [lead];
+    if (this.groupingMode() === 'off') return [lead];
+    const facts = { ...this.groupFacts(), underWay: (id: string) => id !== lead.id && !!this.d.startUnderWay?.(id) };
+    const alone = this.groupProblem(lead, facts);
+    if (alone) {
+      this.leaveGroup(lead, alone, false);
+      return [lead];
+    }
+    for (const m of this.groupMembers(lead)) {
+      if (m.id === lead.id) continue;
+      const why = this.groupProblem(m, facts) ?? (groupBucket(m) !== groupBucket(lead) || (groupNeeds(m) && groupNeeds(m) !== groupNeeds(lead)) ? 'it now differs from the others in its people, repository or place' : undefined);
+      if (why) this.leaveGroup(m, why);
+    }
+    return lead.group ? this.groupMembers(lead) : [lead];
+  }
+
+  /**
+   * The other members of `w`'s started group that lost the same worker (handed back, moved off a computer, its sandbox gone)
+   * and wait for nothing else: they go on together, or each would start its own worker on the one branch and pull request.
+   */
+  groupLeftWith(w: WorkItem): WorkItem[] {
+    if (w.group?.state !== 'started') return [];
+    /** The worker it lost, undefined while it has one: still listed (its session is gone), or taken off it last (moveOff). */
+    const lost = (m: WorkItem) => {
+      if (m.sessionIds.some((id) => onRequest(m, id) && this.store.sessions.has(id))) return undefined;
+      return m.sessionIds.at(-1) ?? Object.entries(m.movedOff ?? {}).sort(([, x], [, y]) => x.localeCompare(y)).at(-1)?.[0];
+    };
+    const by = lost(w);
+    return by ? this.groupMembers(w).filter((m) => m.id !== w.id && isOpen(m) && lost(m) === by && !gatesOf(m).length && !m.question && !m.needsYou) : [];
+  }
+
+  /** The group's worker started on its lead: every other member is linked to it, each a request of its own from here. */
+  groupStarted(members: readonly WorkItem[], s: Pick<SessionInfo, 'id' | 'title' | 'machineId'>) {
+    const g = members[0]?.group;
+    if (!g || members.length < GROUP_MIN) return;
+    const ids = members.map((m) => m.id);
+    // Started again after its worker was lost, it keeps the members that are done or wait on something.
+    for (const m of members) m.group = { ...g, state: 'started', members: g.state === 'started' ? g.members : ids };
+    for (const m of members.slice(1)) {
+      this.dropGroupGate(m);
+      // Dropped just now, for this start; undecided is for one that waits on a decision.
+      m.undecided = undefined;
+      try {
+        this.linkWorker(m.id, s, `started with ${ids[0]} as one job (group ${g.id}: ${g.why}): ${this.workerLine(s.id)}`);
+      } catch (e) {
+        // Closed or merged away while the worker was being made: the others have it all the same.
+        console.warn(`request group ${g.id}: ${m.id} did not start with it: ${(e as Error).message}`);
+        this.leaveGroup(m, (e as Error).message);
+        // Its gate went above, so nothing else would give it its turn.
+        if (isOpen(m) && !gatesOf(m).length) this.placeFromGroup(m, `it did not start with group ${g.id}`);
+      }
+    }
+    for (const m of members) this.store.putWork(m);
+  }
+
   bumpWork(id: string, by: Requester): WorkItem {
     const w = this.requireWork(id);
     if (!isOpen(w)) throw new Error(`${w.id} is ${w.status}: nothing to start`);
@@ -13029,6 +13467,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.stamp(w, `${by.displayName} asked to start it now${w.priority !== was ? ` (priority ${was} → urgent)` : ''}`);
     this.takeOver(w, by, `${by.displayName} pressed "Start now"`);
     this.passOpenPrLimit(w, by.displayName);
+    // w11771: asked for now, it starts alone; a started group's worker has it already.
+    if (w.group && w.group.state !== 'started') this.leaveGroup(w, `${by.displayName} asked to start it now`, false);
     this.store.putWork(w);
     this.dispatchOrGather(w, 'start_now', w.requestedBy, updateNotice(w, by, `start it now: ${by.displayName} pressed "Start now" on the dashboard. Start it ahead of other queued work if any place fits (start_agent with its work_id); if nothing fits, keep it queued first in line and say why.`));
     return w;
@@ -14976,7 +15416,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     for (const w of this.store.work.values()) {
       if (w.status !== 'blocked') continue;
       const gates = gatesOf(w);
-      if (!gates.length || gates.some((g) => g.by === 'ledger cleanup' || g.kind === 'steam' || g.kind === 'openprs' || !capacityWaitIn(g.what))) continue;
+      if (!gates.length || gates.some((g) => g.by === 'ledger cleanup' || g.kind === 'steam' || g.kind === 'openprs' || g.kind === 'group' || !capacityWaitIn(g.what))) continue;
       const first = gates[0];
       const what = gates.map((g) => g.what).join('; ');
       w.status = 'queued';

@@ -126,6 +126,8 @@ export function prsOf(w: WorkItem, all: readonly PrRecord[], ctx: { opened: read
   const out: LinkedPr[] = [];
   for (const p of all) {
     if (p.state === 'merged' && p.mergedAt && p.mergedAt < w.createdAt) continue;
+    // w11771: split off its group: the group's pull request is the others', also while its description still names it.
+    if (w.groupLeft?.prs.includes(`${p.repo.toLowerCase()}#${p.number}`)) continue;
     // A reopened request (w731): a PR created before the reopen is not the reopened work's, whatever it says or who opened it.
     if (!afterReopen(w, p.createdAt)) continue;
     const says = requestIdsIn(p.body);
@@ -527,9 +529,10 @@ export function doneCriteriaOf(brief: string): string | undefined {
  * their own"): its latest worker's last report is not a DONE for it (a `DONE: wNNN` line, or the DONE the ledger
  * recorded from that report). Undefined when it is, or when no worker ever worked on it (a person's own PR).
  */
-export function notDoneReason(w: Pick<WorkItem, 'id' | 'done' | 'reopenedAt'>, workers: readonly SessionInfo[]): string | undefined {
+export function notDoneReason(w: Pick<WorkItem, 'id' | 'done' | 'reopenedAt'> & Partial<Pick<WorkItem, 'group' | 'groupLeft'>>, workers: readonly SessionInfo[]): string | undefined {
   const last = [...workers].sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
-  if (!last) return undefined;
+  // w11771: a group's pull request may name one that no worker did: not started with the others, or split off them.
+  if (!last) return w.group || w.groupLeft ? `no worker reported ${w.id} done: ${w.groupLeft ? 'it was split off its group' : 'its group has not started it'}` : undefined;
   const report = last.lastResult ?? '';
   // A DONE from before a reopen says nothing about the reopened work (w731).
   if (doneIdsIn(report).includes(w.id.toLowerCase()) && afterReopen(w, last.lastResultAt ?? last.lastActivityAt)) return undefined;
@@ -565,7 +568,7 @@ export function heldOpenReason(w: Pick<WorkItem, 'id' | 'status' | 'blocked' | '
 
 // ---------------------------------------------------------------- DONE: wNNN (w419)
 
-function stripCodeFences(text: string): string {
+export function stripCodeFences(text: string): string {
   return (text ?? '').replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2[ \t]*$/gm, '');
 }
 

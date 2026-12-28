@@ -672,3 +672,18 @@ test('w6782 (review w6783, nit 1): no in-place wake while a parked message waits
   assert.deepEqual(agents.moveAwayWork(now + MIN), [['w6500', WOKEN]]);
   assert.equal(sent.length, 1);
 });
+
+test('w11771: a group whose worker is gone gets one fresh worker for all it had, not one each', async (t) => {
+  const { store, agents, machine, request } = await agentsSetup(t);
+  machine('lothdesktop', { online: true });
+  const group = { id: 'g1', state: 'started' as const, members: ['w6370', 'w6371', 'w6372'], lead: 'w6370', why: 'one panel', repo: 'Final-Factory/ffu', at: T, by: 'dispatcher' };
+  const lost = { worker: 'e41a69e8', due: T, note: 'x', at: T, seen: T, why: 'is gone', turns: {} };
+  for (const id of ['w6370', 'w6371']) request({ id, group, sessionIds: ['e41a69e8'], lostCheckIn: lost } as Partial<WorkItem>);
+  request({ id: 'w6372', group, sessionIds: ['e41a69e8'], status: 'done' });
+  const a = agents as unknown as { places: () => unknown[]; startMoved: (...x: unknown[]) => Promise<string>; startLost: (w: WorkItem, l: unknown, now: number) => string | undefined };
+  const starts: string[][] = [];
+  a.startMoved = async (_g, w, ...rest) => (starts.push([(w as WorkItem).id, ...(rest.at(-1) as WorkItem[]).map((m) => m.id)]), 'lothdesktop/slot1');
+  a.places = () => [{ id: 'lothdesktop', online: true, free: 1, freeSandboxes: 1, room: true, agentRoom: 5, seats: 5 }];
+  const did = ['w6370', 'w6371'].map((id) => a.startLost(store.work.get(id)!, lost, Date.now()));
+  assert.deepEqual(starts, [['w6370', 'w6371']], JSON.stringify(did));
+});

@@ -4,6 +4,7 @@ import { PORTAL_REPO } from '../shared/portalWork.ts';
 import { projectLinkText } from '../shared/projectLink.ts';
 import { TEMP_ERASED_RULE } from './saidDone.ts';
 import { OpenPrHeld } from './openPrLimit.ts';
+import { GROUP_MAX, groupBrief } from './requestGroups.ts';
 import { AutoDispatchTracker, assessWork, autoDispatchMode, autoDispatchPrompt, earlyDeferReason, type AutoDispatchAssessContext, type AutoDispatchEarlyContext, type AutoDispatchPlan, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { agentOthersLine, mainDaemonLines } from './machineCensus.ts';
 import { capacityOf } from './computerCapacity.ts';
@@ -206,7 +207,7 @@ import { checkAsks } from '../shared/questionCard.ts';
 import { ABOUT_CHARS, ABOUT_MIN_WORDS, aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import { cardReviewMode } from '../shared/cardReview.ts';
 import type { ReviewInput } from './cardReview.ts';
-import { DECISIONS, appendWorkLog, logLine, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
+import { DECISIONS, appendWorkLog, logLine, relatedLines, attachmentsNote, describeItem, doneOf, handoverNote, isFor, isOpen, livePair, pairLegOf, ledgerOrder, names, overlapLine, priorityThenAge, replacedLeg, requestAsFiled, requestLineRule, startProblem } from './work.ts';
 import { barredWorkOf, heavyBarredFor, heavyPausedFor, heavyLetIn, loadTestYesText, cachedPlayerNote, fetchPlayerNote, legacyUnfitWhy, macRefusedOneLeg, macRefusedScenario, mentionsLegacyPlayer, MAC_REFUSES_SCENARIO, minPriorityText, needsBuild, needsLive, needsOf, needsUi, needsTimed, pairRoom, pairText, cargoShortOf, FFU_PLACED_GRACE_MS, ffuComing, isStartedBuildsWhy, ffuLegsStartable, ffuSlotFreeOf, ffuSlotsFullOf, ffuSlotsToTake, isFfuCargoWork, LEG_HOLD_MS, PAIR_HOLD_MS, PAIR_MAX_LEGS, TIMED_HOLD_MS } from '../shared/capacity.ts';
 import { ffuMovePass } from './ffuMove.ts';
 import { ciHoldsPass, editorWaitPass, type CiHolds } from './editorWait.ts';
@@ -4085,6 +4086,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * git state now (`branch`: the one it was just switched to), the session that used it last, and the requests `w` names
    * with their pull requests. A new session always says it is new, so this is never empty.
    */
+  /** The requests `w` names or builds on that the ledger has. */
+  private relatedOf(w: WorkItem): WorkItem[] {
+    return (w.relatedIds ?? []).map((id) => this.store.work.get(id.trim().toLowerCase())).filter((x): x is WorkItem => !!x && x.id !== w.id);
+  }
+
   private handoverFor(w: WorkItem, t: { machine?: string; machineSandbox?: string }, branch?: string, previous?: SessionInfo): string {
     let sandbox: { id: string; branch?: string; git?: string } | undefined;
     try {
@@ -4093,7 +4099,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     } catch {
       // the sandbox is not known to the portal: the handover leaves its state out
     }
-    const related = (w.relatedIds ?? []).map((id) => this.store.work.get(id.trim().toLowerCase())).filter((x): x is WorkItem => !!x && x.id !== w.id);
+    const related = this.relatedOf(w);
     const was = previous
       ? { id: previous.id, title: previous.title, requests: [...this.store.work.values()].filter((x) => x.id !== w.id && x.sessionIds.includes(previous.id) && isOpen(x)) }
       : undefined;
@@ -7937,15 +7943,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const why = `${lostLine(l)}, so nothing could deliver it`;
     const lead = `[lost check-in, w6768] FF Factory started you for ${w.id}: ${why}. Its note: "${l.note || '(none)'}". That worker no longer exists: carry ${w.id} on from its request, its log and its pull requests (their branches hold its pushed work).`;
     const hb: HandBack = { machine: '(removed)', why, note: `the check-in's note: ${l.note.slice(0, 400)}`, how: 'started by FF Factory: its worker was gone at its check-in (w6768)', to };
-    this.lostStarting.add(w.id);
+    // w11771: the rest of its group lost the same worker: one fresh worker has them all, as a move of a worker with several does.
+    const mates = this.orchestrators.groupLeftWith(w).filter((m) => !this.lostStarting.has(m.id) && !this.startUnderWay(m.id));
+    for (const m of [w, ...mates]) this.lostStarting.add(m.id);
     console.log(`lost check-in: ${w.id}: ${lostLine(l)}: a fresh worker starts on ${to} (${pick.why}) (w6768)`);
-    void this.startMoved(ghost, w, to, pick.why, why, undefined, lead, hb)
+    void this.startMoved(ghost, w, to, pick.why, why, undefined, lead, hb, mates)
       .then((at) => this.orchestrators.noteMove(w.id, `${lostLine(l)}: started a fresh worker in ${at} with the check-in's note (w6768)`))
       .catch((e) => {
         this.lostFailed.set(w.id, Date.now());
         console.warn(`lost check-in: ${w.id}: the fresh worker on ${to} did not start: ${(e as Error).message}; tried again in 10 min (w6768)`);
       })
-      .finally(() => this.lostStarting.delete(w.id));
+      .finally(() => {
+        for (const m of [w, ...mates]) this.lostStarting.delete(m.id);
+      });
     return `a fresh worker starts on ${to} for its lost check-in (w6768)`;
   }
 
@@ -14645,6 +14655,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         }),
       ),
       tool(
+        'group_work',
+        'w11771: small unstarted requests in the same area of one repository as ONE job: one worker, one pull request, each closing on its own DONE. confirm: make a group of ids (a proposal, all or part of it, or your own); its lead is then started as usual and brings the others. split: take ids out of their group, before its start (each starts alone) or after (back in the queue with a note on the work so far; its worker keeps the rest). A proposal you turn down is a split of its ids: it is not proposed again. Refused for urgent work, crashes, hangs, desyncs, a broken trunk, large items, different people, and anything under a hold, a date or a go.',
+        {
+          action: z.enum(['confirm', 'split']),
+          ids: z.array(z.string()).min(1).max(GROUP_MAX),
+          why: z.string().min(3).max(400).describe('confirm: what makes them one job (the files or feature they share). split: why it does not belong.'),
+        },
+        wrap(async (a) => o.groupWork(a)),
+      ),
+      tool(
         'decide_work',
         "Decide about a work request; its requester's orchestrator gets your note. Your brief says which: merge (it repeats an open request, into; its people join it), link (workers already doing it, session_ids; refused for an unrelated request while a worker has another in hand, w740), queue (CAPACITY only, needs naming the computers when only some can take it; refused while one of them has room), block (a THING: blocker, or blockers that must ALL clear; it starts by itself and you are told; its gates survive a hold and a person's go-ahead, w754: blocking again with no blocker keeps them, and starting it while one is open needs override_gate with a person's own words), ask (only a person can answer, at most 3), reject (say why), done (say what came of it). No action: flags only. To start it: start_agent with its work_id, or message_agent with work_id for a worker continuing it; that marks it active and tells its people.",
         {
@@ -15838,7 +15858,9 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       const gated = this.orchestrators.gateProblem(w, a.override_gate);
       if (gated) throw new Error(gated);
       this.openPrRefusal(w, a.override_gate);
-      const repeats = this.orchestrators.blockingOverlaps(w);
+      // w11771: the other members of its group are not in flight: they start with it.
+      const mates = w.group && w.group.state !== 'proposed' ? w.group.members : [];
+      const repeats = this.orchestrators.blockingOverlaps(w).filter((o) => o.kind !== 'work' || !mates.includes(o.ref));
       if (repeats.length && !override) {
         throw new Error(
           `${w.id} may repeat work in flight: ${repeats.map(overlapLine).join('; ')}. Merge it into that request (decide_work merge), if it is the same work as what a worker is on, mark it so (decide_work link, then message_agent with work_id goes to that session), or pass override_duplicate saying what makes it different (it then starts its own session, w740).`,
@@ -16063,12 +16085,18 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       if (role === 'dispatcher') this.sharedSandboxProblem(a.sandbox, a.machine, a.work_id, a.extra_agent, needs);
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
-      const prompt = `${a.prompt}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}`;
+      // w11771: a group's lead brings every member: each one's request as filed, what it builds on, its files and its PR line.
+      const group = w && role === 'dispatcher' ? this.orchestrators.groupToStart(this.store.work.get(w.id) ?? w) : [];
+      const mates = group.slice(1);
+      const again = w?.group?.state === 'started';
+      const matesText = mates.map((m) => [requestAsFiled(m), ...relatedLines(m, this.relatedOf(m)), ...(again ? [this.handoverFor(m, this.target(a.sandbox, a.machine), handed.branch)] : [])].join('\n')).join('');
+      const groupFiles = [...files, ...mates.flatMap((m) => this.attachmentsFor(undefined, m)).filter((f, i, all) => !files.some((x) => x.id === f.id) && all.findIndex((x) => x.id === f.id) === i)];
+      const prompt = `${a.prompt}${mates.length ? groupBrief(w!.group!, group, again) : ''}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}${matesText}`;
       // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
       // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
       // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
       const startModel = this.startModel(picked, forcedModel, modelPerson, small, this.target(a.sandbox, a.machine).machine);
-      const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: startModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w?.id });
+      const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: startModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: groupFiles, workId: w?.id });
       const modelNote = movedAtStartNote(s.info.model, startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason));
       const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
       if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
@@ -16077,10 +16105,11 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       let item = '';
       if (w) {
         const why = startWhy(override, had.length ? another : undefined);
-        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate });
+        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate, withGroup: group.length > 1 });
+        this.orchestrators.groupStarted(group, s.info);
         this.recordRescueHeir(w, s.info.id);
         this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more
-        item = ` for ${w.id}; ${names(w.requesters)}'s orchestrator is told`;
+        item = ` for ${group.length > 1 ? `${group.map((m) => m.id).join(', ')} as one job` : w.id}; ${names(w.requesters)}'s orchestrator is told`;
         if (ffuShared.length) this.tellFfuShared(w, ffuShared);
       } else {
         const id =
@@ -16181,6 +16210,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
     if (mode === 'off') return 'wake_model';
     const fresh = this.store.work.get(w.id) ?? w;
+    // w11771: the members of its group start with it: they are no duplicates to judge.
+    const mates = fresh.group && fresh.group.state !== 'proposed' ? fresh.group.members : [];
     const pin = this.pinOf(fresh);
     const pinIds = pin?.ids ?? queuedNeeds(fresh) ?? [];
     const machineIds = this.machines.list().map((m) => m.id);
@@ -16198,8 +16229,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       return [...this.store.work.values()].some((x) => isOpen(x) && onRequest(x, rt.worker)) ? rt.worker : undefined;
     })();
     const earlyCtx: AutoDispatchEarlyContext = {
-      blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).length,
-      allOverlapsCount: fresh.overlaps?.length ?? 0,
+      blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).filter((o) => !mates.includes(o.ref)).length,
+      allOverlapsCount: fresh.overlaps?.filter((o) => !mates.includes(o.ref)).length ?? 0,
       crashPeersCount: crashPeers.length,
       gateProblem: this.orchestrators.gateProblem(fresh),
       liveWorkersCount: this.workersOn(fresh).length,

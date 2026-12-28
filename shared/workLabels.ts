@@ -1,6 +1,6 @@
 // How a Dispatcher pane row names where a request came from (docs/intake.md), shared so the server tests cover it.
 import { GAME_NAMES } from './reportGames.ts';
-import type { WorkSource } from './types.ts';
+import type { WorkItem, WorkSource } from './types.ts';
 
 /** "Discord bug", "Discord request", "FFBox branch", "lothsahn (FFBox)", …: where an intake request came from. */
 export function sourceLabel(s: WorkSource): string {
@@ -51,4 +51,13 @@ export function namesReporter(s: Pick<WorkSource, 'kind' | 'reporter'>): boolean
 }
 export function namesRequesters(s: Pick<WorkSource, 'kind' | 'reporter'>, requesters: string): boolean {
   return !(s.kind === 'ffbox-dev' && !!s.reporter && s.reporter.trim().toLowerCase() === requesters.trim().toLowerCase());
+}
+
+/** One line for the ledger's lists and the row: what the group is, who is in it and why. */
+export function groupLine(w: Pick<WorkItem, 'id'> & Partial<Pick<WorkItem, 'group'>>): string {
+  const g = w.group;
+  if (!g) return '';
+  const others = g.members.filter((id) => id !== w.id);
+  const state = g.state === 'proposed' ? 'Group proposed' : g.state === 'confirmed' ? 'Grouped' : 'Started as one job';
+  return `${state} (${g.id}) with ${others.join(', ')}: ${g.why}${g.state === 'started' ? '' : g.lead === w.id ? '; starts first and brings them' : g.state === 'confirmed' ? `; starts with ${g.lead}` : ''}`;
 }
