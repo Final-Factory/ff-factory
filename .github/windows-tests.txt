@@ -204,3 +204,4 @@ server/w11567InsideRecord.test.ts | machine/childInside.ts, machine/handoverCode
 server/w11567DoorRecord.test.ts | machine/doorRecord.ts | the record of a project's door is written and replaced on Windows (w11567)
 server/w11567OwnerRecord.test.ts | machine/ownerRecord.ts | whose the agents and light folders without a label are, by Windows' paths and renames (w11567)
 server/w11567ScopeLabels.test.ts | machine/scopeLabel.ts, machine/sandboxWorkers.ts | whose each folder is, written beside it with Windows' paths and renames (w11567)
+server/w11567PerProject.test.ts | server/projectRun.ts, server/checkLane.ts, server/writeLane.ts, machine/portalPin.ts, machine/onGithub.ts, machine/comparedWithTrunk.ts | each project's own fence on the shared threads and its own files, under Windows' paths and thread starts (w11567)

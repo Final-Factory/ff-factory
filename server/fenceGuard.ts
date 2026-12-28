@@ -839,8 +839,8 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
   });
 }
 
-/** A check thread's side (checkLane.ts serveChecks): its own file calls and its git go through the fence its asker has now. */
-export function fenceThread(fence: GitLaunch | GitRefusal): void {
-  setGitLauncher(() => fence);
-  guardFiles();
+/** A check thread's side (checkLane.ts serveChecks): its own file calls and its git go through the fence its asker has now, or through none. */
+export function fenceThread(fence: GitLaunch | GitRefusal | undefined): void {
+  setGitLauncher(fence && (() => fence));
+  if (fence) guardFiles();
 }
