@@ -167,6 +167,9 @@ agent (which reaches a machine's daemon with the launch spec). It does not touch
 in config.json only, not `set_app_config`: it changes what tools an agent has. A malformed value stops the server at
 start (`checkConnectorConfig`, `server/config.ts`).
 
+Since w11747 a worker or standing agent gets them only when its work names Gmail, Drive, Calendar, e-mail or outreach, or when the
+config says `true` for its role; unset no longer means every one (docs/worker-base.md, "Plugins and MCP servers by task").
+
 ## When a change takes effect
 
 The environment is fixed when an agent's process starts. A change applies to agents started after it;

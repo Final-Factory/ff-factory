@@ -65,6 +65,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   tmpWriteFence: 'warn',
   ffuSlotFence: 'warn',
   guardErrors: 'warn',
+  sessionTools: 'all',
   junctionRmFence: 'warn',
   opsReadOnlyGuard: 'off',
   lostCheckIns: 'warn',

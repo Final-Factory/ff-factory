@@ -99,6 +99,7 @@ const KNOWN: Record<string, [number, string]> = {
   'server/twoPortalsEnv.ts': [2, "w11552: test-only; checks that the home folder is inside the test's own scratch folder, and names the scratch temp folder; writes nothing"],
   'machine/childRuns.ts': [1, "read only: spells out the `~/` of a path in the user's git settings, for the copy a project's daemon keeps in its own folder (w11548)"],
   'server/ghFanOut.ts': [2, 'w9813: reads HOME/USERPROFILE only to resolve a ~/ script path the fan-out guard reads; writes nothing'],
+  'server/sessionTools.ts': [2, "w11747: reads HOME/USERPROFILE only to find .claude.json, for the names of the MCP servers a session leaves out; writes nothing"],
   'server/helperRun.ts': [1, "w11737: portal only: mkdtemp for the empty working folder of a helper role's one agy turn, outside the portal's data folder on purpose; removed after the turn"],
   'server/agyQuery.ts': [5, "w8912: an agy session's sign-in copy goes in the run's own TMPDIR/TEMP (inside the root for workers); the system temp only for a run with neither; removed on close. HOME/USERPROFILE: reads the Claude plugin marketplaces' .agents/plugins.json when CLAUDE_CONFIG_DIR is unset (marketplacePluginLists), writes nothing there"],
   'machine/benchQueue.ts': [1, 'exception: the bench helper\'s status file with no root given, warned in the log (w5834: <root>/tmp/bench-status otherwise)'],

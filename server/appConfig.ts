@@ -117,6 +117,9 @@ export const SETTABLE_KEYS = [
   // w11665: a worker's call whose guard hit an error of its own: "on" (unset: refused) or "warn" (let through: the recovery
   // switch); null puts back "on".
   'guardErrors',
+  // w11747: the plugins and MCP servers of workers and standing agents: "task" (unset: by their work) or "all" (everything their
+  // home has enabled: the way back); null puts back "task".
+  'sessionTools',
   // w8067: a Windows worker's rm -r of a folder holding a junction: "on" (unset: refused, with the rd command) or "warn"
   // (only warned: the recovery switch); null puts back "on".
   'junctionRmFence',
@@ -871,6 +874,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (value === 'on' || value === 'warn') return value;
       throw new Error('guardErrors is "on" (refuse a call whose guard hit an error of its own) or "warn" (let it through with a log line: the recovery switch); null puts back "on" (w11665)');
     }
+    case 'sessionTools': {
+      if (value === undefined || value === null) return undefined;
+      if (value === 'task' || value === 'all') return value;
+      throw new Error('sessionTools is "task" (a worker or standing agent loads the ff-discord and ff-speckit plugins, the claude.ai connectors and other MCP servers only for work that needs them) or "all" (everything its home has enabled: the way back); null puts back "task" (w11747)');
+    }
     case 'ffuSlotFence': {
       if (value === undefined || value === null) return undefined;
       if (value === 'on' || value === 'warn') return value;
@@ -1488,6 +1496,7 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   else if (key === 'portalSsh') cfg.portalSsh = v as PortalSshConfig | undefined;
   else if (key === 'tmpWriteFence') cfg.tmpWriteFence = v as 'warn' | 'on' | undefined;
   else if (key === 'guardErrors') cfg.guardErrors = v as 'warn' | 'on' | undefined;
+  else if (key === 'sessionTools') cfg.sessionTools = v as 'task' | 'all' | undefined;
   else if (key === 'ffuSlotFence') cfg.ffuSlotFence = v as 'warn' | 'on' | undefined;
   else if (key === 'opsReadOnlyGuard') cfg.opsReadOnlyGuard = v as 'on' | 'off' | undefined;
   else if (key === 'junctionRmFence') cfg.junctionRmFence = v as 'warn' | 'on' | undefined;
