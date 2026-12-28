@@ -235,7 +235,7 @@ export class Rig {
     await until('the computer\'s own daemon up', () => {
       if (p.exitCode !== null) throw new Error(`the computer's daemon ended at its start (${p.exitCode}): ${err}`);
       return this.up('hub');
-    });
+    }, () => ` (pid ${p.pid}, ${this.asks('hub')})\n--- its stderr\n${err || '(nothing)'}${this.tail('hub')}`);
     if (!this.portalsDown) await until('the main portal\'s welcome', async () => this.said(this.hub) && (await this.look('hub')).welcomed, () => this.tail('hub'));
   }
 
@@ -255,6 +255,11 @@ export class Rig {
     } catch {
       return '';
     }
+  }
+
+  /** Whether a daemon has said yet where the test can ask it. */
+  private asks(side: Side): string {
+    return fs.existsSync(this.rigFile(side)) ? 'it said where it can be asked, and did not answer' : 'it has not said yet where it can be asked';
   }
 
   async up(side: Side): Promise<boolean> {
