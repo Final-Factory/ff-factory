@@ -72,6 +72,8 @@ export interface TimedRunnerDeps {
   /** w9066: how long one try waits for the portal to open the logs' upload (default 10 minutes; tests shorten it). */
   resultsWaitMs?: number;
   log: (line: string) => void;
+  /** w11175: busy() changed: the other daemon on this root is told at once (machine/sharedRoot.ts timedRun). */
+  busyChanged?: () => void;
   /** Why no leg may start now (a person plays here), or undefined. */
   personBusy: () => string | undefined;
   /**
@@ -773,11 +775,21 @@ export class TimedRunner {
     this.uploads.get(id)?.({ uploadId, chunkBytes });
   }
 
+  /** Telling the other daemon must never stop a run or the queue. */
+  private tellBusy() {
+    try {
+      this.d.busyChanged?.();
+    } catch (e) {
+      this.d.log(`timed run: could not say that it began or ended: ${(e as Error).message}`);
+    }
+  }
+
   private async next() {
     if (this.current) return;
     const o = this.queue.shift();
     if (!o) return;
     this.current = o.id;
+    this.tellBusy();
     this.trail = [];
     this.waitingOn = undefined;
     this.partial = undefined;
@@ -799,6 +811,7 @@ export class TimedRunner {
       } else (this.d.sendKept ?? this.d.send)(done);
     } finally {
       this.current = undefined;
+      this.tellBusy();
       if (this.stop?.id === o.id) this.stop = undefined;
       void this.next();
     }

@@ -51,7 +51,7 @@ export interface SmallLeavingsAsk {
   sessions?: readonly string[];
   procs?: ProcLite[];
   places: () => Promise<readonly ProcPlace[] | undefined>;
-  /** Why the timed runner's folders are in use; undefined: they are not. */
+  /** Why the timed runs' results stay for now (a run in flight, of any daemon here); answers undefined: nothing holds them. Unset: not known. */
   timedBusy?: () => string | undefined;
   /** The timed runs whose results the portal holds; undefined: it has not said. */
   timedSent?: ReadonlySet<string>;
@@ -66,7 +66,7 @@ export interface SmallLeaving {
   untouchedMs?: number;
   /** A link: taken away as a link, never followed. */
   link?: true;
-  /** It holds what may exist nowhere else: kept, and told. */
+  /** Why it is kept, and told: it holds what may exist nowhere else, or its whole folder is not judged now. */
   held?: string;
 }
 
@@ -96,6 +96,18 @@ function names(dir: string): string[] {
   }
 }
 
+/** Why the entries of `dir` cannot be judged, or undefined: they can, or it is not there. */
+async function unread(dir: string): Promise<string | undefined> {
+  if (isLink(dir)) return 'the folder is a link, which is never followed';
+  try {
+    await fs.promises.readdir(dir);
+    return undefined;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? undefined : `the folder cannot be read (${code ?? 'error'})`;
+  }
+}
+
 /** Whether `dir` is inside `root` by its real place: a parent that is a link elsewhere is left alone (as machine/slotLeavings.ts). */
 async function reallyInside(root: string, dir: string): Promise<boolean> {
   try {
@@ -105,6 +117,9 @@ async function reallyInside(root: string, dir: string): Promise<boolean> {
     return false;
   }
 }
+
+/** Why no old timed run goes now, or undefined. */
+const timedHold = (o: SmallLeavingsAsk) => (o.timedBusy ? o.timedBusy() : 'whether a timed run is in flight here is not known');
 
 const goneCheck = (o: SmallLeavingsAsk) => {
   // An empty list is an unread one: a sandboxes.json that cannot be read starts the pool empty.
@@ -127,7 +142,7 @@ function ownerBack(o: SmallLeavingsAsk, p: string): string | undefined {
   if (path.basename(path.dirname(p)) === 'sccache-sock') return tagsOf(o.sessions)?.has(name) === false ? undefined : 'its session is open again, or the sessions here are not known';
   if (path.basename(path.dirname(p)) === 'tmp') return requestIdsIn(name).every((x) => o.closed?.has(x)) ? undefined : 'its request is open again, or the requests are not known';
   if (path.basename(path.dirname(p)) === 'player-cache') return cachedBeside(names(path.dirname(p)), name, name.replace(/\.lock$/, '')) ? 'its cached player is there again' : undefined;
-  if (path.basename(path.dirname(p)) === 'runs') return o.timedBusy && !o.timedBusy() ? undefined : 'a timed run is in flight here';
+  if (path.basename(path.dirname(p)) === 'runs') return timedHold(o);
   return undefined;
 }
 
@@ -252,8 +267,17 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
 
   // ---- old timed runs: the runner trims to its newest 10 only when it runs the next one
   const runs = at('timing', 'runs');
-  if (o.timedBusy && !o.timedBusy()) {
-    for (const n of names(runs)) {
+  const runNames = names(runs).filter((n) => /^tr_[0-9a-z]+(?:\.tar\.gz)?$/i.test(withoutCleanSuffix(n)));
+  const timed = runNames.length ? ((await reallyInside(o.root, runs)) ? timedHold(o) : 'the folder leads out of the install folder, or where it leads cannot be read') : undefined;
+  const runsUnread = !runNames.length && only === undefined && (await unread(runs));
+  if (runsUnread) add({ path: runs, base: at('timing'), why: "the old timed runs' results, not judged in this pass", held: runsUnread });
+  if (timed) {
+    // Said in one line, or nobody can tell a folder that is never judged from one with nothing old in it.
+    const old = runNames.filter((n) => oldEntry(path.join(runs, n), R.timedRunDays * 24 * HOUR)).length;
+    if (old && only === undefined) add({ path: runs, base: at('timing'), why: `the old timed runs' results (${old} older than ${R.timedRunDays} days), not judged in this pass`, held: timed });
+    else if (only !== undefined && runNames.some((n) => path.resolve(runs, n) === path.resolve(only))) add({ path: only, base: runs, why: "a timed run's results", held: timed });
+  } else {
+    for (const n of runNames) {
       const id = /^(tr_[0-9a-z]+)(?:\.tar\.gz)?$/i.exec(withoutCleanSuffix(n))?.[1];
       const p = path.join(runs, n);
       if (!id || isLink(p)) continue;
@@ -274,7 +298,7 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
   const free: SmallLeaving[] = [];
   const within = new Map<string, boolean>();
   for (const b of new Set(out.map((l) => l.base))) within.set(b, await reallyInside(o.root, b));
-  for (const l of out) if (within.get(l.base) && (l.link || !(await runsFromDir(l.path, l.path, o.procs, places)))) free.push(l);
+  for (const l of out) if (l.path === runs || (within.get(l.base) && (l.link || !(await runsFromDir(l.path, l.path, o.procs, places))))) free.push(l);
   return free;
 }
 
@@ -283,17 +307,17 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
  * name, or a program started in it, since the plan. After the rename the folder no longer stands under its name, so its owner is
  * asked for by name (ownerBack). Its whole age was read by the plan; here the newest write near its top.
  */
-export function smallLeavingBusyNow(ask: () => Promise<SmallLeavingsAsk>): (it: { path: string; rule: string; movedTo?: string }) => Promise<string | undefined> {
+export function smallLeavingBusyNow(ask: (it: { path: string }) => Promise<SmallLeavingsAsk>): (it: { path: string; rule: string; movedTo?: string }) => Promise<string | undefined> {
   return async (it) => {
     if (it.rule === 'leftover') {
       // A copy the look after a rename kept, taken up by cleanup.ts's own rule for cut-short removals: not while a program is in it.
       const id = path.basename(withoutCleanSuffix(it.path)).replace(/^editor-/i, '');
       if (it.movedTo || !(PLACE.test(id) || /^w\d{2,6}(?:-|$)/i.test(id))) return undefined;
-      const o = await ask();
+      const o = await ask(it);
       return runsFromDir(it.path, it.path, o.procs, await o.places());
     }
     if (it.rule !== SMALL_LEAVING_RULE) return undefined;
-    const o = await ask();
+    const o = await ask(it);
     if (it.movedTo) {
       const places = await o.places();
       return ownerBack(o, it.path) ?? (await runsFromDir(it.path, it.path, o.procs, places)) ?? (await runsFromDir(it.movedTo, it.movedTo, o.procs, places));

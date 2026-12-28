@@ -184,7 +184,7 @@ import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCa
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuUntaggedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, smallLeavingsModeLine, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuUntaggedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, smallLeavingsModeLine, timingHeld, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { Borrowers } from '../server/borrowers.ts';
@@ -2388,6 +2388,7 @@ export class Daemon {
         ...(this.staleCtxOwn ? { context: this.staleCtxOwn } : {}),
         ...(unity ? { unity } : {}),
         ...(bench ? { bench } : {}),
+        timedRun: !!this.timed?.busy(),
       };
       const facts = withLastWord(own, this.lastWord(file));
       if (soon) void writeSharedRootFactsSoon(file, facts).catch(failed);
@@ -2801,6 +2802,7 @@ export class Daemon {
         timingDir: timingDirOf({ root: cfg.root, sharedRoot: cfg.sharedRoot, project: cfg.project }),
         portalUrl: cfg.portalUrl,
         token: cfg.token,
+        busyChanged: () => this.writeSharedRootFacts(true),
         send: (m) => this.send(m),
         // w9066: a run's end and its logs' outcome wait out a dropped link (a portal restart) and go after the next hello
         sendKept: (m) => this.out(m),
@@ -4114,6 +4116,7 @@ export class Daemon {
                 timedSent: this.timedSent,
                 childProjects: !!this.children?.active() || this.rootShared(),
                 childSlots: this.rootShared(),
+                peerTimed: () => this.peerTimed(),
                 ffuSized: this.ffuSized,
                 repoCache,
                 // w6291: the warn period of the FFU runners' cargo-target sweep counts its misses here, in the daemon's own folder.
@@ -4458,10 +4461,12 @@ export class Daemon {
         alive: pidAlive,
       }),
     );
-    const small = smallLeavingBusyNow(async () => {
+    const small = smallLeavingBusyNow(async (it) => {
       // The slow looks first: the sandboxes are read last, as one may be made meanwhile.
       const procs = await (this.freshProcs ?? this.procs)().catch(() => undefined);
       const seen = await procPlaces();
+      // w11175: for a timed run's results, the other daemon's word on its own runs, read anew.
+      const peerRun = path.basename(path.dirname(it.path)) === 'runs' ? ((await this.rootPeers.timedHoldForDelete()) ?? this.peerTimed()) : undefined;
       return {
         root: this.cfg.root!,
         now: Date.now(),
@@ -4471,7 +4476,7 @@ export class Daemon {
         procs,
         places: async () => seen,
         timedSent: this.timedSent,
-        timedBusy: this.rootShared() ? undefined : () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+        timedBusy: () => timingHeld(this.cfg.root!, this.timed?.busy() ? 'a timed run is in flight here' : undefined) ?? peerRun,
       };
     });
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
@@ -5149,6 +5154,17 @@ export class Daemon {
   /** w11563: another daemon on this computer uses the same folders, with workers this portal does not know, or one did: what they left is still there after an unassign. */
   private rootShared(): boolean {
     return !!this.cfg.sharedRoot || !!this.children?.hasFullProfile() || !!this.rootPeers.view();
+  }
+
+  /**
+   * w11175: why this daemon leaves the old results in `timing/runs` alone for another daemon's sake, or undefined. One daemon
+   * judges that folder, the one that cleans the root, and only while every other one here says that it plays no timed run.
+   */
+  private peerTimed(): string | undefined {
+    if (!this.cleansRoot()) return "this computer's main daemon judges them";
+    if (!this.rootShared()) return undefined;
+    const v = this.rootPeers.view();
+    return v ? v.timedHold : 'another daemon uses this root, and which one is not known';
   }
 
   /** w11563: the ledger's facts for the clean-up. A request number names one request per portal, so where another portal's workers use the same folders, no number says that work is finished. */
