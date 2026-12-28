@@ -75,7 +75,7 @@ export async function clearShut(dirs: readonly string[], d: ShutFoldersDeps): Pr
       if (asked.get(dir) === full(st.mtimeMs) || !st.isDirectory() || now() - st.mtimeMs < SHUT_MS) continue;
       const runner = inside(dir, d.root) ? ciRunnerOf(dir, d.root) : undefined;
       if (!inside(dir, d.root) || !(d.tempRoots.some((t) => inside(dir, t) && !inside(t, dir)) || (runner && d.ci))) {
-        stays(dir, 'it is not in a temp folder of the workers or of a CI runner');
+        stays(dir, runner ? 'it is a CI runner\'s, which only the daemon that cleans this install removes' : 'it is not in a temp folder of the workers or of a CI runner');
         continue;
       }
       // Its own real path may be refused; its parent's is not, and it is no link itself.

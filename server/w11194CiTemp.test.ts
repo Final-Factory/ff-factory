@@ -32,13 +32,15 @@ function lockAsTheTest(dir: string): boolean {
 /** A world whose locked folders go first, or a failed test would leave what nothing here can delete. */
 function lockable(t: TestContext) {
   const dirs: string[] = [];
+  const full: string[] = [];
   t.after(async () => {
+    for (const x of full) if (fs.existsSync(x)) unplant(x, 'inner');
     const there = dirs.filter((x) => fs.existsSync(x));
     const d = { root: w.install, tempRoots: there.map((x) => path.dirname(x)), guard: () => undefined, helper: shutHelper(path.join(w.root, 'daemon'), () => {}), log: () => {}, now: w.d.now! };
     await clearShut(there, d);
   });
   const w = world(t, ['a']);
-  return { w, lock: (dir: string) => (dirs.push(dir), lockAsTheTest(dir)) };
+  return { w, full, lock: (dir: string) => (dirs.push(dir), lockAsTheTest(dir)) };
 }
 
 const nobody = (inUse: string[] = [], keep: string[] = []): CleanupGuard => ({ keep, inUse, home: path.resolve('/nobody') });
@@ -58,7 +60,7 @@ function looks(w: ReturnType<typeof world>, o: Partial<ShutFoldersDeps> = {}) {
 }
 
 test('w11194: an empty folder a CI test left locked is removed and the clones have their turn; one with something in it holds them back', async (t) => {
-  const { w, lock } = lockable(t);
+  const { w, full, lock } = lockable(t);
   const left = path.join(tempOf(w.install), 'ffu-leak-check.AbC123', 'ffu-save-unreadable-1');
   const empty = [path.join(left, 'world-424242', 'saves', 'locked'), path.join(left, 'world-locked')];
   if (empty.map(lock).includes(false)) return t.skip('this user lists every folder');
@@ -76,6 +78,7 @@ test('w11194: an empty folder a CI test left locked is removed and the clones ha
   assert.ok(fs.existsSync(path.join(left, 'world-424242', 'saves')), 'only the locked ones');
 
   const held = path.join(tempOf(w.install), 'held');
+  full.push(held);
   assert.ok(plantShut(held, 'inner'));
   const n = looks(w);
   assert.deepEqual(await clearShut([held], n.deps), []);
@@ -106,7 +109,7 @@ test('w11194: a locked folder in a CI runner stays while its job may use it, on 
     [as({ procs: () => Promise.reject(new Error('x')) }), /process list could not be read/],
     [as({ procs: async () => busy(w.install) }), /job start time could not be read/],
     [as({ procs: async () => busy(w.install), readLog: () => jobLog(made - 5 * MIN) }), /changed too lately/],
-    [as({ cleansRoot: false }), /not in a temp folder of the workers or of a CI runner/],
+    [as({ cleansRoot: false }), /only the daemon that cleans this install/],
   ];
   for (const [o, why] of stays) {
     const l = looks(w, o);
@@ -147,5 +150,6 @@ test("w11194: a runner's _temp that is Git Bash's /tmp is no agent's folder, and
 test("w11194: the daemon gives the look its own switches, and a project's daemon removes nothing of the runners", () => {
   const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
   const ci = /ci: ciTemp\(\{(.*)\}\) \};/.exec(src)?.[1] ?? '';
+  assert.ok(src.includes('guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper('), 'the right to read is added by the plain guard');
   for (const x of ['cleansRoot: this.cleansRoot()', 'mode: runnerFirstSettings(this.cfg).runnerTempMode', 'stale: staleOutputSettings(this.cleanupSettings.staleOutput).mode', 'bashTmp: this.bashTmp', 'procs: () => this.procs()']) assert.ok(ci.includes(x), x);
 });
