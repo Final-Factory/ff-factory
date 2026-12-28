@@ -1477,11 +1477,13 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const before = sessionId;
       yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
       let failed = '';
+      let written = '';
       quiet = true;
       resetTurnTracking();
       try {
         const summary = (await hidden(`${COMPACT_ASK}${focus ? `\n\nFocus the summary on: ${focus}` : ''}`, mine)).trim();
         if (!summary) throw new Error('agy wrote no summary');
+        written = summary;
         // collect usage from the pre-compaction summary call before switching to the new session DB
         collectTurnUsage();
         resetTurnTracking();
@@ -1501,7 +1503,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       if (failed) yield { type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: failed, session_id: sessionId, uuid: `s${++msgId}` } as never;
       else {
         yield { type: 'system', subtype: 'init', session_id: sessionId, model, cwd, tools: [], mcp_servers: [], uuid: `i${++msgId}` } as never;
-        yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: pre, post_tokens: context.used, duration_ms: Date.now() - t0 }, session_id: sessionId, uuid: `c${++msgId}` } as never;
+        yield { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: pre, post_tokens: context.used, duration_ms: Date.now() - t0, summary: written }, session_id: sessionId, uuid: `c${++msgId}` } as never;
       }
       const ctu = collectTurnUsage();
       yield {

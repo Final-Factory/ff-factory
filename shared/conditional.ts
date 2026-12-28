@@ -37,6 +37,9 @@ export const RELAYED_MARK = "[FF Factory, not your person: relayed into a turn y
 /** Every header of a note of FF Factory's that rides after a person's words (w3297): what follows the first is never theirs. */
 export const NOTE_MARKS: readonly string[] = [HELD_MARK, CARDS_MARK];
 
+/** How the note starts on a message stored a second time, after the agent ended before it read or answered it (server/sessions.ts, w4067, w8996). */
+export const SENT_AGAIN = '\n\n[FF Factory] This message reached you ';
+
 /** A person's message up to FF Factory's first note in it (NOTE_MARKS): their words, and a reply's quote if any. */
 export function beforeNote(text: string): string {
   const at = Math.min(...NOTE_MARKS.map((m) => text.indexOf(m)).filter((i) => i >= 0));

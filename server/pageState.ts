@@ -16,6 +16,7 @@ export const PAGE_OMITTED_SESSION_FIELDS = [
   'timedVerdict',
   'followUpOn',
   'sdkSessionId',
+  'handOff',
   'ranAs',
   'saidDone',
   'eraseTold',

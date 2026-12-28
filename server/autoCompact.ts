@@ -457,7 +457,7 @@ export class AutoCompactor {
       this.timers.delete(id);
       const did = this.check(id, now, true);
       console.log(`auto-compact ${id} (${s.info.title}): its turn stopped at a tool boundary at ${num(ctx)} tokens (w9038): ${did}`);
-      this.sessions.send(id, midTurnNote(ctx, hard, starter), 'system', undefined, starter.requestedBy ? { requestedBy: starter.requestedBy } : {});
+      this.sessions.send(id, midTurnNote(ctx, hard, starter), 'system', undefined, { ...(starter.requestedBy ? { requestedBy: starter.requestedBy } : {}), ...(starter.uuid ? { standsFor: [starter.uuid] } : {}) });
     });
   }
 

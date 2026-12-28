@@ -10,6 +10,7 @@
  *
  * w11267: the same yes, in the same few shapes, lets one request's heavy work past one computer's noNewHeavyWork (`kind`).
  */
+import { SENT_AGAIN } from '../shared/conditional.ts';
 import { questionOf } from '../shared/ask.ts';
 import { beforeNote } from '../shared/conditional.ts';
 import { REPLY_MARK, SENT_MARK, splitReply, VOICE_LINE } from '../shared/replies.ts';
@@ -128,8 +129,6 @@ const kindOf = (a: { kind?: YesKind }) => KINDS[a.kind ?? 'load'];
 /** What makes a yes to it something else than leave to run. */
 const ASKS_OTHER = /\b(?:or|no|never|off|except|everything|anything|anywhere|leave|leaving|move|cancel|skip(?:ped|ping)?|stop|refused?|forbid|keep|avoid|drop|don'?t|instead|without|another|elsewhere|later|late|after|until|unless|if|ask|tell|report|file|close|delete|remove)\b|(?<!\b(?:does|did) )\bnot\b/;
 const NO = /\b(?:no|not|never|nope|don'?t|can'?t|won'?t|shouldn'?t|mustn'?t|refuse|deny|denied|decline|stop|cancel|take back|revoke|withdraw|wait|hold|skip|leave|avoid|scrap|drop|forget|keep|instead|off|never ?mind|changed my mind)\b/i;
-/** A message stored a second time, with a new time, after the agent ended before it read it (server/sessions.ts, w4067, w8996). */
-const SENT_AGAIN = '\n\n[FF Factory] This message reached you ';
 
 const plain = (s: string) => s.replace(/[‘’ʼ]/g, "'");
 const requestIds = (s: string) => [...new Set([...s.matchAll(/\bw\d+\b/gi)].map((m) => m[0].toLowerCase()))];
