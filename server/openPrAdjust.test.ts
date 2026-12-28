@@ -8,7 +8,7 @@ import type { WorkItem } from '../shared/types.ts';
 import { normalizeSetting } from './appConfig.ts';
 import { CiMetricsCollector, type CiMetricsGh } from './ciMetricsCollect.ts';
 import {
-  ADJUST_EVERY_MS, ADJUST_STEP, adjustOpenPrLimit, DEFAULT_OPEN_PR_ADJUST, openPrAdjusts, openPrDirection, openPrLimitNow, readOpenPrAdjust, READINGS_OLD_MS,
+  ADJUST_EVERY_MS, ADJUST_STEP, adjustOpenPrLimit, DEFAULT_OPEN_PR_ADJUST, endOpenPrAdjust, openPrAdjusts, openPrDirection, openPrLimitNow, readOpenPrAdjust, READINGS_OLD_MS,
   type OpenPrAdjust, type OpenPrAdjustState, type OpenPrReadings,
 } from './openPrAdjust.ts';
 import { putRequests, setup } from './orchestratorsTestKit.ts';
@@ -121,6 +121,18 @@ test('w11769: in the log only, the fixed number holds and the log says what it w
   assert.deepEqual(openPrLimitNow(25, log, got.state, good(), NOW), { limit: 25, why: 'placement.openPrLimit; adjusting itself, in the log only, would have 30' });
   assert.match(openPrLimitNow(25, log, got.state, undefined, NOW).why, /stands still: the merge readings are missing/);
   assert.equal(openPrLimitNow(25, ON, got.state, good(), NOW).limit, 25, 'switched on, it starts from the fixed number');
+});
+
+test('w11769: a change of mode logs the number that was in force and the one that is now', () => {
+  const on = looks({ hours: 24 }).state;
+  const log = { ...ON, mode: 'log' as const };
+  assert.match(looks({ hours: 0, state: on, adjust: log }).said[0]!, /: 45 to 25: its settings changed/);
+  const shadow = looks({ hours: 24, adjust: log }).state;
+  assert.equal(shadow.value, 45);
+  assert.match(looks({ hours: 0, state: shadow, fixed: 30 }).said[0]!, /: 25 to 30: its settings changed/, 'never 45: that was in the log only');
+  assert.match(endOpenPrAdjust(FFU, on, 25)!.say[0]!, /no longer adjusts itself, at 45 until now; the fixed number 25 holds/);
+  assert.match(endOpenPrAdjust(FFU, shadow, 25)!.say[0]!, /no longer adjusts itself; the fixed number 25 holds/);
+  assert.equal(endOpenPrAdjust(FFU, endOpenPrAdjust(FFU, on, 25)!.state, 25), undefined, 'said once');
 });
 
 test('w11769: the setting: ffu in the log only by default, off on its own, checked, and never for the game repository', () => {

@@ -173,7 +173,7 @@ export function openPrLimitNow(fixed: number, a: OpenPrAdjust | undefined, state
 /** Adjusting was switched off, or the repository has no limit (`fixed` unset): switched on again, it starts from the fixed number. */
 export function endOpenPrAdjust(repo: string, state: OpenPrAdjustState | undefined, fixed: number | undefined): { state: OpenPrAdjustState; say: string[] } | undefined {
   if (!state || state.under === ENDED) return undefined;
-  return { state: { ...state, under: ENDED }, say: [`open pull request limit of ${repo}: no longer adjusts itself; ${fixed === undefined ? 'no limit is set' : `the fixed number ${fixed} holds`}`] };
+  return { state: { ...state, under: ENDED }, say: [`open pull request limit of ${repo}: no longer adjusts itself${state.under.split('/')[1] === 'on' ? `, at ${state.value} until now` : ''}; ${fixed === undefined ? 'no limit is set' : `the fixed number ${fixed} holds`}`] };
 }
 
 /**
@@ -196,8 +196,9 @@ export function adjustOpenPrLimit(x: { repo: string; fixed: number; adjust: Open
   };
   if (!s || s.under !== under) {
     const to = clamp(x.fixed, a);
-    // From the number that was in force: an adjusted one only while it was on.
-    const from = s?.under.split('/')[1] === a.mode ? s.value : to;
+    // From the number that was in force. The log's own number counts only against another of the log.
+    const [wasFixed, wasMode] = s?.under.split('/') ?? [];
+    const from = s && (wasMode === 'on' || wasMode === a.mode) ? s.value : Number(wasFixed) || to;
     move(from, to, s ? `its settings changed: starts again from the fixed number ${x.fixed}, floor ${a.floor}, ceiling ${a.ceiling}` : `starts from the fixed number ${x.fixed}, floor ${a.floor}, ceiling ${a.ceiling}`);
   }
   const lost = unusable(r, now) ?? (x.open === undefined ? 'the open pull requests have no recent count' : undefined);
