@@ -115,3 +115,29 @@ test('w9691: portal_logs usage_history filters by machine, since/until window, a
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('w11756: a daemon resending its last samples on every reconnect adds no repeats and pushes out no history', () => {
+  const dir = tmp('resend');
+  try {
+    const start = Date.parse('2026-12-18T00:00:00Z');
+    const nowMs = start + 24 * 60 * 60_000;
+    // Lines longer than 4 KB, the size a sample has reached.
+    const topCpu = Array.from({ length: 5 }, (_, i) => ({ pid: i + 1, name: 'n'.repeat(48), cpuPct: 1, rssMiB: 1, cmd: '\u00e9'.repeat(120) }));
+    const mk = (i: number) => sampleAt(new Date(start + i * 600_000).toISOString(), { topCpu, topRam: topCpu, runners: Array.from({ length: 8 }, (_, r) => ({ name: `runner-${r}-${'x'.repeat(40)}`, pid: r + 1, jobId: 'j'.repeat(36), jobName: 'g'.repeat(80) })) });
+    const opts = { nowMs, maxBytes: 200_000 };
+    for (let i = 0; i < 60; i++) assert.equal(appendUsageSample(dir, mk(i), opts), true);
+    const file = path.join(dir, 'usage-history.jsonl');
+    const size = () => [file, `${file}.1`].reduce((n, f) => n + (fs.existsSync(f) ? fs.statSync(f).size : 0), 0);
+    assert.ok(fs.existsSync(`${file}.1`), 'the file rotated, so a resend spans both files');
+    assert.ok(fs.readFileSync(file, 'utf8').split('\n')[0].length > 4096);
+    const before = size();
+    for (let reconnect = 0; reconnect < 5; reconnect++) for (let i = 24; i < 60; i++) assert.equal(appendUsageSample(dir, mk(i), opts), false);
+    assert.equal(size(), before);
+    assert.equal(readUsageHistory(dir).length, 60);
+    // A sample the portal missed is still taken, even after a newer one.
+    appendUsageSample(dir, mk(62), opts);
+    assert.equal(appendUsageSample(dir, mk(61), opts), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

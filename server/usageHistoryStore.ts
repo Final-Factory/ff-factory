@@ -27,43 +27,32 @@ export interface UsageStoreOptions {
   nowMs?: number;
 }
 
-/** Read the newest timestamp already written in `file` (from its last 4 KB) to avoid duplicate appends on sync. */
-function lastTimestampIn(file: string): string | undefined {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size;
-    if (size === 0) return undefined;
-    const len = Math.min(size, 4096);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n').filter(Boolean);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const parsed = JSON.parse(lines[i]) as { at?: unknown };
-        if (typeof parsed?.at === 'string') return parsed.at;
-      } catch {
-        // partial or corrupt tail line
-      }
-    }
-  } catch {
-    // file absent
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
+/**
+ * How much of a file's end the duplicate check reads. A sample is about 4 KB (measured), and a daemon resends up to 36
+ * of them each time it reconnects, so this covers a whole resend with room to spare.
+ */
+const DEDUPE_TAIL_BYTES = 512 * 1024;
+
+/** The timestamps of the samples in the last `DEDUPE_TAIL_BYTES` of `file`, in file order (empty when it is absent). */
+function recentTimestampsIn(file: string): string[] {
+  const out: string[] = [];
+  for (const line of (readTailFile(file, DEDUPE_TAIL_BYTES) ?? '').split('\n')) {
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as { at?: unknown };
+      if (typeof parsed?.at === 'string') out.push(parsed.at);
+    } catch {
+      // partial or corrupt line
     }
   }
-  return undefined;
+  return out;
 }
 
 /**
  * Append one sanitized usage sample to `<dir>/usage-history.jsonl`.
  * Rotates in place to `.1` when the active file reaches `maxBytes`, and drops `.1` once its newest entry is older
- * than `keepDays`. Deduplicates if `sample.at` equals the last written sample's timestamp.
+ * than `keepDays`. Skips a sample already among the recent ones of either file: a daemon resends its last 6 hours on every
+ * reconnect, and those repeats would otherwise fill the file and push the real history out (w11756).
  */
 export function appendUsageSample(dir: string, raw: UsageSample, opts: UsageStoreOptions = {}): boolean {
   const s = sanitizeUsageSample(raw);
@@ -82,9 +71,8 @@ export function appendUsageSample(dir: string, raw: UsageSample, opts: UsageStor
     const file = path.join(dir, USAGE_HISTORY_FILE);
     const backup = `${file}.1`;
 
-    // Deduplicate against the newest entry already in the active file.
-    const lastAt = lastTimestampIn(file);
-    if (lastAt === s.at) return false;
+    const backupAts = recentTimestampsIn(backup);
+    if (backupAts.includes(s.at) || recentTimestampsIn(file).includes(s.at)) return false;
 
     try {
       const st = fs.statSync(file);
@@ -97,7 +85,7 @@ export function appendUsageSample(dir: string, raw: UsageSample, opts: UsageStor
     }
 
     // Prune `.1` if every entry in it is older than `keepDays`.
-    const backupLastAt = lastTimestampIn(backup);
+    const backupLastAt = backupAts.at(-1);
     if (backupLastAt !== undefined) {
       const backupLastMs = Date.parse(backupLastAt);
       if (!Number.isNaN(backupLastMs) && backupLastMs < cutoffMs) {
