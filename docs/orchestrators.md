@@ -5207,16 +5207,23 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     person's (never the harness's, a relayed one's or another person's), whose quote is exactly the one FF Factory makes of
     that card. A text that claims or quotes an answer is none, and the 4-word minimum for a quote with no card stays.
   - *Scope* (`shared/cardGrant.ts`, `cardCovers`). Read from the card, never from the call: a yes allows what the card's one
-    question proposes ("May I deploy the portal now?"), an option that says more is held to its own words, and a no, a wait, a
-    condition, a question back or a card with a choice in its question allows nothing.
-  - *Life.* Two hours (`GRANT_MS`), once per action, spent as well when the action went through on the person's own words; a
-    later "wait" or a later answer takes it back. What was used is kept on the session (`cardUsed`), so a restart gives none back.
+    question proposes ("May I deploy the portal now?"), and an option that says more is held to its own words. The question
+    must have one of a few known shapes, and a word the rules do not know refuses. A no, a wait, a condition or a time (in the
+    question, its context, the option or its description), a shortened label, a question back or a choice in the question
+    allows nothing. "It" means the one request the card shows. So ask one plain question that names the action and the request.
+  - *Rights.* An ops job it allows is told to do only what the card asked, stays read-only if it was, and gets no deletion plan
+    from its text.
+  - *Life.* Two hours (`GRANT_MS`), once per action, spent as well when the action went through on the person's own words. What
+    they write after it takes it back (`revokes`) unless it is a yes, thanks, a plain question or clearly about something else;
+    so do a later card's answer that holds the action back and a 👎 on it. What was used is kept on the session (`cardUsed`),
+    so a restart gives none back.
   - *Busy ops worker.* A deploy, a restart or a job refused only as busy spends nothing; when the worker's turn ends,
     `offerCards` tells the orchestrator once that the answer still stands. The gate looks again at the call.
   - *Workers' cards.* `update_work` records a click on a request's question as the person's own answer in any turn, with no
     `words` (`clickFor`): the click's answer is what is kept, and only a note that carries it counts. When the worker asked the
-    identical question again (`sameQuestion`: same question, options and descriptions, no new amount or picture), a click on
-    the earlier card answers the new one (`needsYou.earlierSince`), once.
+    identical question again (`sameQuestion`: same question, options and descriptions, no new number, "not" or picture), a click
+    on the earlier card answers the new one (`needsYou.earlierSince`), once. A card on what deletes, costs, saves or goes live
+    must be the same in every word. What they typed after the click on the same request, or to take it back, stops it.
   - Tests: `server/cardGrant.test.ts`, `server/opsWorker.test.ts`.
 - **Tests:** `server/replies.test.ts` (the orchestrator's input for a reply and a reaction, on its own answer, a relayed
   worker update and the person's own message; the gates after each; the quote is data; w1039: a 👍 approving, a 👎

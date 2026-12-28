@@ -509,14 +509,17 @@ export function sameCardText(a: Pick<WorkNeedsYou, 'question' | 'asks' | 'about'
 }
 
 type AskedCard = Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after' | 'previews'>;
-/** A sum, a share or a price: what may make the same words another decision. */
-const AMOUNTS = /[$€£]\s?\d[\d.,]*\w*|\b\d[\d.,]*\s?(?:%|percent\b|usd\b|eur\b|dollars?\b|euros?\b|cents?\b)/gi;
+/** Beside the same question, what may make it another decision: a number, a "not", and what cannot be taken back. */
+const NUMBERS = /\d[\d.,]*|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozens?|hundreds?|thousands?|millions?)\b/gi;
+const NOTS = /\b(?:not|no|never|none|nothing|without|cannot)\b|n['’]t\b/gi;
+const GRAVE = /[$€£%]|\b(?:delet|remov|wip|eras|destroy|overwrit|spend|pay|cost|pric|money|dollar|euro|live\b|production|releas|publish|public|deploy|restart|player|save|backup|backed|merg|secur|token|access|passw|secret|credential|account)/i;
 /** Words that point at what stands beside the question: with another text beside it, it may ask something else. */
 const POINTS = /\b(this|that|these|those|it|its|them|above|below|attached|following|proposed|plan|design|version|build|go ahead|proceed|continue)\b/i;
 /**
  * w11794: whether card `now` asks its person the question(s) of `was` over again, so that a click on `was` answers it too: the
  * same questions with the same answers, each meaning the same. Its headline and context may be reworded only when each question
- * says by itself what it asks, and with no new picture to judge and no new amount.
+ * says by itself what it asks, and with no new picture to judge, no new number, no "not" more or less,
+ * and nothing in it that deletes, costs or goes live.
  */
 export function sameQuestion(now: AskedCard, was: AskedCard): boolean {
   const asks = (r: AskedCard) => (r.asks?.length ? r.asks : [{ question: r.question, about: '', options: [] }]);
@@ -525,8 +528,12 @@ export function sameQuestion(now: AskedCard, was: AskedCard): boolean {
   if ((now.previews ?? []).some((p) => !was.previews?.includes(p))) return false;
   if (sameCardText(now, was)) return true;
   const beside = (r: AskedCard) => [r.question, r.about ?? '', r.after ?? '', ...asks(r).map((q) => q.about ?? '')].join('\n');
-  const had: string[] = beside(was).match(AMOUNTS) ?? [];
-  if ((beside(now).match(AMOUNTS) ?? []).some((x) => !had.includes(x))) return false;
+  const [fresh, old] = [beside(now), beside(was)];
+  // What cannot be undone, costs money or goes to players: judged with the words beside it, so they must be the same.
+  if (GRAVE.test(`${text(now)}\n${fresh}\n${old}`)) return false;
+  const figures = (s: string): string[] => s.match(NUMBERS) ?? [];
+  const nots = (s: string) => (s.match(NOTS) ?? []).length;
+  if (figures(fresh).some((x) => !figures(old).includes(x)) || nots(fresh) !== nots(old)) return false;
   return asks(now).every((q) => !POINTS.test(plain(q.question)) && tokens(q.question).size >= 4);
 }
 

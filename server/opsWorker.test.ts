@@ -1058,6 +1058,37 @@ test('w11794: a card answer refused only because the worker is busy is not spent
   h().stop(true);
 });
 
+test('w11794: a job a card answer allowed gets no deletion plan from its text, and lifts no read-only job', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; reactionCovers?: unknown; workProblem?: unknown } }).d;
+  deps.workProblem = () => undefined;
+  const state = () => {
+    ops.readOnlyGate();
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(deps.file), 'ops-readonly.json'), 'utf8')) as { readOnly: boolean; freePlans: string[] };
+  };
+  const loth = orch('lo', LOTH);
+  const free = 'fffctl migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123';
+  st.personTurn = false;
+  deps.reactionCovers = () => '"Yes" to card #7: "May I have the ops worker look at w5?"';
+  ops.send(loth, `Look at w5.\n${free}`, true, ['w5']);
+  await settle();
+  assert.deepEqual(state().freePlans, []);
+  ops.send(loth, 'diagnose', false, [], false, false, undefined, true);
+  await settle();
+  assert.equal(state().readOnly, true);
+  ops.send(loth, free, false, ['w5'], false, true);
+  await settle();
+  assert.equal(state().readOnly, true);
+  assert.deepEqual(state().freePlans, []);
+  // The person's own turn does both, as before.
+  st.personTurn = true;
+  ops.send(loth, free, false, ['w5'], false, true);
+  await settle();
+  assert.equal(state().readOnly, false);
+  assert.equal(state().freePlans.length, 1);
+  ops.close();
+});
+
 test("w5507: in a turn relayed text joined, the ops gates hand the person's words to the turn check: send's words, deploy's text or words, restart's words", async () => {
   setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
   const dir = tmpDir('ffsb-ops-w-');

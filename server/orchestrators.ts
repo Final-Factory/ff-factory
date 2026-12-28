@@ -95,7 +95,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
-import { cardCovers, cardWords, numbered, takesBack, touches } from '../shared/cardGrant.ts';
+import { cardCovers, cardRevokes, cardWords, numbered, revokes, touches } from '../shared/cardGrant.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, personPart, parseCondition, type ConditionInput } from '../shared/conditional.ts';
@@ -1482,9 +1482,16 @@ export class Orchestrators {
     const flat = (s: string) => (s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
     const seen = new Set<string>();
     const others: string[] = [];
+    const about: GateNeed = { verb: 'job', refs: [w.id] };
     for (const e of this.store.personMessagesBack(chat.info.id, this.now().getTime() - GRANT_MS)) {
       if (e.standsFor?.length || e.relay || !e.requestedBy || !same(e.requestedBy.userId, owner.userId)) continue;
-      const c = clicked(personPart(e.text));
+      const said = personPart(e.text).trim();
+      const c = clicked(said);
+      if (!c) {
+        // Words of theirs after the click that may take it back: what they say now is for the orchestrator to read and quote.
+        const card = this.cardUnder(chat.info.id, e, said);
+        if (card ? cardRevokes(`${card.ask.question}\n${card.request}`, said, about) : revokes(said, about)) break;
+      }
       if (c?.id !== w.id || seen.has(flat(c.asked))) continue;
       seen.add(flat(c.asked));
       if (this.clickUsed(chat, w, c.asked, e.t)) continue;
@@ -5590,6 +5597,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return true;
     }
     const grant = this.armReaction(sessionId, seq, emoji, by);
+    // w11794: a no also takes back an answer to a card before it (saidNo); taking the 👎 off does not give it again.
+    const chat = this.sessions.get(sessionId);
+    if (isNo(emoji) && same(this.ownerOf(chat.info)?.userId ?? '', by.userId)) this.markCards(chat, [`no ${seq}`]);
     this.sessions.send(sessionId, reactionText(by.displayName, emoji, quoted, !!grant), 'system', undefined, { requestedBy: by, joins: true });
     return true;
   }
@@ -5645,7 +5655,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * loses none. Only a message the harness stored as the chat's own person's, whose quote is exactly the one FF Factory
    * makes of that card: words that claim or quote an answer are none. `later` is what they wrote after it.
    */
-  private cardAnswers(chat: SessionHandle): { seq: number; ask: Ask; request: string; toolUseId: string; said: string; chosen: boolean; later: { said: string; about?: string }[] }[] {
+  private cardAnswers(chat: SessionHandle): { seq: number; ask: Ask; request: string; toolUseId: string; said: string; chosen: boolean; at: string; later: { said: string; about?: string }[] }[] {
     const id = chat.info.id;
     const owner = this.ownerOf(chat.info);
     if (!owner || chat.info.kind !== 'orchestrator' || this.isDispatcher(chat.info)) return [];
@@ -5658,7 +5668,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const said = personPart(e.text).trim();
       const click = clicked(said);
       if (click) {
-        later.unshift({ said: click.answer, about: click.id });
+        later.unshift({ said: click.answer, about: `${click.id} ${click.asked}` });
         continue;
       }
       const card = e.requestedBy && same(e.requestedBy.userId, owner.userId) && !e.relay && !e.text.includes(SENT_MARK) ? this.cardUnder(id, e, said) : undefined;
@@ -5668,9 +5678,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       const at = card.ask.options.findIndex((o) => o.label === said);
       const option = card.ask.options[at >= 0 ? at : (numbered(said) ?? -1)]?.label;
-      if (!seen.has(card.seq)) out.push({ ...card, said: option ?? said, chosen: option !== undefined, later: [...later] });
+      if (!seen.has(card.seq)) out.push({ ...card, said: option ?? said, chosen: option !== undefined, at: e.t, later: [...later] });
       seen.add(card.seq);
-      later.unshift(option === undefined ? { said } : { said: option, about: `${card.ask.question}\n${option}\n${card.request}` });
+      later.unshift({ said: option ?? said, about: `${card.ask.question}\n${card.request}` });
     }
     return out;
   }
@@ -5692,11 +5702,22 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return cards.filter(
       (c) =>
         !chat.info.cardUsed?.some((u) => u.key === `${c.seq} ${grantKey(need)}`) &&
-        cardCovers({ question: splitMedia(c.ask.question).text, about: c.ask.about }, c.said, c.chosen, need, c.request) &&
-        !c.later.some((l) => takesBack(l.said) && (l.about === undefined || touches(l.about, need))) &&
+        cardCovers({ ...c.ask, question: splitMedia(c.ask.question).text, options: c.ask.options.map((o) => ({ label: o.label, description: splitMedia(o.description).text })) }, c.said, c.chosen, need) &&
+        !c.later.some((l) => (l.about === undefined ? revokes(l.said, need) : cardRevokes(l.about, l.said, need))) &&
+        !this.saidNo(chat, c, need) &&
         // A card the harness refused was never before them.
         !this.store.readTranscriptFrom(chat.info.id, c.seq).some((x) => x.kind === 'tool_result' && x.toolUseId === c.toolUseId && x.isError),
     );
+  }
+
+  /** Whether the person put a 👎 or ❌ after answer `c` on its card, or on a message about what `need` is. */
+  private saidNo(chat: SessionHandle, c: { seq: number; at: string }, need: GateNeed): boolean {
+    return !!chat.info.cardUsed?.some((u) => {
+      const seq = /^no (\d+)$/.exec(u.key)?.[1];
+      if (!seq || Date.parse(u.at) < Date.parse(c.at)) return false;
+      const e = Number(seq) === c.seq ? undefined : this.store.eventAt(chat.info.id, Number(seq));
+      return !e || touches('text' in e && typeof e.text === 'string' ? e.text : JSON.stringify('input' in e ? e.input : ''), need);
+    });
   }
 
   /** `need` went through: every card answer that covers it has done it, so none does it again (kept on the session). */

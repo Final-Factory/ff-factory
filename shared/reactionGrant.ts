@@ -126,7 +126,7 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
   return hit ? hit : undefined;
 }
 
-export const grantKey = (need: GateNeed) => `${need.verb} ${(need.refs ?? []).join(',').toLowerCase()}`;
+export const grantKey = (need: GateNeed) => `${need.verb} ${(need.refs ?? []).map((r) => r.toLowerCase()).sort().join(',')}`;
 
 /** `👍 on #22038: "...close w983 as handled..."`: what a decision's record says it rests on. */
 export function grantWords(g: Pick<ReactionGrant, 'emoji' | 'seq'>, sentence: string): string {

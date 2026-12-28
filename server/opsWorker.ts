@@ -1738,6 +1738,8 @@ export class OpsWorker {
     // w11794: spent only once nothing below refuses the job.
     const covered = own ? undefined : this.d.reactionCovers?.(caller.id, job, { peek: true });
     const theirTurn = own || !!covered;
+    // A card's answer allows the job that card asked, never more rights than a job has: a read-only one stays so, no file to delete.
+    const widens = own || (!!covered && !(typeof covered === 'string' && covered.startsWith('"')));
     const jobOpen = !!this.job && this.job.by.userId.toLowerCase() === person.userId.toLowerCase() && this.now() - Date.parse(this.job.at) < OPS_LIMITS.jobMs;
     if (followUp && !jobOpen) {
       const why = !this.job ? 'there is no job yet' : this.job.by.userId.toLowerCase() !== person.userId.toLowerCase() ? `the job it has is ${this.job.by.displayName}'s` : `your last job ended (${OPS_LIMITS.jobMs / 3_600_000} hours)`;
@@ -1782,14 +1784,14 @@ export class OpsWorker {
     } else if (this.job) {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
-      if (theirTurn && this.job.readOnly) delete this.job.readOnly;
+      if (widens && this.job.readOnly) delete this.job.readOnly;
       if (this.job.freePlans) this.job.freePlans = keepFreePlans(this.job.freePlans, body);
       // w11657: the job has its own rights again after a read-only timer's turn. A harness follow-up that joins that turn while
       // it runs gives it none; the person's own does.
-      if (theirTurn || !(isMidTurn(h.info) || this.recovering)) delete this.job.turnReadOnly;
+      if (widens || !(isMidTurn(h.info) || this.recovering)) delete this.job.turnReadOnly;
       this.job.callerSessionId = caller.id;
     }
-    if (this.job && theirTurn && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
+    if (this.job && widens && !this.job.readOnly && person.userId.toLowerCase() === 'lothsahn') {
       const plans = namedFreePlans(body);
       if (plans.length) this.job.freePlans = [...new Set([...(this.job.freePlans ?? []), ...plans])];
     }
