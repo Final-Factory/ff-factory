@@ -116,7 +116,8 @@ test('a folder left again by `..` counts as the system takes it', { skip: win ? 
   fs.mkdirSync(path.join(p.run, 'x'));
   fs.symlinkSync('../root/sandboxes/a/x/../../../daemon', path.join(p.person, 'back'));
   fs.symlinkSync(path.join(p.run, 'x'), path.join(p.person, 'x'));
-  fs.symlinkSync('none/../../root/sandboxes/a', path.join(p.person, 'gone'));
+  dirLink(p.own, path.join(p.run, 'x', 'one'));
+  fs.symlinkSync('none/../x/one', path.join(p.person, 'gone'));
   guard(t, p.input);
   assert.ok(wayReached(path.join(p.person, 'gone', 'f')), 'a folder that is not there yet, left again');
   await shut(p, path.join(p.person, 'back'), 'in a link');
@@ -248,30 +249,38 @@ test('macOS: a place counts by each name the system has for it', { skip: process
   dirLink(`${data}${p.run}/one`, path.join(p.person, 'one'));
   guard(t, p.input);
   for (const at of [`${data}${p.run}/one`, `${data.toLowerCase()}${p.run}/one`, path.join(p.person, 'data', 'one'), path.join(p.person, 'one'), `/.nofollow${p.run}`, `/.resolve/0${p.run}`]) await shut(p, at, at);
+  assert.ok(wayReached(`${data}/Users/../var/../..${p.run}/one/kept`), 'left again below the second name');
   const { dev, ino } = fs.statSync(p.run);
   await shut(p, `/.vol/${dev}/${ino}`, 'by number');
   await plain(data + p.person, 'a folder no run writes');
 });
 
 test('Windows: a short name, a long form and a mounted drive stay plain, and a junction that hides its target does not', { skip: win ? false : 'Windows only' }, async (t) => {
+  // Before placeOf: hooks run in the order they are added, and no drive may be mounted in the folder when it is deleted.
+  const mounts: string[] = [];
+  t.after(() => mounts.forEach((m) => assert.equal(spawnSync('mountvol', [m, '/D']).status, 0, m)));
   const p = placeOf(t);
   const long = path.join(p.person, 'a folder with a long name');
   fs.mkdirSync(long);
   const short = spawnSync('cmd.exe', ['/d', '/c', `for %I in ("${long}") do @echo %~sI`], { encoding: 'utf8', windowsVerbatimArguments: true }).stdout.trim();
-  const mount = path.join(p.person, 'mount');
-  fs.mkdirSync(mount);
   const drive = path.parse(p.dir).root;
   const volume = spawnSync('mountvol', [drive, '/L'], { encoding: 'utf8' }).stdout.trim();
-  const isMounted = spawnSync('mountvol', [mount, volume], { encoding: 'utf8' }).status === 0;
-  t.after(() => isMounted && spawnSync('mountvol', [mount, '/D']));
+  const mounted = (at: string): boolean => {
+    fs.mkdirSync(at);
+    const ok = spawnSync('mountvol', [at, volume]).status === 0;
+    if (ok) mounts.push(at);
+    return ok;
+  };
+  const mount = path.join(p.person, 'mount');
+  const isMounted = mounted(mount);
   t.diagnostic(`short name: ${short !== long}; mounted: ${isMounted}`);
   const hides = path.join(p.person, 'hides');
   dirLink(p.own, path.join(p.run, 'one'));
   fs.symlinkSync(`\\\\?\\Global\\${path.join(p.run, 'one')}`, hides, 'junction');
-  fs.symlinkSync(`\\\\?\\Global\\${drive}`, path.join(p.run, 'drive'), 'junction');
+  const runMounted = mounted(path.join(p.run, 'drive'));
   dirLink(p.run, path.join(p.person, 'folder'));
   const byVolume = symLink(path.join(volume, path.relative(drive, p.run), 'one'), path.join(p.person, 'volume'), 'dir');
-  t.diagnostic(`by volume: ${byVolume}`);
+  t.diagnostic(`by volume: ${byVolume}; mounted in the run's folder: ${runMounted}`);
   t.diagnostic(`hidden junction: lstat link ${fs.lstatSync(hides).isSymbolicLink()}`);
   guard(t, p.input);
   await plain(short, 'short name');
@@ -284,7 +293,7 @@ test('Windows: a short name, a long form and a mounted drive stay plain, and a j
     await shut(p, through(p.run), 'mounted, a run folder');
   }
   await shut(p, hides, 'hidden');
-  await shut(p, path.join(p.person, 'folder', 'drive', path.relative(drive, p.own)), "a drive's root");
+  if (runMounted) await shut(p, path.join(p.person, 'folder', 'drive', path.relative(drive, p.own)), "a drive's root");
   if (byVolume) await shut(p, path.join(p.person, 'volume'), 'by volume');
   const cwd = process.cwd();
   t.after(() => process.chdir(cwd));

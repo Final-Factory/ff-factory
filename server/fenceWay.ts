@@ -14,6 +14,7 @@
  * remembered up to ten seconds ago (machine/diskLook.ts). What the system shows no link for is not seen: a Linux bind mount, the
  * folder behind a drive letter made with `subst`, a hard link. Nor is a local disk under a network name, or what lies between a
  * junction outside those folders that lstat shows as a plain folder and its end, when that end is a drive's root or gone.
+ * A Windows link that names a volume instead of a drive letter is not followed: what lies behind it counts as open to runs.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -82,6 +83,7 @@ const plain = (p: string): string => (win ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\')
 const same = (a: string, b: string): boolean => a === b || (win && plain(a).toLowerCase() === plain(b).toLowerCase());
 /** A name of Windows' own form that `plain` leaves: a volume or a device, which path.resolve() does not take as one. */
 const device = (p: string): boolean => win && /^[\\/]{2}[?.][\\/]|^\\\?\?\\/.test(p);
+const DATA = /^\/System\/Volumes\/Data(?=\/|$)/i;
 /**
  * workersReach() by every name the system has for one place. macOS shows its data disk under a second name with no link to follow,
  * and has names at its root that stand for a file by number or change how the rest is looked up: what those lead to is not judged.
@@ -141,7 +143,8 @@ function* judge(given: string, follow: boolean, l: Fence): Way<boolean> {
   while (rest.length) {
     const name = rest.shift()!;
     if (name === '..') {
-      if (yield* open(cur, l)) return true;
+      // What `..` leads to below macOS' second name of its data disk is not what the name says.
+      if ((yield* open(cur, l)) || (process.platform === 'darwin' && DATA.test(cur))) return true;
       cur = path.dirname(cur);
       continue;
     }

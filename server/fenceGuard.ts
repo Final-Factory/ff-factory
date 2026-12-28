@@ -28,7 +28,7 @@ import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from '
 import { laneFence } from './checkLane.ts';
 import { projectNow, type ProjectRun } from './projectRun.ts';
 import { wayReached, wayReachedLater } from './fenceWay.ts';
-import { type GitLaunch, gitLauncherNow, type GitRefusal, launchedProgram, setGitLauncher, workersReach } from './safeGit.ts';
+import { type GitLaunch, gitLauncherNow, type GitRefusal, launchedProgram, setGitLauncher } from './safeGit.ts';
 
 /** The calls that change something by path, and which of their arguments name what they change. */
 const CHANGES: Record<string, number[]> = {
