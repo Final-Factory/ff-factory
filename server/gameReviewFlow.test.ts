@@ -2,10 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BlockerWatch } from './blockerWatch.ts';
-import { readGameReview } from './gameReview.ts';
+import { HAND_UP, readGameReview } from './gameReview.ts';
 import type { GamePr } from './gameReviewMerge.ts';
 import type { GameReviewMode, Requester, WorkItem, WorkSourceKind } from '../shared/types.ts';
-import { heldForGame } from '../shared/gameHold.ts';
+import { GAME_BRIEF, GAME_CHANGE_RULE, heldForGame } from '../shared/gameHold.ts';
+import { MERGE_RULES } from './agents.ts';
+import { CRASH_FIX_POLICY, DESYNC_PR_POLICY } from './intakeRules.ts';
 import { BEN, LOTH, mergeOnGreenArm, OWNERS, putRequests, setup, T0 } from './orchestratorsTestKit.ts';
 
 const GAME = 'Final-Factory/FinalFactory';
@@ -273,4 +275,49 @@ test("w11793: an FFBox dev request starts on its operator's own words, not on te
     return heldForGame(e.store.work.get((r as { workId: string }).workId)!);
   };
   assert.deepEqual([file('d1', 'Add a cargo drone to the shop', true), file('d2', 'Make lasers cost more energy', false)], [false, true]);
+});
+
+test("w100240: a nightly request the lab itself calls a crash or a desync may fix the game; any other, or a kind switched to held, waits at the merge", async (t) => {
+  const e = game(t);
+  const crash = e.intake('nightly', 'Nightly: belts-01 fails', { change: { kind: 'crash', why: "the lab's oracle line" } });
+  const plain = e.intake('nightly', 'Nightly: solar power reads zero');
+  assert.equal(plain.approval?.why, undefined);
+  assert.deepEqual([crash, plain].map((w) => [w.approval?.state, w.gameReview?.kind]), [['approved', 'crash'], ['approved', 'diagnosis']]);
+  assert.deepEqual([(await e.check(crash.id)).hold, (await e.check(plain.id)).hold], [false, true]);
+  Object.assign(e.cfg, { gameReview: readGameReview({ [GAME]: { mode: 'on', exempt: { desync: false } } }) });
+  const off = e.intake('nightly', 'Nightly: rocket launch pads differ', { change: { kind: 'desync', why: 'x' } });
+  assert.deepEqual([off.approval?.state, off.gameReview?.kind], ['approved', 'diagnosis'], 'it still starts, to find the cause');
+});
+
+test('w100240: a worker asks for the yes with "DESIGN-QUESTION: game change: ..."; approving starts the fix and clears its merge, a plain question stays one', async (t) => {
+  const e = game(t);
+  const w = e.intake('nightly', 'Nightly: belts-04 fails');
+  const plain = e.intake('nightly', 'Nightly: turret range is short');
+  const ends = (x: WorkItem, text: string) => {
+    x.status = 'active';
+    x.sessionIds = [`s-${x.id}`];
+    e.o.workerTurnEnded({ ...e.dispatcher().info, id: `s-${x.id}`, kind: 'worker' } as never, text);
+  };
+  ends(w, 'Reproduced.\n\nDESIGN-QUESTION: game change: belts drop the last item; keep it');
+  assert.deepEqual([w.status, w.approval?.state, heldForGame(w)], ['new', 'pending', true]);
+  assert.match(w.approval!.why!, /its worker proposes a change to the game: belts drop the last item; keep it/);
+  assert.equal((await e.check(w.id)).hold, true);
+  assert.throws(() => e.o.approveIntake(w.id, BEN));
+  e.o.approveIntake(w.id, LOTH);
+  assert.equal(w.approval?.state, 'approved');
+  assert.equal((await e.check(w.id)).hold, false);
+  // Once approved, the same line asks nothing new of the reviewers' approval.
+  ends(w, 'DESIGN-QUESTION: game change: belts drop the last item; keep it');
+  assert.equal(w.approval?.state, 'approved');
+  ends(plain, 'DESIGN-QUESTION: should belts drop the last item?');
+  assert.deepEqual([plain.status, plain.approval?.state], ['question', 'approved']);
+  assert.equal((await e.check(plain.id)).hold, true, 'an answer in words is not the yes');
+});
+
+test('w100240: the prompts and briefs tell a worker the same rule the merge checks', () => {
+  assert.match(GAME_CHANGE_RULE, /needs a person's yes before work starts.*crashes, hangs, stalls and desyncs do not/);
+  assert.match(MERGE_RULES, /an FF1 PR that touches game files carries a `Game change:` line first/);
+  assert.ok(HAND_UP.includes(GAME_BRIEF));
+  assert.match(DESYNC_PR_POLICY, /`Game change: fixes a desync: <what stopped>`/);
+  assert.match(CRASH_FIX_POLICY, /`Game change: fixes a crash: <what stopped>`/);
 });

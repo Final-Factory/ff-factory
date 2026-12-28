@@ -221,6 +221,7 @@ import { ghBriefLine, vaultGithubLine } from '../shared/ghLogin.ts';
 import { steamLabel, steamLacks } from '../shared/steam.ts';
 import { desktopLabel, desktopLacks, linuxLockWarn, needsWindow, pairDrivesMenus, saysNone, screenUnlockAskProblem, windowLacks } from '../shared/desktop.ts';
 import { dataDirClearedText, gameCommitAt, pairAskWords, pairDataDirAt, gameDataDirAt, type CommitVerdict, type DataDirVerdict, type PairDataDirVerdict } from './gameDataDir.ts';
+import { GAME_CHANGE_RULE } from '../shared/gameHold.ts';
 import { FACTORY_BRANCH_PREFIX, sandboxBranchFor, sourceTag, workerRules } from './intakeRules.ts';
 import { DEV_LIMITS, buildSubmit } from './providerProtocol.ts';
 import { TITLE_HELP, TITLE_MAX, jobTitle } from './jobTitle.ts';
@@ -715,7 +716,7 @@ export function orchestratorDeployment(cfg: Partial<Pick<Config, 'project'>>): s
 }
 
 export const MERGE_RULES = `## Your pull requests
-CLAUDE.md's "Merge your own PR" holds in every repo you work in, not only the game repo: merge your own once its verification is done and CI is green (in the game repo, its required \`Test in editmode\` check: "A pull request merges on a fast gate").`;
+CLAUDE.md's "Merge your own PR" holds in every repo you work in: merge your own once its verification is done and CI is green (in the game repo, its required \`Test in editmode\` check); an FF1 PR that touches game files carries a \`Game change:\` line first.`;
 
 /**
  * Something a person names that the agent does not know (a model, a version, a product, a release, an API, a feature)
@@ -730,13 +731,15 @@ export const NEWER_THAN_TRAINING = `Newer than your training: when a person name
 export const NEWER_THAN_TRAINING_BRIEF = `A model, version, product, release, API or feature a person names that you do not recognise is newer than your training, not missing: never call it non-existent or brief "X if it exists, else Y"; pass the person's name for it on unchanged and brief the worker to look it up and use it (\`/ff-agents:evidence-gate\`).`;
 
 export const EVIDENCE_RULES = `## Evidence before you act
-CLAUDE.md's "Evidence before action" binds you. Take the choices and claims from the action itself (each field of the form, each claim of the PR), not from the topic; settle your own guesses by research (the tool's or platform's own docs and the value its own screen recommends first, then our own data, then a small reversible test), then carry on without asking; say how it could fail and look early, by the breakdown that would show it. The full rule, checklists and lessons: \`/ff-agents:evidence-gate\`.
+CLAUDE.md's "Evidence before action" binds you. Take the choices and claims from the action itself (each field of the form, each claim of the PR), not from the topic; settle your own guesses by research (the tool's or platform's own docs and the value its own screen recommends first, then our own data, then a small reversible test), then carry on without asking; say how it could fail and look early, by the breakdown that would show it. The full rule, and the checklists and lessons below: \`/ff-agents:evidence-gate\`.
 
 What players run is checked by running it: a claim that a feature or fix is, or isn't, in a build players run (a Steam branch, a build number) rests on running that build, or a build of its exact commit, and opening the feature; from a grep, git or a past report it is a guess that names the build to run. Asked to investigate, settle any doubt your quick look leaves with that run. A DONE for a player-facing fix names the Steam branch and build that carry it (\`Ships in:\`) and whether pre-1.0 needs a cherry-pick (\`pre-1.0:\`).
 
-Every FF1 bugfix checks and fixes FFU too: after fixing a bug in FF1 (\`Final-Factory/FinalFactory\`), verify the bug does not exist in FFU (\`Final-Factory/ffu\`, by play or test where FFU has the feature) and fix it there in its own PR, porting missing FF1 systems as needed (or handing up a follow-up via \`hand_up_requests\` when that port is big). Every FF1 bugfix report carries an \`FFU:\` line naming the FFU PR, explaining why FFU is unaffected, or naming the follow-up filed to port the missing systems (\`/ff-agents:evidence-gate\`, checklists/done.md 8b).
+${GAME_CHANGE_RULE}
 
-Say what every id is, every time: a request id like w293, a PR number, a commit, a worker or session id or a sandbox name always comes with what it is in plain English, "w293 (stopping people from chatting with the dispatcher)", on every appearance, not only the first (\`/ff-agents:evidence-gate\`, lessons/say-what-an-id-is.md).
+Every FF1 bugfix checks and fixes FFU too: check \`Final-Factory/ffu\` for the bug by play or test and fix it there in its own PR, porting missing systems (hand up a big port). The report's \`FFU:\` line names that PR, why FFU is unaffected, or the follow-up (checklists/done.md 8b).
+
+Say what every id is, every time: a request id like w293, a PR number, a commit, a worker or session id or a sandbox name always comes with what it is in plain English, "w293 (stopping people from chatting with the dispatcher)", on every appearance, not only the first (lessons/say-what-an-id-is.md).
 
 ${NEWER_THAN_TRAINING}
 

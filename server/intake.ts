@@ -1477,12 +1477,16 @@ export class IntakeManager {
     const groups = toFile.length > s.nightly.batchOver ? [toFile] : toFile.map((r) => [r]);
     for (const g of groups) {
       const draft = nightlyDraft(rep, g);
+      // w11793: the lab's own oracle says crash, hang or desync for all of it: that fix needs no reviewer.
+      const failures = g.map(nightlyFailure);
+      const change = failures.every(Boolean) ? failures[0] : undefined;
       const res = this.d.orchestrators.fileIntake({
         ...draft,
         requestedBy: this.d.identity.systemPayer(),
         autoApprove: s.nightly.autoApprove,
         kinds: NIGHTLY_KINDS,
         lookbackDays: s.lookbackDays,
+        ...(change ? { change } : {}),
         limit: () => capProblem(this.d.store.work.values(), NIGHTLY_KINDS, s.nightly.dailyCap, now),
       });
       this.outcome('nightly', draft.title, draft.source.url, res);

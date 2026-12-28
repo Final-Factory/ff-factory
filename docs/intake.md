@@ -445,7 +445,9 @@ A hang is worked like a crash. The desync PR policy above and the Discord thread
      puts the request back in the intake for a developer exactly as for a desync PR;
   6. merge through the PR on green CI, with the cause, the red and green runs, `Report: <id>` lines and an
      `## Evidence` section;
-  7. `NOT-A-BUG` or a cause outside the game: check FFBox's reason and end `RESOLVED: <reason, checked>`.
+  7. `NOT-A-BUG` or a cause outside the game: check FFBox's reason and end `RESOLVED: <reason, checked>`;
+  8. the PR description carries `Game change: fixes a crash: <what stopped>` (or a hang, a stall): `pr_evidence.py`
+     refuses the merge without it (w100240). A desync PR carries `Game change: fixes a desync: <what stopped>`.
   The commands and the checklist are in the ff-agents `evidence-gate` skill, `checklists/ffbox-crash-pr.md`.
 - The dispatcher's prompt has the same rule (`server/agents.ts`), with the NOT-A-BUG close.
 
@@ -524,6 +526,7 @@ The worker ends its final message with one line (`parseMarkers`):
 | `FIX-LANDED: <sha>` | closes the request as done, records the commit (`WorkItem.delivery.fixCommit`). Before that, the worker replied in the thread ("fixed, it ships with the next build") and closed it |
 | `RESOLVED: <one line>` | closes it as done (not a bug, already fixed, a duplicate, needs info the worker asked for). Already fixed by a merged PR is written `RESOLVED: already fixed by PR #<number>` (w480): an escalated thread's merge notice then names that PR and its release (`fixedByPr`, below) |
 | `DESIGN-QUESTION: <one line>` | turns it into a question: the reviewers join the request, their orchestrators get an `[intake question]`, they get a notification. Their answer (`update_work` note) reopens it for the dispatcher. A line that asks nothing is ignored (w355: "DESIGN-QUESTION: none — waiting on CI for PR #1018"): empty, none, n/a, no, -, or text starting with none, no question, nothing or waiting on (`noQuestion`) |
+| `DESIGN-QUESTION: game change: <what would change>` | in a repository with a game review ([game-review.md](game-review.md)), asks for the yes a game change needs (w100240): the request becomes a pending approval with one card to the reviewers. Approve sends it back to the dispatcher to make the fix, and clears its merge; Decline closes it. An answer in words is a note, not that yes. Elsewhere, or once approved, it is a plain question |
 
 Max's replies and closes in an intake thread are read back from the ffdiscord events file (docs/max.md) onto the
 request (`delivery.repliedAt`, `closedAt`).
@@ -1088,8 +1091,8 @@ Sentry, a standing agent (`nightly-regression-sentry`, cron 0 3 on LothDesktop, 
   `RESOLVED: nightly review <date>: ...`.
 - **The jobs** (`onNightlyWorkerTurn`, from `server/agents.ts` `onWorkerTurnEnd` for a worker serving the review, by link
   or title) are filed exactly as the Sentry's delegations were (`Orchestrators.fileDelegation`): the brief verbatim, the
-  delegation constraints (deliver by PR into master, merge your own PR on green when it fixes a demonstrated bug or only
-  adds tests or verdicts, a person for anything that spends, publishes or deploys, the suggested model), auto-approved,
+  delegation constraints (deliver by PR into master, merge your own PR on green when it fixes a demonstrated bug (in FF1 a crash, hang, stall or
+  desync; the fix of any other bug is handed up, w100240) or only adds tests or verdicts, a person for anything that spends, publishes or deploys, the suggested model), auto-approved,
   placed by the dispatcher on any machine, and billed as the Sentry's were (`agentId` `nightly-regression-sentry`, so
   `vault.unattributed.nightly`, lothsahn since w1031: "Yes, move the nightly jobs to me"; it was ben). The same title within two days is the same job, so a resent block
   is not filed twice. No standing-agent cap applies (`uncapped`; lothsahn: "Don't worry about the cost limiting and such");

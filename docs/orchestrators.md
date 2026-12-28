@@ -3688,7 +3688,9 @@ were obvious bugs merging is fine from sentry investigations"). Its request's co
 directly and never force-pushed, and that its worker merges the PR itself once verified and CI is green when the PR fixes
 a clear, demonstrated bug (a failing-first test or a reproduction) or only adds tests or verdicts (in the game repo, CI is
 green when its required `Test in editmode` check passes; a PR that breaks the whole suite, run after the merge, comes back as an
-urgent revert request, w1180). A PR that changes
+urgent revert request, w1180). In FF1 (`Final-Factory/FinalFactory`) that bug is a crash, hang, stall or desync: the fix
+of any other waits for a person's recorded yes, so the worker hands up a brief instead (w100240,
+[game-review.md](game-review.md#what-workers-are-told)). A PR that changes
 design or behaviour beyond fixing the bug is a judgement call: the worker leaves it open for a person and says so in its
 report. Before w694 the constraints told the worker never to merge ("a person's merge is the review of an agent's
 request", because an agent's text may come from outside the team), and w687, w688 and w689 (the nightly regression
