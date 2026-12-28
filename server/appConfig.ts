@@ -297,6 +297,8 @@ export const SETTABLE_KEYS = [
   // vault sign-in they run on. The owners' only.
   'orchestrator.gemini',
   'orchestrator.agySignIn',
+  // w11755: whether a coordinator moving between Claude and Gemini takes its conversation along ("handOff", the default) or not ("resume").
+  'orchestrator.moveContext',
   // w9223: deterministic server-side dispatch for routine mechanical decisions ("off", "shadow", "live").
   'orchestrator.autoDispatch',
 ] as const;
@@ -305,7 +307,7 @@ export type SettableKey = (typeof SETTABLE_KEYS)[number];
 /** Placement names machines only: the portal holds no sandboxes of its own (w510), so "this host" is no place for work. */
 const NO_HOST = '; "this host" is no place for work any more (w510): name this host\'s own daemon (e.g. "beast")';
 
-export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
+export const OWNER_ONLY_KEYS: ReadonlySet<SettableKey> = new Set(['cardReview', 'opsReadOnlyGuard', 'live.enabled', 'live.idleCloseMinutes', 'intake.ffbox', 'intake.reviewers', 'providers.ffbox.devRequests', 'claudeAccounts.dispatcher', 'machines.githubFromVault', 'machines.githubVaultOnly', 'vault.unattributed.intake', 'vault.unattributed.ffbox', 'vault.unattributed.nightly', 'orchestrator.timerFilingsPerMessage', 'orchestrator.gemini', 'orchestrator.agySignIn', 'orchestrator.moveContext', 'agyCap.weeklyPercent', 'agyCap.staleMinutes', 'orchestrator.autoDispatch', 'trustProxy', 'deviceApproval', 'ownerDeviceApproval', 'privacyGuards', 'machineLinkTailnet', 'agentAccount', 'movedAwayWorkers', 'moveRescue', 'tmpWriteFence', 'ffuSlotFence', 'guardErrors', 'junctionRmFence', 'lostCheckIns', 'lightSweepLeft', 'ciQueueConflicts', 'ciQueueScale', 'ciOnceGreenFirst', 'ciDeathSpiralAlert', 'ciEarlyConflictFront', 'ciFreshRecheckMax', 'ciClashCheck', 'ciStaleFilesCheck', 'lightFolderCap', 'folderSaves', 'looseAttachments']);
 
 const FFBOX_INTAKE_FLAGS = ['enabled', 'branches', 'diagnoses', 'requests', 'boardCheck', 'escalations'] as const;
 const FFBOX_INTAKE_KEYS = [...FFBOX_INTAKE_FLAGS, 'repo', 'dailyCap', 'match', 'autoApprove', 'desync', 'crash'];
@@ -1015,6 +1017,11 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
       if (m !== 'off' && !coordinatorGeminiModel(m)) throw new Error('orchestrator.gemini is "neon" (gemini-4-neon), "neon-xhigh", a gemini-* model id, or "off" (every coordinator on orchestrator.model)');
       return m;
     }
+    case 'orchestrator.moveContext': {
+      const m = String(value).trim();
+      if (m !== 'handOff' && m !== 'resume') throw new Error('orchestrator.moveContext is "handOff" (a chat that moves between Claude and Gemini takes its conversation along) or "resume" (each side resumes what it last had there)');
+      return m;
+    }
     case 'orchestrator.agySignIn': {
       const n = String(value).trim();
       // w9028: the forms claudeAccounts takes for a Claude pin, and w8996's bare entry name
@@ -1632,6 +1639,8 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
   // Live: each coordinator's next start reads them (Agents.orchestratorEnv), and one running on the other runtime is stopped
   // between turns within 30 s (Agents.applyAccountConfig), its conversation kept.
   else if (key === 'orchestrator.gemini') cfg.orchestrator = { ...cfg.orchestrator, gemini: v as string | undefined };
+  // Live: read at each coordinator's next move (Agents.settleRuntime).
+  else if (key === 'orchestrator.moveContext') cfg.orchestrator = { ...cfg.orchestrator, moveContext: v as 'handOff' | 'resume' | undefined };
   else if (key === 'orchestrator.agySignIn') cfg.orchestrator = { ...cfg.orchestrator, agySignIn: v as string | undefined };
   else if (key === 'orchestrator.autoDispatch') cfg.orchestrator = { ...cfg.orchestrator, autoDispatch: v as 'off' | 'shadow' | 'live' | undefined };
   // Live: every agy start and model pick reads it (server/agyCap.ts), and the cap's minute timer tells people of a change.

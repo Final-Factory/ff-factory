@@ -244,6 +244,12 @@ export interface SessionInfo {
   runtime?: 'agy';
   otherRuntimeSession?: string;
   /**
+   * w11755: it moved between Claude Code and agy (or the ops worker's open job did) and nothing on the new side has answered yet: its
+   * next process starts a new conversation from the portal's hand-off (server/moveStart.ts). `from`: the runtime it left, `leaving`
+   * its conversation there. `back`: it was on this side until `since` and the other side never answered, so that conversation may go on.
+   */
+  handOff?: { at: string; from: 'claude' | 'agy'; leaving?: string; back?: { id: string; since: string } };
+  /**
    * w9304: the conversation its last resume asked for that its runtime no longer has ("No conversation found with session
    * ID"), set by its process as it cleared sdkSessionId. `heal`: the portal starts it again in a fresh conversation with a
    * hand-off from its transcript (server/conversationHeal.ts); false when one was healed less than an hour before (a loop guard).

@@ -154,6 +154,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'orchestrator.routineModel': 'sonnet',
   'orchestrator.routineAfterMinutes': 30,
   'orchestrator.gemini': 'neon',
+  'orchestrator.moveContext': 'resume',
   'orchestrator.agySignIn': 'agy-ben',
   'orchestrator.autoDispatch': 'live',
 };
