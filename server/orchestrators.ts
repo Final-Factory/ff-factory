@@ -1533,9 +1533,9 @@ export class Orchestrators {
         typed.push(held ? 'no' : card && answered(card.ask, said) !== undefined ? `${card.ask.question}\n${TAKES_WHOLE.test(said) ? 'no' : said}` : said);
         continue;
       }
-      if (x !== chat) continue;
       if (c.id !== w.id || seen.has(flat(c.asked))) continue;
       seen.add(flat(c.asked));
+      if (x !== chat) continue;
       // Words of theirs after the click that may take it back: what they say now is for the orchestrator to read and quote.
       const labels = this.openFor(w).flatMap((o) => o.asks.flatMap((a) => (a.options ?? []).map((q) => q.label))).join(' ');
       if (typed.some((s) => unsays(s, w.id, `${c.asked} ${labels}`))) continue;
@@ -2270,7 +2270,7 @@ export class Orchestrators {
     const missing = works.filter((w) => v.missing.includes(w.id));
     for (const w of missing) {
       if (!isOpen(w) || w.approval?.state === 'declined' || w.approval?.state === 'pending') continue;
-      w.approval = { state: 'pending', why: `${HOLD_WHY}${ref} changes the game (${v.files.slice(0, 3).join(', ')}${v.files.length > 3 ? ` and ${v.files.length - 3} more files` : ''}), and it started as ${w.gameReview!.kind}: ${w.gameReview!.why}` };
+      w.approval = { state: 'pending', why: `${HOLD_WHY}${ref} changes the game (${v.files.slice(0, 3).join(', ')}${v.files.length > 3 ? ` and ${v.files.length - 3} more files` : ''}), and it started as ${w.gameReview!.kind}: ${w.gameReview!.why}`, at: this.now().toISOString() };
       w.gameReview = { ...w.gameReview!, merge: { ref, head: pr.head, at: this.now().toISOString(), files: v.files.slice(0, 20) } };
       this.stamp(w, `game review: ${ref} is not merged until a reviewer approves its change to the game: ${v.why} (w11793)`);
       this.store.putWork(w);
@@ -5208,7 +5208,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${said})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
     // w11569: with one question answered, the one kept behind it is before its people again.
     this.promoteCard(w);
-    // A click names a choice an agent wrote: recorded outside their own turn, it does not ask for a game change (w11794).
+    // A click names a choice an agent wrote: recording one outside their own turn asks for no game change (w11794).
     const freed = input.close ? '' : this.askedLater(chat, owner, w, input.words ?? (w.humanAsked && !click ? note : undefined));
     this.store.putWork(w);
     if (freed) this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
@@ -5833,6 +5833,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * Whether message or card `seq` was there before the request `need` decides on last came before its reviewers again (a
+   * change to the game its worker proposed, a merge held): a yes to it answered something else (w11794).
+   */
+  private outdated(chat: SessionHandle, seq: number, need: GateNeed): boolean {
+    const a = need.verb === 'approve' || need.verb === 'decline' ? this.store.work.get(need.refs?.[0] ?? '')?.approval : undefined;
+    return a?.state === 'pending' && !!a.at && Date.parse(this.store.eventAt(chat.info.id, seq)?.t ?? '') < Date.parse(a.at);
+  }
+
+  /**
    * Whether this turn is the person's own for `need` (w1039): a turn they started with a message of theirs, or the harness's
    * turn that a click of theirs on the orchestrator's proposal covers. `words` is the record to keep for a click: `👍 on
    * #22038: "...close w983 as handled..."`; `use` marks it spent once the action went through, so one click does each
@@ -5843,13 +5852,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // Done on their own words, it is done: their answer to a card that asked the same does not do it a second time.
     if (mine.own) return { own: true, ...(mine.words ? { words: mine.words } : {}), use: () => this.spendCards(chat, need), hint: '' };
     const now = this.now().getTime();
-    const live = (this.grants.get(chat.info.id) ?? []).filter((g) => now - g.at < GRANT_MS);
+    const live = (this.grants.get(chat.info.id) ?? []).filter((g) => now - g.at < GRANT_MS && !this.outdated(chat, g.seq, need));
     for (const g of live) {
       const sentence = grantCovers(g, need);
       if (sentence) return { own: true, words: grantWords(g, sentence), use: () => (g.used.push(grantKey(need)), this.spendCards(chat, need)), hint: '' };
     }
     const cards = this.cardAnswers(chat);
-    const card = this.coveringCards(chat, need, cards)[0];
+    const card = this.coveringCards(chat, need, cards).find((c) => !this.outdated(chat, c.seq, need));
     if (card) return { own: true, words: cardWords(card.seq, card.said, splitMedia(card.ask.question).text), use: () => this.spendCards(chat, need), hint: '' };
     const asked = cards.length ? ` (their answer to ${cards.slice(0, 5).map((c) => `card #${c.seq}`).join(', ')} covers only what the option they chose says it lets you do (its allows), once, for ${GRANT_MS / 3_600_000} hours, until a later message of theirs takes it back; none covers this)` : '';
     const hint = mine.hint + asked + (live.length ? ` (${live.map((g) => `${g.emoji} on #${g.seq}`).join(', ')} covers only the action and the requests one sentence of that message proposes together; none of them proposes this)` : '');
@@ -5894,11 +5903,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return out;
   }
 
-  /** What a person's message answers: the message it quotes, else the orchestrator's last one before it. */
+  /** What a person's message answers: the message it quotes, else all the orchestrator wrote since their last one. */
   private repliedTo(id: string, e: { seq: number; text: string }): string {
     const seq = splitReply(e.text, NOTE_MARKS).quote?.seq;
-    const ev = seq !== undefined && seq < e.seq ? this.store.eventAt(id, seq) : this.store.readTranscriptFrom(id, Math.max(0, e.seq - 60)).findLast((x) => x.seq < e.seq && x.kind === 'assistant');
-    return ev && 'text' in ev && typeof ev.text === 'string' ? ev.text : '';
+    const ev = seq !== undefined && seq < e.seq ? this.store.eventAt(id, seq) : undefined;
+    if (seq !== undefined) return ev && 'text' in ev && typeof ev.text === 'string' ? ev.text : '';
+    const before = this.store.readTranscriptFrom(id, Math.max(0, e.seq - 60)).filter((x) => x.seq < e.seq);
+    return before.slice(before.findLastIndex((x) => x.kind === 'user' && x.from === 'human') + 1).flatMap((x) => (x.kind === 'assistant' ? [x.text] : [])).join('\n');
   }
 
   /** The card of this orchestrator's a person's message replies to (its quote as FF Factory writes it), asked at most PROPOSAL_MAX_AGE_MS before. */
@@ -14864,7 +14875,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
               ? `needs a human: an FFBox desync PR${pr ? ` (#${pr})` : ''} that changes what is captured during play has a measured performance cost: ${m.perfEscalation}`
               : `needs a human: an FFBox crash or hang fix${pr ? ` (#${pr})` : ''} has a measured per-frame or per-tick cost: ${m.perfEscalation}`,
         };
-        w.approval = { state: 'pending', why: w.triage.reason };
+        w.approval = { state: 'pending', why: w.triage.reason, at: this.now().toISOString() };
         w.status = 'new';
         w.outcome = clip(`Performance escalation: ${m.perfEscalation}`, 300);
         this.stamp(w, `worker ${s.id} measured a performance cost and left the PR open for a developer (PERF-ESCALATION): ${m.perfEscalation}`);
@@ -14880,7 +14891,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       } else if (m.designQuestion && this.asksForGameChange(w, m.designQuestion)) {
         // w100240: a yes to a game change is an approval, which the dispatcher and the merge check read; an answer in words is not.
         const what = m.designQuestion.replace(GAME_ASK, '');
-        w.approval = { state: 'pending', why: `${HOLD_WHY}its worker proposes a change to the game: ${what}` };
+        w.approval = { state: 'pending', why: `${HOLD_WHY}its worker proposes a change to the game: ${what}`, at: this.now().toISOString() };
         w.status = 'new';
         w.outcome = clip(`Game change proposed: ${what}`, 300);
         this.stamp(w, `worker ${s.id} found that the game must change and waits for a reviewer: ${what} (w100240)`);

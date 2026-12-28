@@ -3,7 +3,7 @@
 // forms, what choosing it lets the orchestrator do, FF Factory writes that on the card in its own words (allowsLine, which
 // shared/ask.ts puts in the option's description), and the answer covers exactly that call. Pure text rules, no server.
 import { conditionName, parseCondition } from './conditional.ts';
-import { mentions, type GateNeed } from './reactionGrant.ts';
+import { HOLDS_BACK, mentions, type GateNeed } from './reactionGrant.ts';
 import { VOICE_LINE } from './replies.ts';
 
 /** The longest ops job a card may allow: the person reads it whole on the card. */
@@ -182,16 +182,18 @@ export function cardCovers(ask: Card, said: string, need: GateNeed): boolean {
 
 /** Words that take something back, or put it off. */
 export const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|think|second\s+thoughts|take\b.*\bback|sorry|oops|hmm+|rather|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
-/** Words of a question whose yes holds something back. */
-const HOLDS = /\b(?:hold|wait|stop|cancel|abort|undo|revert|skip|postpone|delay|pause|forget|ignore|take\b.*\bback|(?:last|previous) (?:answer|yes|click))\b/i;
+/** A sentence that offers to do it without asking, except to wait only until the ops worker is free. */
+const OFFERS = /\b(?:i(?:['’]ll| will| would| can| could)|let me|then i|say yes)\b/i;
 /** An answer that takes the person's last answer back. */
 export const TAKES_WHOLE = /\btake\b.*\bback\b|\b(?:undo|forget|scratch|ignore)\b/i;
 /** Whether `said` is a yes to a message or card that asks whether to hold something back. */
 export function holdsBack(asked: string, said: string): boolean {
   if (TAKES_WHOLE.test(said)) return true;
   const first = tokensOf(typedOf(said).replace(/👍\p{Emoji_Modifier}?|✅/gu, ' yes '))[0] ?? '';
-  return (YES.has(first) || YES_PHRASE.test(typedOf(said))) && asked.split(/(?<=[.!?])\s+|\n/).some((x) => /\?\s*$/.test(x.trim()) && HOLDS.test(x));
+  return (YES.has(first) || YES_PHRASE.test(typedOf(said)) || PRAISE.test(typedOf(said))) && asked.split(/(?<=[.!?])[*_)"'”’`]*\s+|\n/).some((x) => (x.includes('?') || (OFFERS.test(x) && !/\bworker\b.*\b(?:busy|free|finish\w*|done)\b/i.test(x))) && HOLDS_BACK.test(x));
 }
+/** A question that names nothing of its own: it points at what the person just answered. */
+const POINTS = /\b(?:it|this|that|sure|still|ahead|anyway|now|go on|(?:your|last|previous) (?:answer|yes|click))\b/i;
 /** Words in the answer to another card that stop more than that card is about. */
 const STOPS = /\b(?:stop|halt|freeze|hold|pause|abort|wait|everything|anything)\b|\bcancel\s+(?:it\s+)?all\b/i;
 const PRAISE = /^(?:(?:very\s+)?(?:nice|great|good|cool|perfect|excellent|awesome|lovely)(?:\s+(?:work|job|one|stuff))?|well\s+done|thanks|thank\s+you|danke)[\s.!]*$/i;
@@ -244,6 +246,7 @@ export function revokes(typed: string, need: GateNeed, given = ''): boolean {
 export function cardRevokes(asked: string, answer: string, need: GateNeed, given = '', gives?: GateNeed, could: readonly GateNeed[] = []): boolean {
   if (gives && needKey(gives) === needKey(need)) return false;
   // "portal" alone is what half of all cards are about.
+  if (TAKES_BACK.test(answer) && POINTS.test(asked.split('\n')[0]!)) return true;
   return STOPS.test(answer) || could.some((c) => needKey(c) === needKey(need)) || touches(`${asked}\n${answer}`, need) || shares(`${asked}\n${answer}`, need, given, ['porta']);
 }
 

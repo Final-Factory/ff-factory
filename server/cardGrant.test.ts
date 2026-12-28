@@ -645,3 +645,44 @@ test('w11794: a thumbs up on "should I hold the deploy?" is no yes to a deploy',
   assert.equal(up('Should I deploy the portal now?'), true);
   for (const q of ['Should I hold the deploy until tomorrow?', 'Shall I wait with the deploy?', 'Shall I skip the deploy today?']) assert.equal(up(q), false, q);
 });
+
+// ---- Found when the fourth review looked again ---------------------------------------------------------------------------
+
+test('w11794: a yes to any way of offering to hold it takes the answer back; waiting for the ops worker alone does not', (t) => {
+  const after = (texts: string[], answer: string) => standsAfter(t, 'deploy', (x) => void (texts.forEach((s) => said(x, s)), x.says(answer)));
+  for (const [q, a] of [['**Should I hold the deploy until tomorrow?**', 'Yes'], ['(Should I hold the deploy until tomorrow?)', 'Yes'], ['I will hold the deploy until Ben has looked at it.', 'ok'], ['Should I leave the deploy for tomorrow?', 'Yes'], ['Should I do it tomorrow instead?', 'Yes'], ['Shall I put it off until tomorrow?', 'Yes'], ['Should I hold the deploy until tomorrow?', 'great']] as const) assert.equal(after([q], a), false, `${q} ${a}`);
+  assert.equal(after(['Should I hold the deploy until tomorrow?', 'Meanwhile I look at w9.'], 'Yes'), false);
+  for (const s of ['I will wait until the ops worker is free, then deploy.', 'The ops worker is busy. I will do it as soon as it is free.']) for (const a of ['ok', 'great']) assert.equal(after([s], a), true, `${s} ${a}`);
+});
+
+test('w11794: a thumbs up on a proposal to give the action up is no yes to it', (t) => {
+  const up = (q: string, n: GateNeed) => {
+    const x = rig(t);
+    x.o.react(x.id, said(x, q), '👍', true, LOTH);
+    return !!x.peek(n);
+  };
+  for (const q of ['Should I cancel the deploy?', 'Should I stop the deploy?', 'Should I leave the deploy for tomorrow?', 'Should I deploy tomorrow instead?', 'Shall I not deploy today?']) assert.equal(up(q, DEPLOY), false, q);
+  assert.equal(up('Shall I not approve w5?', need('approve', 'w5')), false);
+  assert.equal(up('Shall I approve w5?', need('approve', 'w5')), true);
+  assert.equal(up('Shall I close w5 as done, since it is not needed?', need('close_done', 'w5')), true);
+});
+
+test('w11794: a no on a card that asks about the answer itself takes it back', (t) => {
+  for (const [q, a] of [['Are you sure?', 'No'], ['Keep your last answer?', 'No'], ['Does your yes from before still count?', 'No'], ['When should I do it?', 'Tomorrow'], ['Ben found a problem. Go on anyway?', 'No, fix it first']] as const)
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.answers(x.card(plainCard(q, a, 'Something else')), a)), false, q);
+});
+
+test('w11794: another choice clicked later in the person\'s other chat replaces the first click', async (t) => {
+  const x = rig(t);
+  const [chat, there] = [x.o.personalFor(BEN, true), x.o.personalFor(BEN)];
+  const at = ago(60 * MIN);
+  x.store.putWork({ id: 'w7', title: 'Shared worker program', brief: 'x', priority: 'normal', keys: [], requestedBy: BEN, requesters: [BEN], humanAsked: true, status: 'active', createdAt: at, updatedAt: at, sessionIds: [], overlaps: [], asks: 0, log: [], needsYou: needs(at, { who: ['Ben'] }) } as unknown as WorkItem);
+  const w = () => x.store.work.get('w7')!;
+  const clicks = (id: string, answer: string) => x.store.append(id, { kind: 'user', text: answerMessage(w(), answer), from: 'human', requestedBy: BEN } as Parameters<typeof x.store.append>[1]);
+  clicks(chat.info.id, FIRST);
+  await new Promise((r) => setTimeout(r, 5));
+  clicks(there.info.id, PROJECT_ASK.options[1]!.label);
+  chat.lastFrom = 'system';
+  await x.call(chat.info, 'update_work', { id: 'w7', note: FIRST });
+  assert.ok(!w().needsYou!.answered);
+});

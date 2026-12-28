@@ -6,6 +6,8 @@ import { HAND_UP, readGameReview } from './gameReview.ts';
 import type { GamePr } from './gameReviewMerge.ts';
 import type { GameReviewMode, Requester, WorkItem, WorkSourceKind } from '../shared/types.ts';
 import { answerMessage } from '../shared/questionCard.ts';
+import { ASK_TOOL } from '../shared/ask.ts';
+import { replyText } from '../shared/replies.ts';
 import { GAME_BRIEF, GAME_CHANGE_RULE, heldForGame } from '../shared/gameHold.ts';
 import { MERGE_RULES } from './agents.ts';
 import { CRASH_FIX_POLICY, DESYNC_PR_POLICY } from './intakeRules.ts';
@@ -338,4 +340,35 @@ test("w11794: a click on a card in a relayed turn does not end the hold, althoug
   assert.ok(heldForGame(w), 'and the hold stays');
   await e.call(e.turn(BEN, 'yes please add the new mining ship').info, 'update_work', { id: w.id, note: 'go', words: 'please add the new mining ship' });
   assert.ok(!heldForGame(w));
+});
+
+test('w11794: a yes to an older card or message approves nothing its worker proposed since; a yes to a newer card does', async (t) => {
+  for (const by of ['card', 'thumb'] as const) {
+    const e = game(t);
+    const w = e.intake('nightly', 'Nightly: belts-04 fails');
+    const c = e.harness(LOTH);
+    const yes = () => {
+      const label = `Yes, approve ${w.id}`;
+      if (by === 'thumb') {
+        const { seq } = e.store.append(c.info.id, { kind: 'assistant', text: `May I approve ${w.id}?` } as Parameters<typeof e.store.append>[1]);
+        return void e.o.react(c.info.id, seq, '👍', true, LOTH);
+      }
+      const input = { question: `May I approve ${w.id}?`, about: 'The nightly test fails', options: [{ label, description: '', allows: `approve ${w.id}` }, { label: 'No', description: '' }] };
+      const { seq } = e.store.append(c.info.id, { kind: 'tool_use', toolUseId: `tu-${Math.random()}`, name: `mcp__sandboxes__${ASK_TOOL}`, input } as Parameters<typeof e.store.append>[1]);
+      e.store.append(c.info.id, { kind: 'user', text: replyText(label, (e.o as unknown as { quoteOf(id: string, seq: number, card: boolean): Parameters<typeof replyText>[1] }).quoteOf(c.info.id, seq, true)), from: 'human', requestedBy: LOTH } as Parameters<typeof e.store.append>[1]);
+    };
+    const approve = async () => (e.harness(LOTH), (await e.call(c.info, 'update_work', { id: w.id, approve: true })).text);
+    yes();
+    await new Promise((r) => setTimeout(r, 5));
+    w.status = 'active';
+    w.sessionIds = ['s-1'];
+    e.o.workerTurnEnded({ ...e.dispatcher().info, id: 's-1', kind: 'worker' } as never, 'DESIGN-QUESTION: game change: belts drop the last item; keep it');
+    assert.ok(heldForGame(w));
+    await approve();
+    assert.ok(heldForGame(w), `${by}: the old yes`);
+    await new Promise((r) => setTimeout(r, 5));
+    yes();
+    const said = await approve();
+    assert.ok(!heldForGame(w), `${by}: the new yes: ${said}`);
+  }
 });

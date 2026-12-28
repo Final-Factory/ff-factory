@@ -5241,7 +5241,8 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     answer to another card, and words in the person's other orchestrator chat, take it back when they say stop, wait or
     "everything", or share a subject with it (`cardRevokes`). So do a yes to "should I hold it?" or "take back your last answer?", typed, clicked
     or as a 👍 (`holdsBack`), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
-    asks the same. What was used is kept on the session (`cardUsed`),
+    asks the same. A yes or a 👍 approves or declines a request only when its card or message is newer than the hold it would end
+    (`outdated`): one from before its worker proposed a game change answered something else. What was used is kept on the session (`cardUsed`),
     so a restart gives none back.
   - *Busy ops worker.* A deploy, a restart or a job refused only as busy spends nothing; when the worker's turn ends,
     `offerCards` tells the orchestrator once per refusal that the answer still stands, also after a portal restart. The gate looks again at the call.
