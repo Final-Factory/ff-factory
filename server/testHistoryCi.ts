@@ -18,7 +18,7 @@ import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
 import type { RunResult } from './proc.ts';
 import { ghRunner } from './githubTokens.ts';
-import { FFU_REPO, labelFailures, mainBranchOf, parseLocalRecord, type RunInfo, type Source, type TestHistory } from './testHistory.ts';
+import { FFU_REPO, labelFailures, mainBranchOf, parseLocalRecord, type RunInfo, type Source, type PrDiff, type TestHistory } from './testHistory.ts';
 
 type Runner = (cmd: string, args: string[], opts?: { timeoutMs?: number; cwd?: string }) => Promise<RunResult>;
 
@@ -78,8 +78,10 @@ export interface TestHistoryGh {
   run(repo: string, runId: number): Promise<RunMeta>;
   /** Download and unpack one artifact of a run into dir. */
   download(repo: string, runId: number, name: string, dir: string): Promise<void>;
-  /** A ref's own diff against its repository's main line (master; ffu's main): each changed file's blob sha ("" when deleted), or undefined past GitHub's 300 files. */
+  /** A ref's own diff against its repository's main line (master; ffu's main): each changed file's blob sha ("" when deleted), or undefined past GitHub's 300 files or once main has it. */
   diff(repo: string, sha: string): Promise<Map<string, string> | undefined>;
+  /** The files that differ from one commit to a later one built on it, and whether only plain commits (no merge) lie between; undefined when the later one is not built on it or GitHub lists them not all. */
+  between(repo: string, a: string, b: string): Promise<{ files: string[]; linear: boolean } | undefined>;
 }
 
 const obj = (v: unknown) => (v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined);
@@ -90,6 +92,25 @@ export function ghTestHistory(runnerFor: (what: string) => Runner): TestHistoryG
     const r = await runnerFor(what)('gh', ['api', p], { timeoutMs });
     if (r.code !== 0) throw new Error(`gh api ${p}: ${said(r)}`);
     return JSON.parse(r.stdout) as unknown;
+  };
+  /** GitHub's compare of two commits, or undefined when it does not have one of them (a force push's old head, dropped). */
+  const compared = async (repo: string, a: string, b: string) => {
+    let raw: unknown;
+    try {
+      raw = await api(`what changed from ${a.slice(0, 9)} to ${b.slice(0, 9)} in ${repo}`, `repos/${repo}/compare/${a}...${b}`, 60_000);
+    } catch (e) {
+      if (/HTTP (404|422)/.test((e as Error).message)) return undefined;
+      throw e;
+    }
+    const j = obj(raw);
+    const commits = Array.isArray(j?.commits) ? j.commits.map(obj) : [];
+    const files = (Array.isArray(j?.files) ? j.files.map(obj) : []).flatMap((f) =>
+      typeof f?.filename === 'string' ? [{ path: f.filename, blob: f.status === 'removed' ? '' : String(f.sha ?? ''), ...(typeof f.previous_filename === 'string' ? { from: f.previous_filename } : {}) }] : [],
+    );
+    const ahead = Number(j?.ahead_by ?? 0);
+    // A compare lists the first 250 commits only; more than it lists may hold a merge.
+    const linear = commits.length === ahead && commits.every((c) => Array.isArray(c?.parents) && c.parents.length === 1);
+    return { ahead, behind: Number(j?.behind_by ?? 0), files, linear };
   };
   return {
     artifacts: async (repo, name, page) => {
@@ -111,36 +132,55 @@ export function ghTestHistory(runnerFor: (what: string) => Runner): TestHistoryG
       if (r.code !== 0) throw new Error(`gh run download ${runId}: ${said(r)}`);
     },
     diff: async (repo, sha) => {
-      const j = obj(await api(`what ${sha.slice(0, 9)} changes in ${repo}`, `repos/${repo}/compare/${mainBranchOf(repo)}...${sha}?per_page=300`, 60_000));
-      const files = Array.isArray(j?.files) ? j.files.map(obj) : [];
-      if (files.length >= 300) return undefined;
-      return new Map(files.flatMap((f) => (typeof f?.filename === 'string' ? [[f.filename, f.status === 'removed' ? '' : String(f.sha ?? '')] as [string, string]] : [])));
+      const j = await compared(repo, mainBranchOf(repo), sha);
+      // w11789: a head main already has differs from it in nothing, whatever it changed.
+      if (!j || !j.ahead || j.files.length >= COMPARE_FILES) return undefined;
+      return new Map(j.files.map((f) => [f.path, f.blob]));
+    },
+    between: async (repo, a, b) => {
+      const j = await compared(repo, a, b);
+      if (!j || j.behind || j.files.length >= COMPARE_FILES) return undefined;
+      return { files: j.files.flatMap((f) => (f.from ? [f.from, f.path] : [f.path])), linear: j.linear };
     },
   };
 }
 
-/** The files two heads of one pull request differ in, as their own diffs against master show (undefined: unreadable). */
-export function prDiffFrom(gh: Pick<TestHistoryGh, 'diff'>) {
-  const cache = new Map<string, Promise<Map<string, string> | undefined>>();
-  const diffOf = (repo: string, sha: string) => {
-    const k = `${repo}@${sha}`;
-    let p = cache.get(k);
+/** GitHub's compare lists at most this many files. */
+const COMPARE_FILES = 300;
+
+/**
+ * What changed between two commits (w11789). First the two themselves: a branch that only got commits of its own (or the main
+ * line) differs in exactly those files. Where main was merged in, or the branch was rebased, the two heads' own diffs against
+ * main, file by file; they say nothing once a head is in main. Before w11789 only those were read, so two heads of a merged
+ * pull request always looked the same.
+ */
+export function prDiffFrom(gh: Pick<TestHistoryGh, 'diff' | 'between'>): PrDiff {
+  const cache = new Map<string, Promise<unknown>>();
+  const once = <T>(k: string, ask: () => Promise<T>): Promise<T> => {
+    let p = cache.get(k) as Promise<T> | undefined;
     if (!p) {
-      p = gh.diff(repo, sha).catch(() => undefined);
+      p = ask();
       cache.set(k, p);
-      if (cache.size > 200) cache.delete(cache.keys().next().value!);
+      p.catch(() => cache.delete(k));
+      if (cache.size > CACHED_COMPARES) cache.delete(cache.keys().next().value!);
     }
     return p;
   };
-  return async (repo: string, a: string, b: string): Promise<string[] | undefined> => {
-    const [da, db] = await Promise.all([diffOf(repo, a), diffOf(repo, b)]);
+  return async (repo, a, b, o = {}) => {
+    const direct = await once(`${repo}@${a}..${b}`, () => gh.between(repo, a, b));
+    if (direct && (o.mainLine || direct.linear)) return { files: [...new Set(direct.files)].sort(), mainMoved: false };
+    if (o.mainLine || o.exactOnly) return undefined;
+    const [da, db] = await Promise.all([a, b].map((sha) => once(`${repo}@${sha}`, () => gh.diff(repo, sha))));
     if (!da || !db) return undefined;
     const out = new Set<string>();
     for (const [f, s] of da) if (db.get(f) !== s) out.add(f);
     for (const f of db.keys()) if (!da.has(f)) out.add(f);
-    return [...out].sort();
+    return { files: [...out].sort(), mainMoved: true };
   };
 }
+
+/** Compares kept in memory: enough that a relabel's write asks nothing its dry run asked. */
+const CACHED_COMPARES = 1000;
 
 /** The source of an editmode artifact's run: a pull request's merge gate, a release's push to master, or something else. */
 export function sourceOf(event: string, branch: string): Source {
@@ -245,7 +285,8 @@ export class TestHistoryCi {
   private busy = false;
   private readonly d: TestHistoryCiDeps;
   private readonly gh: TestHistoryGh;
-  private readonly prDiff: ReturnType<typeof prDiffFrom>;
+  /** What changed between two commits; the relabel asks through it too, so both share its cache. */
+  readonly prDiff: PrDiff;
   private lastError = '';
 
   constructor(d: TestHistoryCiDeps) {

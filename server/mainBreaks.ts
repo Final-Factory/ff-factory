@@ -6,7 +6,7 @@
 // begin in the same run are one break unless a merged fix blames different pull requests for them.
 import type { MainBreakCause, MainBreakSummary } from '../shared/ciMetrics.ts';
 import { isNonBlockingFlake, readBlames, readEnvironment, readReruns, readStepTimeout, type EnvironmentEvidence, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
-import type { ReadRows, Row, TestHistory } from './testHistory.ts';
+import { MAIN_MOVED, type ReadRows, type Row, type TestHistory } from './testHistory.ts';
 
 const HOUR_MS = 3_600_000;
 /** How far past the window a repairing run is looked for. */
@@ -688,12 +688,12 @@ async function gateOf(
     ranTest = legs.length > 0;
     if (ranTest && test.redOn.size > 0 && ![...ranOn, ...test.redOn].includes(null) && ![...ranOn].some((o) => test.redOn.has(o))) {
       // A pull request's gate gets an automatic `fp` when the test passes later with no game code changed. So does every innocent one
-      // that was red only until main was fixed: no flake, unless it passed on that branch while main was still broken. The fix's own
+      // that was red only until main was fixed (since w11789 labelled `unknown`, MAIN_MOVED): no flake, unless it passed on that branch while main was still broken. The fix's own
       // branch passes before it merges and proves nothing.
       const since = await read(
         `SELECT r.mode FROM tests t JOIN failures f ON f.test_id = t.id JOIN runs r ON r.id = f.run_id
           WHERE t.name = ? AND coalesce(r.repo, ?) = ? AND coalesce(r.started, r.finished) >= ? AND coalesce(r.started, r.finished) < ?
-            AND (coalesce(f.label, '') <> 'fp' OR (f.labelled_by = 'auto' AND r.source = 'pr-gate' AND NOT EXISTS (
+            AND ((coalesce(f.label, '') <> 'fp' AND coalesce(f.reason, '') NOT LIKE '%${MAIN_MOVED}%') OR (f.labelled_by = 'auto' AND r.source = 'pr-gate' AND NOT EXISTS (
               SELECT 1 FROM results x JOIN runs p ON p.id = x.run_id
                WHERE x.test_id = t.id AND x.outcome = 'pass' AND p.branch = r.branch AND p.source = 'pr-gate' AND p.finished > r.finished AND p.finished < ?
                  AND p.branch IS NOT (SELECT branch FROM ci_prs WHERE repo = ? AND pr = ?))))`,

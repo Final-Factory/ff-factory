@@ -28,6 +28,9 @@ import { tmpDir } from './testTmp.ts';
 
 // The per-test history (w4922, docs/test-history.md): what goes in, how failures are labelled, the queries.
 
+const changed = (...files: string[]) => ({ files, mainMoved: false });
+const SAME = changed();
+
 const T0 = Date.parse('2026-11-20T12:00:00Z');
 const iso = (minutes: number) => new Date(T0 + minutes * 60_000).toISOString();
 const tmp = (what: string) => tmpDir(`test-history-${what}-`);
@@ -87,11 +90,11 @@ test('labelFromChange: nothing or only tests changed is fp, only game code is de
 test('a re-run at the same commit that passes makes a gate failure fp; a later head with only game code changed makes it detect', async () => {
   const h = history();
   const base = { repo: 'o/r', branch: 'feature', pr: 7 };
-  h.addRun({ ...base, source: 'pr-gate', key: 'a1', sha: 'aaa', finished: iso(0) }, [tc('A.T.flaky', 'fail'), tc('A.T.real', 'fail')]);
-  h.addRun({ ...base, source: 'pr-gate', key: 'a2', sha: 'aaa', finished: iso(10) }, [tc('A.T.flaky', 'pass')]);
+  h.addRun({ ...base, source: 'pr-gate', key: 'a1', sha: 'aaa', ciRun: 5, finished: iso(0) }, [tc('A.T.flaky', 'fail'), tc('A.T.real', 'fail')]);
+  h.addRun({ ...base, source: 'pr-gate', key: 'a2', sha: 'aaa', ciRun: 5, finished: iso(10) }, [tc('A.T.flaky', 'pass')]);
   h.addRun({ ...base, source: 'pr-gate', key: 'b1', sha: 'bbb', finished: iso(20) }, [tc('A.T.real', 'pass')]);
   const asked: string[] = [];
-  const n = await labelFailures(h, async (_repo, a, b) => (asked.push(`${a}..${b}`), ['Assets/Scripts/FFSystems/Belt.cs']), T0 + 3600_000);
+  const n = await labelFailures(h, async (_repo, a, b) => (asked.push(`${a}..${b}`), changed('Assets/Scripts/FFSystems/Belt.cs')), T0 + 3600_000);
   assert.equal(n, 2);
   assert.equal(labelOf(h, 'A.T.flaky')[0]!.label, 'fp');
   assert.equal(labelOf(h, 'A.T.real')[0]!.label, 'detect');
@@ -101,8 +104,8 @@ test('a re-run at the same commit that passes makes a gate failure fp; a later h
 test('w10772: the labeller reads what ran next in a reader thread, never on the loop', async () => {
   const h = history();
   const base = { repo: 'o/r', branch: 'feature', pr: 7 };
-  h.addRun({ ...base, source: 'pr-gate', key: 'a1', sha: 'aaa', finished: iso(0) }, [tc('A.T.flaky', 'fail'), tc('A.T.gone', 'fail')]);
-  h.addRun({ ...base, source: 'pr-gate', key: 'a2', sha: 'aaa', finished: iso(10) }, [tc('A.T.flaky', 'pass')]);
+  h.addRun({ ...base, source: 'pr-gate', key: 'a1', sha: 'aaa', ciRun: 5, finished: iso(0) }, [tc('A.T.flaky', 'fail'), tc('A.T.gone', 'fail')]);
+  h.addRun({ ...base, source: 'pr-gate', key: 'a2', sha: 'aaa', ciRun: 5, finished: iso(10) }, [tc('A.T.flaky', 'pass')]);
   const inline = new Map(h.pending().map((f) => [f.id, h.nextOnLine(f)]));
   h.nextOnLine = () => assert.fail('read on the loop');
   let readers = 0;
@@ -116,7 +119,7 @@ test('w10772: the labeller reads what ran next in a reader thread, never on the 
   const r = h.reader();
   for (const f of h.pending()) assert.deepEqual(await h.nextOnLineApart(f, r.read), inline.get(f.id));
   r.close();
-  assert.equal(await labelFailures(h, async () => [], T0 + 3600_000), 1);
+  assert.equal(await labelFailures(h, async () => SAME, T0 + 3600_000), 1);
   assert.equal(labelOf(h, 'A.T.flaky')[0]!.label, 'fp');
   assert.deepEqual([readers, closed], [2, 2], 'one thread for the pass, and it is closed');
 });
@@ -124,10 +127,10 @@ test('w10772: the labeller reads what ran next in a reader thread, never on the 
 test('a failure that never passes again waits, then is unknown after the window; a person\'s label is never overwritten', async () => {
   const h = history(T0 + 3600_000);
   h.addRun({ source: 'pr-gate', key: 'x', repo: 'o/r', branch: 'b', sha: 's', finished: iso(0) }, [tc('A.T.one', 'fail'), tc('A.T.two', 'fail')]);
-  assert.equal(await labelFailures(h, async () => [], T0 + 3600_000), 0);
+  assert.equal(await labelFailures(h, async () => SAME, T0 + 3600_000), 0);
   const id = h.failureId(1, 'A.T.two')!;
   assert.ok(h.label(id, 'detect', 'I fixed the bug it found', 'lothsahn'));
-  assert.equal(await labelFailures(h, async () => [], T0 + 8 * 86_400_000), 1);
+  assert.equal(await labelFailures(h, async () => SAME, T0 + 8 * 86_400_000), 1);
   assert.equal(labelOf(h, 'A.T.one')[0]!.label, 'unknown');
   assert.equal(labelOf(h, 'A.T.two')[0]!.label, 'detect');
   assert.equal(h.label(id, 'fp', 'auto try', 'auto'), false);
@@ -181,7 +184,7 @@ test('w5467: a stalled local failure (331 s against a 1 s median) stays counted:
   at(11, 'pass', 1000);
   await labelFailures(h, async () => undefined, T0 + 3600_000);
   assert.equal(labelOf(h, 'A.T.slow')[0]!.label, 'fp');
-  assert.match(relabelByHand(h, { query: 'relabel' }, T0 + 3600_000, undefined), /0 now unknown/);
+  assert.match(await relabelByHand(h, { query: 'relabel' }, T0 + 3600_000, undefined), /0 now unknown/);
 });
 
 test('w5467: relabel recomputes only the labeller\'s own local fp rows, logs them, and can undo the batch', async () => {
@@ -202,11 +205,11 @@ test('w5467: relabel recomputes only the labeller\'s own local fp rows, logs the
   for (const id of ids) assert.ok(h.label(id, 'fp', 'passed again after only the tests changed', 'auto'));
   assert.ok(h.label(ids[1]!, 'fp', 'I saw it flake', 'worker:s1'));
   const now = T0 + 3600_000;
-  const dry = relabelByHand(h, { query: 'relabel' }, now, undefined);
+  const dry = await relabelByHand(h, { query: 'relabel' }, now, undefined);
   assert.match(dry, /DRY RUN.*scanned 2 .*1 now unknown/);
   assert.equal(labelOf(h, T)[0]!.label, 'fp');
-  assert.throws(() => relabelByHand(h, { query: 'relabel', dryRun: false }, now, undefined), /not known/);
-  const wet = relabelByHand(h, { query: 'relabel', dryRun: false }, now, 'worker:s9');
+  await assert.rejects(relabelByHand(h, { query: 'relabel', dryRun: false }, now, undefined), /not known/);
+  const wet = await relabelByHand(h, { query: 'relabel', dryRun: false }, now, 'worker:s9');
   assert.match(wet, /batch (\S+) by worker:s9: scanned 2 .*1 now unknown/);
   const l = labelOf(h, T);
   assert.deepEqual(l.map((x) => x.label), ['unknown', 'fp', 'fp']);
@@ -216,12 +219,12 @@ test('w5467: relabel recomputes only the labeller\'s own local fp rows, logs the
   assert.equal(log.length, 1);
   assert.equal(log[0]!.old_label, 'fp');
   assert.equal(log[0]!.old_reason, 'passed again after only the tests changed');
-  assert.match(relabelByHand(h, { query: 'relabel' }, now, undefined), /scanned 1 .*0 now unknown/);
+  assert.match(await relabelByHand(h, { query: 'relabel' }, now, undefined), /scanned 1 .*0 now unknown/);
   const batch = String(log[0]!.batch);
-  assert.match(relabelByHand(h, { query: 'relabel', batch, dryRun: false }, now, 'worker:s9'), /reverted 1 row/);
+  assert.match(await relabelByHand(h, { query: 'relabel', batch, dryRun: false }, now, 'worker:s9'), /reverted 1 row/);
   assert.deepEqual(labelOf(h, T).map((x) => x.label), ['fp', 'fp', 'fp']);
   assert.equal(labelOf(h, T)[0]!.reason, 'passed again after only the tests changed');
-  assert.match(relabelByHand(h, { query: 'relabel', batch, dryRun: false }, now, 'worker:s9'), /reverted 0 row/);
+  assert.match(await relabelByHand(h, { query: 'relabel', batch, dryRun: false }, now, 'worker:s9'), /reverted 0 row/);
 });
 
 test('w5457: ownSourceIn names the test class file only, and beingWritten leaves other changes alone', () => {
@@ -255,7 +258,7 @@ test("the master batch's verdict labels its failures, and it keeps only failures
   assert.equal(labelOf(h, 'A.T.broken')[0]!.label, 'detect');
   assert.match(String(labelOf(h, 'A.T.broken')[0]!.reason), /PR #99/);
   assert.equal(labelOf(h, 'A.T.lost')[0]!.label, 'unknown');
-  await labelFailures(h, async () => [], T0 + 2 * 86_400_000);
+  await labelFailures(h, async () => SAME, T0 + 2 * 86_400_000);
   assert.equal(labelOf(h, 'A.T.cut')[0]!.label, 'unknown');
   assert.equal(h.all('SELECT count(*) AS n FROM results')[0]!.n, 4);
   assert.equal(h.all('SELECT sum(runs) AS n FROM test_days')[0]!.n, 5);
@@ -284,7 +287,7 @@ test('w5465: a test that fails in 3 master-line batches in a row is no flake: de
   const asked: string[] = [];
   const diff = async (_repo: string, a: string, b: string) => {
     asked.push(`${a}..${b}`);
-    return a === 's3' ? ['Assets/Scripts/UI/World/MinimapProbe.cs', 'Assets/Tests/Map/MinimapProbeTest.cs'] : ['Assets/Tests/Other.cs'];
+    return a === 's3' ? changed('Assets/Scripts/UI/World/MinimapProbe.cs', 'Assets/Tests/Map/MinimapProbeTest.cs') : changed('Assets/Tests/Other.cs');
   };
   await labelFailures(h, diff, T0 + 86_400_000);
   const labels = (t: string) => labelOf(h, t).map((r) => r.label);
@@ -308,7 +311,7 @@ test('w5465: a streak that ran clean after only test files changed is unknown, n
     const { runId } = h.addRun({ source: 'master-batch', key: `b${i}`, sha: `s${i}`, branch: 'master', repo: 'r', finished: iso(i) }, i < 3 ? [tc('A.T.x', 'fail')] : [tc('A.T.ok', 'pass')]);
     if (i < 3) h.applyBatchVerdict(runId, { flaky: ['A.T.x'] });
   }
-  await labelFailures(h, async () => ['Assets/Tests/X.cs'], T0 + 86_400_000);
+  await labelFailures(h, async () => changed('Assets/Tests/X.cs'), T0 + 86_400_000);
   assert.deepEqual(labelOf(h, 'A.T.x').map((r) => r.label), ['unknown', 'unknown', 'unknown']);
   assert.match(String(labelOf(h, 'A.T.x')[0]!.reason), /after only tests or other files changed/);
 });
@@ -401,6 +404,7 @@ test("the CI collector reads new gate and batch artifacts once, labels by a PR's
       for (const [f, text] of Object.entries(files[runId] ?? {})) fs.writeFileSync(path.join(dir, f), text);
     },
     diff: async (_repo, sha) => new Map(sha === 'aaa' ? [['Assets/Scripts/A.cs', '1']] : [['Assets/Scripts/A.cs', '2']]),
+    between: async () => ({ files: ['Assets/Scripts/A.cs'], linear: true }),
   };
   const ci = new TestHistoryCi({ cfg: { dataDir: tmp('ci') }, history: h, gh, now: () => T0 + 3600_000 });
   const first = await ci.look();
@@ -415,13 +419,29 @@ test("the CI collector reads new gate and batch artifacts once, labels by a PR's
   assert.equal(sourceOf('workflow_dispatch', 'x'), 'ci-other');
 });
 
-test('prDiffFrom: the files whose blob differs between two heads of a pull request', async () => {
+test('w11789 prDiffFrom: two commits of one branch by their own compare; a merge of main by the heads\' own diffs, which say nothing once in main', async () => {
+  const asked: string[] = [];
+  const own: Record<string, Map<string, string>> = { a: new Map([['x', '1'], ['y', '1'], ['gone', '1']]), b: new Map([['x', '1'], ['y', '2'], ['new', '1']]) };
+  let down = false;
   const diff = prDiffFrom({
-    diff: async (_r, sha) =>
-      sha === 'a' ? new Map([['x', '1'], ['y', '1'], ['gone', '1']]) : sha === 'b' ? new Map([['x', '1'], ['y', '2'], ['new', '1']]) : undefined,
+    diff: async (_r, sha) => (asked.push(sha), own[sha]),
+    between: async (_r, a, b) => {
+      asked.push(`${a}..${b}`);
+      if (down) throw new Error('HTTP 502');
+      return b === 'forced' ? undefined : { files: ['z', 'fix'], linear: b === 'next' };
+    },
   });
-  assert.deepEqual(await diff('o/r', 'a', 'b'), ['gone', 'new', 'y']);
-  assert.equal(await diff('o/r', 'a', 'huge'), undefined);
+  assert.deepEqual(await diff('o/r', 'a', 'next'), { files: ['fix', 'z'], mainMoved: false });
+  assert.deepEqual(asked, ['a..next'], 'main is not asked about');
+  assert.deepEqual(await diff('o/r', 'a', 'b'), { files: ['gone', 'new', 'y'], mainMoved: true });
+  assert.deepEqual(await diff('o/r', 'a', 'b', { mainLine: true }), { files: ['fix', 'z'], mainMoved: false });
+  assert.equal(await diff('o/r', 'a', 'b', { exactOnly: true }), undefined);
+  assert.equal(await diff('o/r', 'a', 'merged'), undefined, 'a head already in main has no diff against it');
+  assert.equal(await diff('o/r', 'a', 'forced'), undefined);
+  down = true;
+  await assert.rejects(diff('o/r', 'a', 'later'), /502/);
+  down = false;
+  assert.deepEqual(await diff('o/r', 'a', 'later', { mainLine: true }), { files: ['fix', 'z'], mainMoved: false }, 'a failed ask is not remembered');
 });
 
 test("the daemon's spool sends each sandbox's records a few at a time and deletes one once the portal answers", async () => {

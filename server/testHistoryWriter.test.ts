@@ -154,7 +154,7 @@ test('the labeller and the loop wait for the writer thread: labels land on the r
     await idle;
     assert.equal(idleFirst, true, 'idle resolved before the run was committed');
     // A local failure that never passed again on its sandbox: unknown once it is DECIDE_WITHIN_DAYS old.
-    const n = await labelFailures(h, async () => [], T0 + 30 * 86_400_000);
+    const n = await labelFailures(h, async () => ({ files: [], mainMoved: false }), T0 + 30 * 86_400_000);
     assert.equal(n, t.filter((c) => c.outcome === 'fail').length);
     await h.idle();
   } finally {

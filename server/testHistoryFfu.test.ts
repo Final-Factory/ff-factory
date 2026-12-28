@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { FFU_REPO, GAME_REPO, TEST_HISTORY_FILE, TestHistory, classOf, ffuMainLabel, labelFailures, ownSourceIn, pathKind, readyQuery, repoNamed, type TestCase } from './testHistory.ts';
-import { FFU_ARTIFACT_PREFIX, TestHistoryCi, ffuSourceOf, type ArtifactRef, type TestHistoryGh } from './testHistoryCi.ts';
+import { FFU_REPO, GAME_REPO, TEST_HISTORY_FILE, TestHistory, classOf, ffuMainLabel, labelFailures, ownSourceIn, pathKind, readyQuery, relabelByHand, repoNamed, type TestCase } from './testHistory.ts';
+import { FFU_ARTIFACT_PREFIX, TestHistoryCi, ffuSourceOf, prDiffFrom, type ArtifactRef, type TestHistoryGh } from './testHistoryCi.ts';
 import { findMisses } from './gateTuning.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -97,7 +97,9 @@ test('w7904: the CI collector reads ffu artifacts by prefix, labels gate and mai
     },
     // between the gate's heads only a test file changed: the failure was the test's own
     diff: async (_repo, sha) => new Map(sha === 'aaa' ? [['crates/ffu-sim/src/belt/tests.rs', '1']] : [['crates/ffu-sim/src/belt/tests.rs', '2']]),
+    between: async () => ({ files: ['crates/ffu-sim/src/belt/tests.rs'], linear: true }),
   };
+  noteMainLine(h, [-60, 30], { 10: 0, 20: 10 });
   h.noteMainVerdict(FFU_REPO, { tip: TIP1, verdict: 'not reproduced', why: 'passed on a re-run' });
   h.noteMainVerdict(FFU_REPO, { tip: TIP2, verdict: 'named', culprit: 'cafe00112233', pr: 1499, why: 'bisected' });
   const ci = new TestHistoryCi({ cfg: { dataDir: tmpDir('test-history-ffu-ci-') }, history: h, gh, now: () => now });
@@ -129,9 +131,9 @@ test('w7904: the CI collector reads ffu artifacts by prefix, labels gate and mai
 test('w7904: an ffu main failure the culprit job never judged is unknown after a day', async () => {
   const h = history(T0 + 2 * 86_400_000);
   h.addRun({ source: 'master-batch', key: 'm', repo: FFU_REPO, sha: 'tip', branch: 'main', finished: iso(0) }, [tc('p/x::a', 'fail')]);
-  await labelFailures(h, async () => [], T0 + 3600_000);
+  await labelFailures(h, async () => ({ files: [], mainMoved: false }), T0 + 3600_000);
   assert.equal(labelOf(h, 'p/x::a')[0]!.label, null, 'waits for the verdict');
-  await labelFailures(h, async () => [], T0 + 2 * 86_400_000);
+  await labelFailures(h, async () => ({ files: [], mainMoved: false }), T0 + 2 * 86_400_000);
   assert.equal(labelOf(h, 'p/x::a')[0]!.label, 'unknown');
 });
 
@@ -222,6 +224,7 @@ test('w8158: the CI collector counts a record file carried by later artifacts on
       for (const [f, body] of Object.entries(held[runId]!)) fs.writeFileSync(path.join(dir, f), body);
     },
     diff: async () => new Map(),
+    between: async () => ({ files: [], linear: true }),
   };
   const ci = new TestHistoryCi({ cfg: { dataDir: tmpDir('test-history-ffu-ci-') }, history: h, gh, now: () => now });
   await ci.look();
@@ -232,4 +235,121 @@ test('w8158: the CI collector counts a record file carried by later artifacts on
   ]);
   assert.equal(labelOf(h, 'ffu-world/it::world_identity').length, 1);
   assert.deepEqual(dayOf(h, 'ffu-world/it::ok'), [{ source: 'pr-gate', runs: 3, passes: 3, fails: 0 }]);
+});
+
+/** Main's commits at these minutes, each on the one before, and CI runs (id: start minute). */
+function noteMainLine(h: TestHistory, commits: number[], runs: Record<number, number>) {
+  h.addMainCommits(FFU_REPO, commits.map((at, i) => ({ sha: `m${i}`, parents: [i ? `m${i - 1}` : 'root'], at: iso(at) })));
+  h.addCiRuns(Object.entries(runs).map(([id, at]) => ({
+    repo: FFU_REPO, runId: Number(id), attempt: 1, workflow: 'ci.yml', name: null, event: 'pull_request', reason: 'pr-gate', branch: 'feat', sha: null, pr: 2925, request: null, status: 'completed',
+    conclusion: null, createdAt: iso(at), startedAt: null, completedAt: null, queueS: null, runS: null, runnerS: null, greenKey: null, url: null, jobs: [],
+  })));
+}
+
+// w11789: ffu PR #2925. Its gate failed at 16d9dc995, 215d9f377 fixed it 45 minutes later, and the pull request was merged
+// when the labeller asked GitHub: both heads were in main, so neither differed from it.
+const FAILED = '16d9dc995';
+const FIXED = '215d9f377';
+const FIX = ['place.rs', 'crosscheck.rs', 'layout.rs', 'wal.rs', 'content.rs'].map((f) => `crates/ffu-sim/src/${f}`);
+const compares = (between: Pick<TestHistoryGh, 'between'>['between']) => prDiffFrom({ between, diff: async () => undefined });
+const gate = (h: TestHistory, key: string, sha: string, ciRun: number, at: number, tests: TestCase[]) =>
+  h.addRun({ source: 'pr-gate', key, repo: FFU_REPO, branch: 'w10775', pr: 2925, sha, ciRun, attempt: 1, finished: iso(at + 5) }, tests);
+
+test('w11789: failures the next commit fixed are never fp, though both heads are in main by then', async () => {
+  const h = history(T0 + 3600_000);
+  gate(h, 'red', FAILED, 1, 0, [tc('ffu-sim/ffu_sim::snapshot::loads', 'fail'), tc('ffu-sim/ffu_sim::layout::tests::version', 'fail')]);
+  gate(h, 'green', FIXED, 2, 45, [tc('ffu-sim/ffu_sim::snapshot::loads', 'pass'), tc('ffu-sim/ffu_sim::layout::tests::version', 'pass')]);
+  noteMainLine(h, [-60, 60], { 1: 0, 2: 45 });
+  await labelFailures(h, compares(async () => ({ files: FIX, linear: true })), T0 + 5 * 86_400_000);
+  assert.equal(labelOf(h, 'ffu-sim/ffu_sim::snapshot::loads')[0]!.label, 'detect');
+  const own = labelOf(h, 'ffu-sim/ffu_sim::layout::tests::version')[0]!;
+  assert.equal(own.label, 'unknown', 'its own file holds its test module too');
+  assert.match(String(own.reason), /layout\.rs/);
+});
+
+test('w11789: a change that cannot be told is unknown, and one GitHub did not answer for stays pending', async () => {
+  const h = history(T0 + 3600_000);
+  gate(h, 'red', FAILED, 1, 0, [tc('ffu-sim/t::a', 'fail')]);
+  gate(h, 'green', FIXED, 2, 45, [tc('ffu-sim/t::a', 'pass')]);
+  noteMainLine(h, [-60, 60], { 1: 0, 2: 45 });
+  const down = compares(async () => {
+    throw new Error('HTTP 502');
+  });
+  assert.equal(await labelFailures(h, down, T0 + 86_400_000), 0);
+  assert.equal(labelOf(h, 'ffu-sim/t::a')[0]!.label, null);
+  // main was merged into the branch, and the heads' own diffs say nothing any more
+  await labelFailures(h, compares(async () => ({ files: ['docs/a.md'], linear: false })), T0 + 86_400_000);
+  assert.equal(labelOf(h, 'ffu-sim/t::a')[0]!.label, 'unknown');
+});
+
+test('w11789: a flake stays fp on a re-run of its CI run, and on a later run only while main stood still', async () => {
+  const label = async (pass: { sha: string; ciRun: number }, main: number[], at = 86_400_000) => {
+    const h = history(T0 + 3600_000);
+    gate(h, 'red', FAILED, 1, 0, [tc('ffu-net/net::flaky', 'fail')]);
+    gate(h, 'green', pass.sha, pass.ciRun, 45, [tc('ffu-net/net::flaky', 'pass')]);
+    noteMainLine(h, main, { 1: 0, 2: 45 });
+    await labelFailures(h, compares(async () => ({ files: ['docs/a.md'], linear: true })), T0 + at);
+    return labelOf(h, 'ffu-net/net::flaky')[0]!.label;
+  };
+  assert.equal(await label({ sha: FAILED, ciRun: 1 }, []), 'fp');
+  for (const sha of [FAILED, FIXED]) {
+    assert.equal(await label({ sha, ciRun: 2 }, [-60, 60]), 'fp');
+    assert.equal(await label({ sha, ciRun: 2 }, [-60, 20, 60]), 'unknown', 'main got a commit in between');
+    assert.equal(await label({ sha, ciRun: 2 }, [-60]), null, 'the stored main commits do not reach the passing run yet');
+    assert.equal(await label({ sha, ciRun: 2 }, [-60], 4 * 86_400_000), 'unknown');
+  }
+});
+
+test('w11789: a pass on Linux never makes a Windows failure of the same CI run a flake', async () => {
+  const h = history(T0 + 3600_000);
+  const leg = (key: string, os: string, at: number, sha: string, ciRun: number, outcome: 'pass' | 'fail') =>
+    h.addRun({ source: 'pr-gate', key, repo: FFU_REPO, branch: 'w10775', sha, ciRun, attempt: 1, mode: `gate-${os}`, finished: iso(at) }, [tc('ffu-net/net::win', outcome)]);
+  leg('win', 'Windows', 5, FAILED, 1, 'fail');
+  leg('linux', 'Linux', 9, FAILED, 1, 'pass');
+  noteMainLine(h, [-60, 60], { 1: 0, 2: 45 });
+  const diff = compares(async () => ({ files: FIX, linear: true }));
+  await labelFailures(h, diff, T0 + 86_400_000);
+  assert.equal(labelOf(h, 'ffu-net/net::win')[0]!.label, null);
+  const id = Number(h.all('SELECT id FROM failures')[0]!.id);
+  h.label(id, 'fp', 'passed on a re-run at the same commit with nothing changed', 'auto');
+  await relabelByHand(h, { query: 'relabel', dryRun: false }, T0 + 86_400_000, 'worker:s9', diff);
+  assert.equal(labelOf(h, 'ffu-net/net::win')[0]!.label, 'unknown');
+
+  const g = history(T0 + 3600_000);
+  for (const [key, os, at, sha, run, outcome] of [['w', 'Windows', 5, FAILED, 1, 'fail'], ['l', 'Linux', 9, FAILED, 1, 'pass'], ['w2', 'Windows', 50, FIXED, 2, 'pass']] as const)
+    g.addRun({ source: 'pr-gate', key, repo: FFU_REPO, branch: 'w10775', sha, ciRun: run, attempt: 1, mode: `gate-${os}`, finished: iso(at) }, [tc('ffu-net/net::win', outcome)]);
+  noteMainLine(g, [-60, 60], { 1: 0, 2: 45 });
+  await labelFailures(g, diff, T0 + 86_400_000);
+  assert.equal(labelOf(g, 'ffu-net/net::win')[0]!.label, 'detect');
+});
+
+test('w11789: relabel recomputes the CI labels written from a compare with main, and undoes them', async () => {
+  const now = T0 + 5 * 86_400_000;
+  const h = history(now);
+  gate(h, 'red', FAILED, 1, 0, [tc('ffu-sim/t::a', 'fail'), tc('ffu-sim/t::hand', 'fail'), tc('ffu-sim/t::again', 'fail')]);
+  gate(h, 'rerun', FAILED, 1, 20, [tc('ffu-sim/t::again', 'pass')]);
+  gate(h, 'green', FIXED, 2, 45, [tc('ffu-sim/t::a', 'pass'), tc('ffu-sim/t::hand', 'pass')]);
+  noteMainLine(h, [-60, 60], { 1: 0, 2: 45 });
+  for (const s of ['s0', 's1', 's2']) h.addRun({ source: 'master-batch', key: s, repo: FFU_REPO, branch: 'main', sha: s, finished: iso(Number(s[1])) }, [tc('ffu-sim/t::streak', 'fail')]);
+  const id = (t: string) => h.all('SELECT f.id FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ? ORDER BY f.id', t).map((r) => Number(r.id));
+  const was = `passed in CI at ${FIXED} with nothing changed`;
+  h.label(id('ffu-sim/t::a')[0]!, 'fp', was, 'auto');
+  h.label(id('ffu-sim/t::hand')[0]!, 'fp', was, 'worker:s1');
+  h.label(id('ffu-sim/t::again')[0]!, 'fp', 'passed on a re-run at the same commit with nothing changed', 'auto');
+  for (const f of id('ffu-sim/t::streak')) h.label(f, 'unknown', 'master line: failed in 3 batches in a row, then ran clean from abc123456 on, after only tests or other files changed; not a flake (w5465)', 'auto');
+  const asked: string[] = [];
+  const diff = compares(async (_r, a, b) => (asked.push(`${a}..${b}`), { files: FIX, linear: !b.startsWith('abc') }));
+  const labels = () => ['a', 'hand', 'again', 'streak'].map((t) => labelOf(h, `ffu-sim/t::${t}`).map((r) => r.label).join());
+  const before = labels();
+  const dry = await relabelByHand(h, { query: 'relabel' }, now, undefined, diff);
+  assert.match(dry, /DRY RUN[^]*CI: scanned 5, 4 change: ffu master-batch unknown to detect: 3; ffu pr-gate fp to detect: 1\.[^]*7 days: 3 before, 2 after/);
+  assert.deepEqual(labels(), before);
+  assert.deepEqual(asked.sort(), [`${FAILED}..${FIXED}`, 's2..abc123456']);
+  const wet = await relabelByHand(h, { query: 'relabel', dryRun: false }, now, 'worker:s9', diff);
+  assert.equal(asked.length, 2, 'the write asks nothing its dry run asked');
+  assert.match(wet, /7 days: 3 before, 2 after/);
+  assert.deepEqual(labels(), ['detect', 'fp', 'fp', 'detect,detect,detect']);
+  const batch = /batch (\S+)/.exec(wet)![1]!;
+  assert.match(await relabelByHand(h, { query: 'relabel', batch, dryRun: false }, now, 'worker:s9'), /reverted 4 row/);
+  assert.deepEqual(labels(), before);
 });

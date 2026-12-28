@@ -1554,7 +1554,7 @@ machines.benchHours = (id, rows) => {
 // The per-test history (w4922, docs/test-history.md): every worker's local test run, sent by its daemon, and CI's runs
 // (server/testHistoryCi.ts); the test_history tool reads it.
 const testHistory = new TestHistory({ dataDir: cfg.dataDir });
-const ownTestHistory: TestHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr));
+const ownTestHistory: TestHistoryQuery = (a, by) => queryTestHistory(testHistory, a as unknown as QueryArgs, Date.now(), by, spend, (repo, pr) => ciMetricsCollector.fetchPr(repo, pr), (...ask) => testHistoryCi.prDiff(...ask));
 // w11630: a portal-only hub collects no CI, so the Final Factory cell's history answers there, never the hub's old copy.
 agents.testHistoryQuery = isPortalOnlyHub(cfg)
   ? hubTestHistoryQuery({
