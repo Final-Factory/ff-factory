@@ -254,6 +254,12 @@ label never replaces one a person or worker set.
   The labeller never guesses.
 - **pending** (`label IS NULL`): not decided yet.
 
+**Which failures a pass looks at** (w11790, `decidableApart`): up to 500 of those it may be able to decide, oldest first.
+These are the failures whose test passed later on its line, those past the 7-day wait, and the main batches'. One that a pass
+could not decide (GitHub did not answer, main's commits are not stored that far yet) goes behind those not tried yet. Until
+then a pass took the 500 oldest pending failures. Of 11,867 pending on 2026-12-28, 5,951 had a later pass; the rest only
+waited, filled every pass, and labels came days late.
+
 **What "passed again" and "what changed" mean, by source:**
 
 - **A pull request's line** is its branch. A later CI run of the same branch is the next run (master batches excluded).
@@ -280,7 +286,7 @@ Recording a full suite (about 22,000 cases) once held the portal's event loop 1 
 - A local run is acknowledged to its daemon only once it is committed, so the daemon sends the file again if it is not.
 - The loop's own small writes (labels, `ci_seen`, meta, coverage, a run's start tags, `set_label`) wait until the
   writer thread is idle (`TestHistory.idle`), so they never wait for its lock on the loop.
-- The ready-made queries, the labeller's pending list and the master-line streak reads run in a worker thread on a
+- The ready-made queries, the labeller's list of failures to decide and the master-line streak reads run in a worker thread on a
   read-only connection (`allApart`). The labeller lets the loop run every 40 ms of its own work.
 
 Measured on a 64 MB copy built for it (LothDesktop, 2026-11-27): a 22,000-case run took 16.7 s with a cold cache on the

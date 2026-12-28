@@ -124,6 +124,39 @@ test('w10772: the labeller reads what ran next in a reader thread, never on the 
   assert.deepEqual([readers, closed], [2, 2], 'one thread for the pass, and it is closed');
 });
 
+test('w11790: failures that wait for a run or for GitHub never hold up a newer one that can be decided', async () => {
+  const h = history();
+  const repo = 'o/r';
+  const many = (what: string) => Array.from({ length: 600 }, (_, i) => `A.${what}.t${i}`);
+  // 600 older failures no later run decides, on CI and local lines; the first line's other OS passed, which says nothing.
+  h.addRun({ source: 'pr-gate', key: 'w', repo, branch: 'waits', sha: 'w1', mode: 'test-Windows', finished: iso(0) }, many('Wait').map((t) => tc(t, 'fail')));
+  h.addRun({ source: 'pr-gate', key: 'w-linux', repo, branch: 'waits', sha: 'w1', mode: 'test-Linux', finished: iso(1) }, many('Wait').map((t) => tc(t, 'pass')));
+  const local = { source: 'local' as const, repo, machine: 'm', branch: 'b', sha: 'l', base: 'm', changes: {} };
+  h.addRun({ ...local, key: 'l1', sandbox: 's1', finished: iso(0) }, [tc('A.Local.t', 'fail')]);
+  h.addRun({ ...local, key: 'l2', sandbox: 's2', finished: iso(1) }, [tc('A.Local.t', 'pass')]);
+  // 600 that passed again, in a pair GitHub does not answer for.
+  h.addRun({ source: 'pr-gate', key: 'u1', repo, branch: 'unread', sha: 'u1', ciRun: 1, finished: iso(2) }, many('Unread').map((t) => tc(t, 'fail')));
+  h.addRun({ source: 'pr-gate', key: 'u2', repo, branch: 'unread', sha: 'u2', ciRun: 2, finished: iso(3) }, many('Unread').map((t) => tc(t, 'pass')));
+  const diff = async (_repo: string, a: string) => (a === 'u1' ? Promise.reject(new Error('GitHub is down')) : changed('Assets/Scripts/FFSystems/Belt.cs'));
+  const now = T0 + 3600_000;
+  assert.equal((await h.decidableApart(now, 5000)).length, 600, 'only the failures with a later pass on their own line and OS');
+  assert.equal(await labelFailures(h, diff, now), 0);
+
+  h.addRun({ source: 'pr-gate', key: 'n1', repo, branch: 'new', sha: 'n1', ciRun: 3, finished: iso(10) }, [tc('A.New.t', 'fail')]);
+  assert.equal(await labelFailures(h, diff, now), 0, 'no later run yet');
+  h.addRun({ source: 'pr-gate', key: 'n2', repo, branch: 'new', sha: 'n2', ciRun: 4, finished: iso(20) }, [tc('A.New.t', 'pass')]);
+  assert.equal(await labelFailures(h, diff, now), 1);
+  assert.equal(labelOf(h, 'A.New.t')[0]!.label, 'detect');
+
+  // GitHub answers again: the ones that waited for it follow, 500 a pass; the rest go once their wait is over.
+  const up = async () => changed('Assets/Scripts/FFSystems/Belt.cs');
+  assert.equal(await labelFailures(h, up, now), 500);
+  assert.equal(await labelFailures(h, up, now), 100);
+  assert.equal(await labelFailures(h, up, T0 + 8 * 86_400_000), 500);
+  assert.equal(await labelFailures(h, up, T0 + 8 * 86_400_000), 101);
+  assert.equal(h.pending().length, 0);
+});
+
 test('a failure that never passes again waits, then is unknown after the window; a person\'s label is never overwritten', async () => {
   const h = history(T0 + 3600_000);
   h.addRun({ source: 'pr-gate', key: 'x', repo: 'o/r', branch: 'b', sha: 's', finished: iso(0) }, [tc('A.T.one', 'fail'), tc('A.T.two', 'fail')]);
