@@ -769,6 +769,8 @@ const HOLD_ASKED = [
   'Should I reconsider it?', 'Should I decline w5?', 'w5 is in the deploy and it is broken. **Should I park it?**', 'Did you want it on Monday?',
   'Should the deploy be called off?', 'Should it be frozen?', 'Should w5 be declined?', 'Should w5 be scrapped?', "I'm holding the deploy for now. OK?", "I'm parking it.", 'Parking it. OK?', 'Should I leave the portal as it is?',
   'I recommend against deploying.', 'Should I ask Ben first?', 'Should I test it first?', 'Should I revoke your approval?', 'Have you changed your mind?', 'Shall I not deploy?', 'It should stay parked.', 'Should I leave w5?', 'I will drop it.',
+  "w5 is broken, so let's park it.", "The build is red, so let's do it on Monday.", 'The tests are red, so the deploy should be held.', "The build is red so let's not deploy.", 'w5 is broken, so better to park it.',
+  "I won't deploy it or anything else today.", "I won't put it live or do anything else.", "I'll deploy it in 90 minutes.", "I'll deploy it in 600 minutes.", 'w5 is broken, so I will park it.', 'Drop it?', 'Should I back out?', 'Should I ask Ben first and then deploy?',
   'I will deploy it in 3 hours.', `Should I deploy ${'x '.repeat(6000)}?`,
 ];
 const NOT_HOLD_ASKED = [
@@ -778,12 +780,14 @@ const NOT_HOLD_ASKED = [
   'I will deploy it now. If it fails, I can roll it back.', 'I will leave a note on w9.', 'I will keep you posted.', 'w5 is waiting for your approval.', 'I will tell you once it is live.', 'The portal went live on Monday.',
   'I will show you the new map on Monday.', 'I will look at the crash that Ben reported on Friday.', 'I will wait until the ops worker is free, then deploy.', 'I found the freeze in the map and fixed it.',
   'The ops worker is busy with another job. I will deploy it in 10 minutes.', "Sent to the ops worker. I'll check the deploy in 10 minutes.", "Deploying now. I won't restart anything else.", "I'll deploy it now, so Ben can test it on Monday.",
-  'Should I keep it in the changelog?', 'I am waiting for the clip from Ben.', 'It is waiting for your approval, is that ok?', 'The playtest is on Monday and it is long.',
+  'Should I keep it in the changelog?', 'Should I say it is waiting for your approval?', 'I will check the first build.', "I'll look at the first map, then deploy it.", 'I will test it first thing after the deploy.', 'I am waiting for the clip from Ben.', 'It is waiting for your approval, is that ok?', 'The playtest is on Monday and it is long.',
 ];
 
 test('w11806: a yes to any wording of "should I hold it?" is a no to the action; a yes to an ordinary message is not', () => {
   for (const q of HOLD_ASKED) for (const a of ['yes', 'Yes please', '👍', 'ok do that', 'great']) assert.equal(holdsBack(q, a), true, `${q} ${a}`);
   for (const q of NOT_HOLD_ASKED) for (const a of ['yes', '👍', 'great']) assert.equal(holdsBack(q, a), false, `${q} ${a}`);
+  for (const s of ['I withdraw my approval', 'My yes is withdrawn']) assert.equal(holdsBack('Should I deploy it?', s), true, s);
+  for (const s of ['Why did you cancel the approval?', 'Cancel the approval of w9']) assert.equal(cardRevokes('', s, DEPLOY), false, s);
   for (const q of HOLD_ASKED) assert.equal(holdsBack(q, 'what is w5 about?'), false, q);
 });
 
@@ -801,7 +805,7 @@ test('w11806: on a real transcript, a thumbs up or a typed yes takes the card an
 
 test('w11806: "park it" in their own words does what "hold it" does; ordinary words do not', (t) => {
   const click = (s: string) => unsays(s, 'w7', 'Which project is it?');
-  for (const s of ['Hold it', 'Park it', 'Shelve it', 'Put it off', 'Put it off until Monday', 'Defer it', 'Suspend it', 'Call it off', 'Push it to Monday', 'Let it sit', 'Postpone it', "I'm parking it", 'Put it on ice', 'I revoke my yes', 'I withdraw my approval', 'Disregard my last answer']) {
+  for (const s of ['Hold it', 'Park it', 'Shelve it', 'Put it off', 'Put it off until Monday', 'Defer it', 'Suspend it', 'Call it off', 'Push it to Monday', 'Let it sit', 'Postpone it', "I'm parking it", 'Put it on ice', 'I revoke my yes', 'I withdraw my approval', 'Disregard my last answer', "I'm withdrawing my approval", 'I am revoking my yes', 'My yes is withdrawn', 'I want my approval back', 'Ignore my last answer']) {
     // In the same chat any unclear words did so before; this keeps it.
     assert.equal(standsAfter(t, 'deploy', (x) => void x.says(s)), false, `typed: ${s}`);
     assert.equal(cardRevokes('', s, DEPLOY), true, `other chat: ${s}`);

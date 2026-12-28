@@ -195,7 +195,8 @@ const OFFERS = /\b(?:i(?:['’]ll| will| would| can| could)|let me|then i|say ye
 /** A wait for the ops worker to be free and for nothing else. */
 const OPS_FREE = /\b(?:wait|hold)\b[^.,;:]{0,30}\b(?:until|till)\s+(?:the ops worker (?:is|has) (?:free|done|finished)|it is free)(?=\W*(?:$|(?:and )?then (?:i(?:['’]ll| will) )?(?:deploy|start|send|do|run|put)\b))/i;
 /** Words that take back the answer itself, wherever they are said. */
-const TAKES_ANSWER = /\b(?:revoke|rescind|retract|withdraw|disregard|cancel)\s+(?:my|the|that|this)\s+(?:(?:last|previous|earlier)\s+)?(?:yes|ok|okay|answer|approval|click|go-ahead)\b/i;
+const TAKES_ANSWER =
+  /(?<!\bdid\s+(?:you|i|we|ben)\s+)\b(?:revok(?:e|ing)|rescind(?:ing)?|retract(?:ing)?|withdraw(?:ing)?|disregard(?:ing)?|cancel(?:l?ing)?|ignor(?:e|ing)|forget)\s+(?:my|the|that|this)\s+(?:(?:last|previous|earlier)\s+)?(?:yes|ok|okay|answer|approval|click|go-ahead)\b(?!\s+(?:of|for|to|on)\s+w\d)|\bmy\s+(?:(?:last|previous|earlier)\s+)?(?:yes|ok|okay|answer|approval|click|go-ahead)\s+(?:is|was)\s+(?:withdrawn|revoked|cancell?ed|void|off|wrong|no\s+longer)\b|\bwant\s+my\s+(?:yes|ok|okay|answer|approval|go-ahead)\s+back\b/i;
 /** An answer that takes the person's last answer back. */
 export const TAKES_WHOLE = /\btake\b.*\bback\b|\b(?:undo|forget|scratch|ignore)\b/i;
 /** Whether `said` is a yes to a message or card that asks whether to hold something back. */

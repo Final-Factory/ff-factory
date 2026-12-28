@@ -312,7 +312,7 @@ const ASIDE_PASSIVE = re(`\\b(?:shall|should|may|can|could|must|let|better|best)
 /** "I'm parking it", "Parking it. OK?": told as going on, not "I am waiting for Ben's clip". */
 const ASIDE_NOW = re(`(?:^\\W*|\\b(?:i['’]m|i\\s+am|we['’]re|we\\s+are)\\s+(?:(?:now|just|still)\\s+)?)(?=\\w+ing\\b)(?!waiting\\s+(?:for|on)\\b)(?:${SETS_ASIDE}|${objectOf(`(?:${POINTED}|w\\d+\\b)`)})\\b`);
 /** Other ways to say no to it: left as it is, advised against, something else first, the answer itself in doubt. */
-const ASIDE_ELSE = re(`\\b(?:leav(?:e|ing)|keep(?:ing)?)\\s+[^,;?!]{1,60}\\bas(?:\\s+(?:it|they)\\s+(?:is|are)|-is|\\s+is)\\b|\\b(?:advise|recommend|decide|vote)\\s+against\\b|\\b${OFFER}\\b.*\\b(?:ask|check|test|try|verify|confirm|fix|finish|look)\\b[^,;]*\\bfirst\\b|\\bchanged?\\s+your\\s+mind\\b`);
+const ASIDE_ELSE = re(`\\b(?:leav(?:e|ing)|keep(?:ing)?)\\s+[^,;?!]{1,60}\\bas(?:\\s+(?:it|they)\\s+(?:is|are)|-is|\\s+is)\\b|\\b(?:advise|recommend|decide|vote)\\s+against\\b|\\b${OFFER}\\b[^,;]{0,40}\\b(?:ask|check|test|try|verify|confirm|fix|finish|look)\\b[^,;]{0,40}\\bfirst\\b(?=\\s*(?:[^\\w\\s]|$)|\\s+(?:and|then|before|or|so|to|with|if|instead|today|now)\\b)|\\bchanged?\\s+your\\s+mind\\b`);
 const ASIDE_LEAD = asksTo(`${SETS_ASIDE}|${BACKS_OUT}|${objectOf(`(?:${POINTED}|w\\d+\\b)`)}`);
 /** Asks what was, or who and why: a yes to it decides nothing. */
 const ASKS_WHAT_WAS = re(`^(?:did|was|were|has|had|who|why)\\b(?!\\s+(?:you|we|i)\\b)(?!.*\\b${OFFER}\\b)`);
@@ -322,7 +322,7 @@ const AN_OFFER = re(`\\b${OFFER}\\b`);
 const ON_THE_ACT = /\b(?:it|this|them|these|those)\b|\bthat\b(?!\s+[a-z])|\b(?:do|start|send|run) that\b|\b(?:re-?)?(?:deploy|start)|\brelease\b|\bapprov|\bclos(?:e|ing)\b/i;
 
 /** What a statement says beside when it acts: a few minutes, what others do later, what it leaves alone. */
-const NO_DELAY = /\bin\s+(?:\d+|an?|one|two|three|a\s+few|a\s+couple\s+of|some)\s+minutes?\b|,?\s+so\s+(?:that\s+)?(?!i\b|we\b)[^,;]*|\b(?:i|we)\s+(?:won['’]?t|will\s+not)\s+[^,;]*\b(?:anything|any|nothing)\s+(?:else|other)\b/gi;
+const NO_DELAY = /\bin\s+(?:[1-5]?\d|an?|one|two|three|a\s+few|a\s+couple\s+of|some)\s+minutes?\b|,?\s+so\s+(?:that\s+)?(?!(?:i|we|it|this|that|they|let)\b)(?:[\w'’-]+\s+){1,3}?(?:can|could)\s+(?:test|check|try|play|see|look|use|review|verify|watch)\b[^,;]*|\b(?:i|we)\s+(?:won['’]?t|will\s+not)\s+\w+\s+(?:anything|any|nothing)\s+(?:else|other)\b/gi;
 /** Longer than any sentence people write: not read, and taken for a hold. */
 const SENTENCE_CHARS = 10_000;
 
