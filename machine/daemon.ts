@@ -344,7 +344,7 @@ import { ChildDaemons, type HostRun } from './childDaemons.ts';
 import { ChildFenceFile } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
-import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
+import { sharedBench, type BenchWord } from './sharedBench.ts';
 import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, forgetLightFolder, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -1490,7 +1490,9 @@ export class Daemon {
   /** w1894: the leftovers' look the person's watch was fed last (its `at`). */
   private personLookAt?: string;
   /** w1860: the portal's bench marks per session (its last bench_priorities): an exempt worker's builds are never stopped. */
-  private benchMarks: Record<string, BenchPriority> = {};
+  private get benchMarks(): Record<string, BenchPriority> {
+    return this.portals.bench?.sessions ?? {};
+  }
   /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
   private placedIn(id: string): string[] {
     return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
@@ -1523,8 +1525,7 @@ export class Daemon {
       allowSession: (sandbox, session) => liveInSandbox.has(`${sandbox}\0${session}`) || this.shellGroupTracker.hasVerified(sandbox, session),
     });
   }
-  /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
-  private benchSent?: BenchSent;
+  /** w1962: the passed shared tickets, and what was written last. */
   private benchPassed?: Record<string, PassedMark>;
   private benchWritten = '';
   private benchRaised = '';
@@ -7960,10 +7961,10 @@ export class Daemon {
   }
 
   /** w11267: which of the portal's workers take no new build slot here (noNewHeavyWork): kept in its file, which every ffu-slot run and the Unity slots read. */
-  private keepHeavyBar(bar: HeavyBar | undefined): void {
+  private keepHeavyBar(scope: string, bar: HeavyBar | undefined): void {
     if (!this.cfg.root) return;
     try {
-      if (writeHeavyBar(this.cfg.root, this.cfg.project ?? 'hub', bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
+      if (writeHeavyBar(this.cfg.root, scope, bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
     } catch (e) {
       log(`no new heavy work: could not keep it: ${(e as Error).message}; the portal still places no heavy work here (w11267)`);
     }
@@ -8072,12 +8073,13 @@ export class Daemon {
 
   /** This daemon's part of priorities.json, once its portal has sent its marks. */
   private benchWord(): BenchWord | undefined {
-    if (!this.benchSent) return undefined;
+    const said = this.portals.bench;
+    if (!said) return undefined;
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     return {
-      sessions: { ...editorSessions(placed, this.benchMarks), ...this.benchMarks },
+      sessions: { ...editorSessions(placed, said.sessions), ...said.sessions },
       placed: Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!])),
-      sent: this.benchSent,
+      sent: said.sent,
     };
   }
 
@@ -8100,7 +8102,7 @@ export class Daemon {
 
   private async writePriorities(): Promise<void> {
     const root = this.cfg.root;
-    if (!root || !this.benchSent) return;
+    if (!root || !this.portals.bench) return;
     try {
       // Its own read: before the first ticketLook answer that one reads on the main loop.
       const tickets = await startCheck('notes', 'benchTickets', root);
@@ -12955,15 +12957,15 @@ export class Daemon {
         // w2218: the portal no longer waits for this run; its ticket goes back with it
         if (!this.timed?.cancel(msg.id, msg.why)) log(`timed run ${msg.id}: cancel (${msg.why}): not here`);
         return;
-      case 'bench_priorities':
+      case 'bench_priorities': {
+        const portal = this.portals.only;
         // Each worker's request priority (w1628): the game repo's bench_queue.py orders tickets by it first.
-        this.benchMarks = msg.sessions;
-        this.benchSent = { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars };
+        portal.bench = { sessions: msg.sessions, sent: { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars } };
         this.writeSharedRootFacts();
         this.benchPriorities();
-        this.keepHeavyBar(msg.heavyBar);
-        // w1894: this machine's machines.personPlay, kept for a restart before the portal answers
-        if (msg.personPlay && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
+        this.keepHeavyBar(portal.scope(), msg.heavyBar);
+        // w1894: this machine's machines.personPlay, kept for a restart before the portal answers; of this daemon's own portal only (w11567)
+        if (msg.personPlay && portal.scope() === scopeOf(this.cfg) && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
           this.personSettings = { enabled: !!msg.personPlay.enabled, graceMinutes: Number(msg.personPlay.graceMinutes) || GRACE_MIN, ...(msg.personPlay.who ? { who: String(msg.personPlay.who).slice(0, 40) } : {}) };
           log(`person play: ${this.personSettings.enabled ? `on (${this.personSettings.who ?? 'someone'}, ${this.personSettings.graceMinutes} min of grace)` : 'off'} on this machine (machines.personPlay)`);
           try {
@@ -12973,6 +12975,7 @@ export class Daemon {
           }
         }
         return;
+      }
       case 'test_history_ack':
         void this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error).catch((e: Error) => log(`test history: ${e.message}`));
         return;
