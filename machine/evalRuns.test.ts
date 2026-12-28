@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DaemonRpc, RPC_ENV, RpcRefused, TOKEN_ENV, makeToken, type Caller } from './daemonRpc.ts';
-import { CEILING_USD, DEFAULT_MAX_USD, EVAL_BODY_LIMIT, credentialOf, evalEnv, evalRunsRpcHandlers, maskSecret, readEvalRequest, type EvalResult } from './evalRuns.ts';
+import { CEILING_USD, DEFAULT_MAX_USD, EVAL_BODY_LIMIT, credentialOf, evalEnv, evalRunsRpcHandlers, maskSecret, readEvalRequest, signInSecrets, type EvalResult } from './evalRuns.ts';
 import { parseEvalArgs } from './evalCli.ts';
 import { testChildEnv } from '../server/testChildEnv.ts';
 
@@ -47,6 +47,11 @@ test('w8920: only the listed scripts run, with checked arguments', () => {
   refused({ script: 'promptEval', maxUsd: CEILING_USD + 1 }, /at most 60/);
   refused({ script: 'promptEval', maxUsd: -1 }, /more than 0/);
   refused({ script: 'promptEval', maxUsd: 'lots' }, /more than 0/);
+  for (const args of [[], ['--context', 'handOff'], ['--context', 'resume'], ['--long', '90000']]) assert.deepEqual(readEvalRequest({ script: 'moveTrial', args }).args, args);
+  for (const args of [['--context'], ['--gemini', 'neon'], ['--import', 'evil.mjs'], ['--context', 'resume', '--long', '5'], ['handOff']]) refused({ script: 'moveTrial', args }, /one of them/);
+  refused({ script: 'moveTrial', args: ['--context', 'off'] }, /handOff or resume/);
+  for (const n of ['0', '-1', '200001', '1e5', '9999999']) refused({ script: 'moveTrial', args: ['--long', n] }, /1 to 200000/);
+  refused({ script: 'moveTrial', json: true }, /no --json/);
 });
 
 test('w8920: the run\'s environment keeps the basics and no credential, whatever the daemon\'s own holds', () => {
@@ -108,10 +113,30 @@ if (mode === 'runaway') setInterval(() => process.send({ evalSpent: { usd: 1, in
 if (mode === 'hang') setInterval(() => {}, 1000);
 `,
   );
+  // w11759: the move trial's stand-in, which prints both sign-ins it got, whole and in parts, and leaves one in a file.
+  fs.writeFileSync(
+    path.join(root, 'scripts', 'moveTrialEval.ts'),
+    `import fs from 'node:fs';
+const { CLAUDE_CODE_OAUTH_TOKEN: claude = '', FF_TRIAL_AGY_SIGNIN: google = '', FF_TRIAL_AGY: agy } = process.env;
+fs.writeFileSync(${JSON.stringify(path.join(obs, 'script.json'))}, JSON.stringify({ claude, google, agy, argv: process.argv.slice(2) }));
+fs.writeFileSync('scratch.txt', google);
+const b64 = Object.values(JSON.parse(google).files)[0];
+const text = Buffer.from(b64, 'base64').toString('utf8');
+console.log(['KEPT', claude, google, b64, text, JSON.parse(text).token.refresh_token].join(' | '));
+console.error(google);
+`,
+  );
   return root;
 }
 
-async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: number; credential?: string | null } = {}) {
+/** A Google sign-in as the vault keeps it (server/usage.ts). */
+const googleSignIn = () => {
+  const refresh = `1//0g${randomBytes(24).toString('hex')}`;
+  const file = Buffer.from(JSON.stringify({ token: { refresh_token: refresh }, type: 'user' })).toString('base64');
+  return { refresh, file, bundle: JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': file } }) };
+};
+
+async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: number; credential?: string | null; agySignIn?: (caller: Caller, script: string) => Promise<string>; agyPath?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-eval-'));
   const obs = path.join(dir, 'obs');
   fs.mkdirSync(obs);
@@ -126,6 +151,8 @@ async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: nu
     charge: (caller, r) => charged.push({ caller, r }),
     env: testChildEnv({ CLAUDE_CODE_OAUTH_TOKEN: secret, ANTHROPIC_API_KEY: secret }),
     ...(o.maxRunMs ? { maxRunMs: o.maxRunMs } : {}),
+    ...(o.agySignIn ? { agySignIn: o.agySignIn } : {}),
+    agyPath: () => o.agyPath,
   });
   const key = randomBytes(32);
   const rpc = new DaemonRpc({ key, infoFile: path.join(dir, 'rpc.json'), handlers, bodyLimits: { 'eval/run': EVAL_BODY_LIMIT } });
@@ -237,4 +264,53 @@ test('w8920: ff-eval outside an agent\'s shell, and a refused script, say so and
   const bad = await h.cli(['build', '--all']);
   assert.equal(bad.code, 2);
   assert.match(bad.err, /no eval "build"/);
+});
+
+test('w11759: moveTrial gets both sign-ins, only on its stdin, and the worker sees neither, whole or in parts', async (t) => {
+  const g = googleSignIn();
+  const asked: string[] = [];
+  const h = await harness(t, { agyPath: '/tools/agy', agySignIn: async (c, script) => (asked.push(`${c.session} ${script}`), g.bundle) });
+  fs.mkdirSync(path.join(h.runs, 'left-by-a-stopped-daemon'), { recursive: true });
+  fs.writeFileSync(path.join(h.runs, 'left-by-a-stopped-daemon', 'x'), 'old');
+  const r = await h.cli(['moveTrial', '--context', 'resume']);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(asked, ['worker-1 moveTrial']);
+  const got = JSON.parse(fs.readFileSync(path.join(h.obs, 'script.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(got, { claude: h.secret, google: g.bundle, agy: '/tools/agy', argv: ['--context', 'resume'] });
+  const start = fs.readFileSync(path.join(h.obs, 'start.json'), 'utf8');
+  for (const [what, secret] of [['the Claude token', h.secret], ['the sign-in', g.bundle], ['its file', g.file], ['its refresh token', g.refresh]]) {
+    assert.ok(!start.includes(secret) && !start.includes(JSON.stringify(secret).slice(1, -1)), `${what} is not in the starting environment or argv`);
+    for (const text of [r.out, r.err]) assert.ok(!text.includes(secret), `${what} is masked`);
+  }
+  assert.match(r.out, /^KEPT( \| \[credential\]){5}$/m);
+  assert.deepEqual(fs.readdirSync(h.runs), [], 'its folder is gone, and so is one an earlier run left');
+});
+
+test('w11759: no other eval asks for the Google sign-in, and without one moveTrial does not run', async (t) => {
+  let asked = 0;
+  const other = await harness(t, { agyPath: '/tools/agy', agySignIn: async () => (asked++, googleSignIn().bundle) });
+  await other.cli(['promptEval', '--model', 'ok']);
+  assert.equal(asked, 0);
+  assert.ok(!fs.readFileSync(path.join(other.obs, 'start.json'), 'utf8').includes('FF_TRIAL_AGY'));
+
+  const ran = (h: Awaited<ReturnType<typeof harness>>) => fs.existsSync(path.join(h.obs, 'start.json'));
+  const refusing = await harness(t, { agyPath: '/tools/agy', agySignIn: async () => { throw new RpcRefused('the portal gives none: no open request', 503); } });
+  const r = await refusing.cli(['moveTrial']);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /no open request/);
+  assert.ok(!ran(refusing));
+  // The refused call left the session free to ask again.
+  assert.match((await refusing.cli(['moveTrial'])).err, /no open request/);
+
+  const noAgy = await harness(t, { agySignIn: async () => (asked++, googleSignIn().bundle) });
+  assert.match((await noAgy.cli(['moveTrial'])).err, /not in place yet/);
+  assert.equal(asked, 0);
+  assert.ok(!ran(noAgy));
+});
+
+test('w11759: every secret in a Google sign-in is masked, whatever its shape', () => {
+  const g = googleSignIn();
+  const s = signInSecrets(g.bundle);
+  for (const want of [g.bundle, g.file, g.refresh, Buffer.from(g.file, 'base64').toString('utf8')]) assert.ok(s.includes(want));
+  assert.deepEqual(signInSecrets('not json at all'), ['not json at all']);
 });

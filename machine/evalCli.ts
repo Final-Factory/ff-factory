@@ -3,6 +3,7 @@
  *
  *   ff-eval promptEval --trials 5 --json "$TMPDIR/eval.json" [--arm name=file]... [--only S1,S5] [--model opus] [--effort medium]
  *   ff-eval ownerAckEval [model]
+ *   ff-eval moveTrial [--context handOff|resume | --long 90000]   (w11759: on your person's Google sign-in too)
  *   ff-eval --max-usd 30 promptEval ...      (the run's spend cap: $20 unless named, at most $60)
  *
  * The daemon runs the script from this machine's installed FF Factory code (the deployed commit, not your checkout) on the
@@ -18,6 +19,7 @@ import { MAX_RUN_MS, type EvalResult } from './evalRuns.ts';
 export const USAGE = `usage: ff-eval [--max-usd <dollars>] <script> [args]
   ff-eval promptEval --trials 5 --json <out.json> [--arm name=file]... [--only S1,S5] [--model m] [--effort e]
   ff-eval ownerAckEval [model]
+  ff-eval moveTrial [--context handOff|resume | --long <characters>]
 Runs the eval on your session's Claude login, in the daemon, from this machine's deployed FF Factory code (docs/evals.md).`;
 
 /** What the command line asks for: the call's body, and where the --json result goes here. */

@@ -1,18 +1,20 @@
 // w11755: one coordinator chat moved Claude Code -> Gemini (agy) -> Claude Code on the real CLIs, in a scratch portal of its own (a
 // new data folder, no machines, no live setting). Facts are told on one side and asked for on the other; prints what each side
 // knew and the context its first turn after the move measured. A trial run by hand (docs/agy-runtime.md "Moving onto agy and
-// back"), not a test: it spends a few turns on both accounts.
+// back"), not a test: it spends a few turns on both accounts. A worker runs it as `ff-eval moveTrial` (docs/evals.md), which gives it
+// both sign-ins on its stdin (scripts/evalToken.ts) and shows the worker only its output; by hand:
 //
 //   CLAUDE_CODE_OAUTH_TOKEN=... FF_TRIAL_AGY_BUNDLE=<file with the sign-in's vault value> FF_TRIAL_AGY=<agy program> \
-//     node scripts/moveTrial.ts [--context handOff|resume | --long 90000] [--gemini neon]
+//     node scripts/moveTrialEval.ts [--context handOff|resume | --long 90000] [--gemini neon]
 //
 // --context resume shows the way before w11755, for comparison. --long N asks one thing instead: does Gemini take a first message of
 // N characters, and read both its ends? Exit 1: something was lost. Exit 2: a side did not run (a refused sign-in, a fall-back to the
 // other side), which says nothing about what a move keeps.
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Agents } from '../server/agents.ts';
 import type { Config } from '../server/config.ts';
 import { Identity } from '../server/identity.ts';
@@ -23,6 +25,8 @@ import { Store } from '../server/store.ts';
 import { poolLimits } from '../server/tokenPool.ts';
 import { newKeyText, setVaultContext, Vault } from '../server/vault.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
+import { evalSpent } from './evalSpend.ts';
+import { EVAL_AGY_SIGN_IN } from './evalToken.ts';
 
 const arg = (k: string, d: string) => {
   const i = process.argv.indexOf(k);
@@ -33,13 +37,39 @@ const need = (name: string): string => {
   if (!v) throw new Error(`${name} is not set`);
   return v;
 };
+/** Take a secret out of this process's environment, so no child is started with it. */
+const take = (name: string): string | undefined => {
+  const v = process.env[name];
+  delete process.env[name];
+  return v;
+};
+const token = take('CLAUDE_CODE_OAUTH_TOKEN') ?? '';
+const given = take(EVAL_AGY_SIGN_IN);
+// The daemon that started this run is gone: nobody reads the result, and it would go on spending.
+if (process.channel) process.on('disconnect', () => process.exit(2));
 
 // The trial runs in a child of this process, which removes the scratch folder once the child is gone: a CLI the chat left can run
-// until then, and on Windows it holds its files (and so a sign-in) open.
+// until then, and on Windows it holds its files (and so a sign-in) open. The sign-ins go to it on its stdin, never in its environment.
 if (!process.env.FF_TRIAL_DIR) {
+  if (!token) need('CLAUDE_CODE_OAUTH_TOKEN');
+  const signIn = given ?? fs.readFileSync(need('FF_TRIAL_AGY_BUNDLE'), 'utf8').trim();
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-move-trial-'));
-  const r = spawnSync(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit', env: { ...process.env, FF_TRIAL_DIR: scratch } });
-  let code = r.status ?? 2;
+  const child = spawn(process.execPath, [...process.execArgv, '--import', pathToFileURL(path.join(import.meta.dirname, 'evalToken.ts')).href, ...process.argv.slice(1)], {
+    stdio: ['pipe', 'inherit', 'inherit', 'ipc'],
+    env: { ...process.env, FF_TRIAL_DIR: scratch, FF_EVAL_CREDENTIAL: 'stdin' },
+    windowsHide: true,
+  });
+  child.stdin!.on('error', () => {});
+  child.stdin!.end(`${JSON.stringify({ CLAUDE_CODE_OAUTH_TOKEN: token, [EVAL_AGY_SIGN_IN]: signIn })}\n`);
+  // What the trial spends (scripts/evalSpend.ts) goes on to the daemon, which charges it and ends the run at its cap.
+  child.on('message', (m) => void (process.send && process.connected && process.send(m)));
+  let code = await new Promise<number>((done) => {
+    child.on('error', (e) => {
+      console.log(`FAILED | the trial did not start: ${e.message}`);
+      done(2);
+    });
+    child.on('close', (c) => done(c ?? 2));
+  });
   for (let i = 0; fs.existsSync(scratch); i++) {
     try {
       fs.rmSync(scratch, { recursive: true, force: true });
@@ -55,10 +85,9 @@ if (!process.env.FF_TRIAL_DIR) {
   process.exit(code);
 }
 
-const token = need('CLAUDE_CODE_OAUTH_TOKEN');
-const bundle = fs.readFileSync(need('FF_TRIAL_AGY_BUNDLE'), 'utf8').trim();
+if (!token || !given) throw new Error('the trial got no sign-ins on its stdin');
+const bundle = given;
 const agyPath = need('FF_TRIAL_AGY');
-delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
 const TURN_MS = 240_000;
 const long = Number(arg('--long', '0'));
 if (!Number.isInteger(long) || long < 0) throw new Error('--long is a number of characters');
@@ -99,8 +128,25 @@ agents.boot();
 const info = () => sessions.get(ID)!.info;
 const side = () => (info().runtime === 'agy' ? 'Gemini' : 'Claude');
 
+/** Tell the daemon what the turns after `seq` spent, by model. */
+async function charge(seq: number) {
+  for (const e of store.readTranscript(ID)) {
+    if (e.kind !== 'result' || e.seq <= seq) continue;
+    const m = e.usage?.main;
+    await evalSpent(e.costUsd, { in: m?.in ?? 0, out: m?.out ?? 0, cr: m?.cr ?? 0, cw: m?.cw ?? 0 }, e.usage?.run?.model);
+  }
+}
+
 async function ask(text: string, on: 'Claude' | 'Gemini'): Promise<string> {
   const after = store.readTranscript(ID).at(-1)?.seq ?? -1;
+  try {
+    return await turn(text, on, after);
+  } finally {
+    await charge(after);
+  }
+}
+
+async function turn(text: string, on: 'Claude' | 'Gemini', after: number): Promise<string> {
   sessions.send(ID, text, 'human', undefined, { requestedBy: WHO });
   const end = Date.now() + TURN_MS;
   for (;;) {
