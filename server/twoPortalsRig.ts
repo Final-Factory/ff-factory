@@ -95,6 +95,10 @@ export interface RigOptions {
   maxUnity?: number;
   /** The computer's FFU build slots, set in the main portal (default 4). */
   ffuSlots?: number;
+  /** The second portal's project (default full): a light one has a root of its own beside the computer's. */
+  profile?: 'light' | 'full';
+  /** More of the environment the computer's own daemon starts with. */
+  env?: Record<string, string>;
   /** More of the parent's daemon.json. */
   config?: Record<string, unknown>;
 }
@@ -108,6 +112,8 @@ export class Rig {
   readonly hub: ReturnType<typeof makePortal>;
   readonly cell: ReturnType<typeof makePortal>;
   readonly limit: number;
+  private readonly profile: 'light' | 'full';
+  private readonly env: Record<string, string>;
   /** Its workers run in agent hosts of their own, as on a real computer (config.agentHosts). */
   private readonly hosts: boolean;
   private readonly server = http.createServer();
@@ -122,6 +128,8 @@ export class Rig {
   private constructor(o: RigOptions, url: string, server: http.Server) {
     this.server = server;
     this.limit = o.limit ?? 6;
+    this.profile = o.profile ?? 'full';
+    this.env = o.env ?? {};
     this.hosts = o.config?.agentHosts === true;
     // macOS's temp folder is behind a link; a daemon names its folders by their real path.
     this.scratch = fs.realpathSync.native(tmpDir('ff2p-'));
@@ -134,7 +142,7 @@ export class Rig {
     fs.renameSync(repos.main, path.join(this.root, 'repo'));
     this.hub = makePortal(path.join(this.scratch, 'hubdata'), () => url);
     this.cell = makePortal(path.join(this.scratch, 'celldata'), () => `${url}/p/${PROJECT}`);
-    this.hub.mm.projectsFor = () => (this.share ? [{ project: PROJECT, ...this.share, profile: 'full' as const }] : []);
+    this.hub.mm.projectsFor = () => (this.share ? [{ project: PROJECT, ...this.share, profile: this.profile }] : []);
     this.hub.mm.projectsGone = () => (this.share ? [] : [PROJECT]);
     this.token = this.hub.mm.register({
       id: MACHINE,
@@ -209,7 +217,7 @@ export class Rig {
     const at = (...p: string[]) => path.join(this.scratch, ...p);
     const tmp = at('rigtmp');
     Object.assign(env, { HOME: at('home'), USERPROFILE: at('home'), LOCALAPPDATA: at('home', 'local'), APPDATA: at('home', 'roaming'), RIG_TMP: tmp, ...(this.hosts ? { RIG_HOSTS: '1' } : {}), TMP: tmp, TEMP: tmp, TMPDIR: tmp });
-    Object.assign(env, { FF_REAL_PROCS: 'off', FF_KEEP_AWAKE: 'off', GIT_CONFIG_GLOBAL: at('home', '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1' });
+    Object.assign(env, { FF_REAL_PROCS: 'off', FF_KEEP_AWAKE: 'off', GIT_CONFIG_GLOBAL: at('home', '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', ...this.env });
     fs.writeFileSync(at('home', '.gitconfig'), '[user]\n\tname = test\n\temail = test@example.com\n[protocol "file"]\n\tallow = always\n');
     fs.rmSync(this.rigFile('hub'), { force: true });
     this.parent = spawn(process.execPath, ['--no-warnings', DAEMON, path.join(this.root, 'daemon', 'daemon.json')], { env, stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
@@ -292,7 +300,7 @@ export class Rig {
       { machine: MACHINE, action: 'issue', cap },
     );
     this.share = { cap, reserve };
-    this.hub.mm.post(MACHINE, { type: 'project_assign', project: PROJECT, cap, reserve, token: String(r.body.token), profile: 'full' } satisfies ToDaemon, false);
+    this.hub.mm.post(MACHINE, { type: 'project_assign', project: PROJECT, cap, reserve, token: String(r.body.token), profile: this.profile } satisfies ToDaemon, false);
   }
   async connect(cap = 3, reserve = 0): Promise<void> {
     this.assign(cap, reserve);
@@ -346,6 +354,14 @@ export class Rig {
     if (cellStays) return;
     await until('the project daemon gone with it', async () => !(await this.up('cell')));
   }
+  /** The computer's own daemon ends by itself, to be started again by what keeps it running. */
+  parentEnded = () => until("the computer's own daemon ended", () => this.parent!.exitCode !== null || !!this.parent!.signalCode, () => this.tail('hub'));
+  /** End the computer's own daemon at once, as a crash of its program does. */
+  async crashParent(): Promise<void> {
+    const gone = new Promise((r) => this.parent!.once('exit', r));
+    this.parent!.kill('SIGKILL');
+    await gone;
+  }
   async restart(): Promise<void> {
     await this.stopParent();
     await this.startParent();
@@ -370,7 +386,7 @@ export class Rig {
       await until(`${side}'s daemon told of ${request}`, async () => (await this.look(side)).owned.includes(id), () => this.tail(side));
     }
     if (o.start !== false) p.sessions.send(id, o.text ?? (o.long ? 'long task' : 'hello'));
-    return { id, side, request, temp: path.join(this.root, 'tmp', `ffa-${id}`) };
+    return { id, side, request, temp: path.join(side === 'cell' && this.profile === 'light' ? this.childRoot : this.root, 'tmp', `ffa-${id}`) };
   }
   info = (w: Worker) => this.portal(w.side).sessions.get(w.id)!.info;
   running = (w: Worker) => until(`${w.side}'s worker ${w.id} mid-turn`, () => this.info(w).status === 'running', () => ` (it is ${this.info(w).status}; ${this.queuedWhy(w) ?? 'not queued'})${this.tail(w.side)}`);

@@ -692,6 +692,120 @@ computer('disk space', { limit: 20 }, async (r, sub) => {
   });
 });
 
+// ---------------------------------------------------------------- a light project in the main daemon's own process (w11567)
+
+const INSIDE: RigOptions = { limit: 12, profile: 'light', config: { agentHosts: true, childProgram: 'main', childGithubMode: 'on' }, env: { GH_TOKEN: 'the-computers-own' } };
+
+/** Workers of both portals mid-turn in their hosts for `secs`, each with an unsaved file. */
+async function atWork(r: Rig, secs: number) {
+  const sides = ['hub', 'cell'] as const;
+  const all = await Promise.all(
+    sides.map(async (side) => {
+      const w = await r.worker(side, { text: `#wait ${secs}` });
+      const said = () => r.portal(side).store.readTranscript(w.id).flatMap((e) => (e.kind === 'assistant' ? [e.text] : []));
+      const times = (text: string) => said().filter((t) => t.includes(text)).length;
+      await until(`${SAY[side]} worker mid-turn in its host`, () => times(`Working for ${secs} s`) > 0, () => r.tail('hub'));
+      const host = (JSON.parse(fs.readFileSync(hostFiles(path.join(r.appDir(side), 'hosts', w.id)).host, 'utf8')) as { pid: number }).pid;
+      r.files(w.temp, { 'unsaved.txt': 'x' });
+      return { side, w, host, times };
+    }),
+  );
+  return {
+    all,
+    /** The program was started again, whatever ended it: each worker is its own portal's still, in the host it had. */
+    keptOn: async () => {
+      for (const { side, w, host } of all) {
+        await until(`${SAY[side]} worker taken back`, async () => (await r.look(side)).live.includes(w.id), () => r.tail('hub'));
+        assert.ok(pidAlive(host), `${SAY[side]} worker's host was not touched`);
+        assert.ok(has(w.temp, 'unsaved.txt'));
+        assert.ok(!(await r.look(other[side])).live.includes(w.id), 'the other project has no part in it');
+      }
+    },
+    toTheEnd: async () => {
+      for (const { side, w, times } of all) {
+        await until(`the end of ${SAY[side]} worker's turn`, () => r.info(w).status === 'idle' && times(`Waited ${secs} s`) > 0, () => r.tail('hub'));
+        assert.deepEqual([times(`Working for ${secs} s`), times(`Waited ${secs} s`)], [1, 1], 'one turn, told once');
+      }
+    },
+    end: () => Promise.all(all.map(({ host }) => killTree(host, 1000))),
+  };
+}
+const oneProgram = async (r: Rig) => {
+  const [hub, cell] = [await r.look('hub'), await r.look('cell')];
+  assert.equal(cell.pid, hub.pid, 'one program for both portals');
+  return hub.pid;
+};
+
+computer('a light project in the main program', INSIDE, async (r, sub) => {
+  await r.connect(5);
+  await sub('one program serves both portals, and each worker has its own project\'s folders and logins', async () => {
+    await oneProgram(r);
+    const temp = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+    for (const side of ['hub', 'cell'] as const) {
+      const w = await r.worker(side, { text: `#printenv ${temp} GH_TOKEN` });
+      await until('its turn over', () => r.info(w).turns === 1, () => r.tail('hub'));
+      const said = r.portal(side).store.readTranscript(w.id).flatMap((e) => (e.kind === 'assistant' ? [e.text] : [])).join('\n');
+      assert.ok(said.includes(`${temp}=${w.temp}`), `its own temp folder ${w.temp}: ${said}`);
+      if (side === 'cell') assert.doesNotMatch(said, /the-computers-own/);
+      assert.throws(() => r.portal(other[side]).sessions.get(w.id), /no session/, 'the other portal never heard of it');
+    }
+  });
+  const on = await atWork(r, 15);
+  try {
+    await sub('a restart of the program leaves the workers of both running', async () => {
+      const was = await oneProgram(r);
+      await r.restart();
+      assert.notEqual(await oneProgram(r), was);
+      await on.keptOn();
+    });
+    await sub('their turns go on to their ends', on.toTheEnd);
+  } finally {
+    await on.end();
+  }
+  await sub('each clean-up leaves the other project\'s folders and unsaved work', async () => {
+    const keep = on.all.map(({ side, w }) => ({ what: `${SAY[side]} worker ${w.id}, its request open`, dir: w.temp, files: ['unsaved.txt'] }));
+    for (const side of ['hub', 'cell'] as const) await r.cleanup(side);
+    assertKept(keep);
+  });
+  await sub('disconnected, its folder stays; connected again, the program starts anew and serves it', async () => {
+    r.unassign();
+    await r.cellDown();
+    const { w } = on.all.find((x) => x.side === 'cell')!;
+    assert.ok(has(w.temp, 'unsaved.txt'));
+    r.assign(5);
+    await r.parentEnded();
+    await r.startParent();
+    await r.cellUp();
+    await oneProgram(r);
+    assert.ok(has(w.temp, 'unsaved.txt'));
+  });
+});
+
+computer('a crash of the program that serves both', INSIDE, async (r, sub) => {
+  await r.connect(5);
+  const on = await atWork(r, 40);
+  try {
+    await sub('the workers of both run on, and the next program takes them back', async () => {
+      await oneProgram(r);
+      await r.crashParent();
+      await r.startParent();
+      await r.cellUp();
+      await oneProgram(r);
+      await on.keptOn();
+    });
+    await sub('after a second crash the project has a program of its own, and no worker is lost', async () => {
+      await r.crashParent();
+      await r.startParent();
+      await r.cellUp();
+      assert.notEqual((await r.look('cell')).pid, (await r.look('hub')).pid);
+      await on.keptOn();
+    });
+    await sub('their turns go on to their ends', on.toTheEnd);
+  } finally {
+    await on.end();
+  }
+});
+
 /** RIG_ONLY names, as a pattern, the computers to run (a look at one case); unset, all. */
 const only = new RegExp(process.env.RIG_ONLY ?? '');
 

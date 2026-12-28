@@ -13892,9 +13892,9 @@ function configAt(file: string, text: string): DaemonConfig {
 
 /**
  * w11567 step 4: the start of a light project's daemon in this process (machine/insideProject.ts), as the start below is of one in
- * a process of its own: its settings, its logins, its folder's lock, then startDaemon. What that start sets for the whole process, the main one's did.
+ * a process of its own: its settings, its logins, its folder's lock, then `begin`. What that start sets for the whole process, the main one's did.
  */
-export const startInside: StartInside = (file, env, end, gone) => {
+export const insideStart = (begin: (cfg: DaemonConfig) => Daemon): StartInside => (file, env, end, gone) => {
   splitProcessEnv();
   let lock: FolderLock | undefined;
   const p: ProjectRun = {
@@ -13924,7 +13924,7 @@ export const startInside: StartInside = (file, env, end, gone) => {
     if (gone.aborted) return undefined;
     let d: Daemon;
     try {
-      d = startDaemon(cfg);
+      d = begin(cfg);
     } catch (e) {
       await lock?.stop();
       throw e;
@@ -13941,6 +13941,8 @@ export const startInside: StartInside = (file, env, end, gone) => {
     };
   });
 };
+
+export const startInside = insideStart((cfg) => startDaemon(cfg));
 
 // Run when started directly (not when imported by the tests).
 if (isMainModule(import.meta.filename)) {
