@@ -5,7 +5,8 @@ import { applyProjectRules, parseProjectRules, projectRulesReadBack } from '../s
 test('w11556: project rules are read only in their exact form', () => {
   assert.deepEqual(parseProjectRules('demo:fence=on+github=warn'), { project: 'demo', rules: { childFenceMode: 'on', childGithubMode: 'warn' } });
   assert.deepEqual(parseProjectRules('final-factory:github=off'), { project: 'final-factory', rules: { childGithubMode: 'off' } });
-  for (const bad of [undefined, 3, '', 'demo', 'demo:', 'demo:fence', 'demo:fence=ON', 'demo:fence=enforce', 'demo:fence=on+fence=off', 'demo:fence=on+', 'demo:other=on', 'Demo:fence=on', '__proto__:fence=on', 'demo:fence=on github=on', 'demo:fence=on\n', 'demo:fence=on;ls', 'demo:fence=$(ls)'])
+  assert.deepEqual(parseProjectRules('demo:program=main+fence=on'), { project: 'demo', rules: { childProgram: 'main', childFenceMode: 'on' } });
+  for (const bad of [undefined, 3, '', 'demo:program=on', 'demo:fence=main', 'demo:program=main+program=own', 'demo', 'demo:', 'demo:fence', 'demo:fence=ON', 'demo:fence=enforce', 'demo:fence=on+fence=off', 'demo:fence=on+', 'demo:other=on', 'Demo:fence=on', '__proto__:fence=on', 'demo:fence=on github=on', 'demo:fence=on\n', 'demo:fence=on;ls', 'demo:fence=$(ls)'])
     assert.equal(parseProjectRules(bad), undefined, String(bad));
 });
 

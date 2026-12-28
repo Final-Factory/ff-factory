@@ -4,13 +4,14 @@
  * after splitProcessEnv(), `process.env` in a project's work (projectRun.ts, with `env` set) is that project's, and everywhere
  * else the process's. A program started there with no `env` gets that project's as well.
  *
- * What it does not reach: a worker thread made with no `env` or with SHARE_ENV has the process's, and so has node's temp folder on
- * macOS and Linux, which asks the system; a value read when a file is loaded is whoever's loaded it.
+ * Node's temp folder is that project's too. What it does not reach: a worker thread made with no `env` or with SHARE_ENV has the
+ * process's; a value read when a file is loaded is whoever's loaded it.
  *
  * Nothing splits it yet: a daemon has one project.
  */
 import childProcess, { ChildProcess } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
 import { projectNow } from './projectRun.ts';
 
 /**
@@ -54,6 +55,14 @@ export function splitProcessEnv(): void {
   split = true;
   const own = process.env;
   Object.defineProperty(process, 'env', { configurable: true, enumerable: true, get: () => projectNow().env ?? own });
+  // On macOS and Linux node asks the system, whose answer is the main project's.
+  const systems = os.tmpdir;
+  os.tmpdir = () => {
+    const env = projectNow().env;
+    if (!env) return systems();
+    const dir = process.platform === 'win32' ? env.TEMP || env.TMP : env.TMPDIR || env.TMP || env.TEMP;
+    return dir ? dir.replace(/(?<=[^\\/:])[\\/]$/, '') : systems();
+  };
   startWithOwnEnv();
 }
 

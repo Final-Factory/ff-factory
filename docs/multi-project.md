@@ -249,8 +249,8 @@ One project can differ from its computer (w11556): `childRuleModes` in the same 
 `demo`, say while its vault has no token. A project or rule it does not name follows the two keys. The computer's daemon logs a
 project's own rules at each start of that project's daemon; a misspelled project id is not logged, so check `project rules: ...`.
 `ops_worker machine_update project_rules` sets it without a hand edit, on Windows, macOS and Linux:
-`demo:fence=on+github=warn`, either rule or both, each `off`, `warn` or `on` (`off` enforces nothing and logs nothing). It is
-merged in: that project's other rule, the other projects and the two keys stay. The update restarts the daemon, and its report
+`demo:fence=on+github=warn`, one rule or more, these two each `off`, `warn` or `on` (`off` enforces nothing and logs nothing). It is
+merged in: that project's other rules, the other projects and the two keys stay. The update restarts the daemon, and its report
 reads back from `daemon.json`, in two `Project rules` lines, the project's rules, whether it is connected to that computer, and the
 two keys. A successful report without those lines comes from a daemon older than the setting, which ignored it: update again. The
 computer's machine config file never moves any of these keys; an update copies them into it. The first start with the fence rule `on`
@@ -1089,7 +1089,22 @@ the page used to show a login form for it, a second sign-in that could not work.
     project's daemon and sets only what is that project's. The signals, the kept-running handlers and the parent's stdin are
     `runDaemon`'s; the priority, the loop and freeze watches, the stall profiles, the supervisor's marks and the boot anchor are the
     main daemon's. A project whose record has `inside` (`server/projectRun.ts`) starts none of those, names itself in each log line,
-    and where a daemon would end its process it calls `inside.end` with the exit code. Nothing sets `inside` yet.
+    and where a daemon would end its process it calls `inside.end` with the exit code.
+  - **A light project's daemon in the main program** (w11567, `machine/insideProject.ts`, off until the computer's `daemon.json` says
+    so): `"childProgram": "main"` for every light project, or `"childRuleModes": { "<id>": { "childProgram": "main" } }` for one,
+    which goes first. Unset or `"own"` is a process of its own, as is a full project's daemon always. It is read when the main
+    daemon starts. An older release does not know the word and starts a process, so an update can be put back.
+    - `ops_worker machine_update project_rules` sets it for one project: `demo:program=main`, and `demo:program=own` to go back.
+    - The project keeps its own root, `daemon.json`, credential, folder lock, environment, temp folder and logins. Its log lines go to the
+      main daemon's log with `[<id>]` in front. `/unassign`, a new credential and the main daemon's stop end it as they end a
+      process: it is shut down and what it had to write is written.
+    - It runs once in a program. When it is to start again, the main daemon starts itself again, since timers of the first one could still
+      work on the same folders. One that does not end when asked does the same after 30 s.
+    - A crash or a hang takes both daemons down; agents run on in their hosts. Every start is counted in
+      `<app folder>/inside-starts.json` first. After two on one release that did not last 10 minutes, the project gets a process of its own until
+      the next release, and the portal is told.
+    - It waits for its folder's lock as long as another process holds it: `children-running.json` names no process of its own.
+    - What acts on the computer is the main portal's: `FF_LINK_DOOR=computer` refuses it from the project's portal.
   - **What a module remembers for a project** (w11567, `perProject` in `server/projectRun.ts`): the pinned `gh` of the evidence gate, the
     rule for a portal's redirects, the files that keep GitHub's and a comparison's answers, the mark on the daemon's git and the
     install flags its hello carries are kept per project. A project that has set none has none: it never gets another's. The threads

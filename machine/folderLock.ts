@@ -78,6 +78,8 @@ export interface FolderLockOptions {
   appDir: string;
   log(line: string): void;
   take?: (file: string) => Promise<Take>;
+  /** The longest wait() (FOLDER_LOCK.WAIT_MS). Infinity: a project's daemon in the main program, of which no other sign tells the next main daemon. */
+  waitMs?: number;
 }
 
 /** FF_FOLDER_LOCK (daemon.json "env"): 'off' takes no lock, 'log' only says that it is held, anything else waits for it. */
@@ -99,11 +101,15 @@ export class FolderLock {
     this.file = path.join(this.dir, LOCK_FILE);
   }
 
+  private get waitMs(): number {
+    return this.o.waitMs ?? FOLDER_LOCK.WAIT_MS;
+  }
+
   get taken(): boolean {
     return this.fd !== undefined;
   }
 
-  /** Takes it, waiting while another process has it, WAIT_MS at most; goes on by itself from there. Never throws. */
+  /** Takes it, waiting while another process has it, waitMs at most; goes on by itself from there. Never throws. */
   async wait(): Promise<void> {
     // Not the clock on the wall: a computer's sleep is no waiting.
     const began = performance.now();
@@ -111,7 +117,7 @@ export class FolderLock {
     this.waiting = true;
     await this.start();
     let said = 0;
-    while (this.heldSince !== undefined && !this.stopped && waited() < FOLDER_LOCK.WAIT_MS) {
+    while (this.heldSince !== undefined && !this.stopped && waited() < this.waitMs) {
       if (waited() - said >= FOLDER_LOCK.WAIT_SAY_MS) {
         said = waited();
         this.say(`still waiting for the other process, ${Math.round(said / 1000)} s so far`);
@@ -158,7 +164,7 @@ export class FolderLock {
     if (this.heldSince === undefined) {
       this.heldSince = Date.now();
       const who = await fs.promises.readFile(path.join(this.dir, HOLDER_FILE), 'utf8').catch(() => 'not written down');
-      this.say(`another process has it (${this.waiting ? `waiting for it, ${Math.round(FOLDER_LOCK.WAIT_MS / 1000)} s at most` : 'this daemon goes on'}). Last taken by: ${who.slice(0, 200)}`);
+      this.say(`another process has it (${this.waiting ? `waiting for it, ${this.waitMs === Infinity ? 'however long it takes' : `${Math.round(this.waitMs / 1000)} s at most`}` : 'this daemon goes on'}). Last taken by: ${who.slice(0, 200)}`);
     }
     this.next(() => this.start(), this.waiting ? FOLDER_LOCK.WAIT_RETRY_MS : Date.now() - this.heldSince < FOLDER_LOCK.SOON_MS ? FOLDER_LOCK.RETRY_MS : FOLDER_LOCK.LATER_MS);
   }

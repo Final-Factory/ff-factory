@@ -278,6 +278,8 @@ on:
       - 'server/w11567ScopeLabels.test.ts'
       - 'server/w11567PerProject.test.ts'
       - 'server/w11567InsideDaemon.test.ts'
+      - 'server/w11567StartInside.test.ts'
+      - 'machine/insideProject.ts'
       - 'server/writeLane.ts'
       - 'machine/portalPin.ts'
       - 'machine/onGithub.ts'

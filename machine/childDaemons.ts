@@ -1,5 +1,5 @@
 import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { childRuleMode, childRulesFor } from './childRuns.ts';
+import { childProgram, childRuleMode, childRulesFor } from './childRuns.ts';
 import { childFenceFile, type ChildFence } from './childFence.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
 import { generationPath, writeJsonDurable } from '../server/durable.ts';
 import { INSIDE_SAID, ownDaemonToo, runsInside } from './childInside.ts';
+import { InsideStarts, insideProc, type StartInside } from './insideProject.ts';
 import { CHILD_PROJECT, childrenCopy, childrenFile, HUB_PROJECT, readChildren, type ChildRecord } from './childrenList.ts';
 import { readSandboxList } from './sandboxList.ts';
 import { addSecretValues } from '../server/secrets.ts';
@@ -112,6 +113,7 @@ const FULL_COPIED = [
 
 /** The main daemon's settings a full-profile child goes without, and why (a test keeps this and the lists above whole). */
 export const FULL_LEFT_OUT: Partial<Record<keyof DaemonConfig, string>> = {
+  childProgram: 'read by the main daemon, which starts the projects',
   childRuleModes: 'read by the main daemon, which writes each project its own childFenceMode and childGithubMode',
   ownRunners: 'CI runners are the main daemon\'s',
   runnerOwnership: 'CI runners are the main daemon\'s',
@@ -360,6 +362,8 @@ export interface ChildDaemonsDeps {
   send(msg: FromDaemon): void;
   log(line: string): void;
   spawn?: SpawnChild;
+  /** w11567: how a light project whose `childProgram` is "main" runs in this process, and how this process starts again. Absent: none can. */
+  inside?: { start: StartInside; restartMain(why: string): void };
   lockSecrets?(dir: string): Promise<void>;
   /** w11614: the computer's processes, for a project daemon the last main daemon left behind. */
   procs?: LeftoverProcs;
@@ -386,6 +390,10 @@ interface Child {
   backoff?: NodeJS.Timeout;
   killTimer?: NodeJS.Timeout;
   rollout?: NodeJS.Timeout;
+  /** w11567: until its start in this process counts as one that lasted. */
+  lasted?: NodeJS.Timeout;
+  /** w11567: its daemon runs in this process. */
+  inside?: boolean;
   /** A failed rollout was told: its recovery is told too. */
   failed?: boolean;
   /** w8946: last idleForGrow reported by a full-profile child. */
@@ -450,6 +458,10 @@ export class ChildDaemons {
   /** w11614: when the portal was told that one could not be ended. */
   private readonly told = new Map<string, number>();
 
+  /** w11567: the projects whose daemon ran in this process: none runs in it twice (insideProject.ts). */
+  private readonly ranInside = new Set<string>();
+  private readonly insideStarts: InsideStarts;
+
   private readonly d: ChildDaemonsDeps;
 
   constructor(d: ChildDaemonsDeps) {
@@ -458,6 +470,7 @@ export class ChildDaemons {
     this.spawn = d.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
     this.now = d.now ?? Date.now;
     this.procs = d.procs ?? realLeftoverProcs(this.platform);
+    this.insideStarts = new InsideStarts(d.appDir, d.version);
   }
 
   private get file() {
@@ -1132,6 +1145,11 @@ export class ChildDaemons {
     await this.server?.close();
   }
 
+  /** w11567: after stopAll(): the daemons in this process are shut down (or were given up on, STOP_KILL_MS). They end with it, so it waits. */
+  async insideEnded(): Promise<void> {
+    await Promise.all([...this.children.values()].filter((c) => c.inside).map((c) => c.exited));
+  }
+
   /** Every child's secrets folder: the parent's runs may never read one (review of S3, item 1; daemon.ts secretsDirs). */
   secretsDirs(): string[] {
     return [...this.children.values()].map((c) => childFiles(c.root).secrets);
@@ -1319,6 +1337,11 @@ export class ChildDaemons {
       });
       return;
     }
+    if (this.ranInside.has(c.rec.project)) {
+      // Its last one may have left something running here, and a second one beside that would be two on the same folders.
+      this.d.inside?.restartMain(`project ${c.rec.project}'s daemon ran in this program and is to start again`);
+      return;
+    }
     const f = childFiles(c.root);
     fs.mkdirSync(f.logs, { recursive: true });
     fs.mkdirSync(f.tmp, { recursive: true });
@@ -1330,20 +1353,23 @@ export class ChildDaemons {
     const rules = childRulesFor(this.d.cfg, c.rec.project);
     if (rules.own.length) this.d.log(`project ${c.rec.project}: its own rules on this computer (childRuleModes): ${rules.own.join(', ')} (w11556)`);
     for (const odd of rules.odd) this.d.log(`project ${c.rec.project}: ${odd}: not used (w11556)`);
-    const fd = fs.openSync(f.log, 'a');
+    const env = childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(rules.rules.childGithubMode) === 'on');
+    const inside = this.startsInside(c);
+    const fd = inside ? undefined : fs.openSync(f.log, 'a');
     let proc: ChildProc;
     const from = Date.now();
     try {
-      proc = this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
+      proc = inside ? this.launchInside(c, inside, f.config, env) : this.spawn(process.execPath, [...this.d.nodeArgs, this.d.script, f.config], {
         cwd: path.dirname(path.dirname(this.d.script)),
-        env: childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(rules.rules.childGithubMode) === 'on'),
+        env,
         stdio: ['pipe', fd, fd],
         windowsHide: true,
       });
     } finally {
-      fs.closeSync(fd);
+      if (fd !== undefined) fs.closeSync(fd);
     }
     c.proc = proc;
+    c.inside = !!inside;
     c.startedAt = this.now();
     let run: RunningChild | undefined;
     let unkept: Error | undefined;
@@ -1356,7 +1382,7 @@ export class ChildDaemons {
         unkept = e as Error;
       }
     }
-    this.d.log(`child daemons: started project ${c.rec.project}'s daemon (pid ${proc.pid ?? '?'})`);
+    this.d.log(`child daemons: started project ${c.rec.project}'s daemon (${inside ? 'in this program' : `pid ${proc.pid ?? '?'}`})`);
     clearTimeout(c.rollout);
     c.rollout = setTimeout(() => this.failRollout(c, `its child daemon said no hello on the parent's version ${this.d.version} within ${Math.round(CHILDREN.ROLLOUT_MS / 60_000)} min; the last line of its log: ${lastLine(f.log) ?? 'none'}`), CHILDREN.ROLLOUT_MS);
     c.rollout.unref?.();
@@ -1369,6 +1395,8 @@ export class ChildDaemons {
         if (c.proc === proc) c.proc = undefined;
         // w11648: one that keeps crashing renews nothing, so its places are given up in the end
         if (this.now() - (c.startedAt ?? 0) >= CHILDREN.UP_RESET_MS) c.endedAt = this.now();
+        clearTimeout(c.lasted);
+        if (inside && (this.stopped || c.stopping || c.restart)) this.insideStarts.lasted(c.rec.project);
         if (run && !unkept) this.forget(run);
         // What it said of its workers was that process's: the next one says it anew.
         c.drained = false;
@@ -1385,6 +1413,29 @@ export class ChildDaemons {
       this.failRollout(c, `its child daemon could not be written down as started, so it is stopped and started again: ${unkept.message}`);
       proc.kill('SIGKILL');
     }
+  }
+
+  /** w11567: how the project's daemon is started in this process, or undefined: it gets a process of its own. */
+  private startsInside(c: Child): StartInside | undefined {
+    const { project, profile } = c.rec;
+    if (!this.d.inside || profile === 'full' || childProgram(this.d.cfg, project) !== 'main') return undefined;
+    if (this.insideStarts.begin(project)) return this.d.inside.start;
+    const text = `project ${project}'s daemon gets a process of its own on ${this.d.cfg.id}, not this program as childProgram says: ${InsideStarts.MAX_STARTS} starts in this program did not last on version ${this.d.version}, or they could not be counted (w11567)`;
+    this.d.log(`child daemons: ${text}`);
+    this.d.send({ type: 'sandbox_event', text });
+    return undefined;
+  }
+
+  private launchInside(c: Child, start: StartInside, config: string, env: NodeJS.ProcessEnv): ChildProc {
+    const { project } = c.rec;
+    this.ranInside.add(project);
+    clearTimeout(c.lasted);
+    c.lasted = setTimeout(() => this.insideStarts.lasted(project), CHILDREN.UP_RESET_MS);
+    c.lasted.unref?.();
+    return insideProc(start, config, env, {
+      failed: (e) => this.d.log(`child daemons: project ${project}'s daemon did not start in this program: ${e.stack ?? e.message}`),
+      stuck: () => this.stopped || this.d.inside?.restartMain(`project ${project}'s daemon runs in this program and did not stop when asked`),
+    });
   }
 
   /** w11545: a start that fails at once (no log file, no more processes) is tried again as after any exit, never thrown from a timer. */
