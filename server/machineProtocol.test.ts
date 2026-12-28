@@ -404,7 +404,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11735 (no bump): `liveOnly` on LaunchSpec, on the daemon's hello, and `uuid` on `failed`, all optional: a message that may only go to a
 // process running there. The portal sends such a spec only to a daemon whose hello says it knows it; for an older daemon the message
 // waits at the portal, as before. An older portal ignores the hello's field and never sends such a spec.
-const DECIDED = { protocol: 9, fingerprint: 'f57188a8ea85304f' };
+// w11751 (no bump): `standingAgy` on the daemon's hello, optional: it holds a standing agent on the Antigravity CLI to its rules. The portal
+// starts such a run on Claude only where the hello does not say it; an older portal ignores the field and never starts one on agy.
+const DECIDED = { protocol: 9, fingerprint: '65cd0be30f508d18' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {
