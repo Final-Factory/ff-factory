@@ -45,6 +45,11 @@ test('w11770: the highest of several waiters counts, and a request is never lowe
   assert.deepEqual(raises(item('w1', 'high', on('w2')), item('w2', 'high')), {});
 });
 
+test('w11770: an old record with no priority counts as normal', () => {
+  assert.equal(effectivePriority({}), 'normal');
+  assert.equal(effectivePriority(undefined), undefined);
+});
+
 test('w11770: a request of higher priority in the chain names itself to what is behind it', () => {
   assert.deepEqual(raises(item('w1', 'high', on('w2')), item('w2', 'urgent', on('w3')), item('w3', 'normal')), { w3: { to: 'urgent', by: 'w2' } });
 });

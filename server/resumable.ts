@@ -199,7 +199,7 @@ export function ownersIn(index: ResumableIndex, sessions: Iterable<{ id: string;
     if (!mine?.some((w) => stillWaits(w))) continue;
     out[s.id] = {
       ...(s.machineSandbox ? { sandbox: s.machineSandbox } : {}),
-      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), priority: effectivePriority(w) })).sort((a, b) => a.id.localeCompare(b.id)),
+      requests: mine.map((w) => ({ id: w.id.toLowerCase(), status: w.status, with: isWith(w, s.id) || !!index.gated.get(w)?.has(s.id), ...(w.priority ? { priority: effectivePriority(w) } : {}) })).sort((a, b) => a.id.localeCompare(b.id)),
       // blocked_on is called mid-turn: only once the turn is over (w10898)
       ...((s.status === 'idle' || s.status === 'stopped') && ciWaitGates(mine, s.id) ? { ciWait: true as const } : {}),
       ...slotWaitOf(mine, s.id),

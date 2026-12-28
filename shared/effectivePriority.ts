@@ -7,11 +7,11 @@ import { gatesOf, gateWaitsOn } from './blockers.ts';
 
 type Prioritised = { priority: WorkPriority; raised?: WorkRaise };
 
-/** The priority every queue and placement orders `w` by. */
+/** The priority every queue and placement orders `w` by; one filed without any (an old record) counts as normal. */
 export function effectivePriority(w: Prioritised): WorkPriority;
 export function effectivePriority(w: Partial<Prioritised> | undefined): WorkPriority | undefined;
 export function effectivePriority(w: Partial<Prioritised> | undefined): WorkPriority | undefined {
-  return isRaised(w) ? w!.raised!.to : w?.priority;
+  return isRaised(w) ? w!.raised!.to : w && (w.priority ?? 'normal');
 }
 
 /** Whether what waits on `w` lifts it above its own priority: a person may have raised it by hand since. */
