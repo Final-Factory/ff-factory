@@ -75,7 +75,7 @@ test('w9564: RepoVerdictCache remembers kept verdicts across passes while HEAD a
   }, now);
   assert.equal(v1, '2 commits on no remote');
   assert.equal(calls, 1);
-  cache1.save(now);
+  await cache1.save(now);
 
   // Reload from disk (simulating a daemon restart): unchanged HEAD + mtime hits cache with 0 calls.
   const cache2 = new RepoVerdictCache(file, 6 * 3_600_000);
@@ -132,7 +132,7 @@ test('w9564: FailedLeftoverCache skips ENOTEMPTY .ffclean-* folders while unchan
   }
 
   await cache1.noteFailure(stuck, 'ENOTEMPTY', now);
-  cache1.save(now);
+  await cache1.save(now);
 
   // Reload from disk: planCleanup skips it while unchanged and within TTL.
   const cache2 = new FailedLeftoverCache(file, 24 * 3_600_000);
