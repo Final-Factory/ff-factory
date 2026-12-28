@@ -98,7 +98,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
 const QUESTION = {
   question: 'Approve w5, the belt fix from FFBox?',
   options: [
-    { label: 'Decline w5', description: 'Drop it; nothing is filed.' },
+    { label: 'Decline w5', description: 'Drop it; nothing is filed.', allows: 'nothing' },
     { label: 'Approve w5', description: 'File it for the dispatcher now.', recommended: true },
     { label: 'Approve w5 and w6 together', description: 'They touch the same belts.' },
   ],
@@ -549,7 +549,7 @@ test('w1869: ask_person with a 120+ character label succeeds: the label is cut a
   assert.ok(LONG_LABEL.length > 120);
   const env = setup(t);
   const ben = env.o.personalFor(BEN);
-  const args = { question: 'Approve w5, the belt fix?', options: [{ label: LONG_LABEL, description: 'Both go in.', recommended: true }, { label: 'Decline', description: 'Drop it; nothing is filed.' }] };
+  const args = { question: 'Approve w5, the belt fix?', options: [{ label: LONG_LABEL, description: 'Both go in.', recommended: true }, { label: 'Decline', description: 'Drop it; nothing is filed.', allows: 'nothing' }] };
   const tool = env.agents.orchestratorBelt(ben.info).find((x) => x.name === ASK_TOOL)!;
   assert.ok(z.object(tool.schema).safeParse(args).success, 'the schema lets it through to the handler');
   const r = await env.call(ben.info, ASK_TOOL, args);
@@ -572,7 +572,7 @@ test('w1869: ask_person with a 120+ character label succeeds: the label is cut a
 test('w1869: a shortened label is what the buttons say and what a click sends back', async (t) => {
   const env = setup(t);
   const ben = env.o.personalFor(BEN);
-  const input = { question: 'Approve w5, the belt fix?', options: [{ label: LONG_LABEL, description: 'Both go in.' }, { label: 'Decline', description: 'Drop it; nothing is filed.' }] };
+  const input = { question: 'Approve w5, the belt fix?', options: [{ label: LONG_LABEL, description: 'Both go in.' }, { label: 'Decline', description: 'Drop it; nothing is filed.', allows: 'nothing' }] };
   const said = await env.call(ben.info, ASK_TOOL, input);
   assert.equal(said.isError, false, said.text);
   const ask = env.store.append(ben.info.id, { kind: 'tool_use', toolUseId: 'tu-long', name: `mcp__sandboxes__${ASK_TOOL}`, input });

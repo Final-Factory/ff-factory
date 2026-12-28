@@ -18,6 +18,9 @@ export interface GateNeed {
   refs?: string[];
   /** Each must be somewhere in the message: the fact a conditional decision waits for ("w1037", a pull request). */
   also?: string[];
+  /** w11794, for a card's answer, which must say the same: the fact the call waits for, whole, and an ops job's text. */
+  when?: { kind: 'pr_merged' | 'pr_closed' | 'request_done'; ref: string };
+  text?: string;
 }
 
 /** One click that is armed: an answer to a proposal the orchestrator made, good for a while and for what it proposed. */

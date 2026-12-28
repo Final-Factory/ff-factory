@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ASK_TOOL, checkAsk } from '../shared/ask.ts';
-import { cardCovers } from '../shared/cardGrant.ts';
+import { allowsRefusal, cardCovers, parseAllows, revokes } from '../shared/cardGrant.ts';
 import { answerMessage } from '../shared/questionCard.ts';
 import { GRANT_MS, type GateNeed } from '../shared/reactionGrant.ts';
 import { replyText } from '../shared/replies.ts';
@@ -19,34 +19,89 @@ const CARD = {
   question: Q,
   about: 'Eleven portal fixes are merged and tested, and none of them is live yet',
   options: [
-    { label: 'Yes, deploy now', description: 'The portal restarts once and is away for about a minute.', recommended: true },
+    { label: 'Yes, deploy now', description: 'The portal restarts once and is away for about a minute.', recommended: true, allows: 'deploy' },
     { label: 'Not yet, ask me again this evening', description: 'Nothing goes live until you say so.' },
   ],
 };
 
 // ---- The text rules alone ------------------------------------------------------------------------------------------------
 
-const covers = (question: string, said: string, need: GateNeed, chosen = true, about = '') => cardCovers({ question, about }, said, chosen, need);
+const need = (verb: GateNeed['verb'], ...refs: string[]): GateNeed => ({ verb, refs });
+/** A card as ask_person would show it: its first option allows `allows`. */
+const shown = (question: string, allows?: string, over: { label?: string; description?: string; about?: string; other?: string } = {}) => {
+  const c = checkAsk({ question, about: over.about ?? '', options: [{ label: over.label ?? 'Yes', description: over.description ?? 'It is done at once.', ...(allows ? { allows } : {}) }, { label: over.other ?? 'Not now', description: 'Nothing changes.' }] });
+  assert.ok('ask' in c, JSON.stringify(c));
+  return c.ask;
+};
 
-test('w11794: a short yes allows what the card asked, and nothing else', () => {
-  for (const said of ['Yes, deploy now', 'Yes', 'ok', 'go ahead', 'Yes please 👍']) assert.equal(covers(Q, said, DEPLOY, false), true, said);
-  for (const said of ['Not yet, ask me again this evening', 'No', 'Yes, but wait for w5', 'Yes, once CI is green', 'Yes?', 'ok 👎', 'Later', "Don't", '', 'Yes, after lunch', 'Yes, except w5']) assert.equal(covers(Q, said, DEPLOY, false), false, said);
-  for (const need of [RESTART, { verb: 'approve', refs: ['w5'] }, { verb: 'close_done', refs: ['w5'] }, { verb: 'cell_start', refs: ['ffu'] }, { verb: 'job', refs: ['w5'] }, { verb: 'main_clone', refs: ['w5'] }] as GateNeed[]) assert.equal(covers(Q, 'Yes, deploy now', need), false, need.verb);
+test('w11794: a short yes allows what its option says on the card, and nothing else', () => {
+  const card = checkAsk(CARD);
+  assert.ok('ask' in card);
+  assert.match(card.ask.options[0]!.description, /about a minute\. Lets your orchestrator do this once, within 2 hours: deploy/, 'the person sees it');
+  for (const said of ['Yes, deploy now', 'yes', 'Yes.', 'ok', 'go ahead', 'Yes please 👍', '👍', 'yes ship it', 'of course', 'yes you can', 'sounds good to me', 'ja', '1', 'option 1', 'yes, deploy it']) assert.equal(cardCovers(card.ask, said, DEPLOY), true, said);
+  for (const said of [
+    'Not yet, ask me again this evening', '2', '3', 'No', 'Nope', 'Later', "Don't", '', 'Yes?', 'ok 👎', 'Yes, but wait for w5', 'Yes, once CI is green', 'Yes, after lunch', 'Yes, except w5', 'yes, after Ben has tested it', 'Yes (this evening)', 'Yes “from Friday”', 'soon', 'waiting', 'fix this', 'update',
+    'all in one go, today', 'yes and restart', 'yes, restart it', 'yes and also w6', 'yes, but no\u200bt now', 'sobald CI fertig ist', 'Rather not', 'yes \u043ence #3000 merges',
+  ]) assert.equal(cardCovers(card.ask, said, DEPLOY), false, said);
+  for (const n of [RESTART, need('approve', 'w5'), need('close_done', 'w5'), need('cell_start', 'ffu'), { verb: 'job', text: 'deploy' }, need('main_clone', 'w5')] as GateNeed[]) assert.equal(cardCovers(card.ask, 'Yes, deploy now', n), false, n.verb);
 });
 
-test('w11794: a card about another deploy, a choice or two questions gives no portal deploy', () => {
-  for (const q of ['May I deploy the new map to Steam now?', 'May I deploy the portal now, or wait for w5?', 'Is the portal ready? May I deploy the portal now?', 'Did the portal deploy work?', 'May I ask Ben to deploy the portal?', 'May I deploy the portal once w5 merges?', 'Should I not deploy the portal?']) assert.equal(covers(q, 'Yes', DEPLOY), false, q);
+test('w11794: a card that says nothing of what it allows gives nothing, whatever its words propose', () => {
+  for (const [q, n] of [['May I deploy the portal now?', DEPLOY], ['May I restart the portal now?', RESTART], ['May I approve w5, the belt fix?', need('approve', 'w5')], ['May I close w5 as done?', need('close_done', 'w5')]] as const) assert.equal(cardCovers(shown(q), 'Yes', n), false, q);
+  assert.equal(cardCovers(shown('May I deploy the portal now?', 'nothing'), 'Yes', DEPLOY), false);
 });
 
-test('w11794: a yes on one request is no yes on another, and an option that says less is held to it', () => {
-  const need = (verb: GateNeed['verb'], ...refs: string[]): GateNeed => ({ verb, refs });
-  assert.equal(covers('Approve w5, the belt fix from FFBox?', 'Yes', need('approve', 'w5')), true);
-  assert.equal(covers('Approve w5, the belt fix from FFBox?', 'Yes', need('approve', 'w6')), false);
-  assert.equal(covers('Approve w5, the belt fix from FFBox?', 'Yes', need('decline', 'w5')), false);
-  assert.equal(covers('Approve w5, the belt fix from FFBox?', 'Decline w5', need('approve', 'w5')), false);
-  assert.equal(covers('Approve w5, the belt fix from FFBox?', 'Decline w5', need('decline', 'w5')), true);
-  assert.equal(covers('May I close w5 and w6 as done?', 'Close w6', need('close_done', 'w5')), false);
-  assert.equal(covers('May I close w5 as done?', 'Yes', need('close_cancelled', 'w5')), false);
+test('w11794: each form covers exactly its own call', () => {
+  const pr = { kind: 'pr_merged' as const, ref: 'Final-Factory/ffu#12' };
+  const forms: [string, GateNeed][] = [
+    ['deploy', DEPLOY],
+    ['restart', RESTART],
+    ['approve w5', need('approve', 'w5')],
+    ['approve w6', need('approve', 'w6')],
+    ['decline w5', need('decline', 'w5')],
+    ['close_done w5', need('close_done', 'w5')],
+    ['close_cancelled w5', need('close_cancelled', 'w5')],
+    ['approve w5 when pr_merged Final-Factory/ffu#12', { ...need('approve', 'w5'), when: pr, also: [pr.ref] }],
+    ['approve w5 when pr_closed Final-Factory/ffu#12', { ...need('approve', 'w5'), when: { ...pr, kind: 'pr_closed' } }],
+    ['approve w5 when pr_merged Final-Factory/ff-factory#12', { ...need('approve', 'w5'), when: { ...pr, ref: 'Final-Factory/ff-factory#12' } }],
+    ['approve w5 when request_done w7', { ...need('approve', 'w5'), when: { kind: 'request_done', ref: 'w7' } }],
+    ['main_clone w5 lothdesktop', { ...need('main_clone', 'w5'), also: ['lothdesktop'] }],
+    ['main_clone w5 m5', { ...need('main_clone', 'w5'), also: ['m5'] }],
+    ['cell_start legal', need('cell_start', 'legal')],
+    ['job: Clean up the old builds of w5 on m5', { verb: 'job', refs: ['w5'], text: 'Clean up the old builds of w5 on m5' }],
+    ['job: Clean up the old builds of w5 on m3', { verb: 'job', refs: ['w5'], text: 'Clean up the old builds of w5 on m3' }],
+  ];
+  for (const [a, mine] of forms) for (const [b, n] of forms) assert.equal(cardCovers(shown('May I?', a), 'Yes', n), a === b, `${a} for ${b} (${JSON.stringify(mine)})`);
+  for (const bad of ['deploy the test portal', 'deploy everything', 'approve', 'approve w5 and w6', 'approve w5 when Ben agrees', 'close w5', 'job:', `job: ${'x'.repeat(201)}`, 'approve w\u20605', 'yes']) assert.ok('problem' in parseAllows(bad), bad);
+});
+
+test('w11794: a card whose words say another time or a condition than what it allows is not shown', () => {
+  const ok = (q: string, a?: string, over: Parameters<typeof shown>[2] = {}) => assert.equal(allowsRefusal(shown(q, a, over)), undefined, `${q} ${a}`);
+  const no = (q: string, a?: string, over: Parameters<typeof shown>[2] = {}) => assert.ok(allowsRefusal(shown(q, a, over)), `${q} ${a} ${JSON.stringify(over)}`);
+  ok(Q, 'deploy', { about: CARD.about });
+  ok('May I approve w5, the belt fix?', 'approve w5');
+  ok('May I approve w5, the belt fix, once its pull request is merged?', 'approve w5 when pr_merged Final-Factory/ffu#12');
+  ok('Which colour should the map have?');
+  ok('How do you want to restart the portal project next year?', 'nothing');
+  for (const t of ['as soon as #3000 merges', 'pending your review of the design', 'provided the tests pass', 'assuming CI is green', 'this evening', 'on Friday', 'next week', 'subject to a second look by Ben', 'while CI is still red', 'at 6 pm', 'overnight', '(the moment the tests pass)']) {
+    no(`May I approve w5 ${t}?`, 'approve w5');
+    no('What should happen with w5?', 'approve w5', { label: `Approve it ${t}` });
+  }
+  no('May I deploy the portal?', 'deploy', { description: 'After Ben has tested it.' });
+  no('May I deploy the portal?', 'deploy', { about: 'It goes out on Friday evening' });
+  no('This is for after #3000 merges. May I approve w5?', 'approve w5');
+  no('May I approve it?', 'approve w5', { about: 'The new logo is ready to look at' });
+  // One that needs their own words and gives none is stopped before it is shown, so no yes of theirs is lost.
+  no('May I deploy the portal now?');
+  no('May I approve w5, the belt fix?');
+});
+
+test('w11794: words after an answer that take it back, and words that do not', () => {
+  for (const s of [
+    'Sorry, that was a misclick on my phone', 'Oops, I clicked the wrong button there', 'I take back my yes to that', 'I am having second thoughts about this', 'Give me a moment to think this over', 'Ben found a crash in the new build so let me look into that', 'Bitte noch warten bis Ben das gesehen hat', 'Rather not',
+    'The map page is slow to open on my phone', 'Can we hold it?',
+  ]) assert.equal(revokes(s, DEPLOY), true, s);
+  for (const s of ['Yes', 'Thanks', 'Nice work', 'Danke', 'Did the deploy go out?', 'How is biscuit?', 'Make w9 urgent']) assert.equal(revokes(s, DEPLOY), false, s);
 });
 
 // ---- The gate, on a real transcript --------------------------------------------------------------------------------------
@@ -269,115 +324,79 @@ test('w11794: sameQuestion needs a question that stands by itself when the text 
   assert.equal(sameQuestion({ ...a, previews: ['p1'] } as unknown as WorkNeedsYou, a), false);
 });
 
-// ---- What the independent review of w11794 found, each a refusal that must stay --------------------------------------------
-
-const need = (verb: GateNeed['verb'], ...refs: string[]): GateNeed => ({ verb, refs });
-
-test('w11794: the wording cards really use still counts', () => {
-  const real = {
-    question: Q,
-    about: 'About 20 merged fixes are waiting, including the security gap you asked to close',
-    options: [
-      { label: 'Yes, deploy now', description: 'The portal restarts once, then each online computer updates itself. Running agents carry on — A short portal restart; length not measured.' },
-      { label: 'Not yet, ask me again this evening', description: 'Nothing goes live until you say so.' },
-    ],
-  };
-  for (const [said, chosen] of [['Yes, deploy now', true], ['Yes, deploy now', false], ['yes', false], ['Yes, put them live please', false], ['👍', false]] as const) assert.equal(cardCovers(real, said, chosen, DEPLOY), true, said);
-  assert.equal(cardCovers(real, real.options[1]!.label, true, DEPLOY), false);
-  const yes: [string, string, GateNeed][] = [
-    ['Shall I deploy the portal now?', 'Yes', DEPLOY],
-    ['Deploy the portal now?', 'Yes', DEPLOY],
-    ['May I deploy and restart the portal now?', 'Yes', RESTART],
-    ['May I restart the portal now?', 'Yes, restart it', RESTART],
-    ['May I approve w5 ("Keep the belts moving when a save loads")?', 'Yes', need('approve', 'w5')],
-    ['May I approve w5: the belt fix?', 'Yes, approve w5', need('approve', 'w5')],
-    ['w5 is merged. May I close it as done?', 'Yes', need('close_done', 'w5')],
-    ['May I close w5 and w6 as done?', 'Yes', need('close_done', 'w5', 'w6')],
-    ['May I close w5 as a duplicate?', 'Yes', need('close_cancelled', 'w5')],
-    ['What should happen with w5?', 'Approve w5', need('approve', 'w5')],
-    ['May I approve w5?', 'Decline it', need('decline', 'w5')],
-    ['May I approve w5 once w7 is merged?', 'Yes', { ...need('approve', 'w5'), also: ['w7'] }],
-    ['May I approve w5?', 'Yes, once w7 is done', { ...need('approve', 'w5'), also: ['w7'] }],
-    ["May I let w5 work in LothDesktop's main clone?", 'Yes', { ...need('main_clone', 'w5'), also: ['LothDesktop'] }],
-    ['May I have the ops worker clean up the machines of w5?', 'Yes', need('job', 'w5')],
-    ['May I start the stopped portal of legal?', 'Yes', need('cell_start', 'legal')],
-  ];
-  for (const [q, said, n] of yes) assert.equal(covers(q, said, n), true, `${q} ${said}`);
-});
-
-test('w11794: a condition or a delay anywhere on the card, or a label cut before one, allows nothing', () => {
-  const w5 = need('approve', 'w5');
-  for (const t of ['as soon as #3000 merges', 'as soon as CI is green', 'pending your review of the design', 'provided the tests pass', 'assuming CI is green', 'this evening', 'on Friday', 'next week', 'in two hours', 'subject to a second look by Ben', 'following the release', 'while CI is still red', 'eventually', 'at 6 pm', 'sobald CI fertig ist', 'overnight', '\u043ence #3000 merges', '(as soon as CI is green)', 'but no\u200bt now']) {
-    assert.equal(covers(`May I approve w5 ${t}?`, 'Yes', w5), false, t);
-    assert.equal(covers('May I approve w5?', `Yes, ${t}`, w5, false), false, `typed: ${t}`);
-    assert.equal(covers('What should happen with w5?', `Approve w5 ${t}`, w5), false, `option: ${t}`);
-  }
-  assert.equal(covers('This is for after #3000 merges. May I approve w5?', 'Yes', w5), false);
-  assert.equal(covers('May I deploy the portal?', 'Yes', DEPLOY, true, 'It goes out once #3000 is merged and Ben has tested it'), false, 'in the context');
-  assert.equal(cardCovers({ question: 'May I deploy the portal?', about: '', options: [{ label: 'Yes', description: 'The deploy starts once #3000 is merged' }, { label: 'No' }] }, 'Yes', true, DEPLOY), false, 'in the option');
-  assert.equal(cardCovers({ question: 'May I deploy the portal?', about: '', options: [{ label: 'Yes, now' }, { label: 'Yes, after lunch' }] }, 'yes', false, DEPLOY), false, 'which yes?');
-  const long = 'Approve w5, the big change to the belts and the inserters on the map of the main game, but only once Ben has read it';
-  const cut = checkAsk({ question: 'What should happen with w5?', options: [{ label: long }, { label: 'Leave it' }] });
-  assert.ok('ask' in cut);
-  assert.equal(cardCovers(cut.ask, cut.ask.options[0]!.label, true, w5), false, 'a label cut before its condition');
-  // The one fact a decision may wait for is the one the call waits for, and only its coming true.
-  for (const q of ['once w7 and w8 are both done', 'once Ben has signed off the design in w7', 'if w7 fails', 'once w8 is done']) assert.equal(covers(`May I approve w5 ${q}?`, 'Yes', { ...w5, also: ['w7'] }), false, q);
-});
-
-test('w11794: an action word that acts on something else allows nothing', () => {
-  const no: [string, string, GateNeed, string?][] = [
-    ['May I deploy the portal now, with the fix for w5?', 'Cancel', need('close_cancelled', 'w5')],
-    ['May I deploy the portal now?', 'Cancel', need('close_cancelled', 'w5'), 'w5 is merged and waits for this'],
-    ['Keep the w5 pull request open?', 'Close it', need('close_done', 'w5')],
-    ['The worker on w5 took a shortcut in the tests. Is that all right?', 'Accept', need('approve', 'w5')],
-    ['Do you want the blue logo of w5?', 'Reject it', need('decline', 'w5')],
-    ['May I approve it?', 'Yes', need('approve', 'w5'), 'The new logo is ready to look at'],
-    ['May I approve the request "Follow-up to w6, belts"?', 'Yes', need('approve', 'w6')],
-    ['May I drop w5 to low priority?', 'Yes', need('close_cancelled', 'w5')],
-    ['May I withdraw w5 from the merge queue?', 'Yes', need('close_cancelled', 'w5')],
-    ['May I close w5 pull request #3000 and open a fresh one?', 'Yes', need('close_done', 'w5')],
-    ['May I approve w5 spending of 40 dollars?', 'Yes', need('approve', 'w5')],
-    ['May I mark w5 tests as done?', 'Yes', need('close_done', 'w5')],
-    ['May I update the docs on how to deploy and restart the portal?', 'Yes', RESTART],
-    ['May I tell Ben to deploy and restart the portal?', 'Yes', RESTART],
-    ['May I file a request to check and close w5 as done?', 'Yes', need('close_done', 'w5')],
-    ['May I update the guide, deploy the portal part?', 'Yes', DEPLOY],
-    ['Deploy of the portal finished?', 'Yes', DEPLOY],
-    ['Restart the portal build?', 'Yes', RESTART],
-    ["May I give you a summary of what w5 changed in LothDesktop's main clone?", 'Yes', { ...need('main_clone', 'w5'), also: ['LothDesktop'] }],
-    ["May I let Ben know that w5 needs LothDesktop's main clone?", 'Yes', { ...need('main_clone', 'w5'), also: ['LothDesktop'] }],
-    ["May I let w5 work in m5's main clone?", 'Yes', { ...need('main_clone', 'w5'), also: ['LothDesktop'] }],
-  ];
-  for (const [q, said, n, about] of no) assert.equal(covers(q, said, n, true, about), false, `${q} ${said}`);
-  for (const said of ['soon', 'waiting', 'fix this', 'ok, waiting for the pull request', 'update', 'all in one go, today', 'Yes (this evening)', 'Yes “from Friday”']) assert.equal(covers('May I deploy the portal?', said, DEPLOY, false), false, said);
-});
+// ---- What the independent reviews of w11794 found, each a refusal that must stay ------------------------------------------
 
 test('w11794: whatever they write or click after it that is no plain yes takes the answer back; the free ops worker offers nothing then', (t) => {
   const after = (f: (x: ReturnType<typeof rig>) => void) => {
     const x = rig(t);
     x.answers(x.card(), 'Yes, deploy now');
     assert.ok(x.peek());
-    f(x);
     x.o.opsBusy(x.id, DEPLOY);
+    f(x);
     x.o.offerCards([x.id]);
     assert.equal(x.offers(), x.peek() ? 1 : 0);
     return !!x.peek();
   };
   for (const s of ['Nope', 'Hang on', 'Forget it', 'Scratch that', 'Leave it for now', 'Later please', 'Tomorrow instead', 'Do it this evening', '👎', "Let's skip the deploy", 'Postpone the deploy', 'Only after w5 is merged', 'w5 first, then deploy', 'Changed my mind', "Don't do anything until I am back"]) assert.equal(after((x) => x.says(s)), false, s);
-  for (const s of ['Yes', 'Thanks', 'How is biscuit?', 'The map page is slow to open on my phone']) assert.equal(after((x) => x.says(s)), true, s);
+  for (const s of ['Yes', 'Thanks', 'How is biscuit?']) assert.equal(after((x) => x.says(s)), true, s);
   const later = (question: string, label: string) => after((x) => x.answers(x.card({ question, about: 'Some portal fixes', options: [{ label, description: '' }, { label: 'Something else', description: '' }] }), label));
-  for (const [q, a] of [['Should I hold the portal deploy until CI is green?', 'Yes'], ['Should the portal deploy wait for w5?', 'Yes, that is better'], ['When should the portal deploy go out?', 'At nine'], ['When should the portal deploy go out?', 'Tomorrow morning'], ['May I deploy the portal now, all of it?', 'No']] as const) assert.equal(later(q, a), false, `${q} ${a}`);
+  for (const [q, a] of [['Should I hold the portal deploy until CI is green?', 'Yes'], ['Should the portal deploy wait for w5?', 'Yes, that is better'], ['When should the portal deploy go out?', 'At nine'], ['When should the portal deploy go out?', 'Tomorrow morning'], ['May I deploy the portal now, all of it?', 'No'], ['What should I do about the portal deploy?', 'Let Ben test it']] as const) assert.equal(later(q, a), false, `${q} ${a}`);
   assert.equal(later('May I close w9 as done?', 'No'), true, 'a no to something else');
   const thumb = (text: string) => after((x) => x.o.react(x.id, x.store.append(x.id, { kind: 'assistant', text }).seq, '👎', true, LOTH));
   assert.equal(thumb('I deploy the portal as soon as the ops worker is free.'), false, 'a 👎 on it');
   assert.equal(thumb('The map of w9 is blue.'), true, 'a 👎 on something else');
 });
 
-test('w11794: one answer does one job once, however the call orders its requests', (t) => {
+test('w11794: one answer does its job once, and only in the words on the card', (t) => {
   const x = rig(t);
-  x.answers(x.card({ question: 'May I have the ops worker clean up the machines of w5 and w6?', options: [{ label: 'Yes', description: '' }, { label: 'No', description: '' }] }), 'Yes');
-  assert.ok(x.o.reactionCovers(x.id, need('job', 'w5', 'w6')));
-  assert.equal(x.o.reactionCovers(x.id, need('job', 'w6', 'w5')), undefined);
+  const text = 'Clean up the old builds of w5 and w6';
+  x.answers(x.card({ question: 'May I have the old builds of w5 and w6 cleaned up?', options: [{ label: 'Yes', description: '', allows: `job: ${text}` }, { label: 'No', description: '' }] }), 'Yes');
+  const job = (text: string, ...refs: string[]): GateNeed => ({ verb: 'job', refs, text });
+  assert.equal(x.peek(job(`${text}, and update m5`, 'w5')), undefined);
+  assert.equal(x.peek(job('Clean up', 'w5', 'w6')), undefined);
+  assert.ok(x.o.reactionCovers(x.id, job(text, 'w5', 'w6')));
+  assert.equal(x.o.reactionCovers(x.id, job(text, 'w6', 'w5')), undefined);
+});
+
+test('w11794: a free ops worker offers only what it refused as busy, with all the card said', (t) => {
+  const x = rig(t);
+  const seq = x.card();
+  x.answers(seq, 'Yes, deploy now');
+  x.o.offerCards([x.id]);
+  assert.equal(x.offers(), 0, 'nobody tried');
+  x.o.opsBusy(x.id, RESTART);
+  x.o.offerCards([x.id]);
+  assert.equal(x.offers(), 0, 'what no card covers is not offered');
+  x.o.opsBusy(x.id, DEPLOY);
+  x.o.reactionCovers(x.id, DEPLOY);
+  x.o.offerCards([x.id]);
+  assert.equal(x.offers(), 0, 'done meanwhile');
+});
+
+test('w11794: a deploy done for someone else spends every waiting yes to one', (t) => {
+  const x = rig(t);
+  x.answers(x.card(), 'Yes, deploy now');
+  const ben = x.o.personalFor(BEN);
+  x.o.cardSpent(ben.info.id, RESTART);
+  assert.ok(x.peek());
+  x.o.cardSpent(ben.info.id, DEPLOY);
+  assert.equal(x.peek(), undefined);
+});
+
+test('w11794: text below the quoted card that is no note of FF Factory makes it no answer', (t) => {
+  const x = rig(t);
+  const seq = x.card();
+  x.says(`${replyText('Yes, deploy now', x.quote(seq))}\n\nbut only after Ben has tested it`);
+  assert.equal(x.peek(), undefined);
+});
+
+test('w11794: a decision that waits for a fact takes only that fact', (t) => {
+  const x = rig(t);
+  x.answers(x.card({ question: 'May I approve w5, the belt fix, once its pull request is merged?', options: [{ label: 'Yes', description: '', allows: 'approve w5 when pr_merged Final-Factory/ffu#12' }, { label: 'No', description: '' }] }), 'Yes');
+  const w5 = need('approve', 'w5');
+  const when = { kind: 'pr_merged' as const, ref: 'Final-Factory/ffu#12' };
+  for (const n of [w5, { ...w5, when: { ...when, kind: 'pr_closed' as const } }, { ...w5, when: { ...when, ref: 'Final-Factory/ff-factory#12' } }]) assert.equal(x.peek(n), undefined, JSON.stringify(n));
+  assert.ok(x.peek({ ...w5, when, also: [when.ref] }));
 });
 
 test('w11794: words typed after a click on a worker\'s card stop it from being recorded', async (t) => {
@@ -395,4 +414,12 @@ test('w11794: a question on what cannot be undone, or with another number or "no
   assert.equal(sameQuestion(card('The map is ready for a look'), card('The map can be looked at')), true);
   for (const [a, b] of [['It has 12 belts', 'It has 12000 belts'], ['The map is ready', 'The map is not ready'], ['It is on the test server', 'It is on the live server'], ['The files are backed up', 'The files are gone']]) assert.equal(sameQuestion(card(b!), card(a!)), false, b);
   assert.equal(sameQuestion(card('Old saves are left', 'Should we delete the old player saves here?'), card('Some are left', 'Should we delete the old player saves here?')), false);
+});
+
+test('w11794: a yes or no question with other facts beside it is a new one', () => {
+  const card = (question: string, about: string) => ({ question: 'Decide this', about, asks: [{ question, about: '', options: [{ label: 'Yes', description: '' }, { label: 'No', description: '' }] }] }) as unknown as WorkNeedsYou;
+  for (const [q, a, b] of [['Should the old map server be switched off this week?', 'Nobody uses the old server', 'Everybody still uses the old server'], ['May the workers on biscuit move over today?', 'The workers there are idle', 'The workers there are busy'], ['Is the blue map colour good enough for testers?', 'Few testers disliked it', 'Most testers disliked it']]) {
+    assert.equal(sameQuestion(card(q!, b!), card(q!, a!)), false, q);
+    assert.equal(sameQuestion(card(q!, a!), card(q!, a!)), true, q);
+  }
 });

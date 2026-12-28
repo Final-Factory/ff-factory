@@ -1,285 +1,196 @@
-// A person's answer to their orchestrator's own card (ask_person), as their own words for what that card asked (w11794;
-// docs/orchestrators.md, "An answer to a card is the person's own answer"). Pure text rules: the server
-// (Orchestrators.cardAnswers) finds the card and the answer in the transcript and asks here whether they cover a call.
-//
-// The answer may be short ("Yes, deploy now"): what it allows is read from the card, never from the call. The card must
-// propose the action in one of a few known shapes, and any word that is not known refuses: a list of what is dangerous to
-// let through would never be whole. A refusal costs a second question; the person's own turn, a quote of four words and a
-// reaction still pass as before.
-import type { Ask } from './ask.ts';
-import { mentions, sentencesOf, startsPortalOf, type GateNeed, type GateVerb } from './reactionGrant.ts';
+// What a person's answer to their orchestrator's card lets it do (w11794; docs/orchestrators.md, "An answer to a card is the
+// person's own answer"). Nothing is guessed from the card's prose: an option says in its `allows` field, in one of a few fixed
+// forms, what choosing it lets the orchestrator do, FF Factory writes that on the card in its own words (allowsLine, which
+// shared/ask.ts puts in the option's description), and the answer covers exactly that call. Pure text rules, no server.
+import { conditionName, parseCondition } from './conditional.ts';
+import { mentions, type GateNeed } from './reactionGrant.ts';
+import { VOICE_LINE } from './replies.ts';
 
-type CardText = Pick<Ask, 'question' | 'about'> & { options?: readonly { label: string; description?: string }[] };
+/** The longest ops job a card may allow: the person reads it whole on the card. */
+export const JOB_CHARS = 200;
+export const ALLOWS_CHARS = JOB_CHARS + 10;
+/** An option of a card that names such an action and yet allows none says so with this. */
+export const ALLOWS_NOTHING = 'nothing';
+export const ALLOWS_FORMS =
+  '"deploy", "restart", "approve w5", "decline w5", "close_done w5", "close_cancelled w5" (each of these four also with " when pr_merged owner/repo#12", " when pr_closed owner/repo#12" or " when request_done w7"), "main_clone w5 <machine>", "cell_start <project id>", "approve_delegation <id>", or "job: <the exact ops worker message>"';
 
-/** Words that turn an answer or a question into a no, a wait or a condition. */
-const HOLDS =
-  /\b(?:not|no|nope|nah|never|nothing|none|cannot|without|unless|until|till?|before|after|afterwards|once|when|whenever|whether|if|instead|rather|later|soon|eventually|tomorrow|tonight|overnight|evening|morning|afternoon|night|noon|midnight|weekend|(?:mon|tues|wednes|thurs|fri|satur|sun)days?|minutes?|mins?|hours?|days?|weeks?|months?|next|first|wait\w*|hold|skip|delay|postpone|pause|stop|leave|keep|but|except|only|while|during|upon|following|pending|provided|providing|assuming|subject|depend\w*|conditional\w*|contingent|don['’]?t|won['’]?t|can['’]?t|shouldn['’]?t|isn['’]?t)\b|n['’]t\b|\bat\s+\d/i;
-/** Beside the question: words that always tie the action to something, and words that do in a sentence on how it runs. */
-const TIED = /\b(?:unless|until|till|as\s+soon\s+as|provided|providing|assuming|pending|subject\s+to|contingent|conditional\w*|depend(?:s|ing)?\s+on|tomorrow|tonight|this\s+(?:evening|afternoon|weekend)|on\s+hold|not\s+before|but\s+only|only\s+(?:if|when|once|after)|(?:ask|wait|check)\b[^.!?]*\bfirst)\b/i;
-const MAYBE = /\b(?:if|when|whenever|after|before|later|only|waits?\s+for|in\s+(?:\S+\s+){1,3}(?:minutes?|hours?|days?|weeks?)|once(?!\s*(?:$|[,.;)]|(?:and|or|for|per|more|a)\b)))\b/i;
-const RUNS = /\b(?:goes?|going|starts?|begins?|happens?|runs?|will|waits?|should|must|deploys?|ships?|lands?|approv\w*|this\s+is)\b/i;
-/** "after the deploy", "when it is back": what the action itself does, no condition on it. */
-const EFFECT = /\b(?:after|during|while|when)\s+(?:the\s+(?:deploy|restart|portal)\b|it\s+(?:is\s+back|restarts)\b)/gi;
-/** A later message with one of these takes an answer back. */
-const TAKES_BACK = /\b(?:no|nope|nah|nein|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|do\s+not|instead|actually|changed?|rethink|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|leave\s+it|not\s+(?:yet|now|today))\b/i;
-const CANCELS = /^(?:cancel\w*|drop\w*|withdrawn?|abandoned|duplicate|obsolete|won't\s+do|not\s+needed)$/i;
-const DONE = /^(?:done|handled|finished|complete|completed|resolved)$/i;
+const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
+const WHAT: Record<string, string> = { approve: 'approve', decline: 'decline', close_done: 'close as done:', close_cancelled: 'cancel:' };
 
-const YES = /^(?:(?:yes|yep|yeah|yup|ok|okay|sure|approved|agreed|please|go ahead|do it|go for it|go|sounds good)\b[\s,.!:;–—-]*(?:and\s+)?)+/i;
-const LEAD = /(?:^|[,;:]\s+(?:so\s+|and\s+)?|^(?:so|and)\s+)(?:(?:may|shall|should|can|could)\s+i|(?:do\s+you\s+)?want\s+me\s+to|would\s+you\s+like\s+me\s+to|(?:is\s+it\s+)?ok(?:ay)?\s+(?:if\s+i|to))\s+(?:(?:now|just|also|please|go\s+ahead\s+and)\s+)*/gi;
-
-/** The words that name each action, as they stand right after the offer. */
-const ACTIONS: Record<string, GateVerb[]> = {
-  approve: ['approve', 'approve_delegation'],
-  accept: ['approve', 'approve_delegation'],
-  decline: ['decline'],
-  reject: ['decline'],
-  close: ['close_done', 'close_cancelled'],
-  mark: ['close_done'],
-  cancel: ['close_cancelled'],
-  drop: ['close_cancelled'],
-  withdraw: ['close_cancelled'],
-  deploy: ['deploy'],
-  redeploy: ['deploy'],
-  put: ['deploy'],
-  restart: ['restart'],
-  // Not gates: they end the words of the action before them, and nothing after them is read.
-  start: [],
-  merge: [],
-  delete: [],
-  remove: [],
-  file: [],
-  stop: [],
-  reopen: [],
-  tell: [],
-  send: [],
-  update: [],
-};
-const JOINS = new Set(['and', 'then', 'also', ',', '&', '+', ';']);
-const GLUE = new Set(['the', 'request', 'requests', 'work', 'intake', 'item', 'items', 'both', 'and', ',', '&', '+', 'delegation', 'delegations', 'now', 'please']);
-const PRONOUNS = new Set(['it', 'this', 'that', 'them', 'these', 'those']);
-const words = (s: string) => new Set(s.split(' '));
-/** All a portal deploy may say about itself: any other word may name another thing ("the map", "Steam", "the script"). */
-const DEPLOY_WORDS = words(
-  "the a an our your this that these those it them all of to in with and for , & + now today today's finished merged ready waiting latest newest current new portal portal's ff factory factory's fixes fix changes change updates version build main code work commits commit pr prs pull request requests live right away one single go deploy restart please again",
-);
-const RESTART_WORDS = words("the our ff factory portal now today please again right away one go and ,");
-/** What a bare yes may add to the action it repeats, and what it may add on a portal deploy. */
-const FILLER = new Set([...PRONOUNS, ...words('yes the both , & + and now please do go ahead all right away today thanks thank you')]);
-const LIVE_FILLER = words('put live portal fixes changes in one deploy');
-
-const tokensOf = (s: string) => s.toLowerCase().replace(/’/g, "'").match(/[\p{L}\p{N}_.-]+\/[\p{L}\p{N}_.-]+#\d+|#?[\p{L}\p{N}](?:[\p{L}\p{N}'_-]*[\p{L}\p{N}])?|[,;&+]/gu) ?? [];
-const isRef = (t: string) => /^w\d+$/.test(t) || /#\d+$/.test(t);
-/** The sentence without what stands in brackets or quotes (a title), which names no action; a colon or a dash reads as a comma. */
-const bare = (s: string) => s.replace(/\([^()]*\)|["“][^"“”]*["”]/g, ' ').replace(/\s*:\s+|\s+[–—-]\s+|\s*—\s*/g, ' , ');
-/** Without a title right after the request it names: words in it hold nothing back. */
-const untitled = (s: string) => s.replace(/\b(w\d+)(?:\s*[,:]?\s*["“][^"“”]*["”]|\s*\(["“][^"“”]*["”]\))/gi, '$1');
-/** Letters of another alphabet that look alike, invisible characters and other question marks hide words from these rules. */
-const odd = (s: string) => /\p{Cf}|？/u.test(s.replace(/\u200D|\uFE0F/g, '')) || /[^\P{L}\p{Script=Latin}]/u.test(s) || /\p{L}\u200D|\u200D\p{L}/u.test(s);
-
-/** Every request `text` names, with those the call names. */
-function named(text: string, refs: readonly string[]): Set<string> {
-  return new Set([...tokensOf(text).filter((t) => /^w\d+$/.test(t)), ...refs.filter((r) => mentions(text, r)).map((r) => r.toLowerCase())]);
-}
-/** Whether `s` names every one of `refs` and no other request. */
-function onlyRefs(s: string, refs: readonly string[]): boolean {
-  const all = named(s, refs);
-  return refs.every((r) => all.has(r)) && all.size === refs.length;
-}
-
-const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-/**
- * `s` without the one condition the call itself waits for ("once w7 is merged"), or undefined when it does not say exactly
- * that: two facts, a failure or a person's word is more than the call waits for.
- */
-function withoutFact(s: string, also: readonly string[]): string | undefined {
-  if (also.length !== 1) return undefined;
-  const pr = /#\d+$/.exec(also[0]!)?.[0];
-  const ref = [also[0]!, ...(pr ? [pr] : [])].map(escaped).join('|');
-  const re = new RegExp(`,?\\s+(?:once|when|after|if)\\s+(?:the\\s+)?(?:pull\\s+request\\s+|pr\\s+)?(?:${ref})(?:\\s+(?:is|has|gets?))?(?:\\s+been)?(?:\\s+(?:merged|merges|done|closed|closes|finished|finishes|live|lands|landed|deployed|complete|completes))?(?=\\s*[?.!]*$)`, 'i');
-  return re.test(s) ? s.replace(re, '') : undefined;
-}
-
-/** One action's words after its verb: the requests it names, whether it says "it", and whether its end is one this knows. */
-function objects(verb: string, after: readonly string[], refs: readonly string[]) {
-  const has = new Set<string>();
-  let it = false;
-  let i = 0;
-  for (; i < after.length; i++) {
-    const t = after[i]!;
-    if (isRef(t) || refs.includes(t)) has.add(t);
-    else if (PRONOUNS.has(t)) it = true;
-    else if (!GLUE.has(t)) break;
-  }
-  const tail = after.slice(i).filter((t, n, all) => !(n === all.length - 1 && JOINS.has(t)));
-  // ", the belt fix from FFBox": what the request is.
-  const told = after[i - 1] === ',' && has.size > 0 && /^(?:a|an|its)$/.test(tail[0] ?? '') && !tail.includes(',');
-  const theTold = i >= 2 && after[i - 1] === 'the' && after[i - 2] === ',' && has.size > 0 && !tail.includes(',');
-  const as = tail[0] === 'as' ? tail.slice(1).filter((t) => t !== 'a' && t !== 'now').join(' ') : undefined;
-  const cancels = as !== undefined && CANCELS.test(as);
-  const done = as !== undefined && DONE.test(as);
-  const closes = verb === 'close' || verb === 'mark';
-  const ok = told || theTold || !tail.length || (closes && (cancels || done));
-  return { has, it, ok, last: told || theTold, cancels, done };
-}
-
-/** Whether a portal deploy's or restart's words are all about the portal. */
-const portalWords = (verb: string, after: readonly string[]) =>
-  verb === 'restart'
-    ? after.includes('portal') && after.every((t) => RESTART_WORDS.has(t))
-    : (verb !== 'put' || after.includes('live')) && after.some((t) => t === 'portal' || t === "portal's") && after.every((t) => DEPLOY_WORDS.has(t) || isRef(t) || /^\d+$/.test(t));
-
-/**
- * Whether `s` proposes `need` right after an offer ("May I …") or as its first word. Each action before it must be one this
- * reads whole, so nothing it stands inside of ("update the guide on how to deploy and restart …") counts. `it`: the
- * requests an "it" means.
- */
-function offers(s: string, need: GateNeed, it: ReadonlySet<string>): boolean {
-  const refs = (need.refs ?? []).map((r) => r.toLowerCase());
-  if (need.verb === 'cell_start') return startsPortalOf(s, need.refs ?? []);
-  const leads = [...s.matchAll(LEAD)];
-  if (leads.length > 1) return false;
-  const rest = leads.length ? s.slice(leads[0]!.index + leads[0]![0].length) : s;
-  if (need.verb === 'main_clone') {
-    const machine = need.also?.length === 1 ? escaped(need.also[0]!) : '';
-    if (!machine || refs.length !== 1 || leads.length !== 1) return false;
-    const who = `(?:let|allow|give|grant)\\s+(?:(?:the\\s+)?workers?\\s+(?:on|of)\\s+)?${escaped(refs[0]!)}(?:['’]s\\s+workers?)?`;
-    const use = '(?:to\\s+)?(?:(?:use|edit|change|enter|work\\s+in(?:side)?|access(?:\\s+to)?)\\s+)?';
-    const clone = `(?:${machine}['’]s\\s+main[\\s_-]clone|(?:the\\s+)?main[\\s_-]clone(?:\\s+access)?\\s+(?:on|of|at)\\s+${machine})(?:\\s+access)?`;
-    return new RegExp(`^${who}\\s+${use}${clone}(?:\\s+now)?[\\s?.!]*$`, 'i').test(rest);
-  }
-  if (need.verb === 'job') return leads.length === 1 && refs.length > 0 && /^(?:have|ask|let|get|send|tell|give)\s+(?:the\s+)?(?:ops|orchestration)\s+worker\b/i.test(rest) && onlyRefs(rest, refs);
-  const all = tokensOf(bare(rest));
-  // The clauses: an action word counts where an action can start, so "in one deploy" starts none.
-  const starts = all.flatMap((t, i) => (Object.hasOwn(ACTIONS, t) && (i === 0 || JOINS.has(all[i - 1]!)) ? [i] : []));
-  if (starts[0] !== 0) return false;
-  for (const [n, at] of starts.entries()) {
-    const verb = all[at]!;
-    const verbs = ACTIONS[verb]!;
-    if (!verbs.length) return false;
-    let after = all.slice(at + 1, starts[n + 1] ?? all.length);
-    // "deploy and restart the portal": the first has the second's object.
-    if (after.every((t) => JOINS.has(t)) && starts[n + 1] !== undefined) after = all.slice(starts[n + 1]! + 1, starts[n + 2] ?? all.length);
-    while (after.length && JOINS.has(after.at(-1)!)) after = after.slice(0, -1);
-    const portal = verbs.includes('deploy') || verbs.includes('restart');
-    if (portal) {
-      if (!portalWords(verb, after)) return false;
-      // "Deploy the portal finished?" asks how it went.
-      if (!leads.length && (!/^(?:the|now|portal|today's|these|all|it|our)$/.test(after[0]!) || /^(?:finished|merged|ready|done|live|today)$/.test(after.at(-1)!) && verb !== 'put')) return false;
-      if (verbs.includes(need.verb)) return !refs.length;
-      continue;
+/** What an option's `allows` says, or why it says nothing FF Factory knows. */
+export function parseAllows(raw: string): { need?: GateNeed; does: string } | { problem: string } {
+  const s = flat(raw);
+  const bad = { problem: `allows: "${s.slice(0, 80)}" is none of the known forms: ${ALLOWS_FORMS}, or "${ALLOWS_NOTHING}"` };
+  // Only plain visible characters: what the person reads is what is compared.
+  if (!s || /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u.test(s)) return bad;
+  if (s === ALLOWS_NOTHING) return { does: '' };
+  if (s === 'deploy') return { need: { verb: 'deploy' }, does: 'deploy the FF Factory portal' };
+  if (s === 'restart') return { need: { verb: 'restart' }, does: 'restart the FF Factory portal' };
+  const job = /^job: (.+)$/.exec(s)?.[1];
+  if (job) return job.length > JOB_CHARS ? { problem: `allows: a job is at most ${JOB_CHARS} characters, since your person reads it whole; ask in their own turn for a longer one` } : { need: { verb: 'job', text: job }, does: `send the ops worker exactly this: "${job}"` };
+  let m = /^(approve|decline|close_done|close_cancelled) (w\d+)(?: when (pr_merged|pr_closed|request_done) (\S+))?$/i.exec(s);
+  if (m) {
+    const [verb, ref] = [m[1]!.toLowerCase() as 'approve', m[2]!.toLowerCase()];
+    if (!m[3]) return { need: { verb, refs: [ref] }, does: `${WHAT[verb]} ${ref}` };
+    try {
+      const when = parseCondition({ [m[3].toLowerCase()]: m[4]! }, ref);
+      return { need: { verb, refs: [ref], when }, does: `${WHAT[verb]} ${ref} when ${conditionName(when)}` };
+    } catch (e) {
+      return { problem: `allows: ${(e as Error).message}` };
     }
-    const o = objects(verb, after, refs);
-    if (!o.ok || (!o.has.size && !(o.it && it.size))) return false;
-    const has = o.has.size ? o.has : it;
-    if (verbs.includes(need.verb) && refs.length && refs.every((r) => has.has(r))) {
-      const cancels = verbs.length === 1 ? need.verb === 'close_cancelled' : o.cancels;
-      if (need.verb === 'close_cancelled' ? cancels : need.verb === 'close_done' ? !cancels && (verb !== 'mark' || o.done) : true) return true;
-    }
-    if (o.last) return false;
   }
-  return false;
+  m = /^main_clone (w\d+) ([\w.-]+)$/i.exec(s);
+  if (m) return { need: { verb: 'main_clone', refs: [m[1]!.toLowerCase()], also: [m[2]!] }, does: `let ${m[1]!.toLowerCase()} work in the main clone on ${m[2]}` };
+  m = /^cell_start ([\w-]+)$/.exec(s);
+  if (m) return { need: { verb: 'cell_start', refs: [m[1]!] }, does: `start the portal of project ${m[1]}` };
+  m = /^approve_delegation ([\w-]+)$/.exec(s);
+  if (m) return { need: { verb: 'approve_delegation', refs: [m[1]!] }, does: `approve delegation ${m[1]}` };
+  return bad;
 }
 
-/** Whether words beside the question tie the action to something the call would not wait for. */
-const tied = (text: string) => sentencesOf(text.replace(EFFECT, ' ')).some((s) => TIED.test(s) || (MAYBE.test(s) && RUNS.test(s)));
+/** One call, whole: the action, what it names, the fact it waits for, a job's text. Two calls with the same key are the same call. */
+export function needKey(n: GateNeed): string {
+  const all = (xs?: readonly string[]) => [...new Set((xs ?? []).map((x) => x.toLowerCase()))].sort().join(',');
+  const parts = n.verb === 'job' ? [flat(n.text ?? '')] : [all(n.refs), n.when ? `${n.when.kind} ${n.when.ref.toLowerCase()}` : all(n.also)];
+  return [n.verb, ...parts].join(' ').trim();
+}
 
-/** Whether the card's question is one offer of `need`: its last sentence, the only one that asks, with no choice left in it. */
-function asks(ask: CardText, need: GateNeed, fact: boolean): boolean {
-  const sentences = sentencesOf(ask.question);
-  let last = sentences.at(-1);
-  if (!last?.endsWith('?') || sentences.filter((s) => s.includes('?')).length !== 1) return false;
-  if (sentences.slice(0, -1).some((s) => TIED.test(s) || MAYBE.test(s) || /\bnot\b|n['’]t\b/i.test(s)) || tied(ask.about ?? '')) return false;
-  if (fact) {
-    const without = withoutFact(last, need.also!);
-    if (without === undefined) return false;
-    last = `${without}?`;
+/** The line FF Factory adds to an option that allows something, as the person sees it on the card. */
+export function allowsLine(raw: string | undefined): string {
+  const a = raw === undefined ? undefined : parseAllows(raw);
+  return a && 'need' in a && a.need ? `Lets your orchestrator do this once, within 2 hours: ${a.does}${/["”]$/.test(a.does) ? '' : '.'}` : '';
+}
+
+/** The card in its asker's own words, for the checks on how it is written: FF Factory's line names requests by id on purpose. */
+export function withoutAllows<A extends { options: readonly { description: string; allows?: string }[] }>(ask: A): A {
+  return { ...ask, options: ask.options.map((o) => ({ ...o, description: o.description.replace(allowsLine(o.allows), '').trim() })) };
+}
+
+/** What choosing `option` allows, if anything. */
+export function allowed(option: { allows?: string } | undefined): GateNeed | undefined {
+  const a = option?.allows === undefined ? undefined : parseAllows(option.allows);
+  return a && 'need' in a ? a.need : undefined;
+}
+
+type Card = { question: string; about?: string; options: readonly { label: string; description?: string; allows?: string; recommended?: boolean }[] };
+
+/** Words that tie an action to a fact or a time. The line on the card says "within 2 hours", so nothing beside it may say otherwise. */
+const TIES =
+  /\b(?:(?:once|after|until|unless|if|when|whenever|before|while|till)\s+\S|as\s+soon\s+as|the\s+moment|provided|providing|assuming|pending|subject\s+to|depend\w*|waits?\s+for|later|tomorrow|tonight|(?:this|in\s+the|friday|monday)\s+(?:morning|afternoon|evening)|overnight|weekend|(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day|next\s+(?:week|month)|not\s+yet|starts?\s+at|at\s+(?:\d|noon|midnight|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b))|\b(?:don['’]?t|do\s+not|never)\b/i;
+/** A card whose question or answers are about one of these actions. */
+const GATED = [
+  /\b(?:re-?)?(?:deploy|start)\w*\b[^.?!]*\bportal\b|\bportal\b[^.?!]*\b(?:(?:re-?)?deploy\w*|restart\w*|live)\b|\blive\b[^.?!]*\bportal\b/i,
+  /^(?:yes,?\s+)?(?:deploy|restart)\b/i,
+  /\b(?:approve|decline|reject|close|cancel)\s+(?:it\s+)?w\d+\b/i,
+];
+
+/** Why a card may not go out as it is because of what its options allow, or undefined. `words` drops the stills from a text. */
+export function allowsRefusal(ask: Card, words: (s: string) => string = (s) => s): string | undefined {
+  const giving = ask.options.filter((o) => allowed(o));
+  for (const o of giving) {
+    const need = allowed(o)!;
+    const beside = [o.label, words(o.description ?? '').replace(allowsLine(o.allows), ''), words(ask.question), ask.about ?? ''];
+    const missing = (need.refs ?? []).filter((r) => !beside.some((t) => mentions(t, r)));
+    if (missing.length) return `"${o.label}" allows "${o.allows}", and the card nowhere says what ${missing.join(' and ')} is. Name it in the question with what it is about.`;
+    const tie = need.when ? undefined : beside.map((t) => TIES.exec(t)?.[0]).find(Boolean);
+    if (tie) return `"${o.label}" allows "${o.allows}" right away, but the card also says "${flat(tie)}", which reads as a condition or another time. Say it without that, or leave out allows and ask when it is time${need.verb.startsWith('close') || need.verb === 'approve' || need.verb === 'decline' ? ' (or give the fact it waits for: "approve w5 when pr_merged owner/repo#12")' : ''}.`;
   }
-  last = untitled(last);
-  if (/\bor\b/i.test(last) || HOLDS.test(last)) return false;
-  // An "it" is the one request the person can read on the card, outside a title; of several it is not clear which.
-  const one = named(bare(`${ask.question}\n${ask.about ?? ''}`), need.refs ?? []);
-  return offers(last, need, one.size === 1 ? one : new Set());
+  if (ask.options.some((o) => o.allows !== undefined)) return undefined;
+  if (![words(ask.question), ...ask.options.map((o) => o.label)].some((t) => GATED.some((g) => g.test(t)))) return undefined;
+  return `This card asks for something that needs your person's own words, and no answer says what it lets you do, so a yes would not count as theirs in a later turn. Give the option that does it allows: ${ALLOWS_FORMS}. FF Factory shows it on the card. If no answer is meant to let you do such a thing, give one allows: "${ALLOWS_NOTHING}".`;
 }
 
-/**
- * Whether the answer `said` (the option clicked, `chosen`, or typed words) to `ask` allows `need`. A yes, or one that only
- * repeats the action, allows what the card's one question offers; an option that says more is judged by its own words alone,
- * so "Yes, close w6 only" never closes the w5 its question also named.
- */
-export function cardCovers(ask: CardText, said: string, chosen: boolean, need: GateNeed): boolean {
-  let answer = said.replace(/\s+/g, ' ').replace(/\s*\(recommended\)\s*$/i, '').trim();
-  const option = chosen ? ask.options?.find((o) => o.label === said) : undefined;
-  // A label FF Factory cut ends in "…": its last words, a condition perhaps, are not in it.
-  if (!answer || /[?()[\]{}"“”„«»]|…|\.\.\.\s*$/.test(answer) || [ask.question, ask.about ?? '', answer, option?.description ?? ''].some(odd)) return false;
-  // Any emoji but a yes says something this does not read ("ok 👎").
-  if (/\p{Extended_Pictographic}/u.test(answer.replace(/👍|✅/gu, ''))) return false;
-  answer = answer.replace(/👍|✅/gu, ' ').trim() || 'yes';
-  if (tied(option?.description ?? '')) return false;
-  // The fact a decision waits for stands in the answer or in the question.
-  let fact = need.verb !== 'main_clone' && !!need.also?.length;
-  if (fact) {
-    const without = withoutFact(answer, need.also!);
-    if (without !== undefined) [answer, fact] = [without, false];
-  }
-  if (HOLDS.test(answer)) return false;
-  // A typed yes to a card with several yeses, or with a yes that is tied to something, does not say which.
-  if (!chosen && ask.options?.some((o) => YES.test(o.label) && !cardCovers(ask, o.label, true, need))) return false;
-  const yes = YES.test(answer);
-  const rest = answer.replace(YES, '').replace(/[\s.!]+$/, '');
-  const said1 = tokensOf(rest);
-  const refs = (need.refs ?? []).map((r) => r.toLowerCase());
-  const acts = (t: string) => Object.hasOwn(ACTIONS, t) && ACTIONS[t]!.includes(need.verb);
-  const plain = said1.every((t) => FILLER.has(t) || acts(t) || refs.includes(t) || (need.verb === 'deploy' && LIVE_FILLER.has(t)) || (need.verb === 'restart' && t === 'portal'));
-  const names = said1.some((t) => refs.includes(t));
-  if (plain && (yes || said1.some(acts)) && (!names || onlyRefs(rest, refs)) && asks(ask, need, fact)) return true;
-  if (!chosen || !rest || fact || tied(ask.about ?? '')) return false;
-  const own = need.verb === 'cell_start' || need.verb === 'job' || need.verb === 'main_clone' ? `May I ${rest}` : rest;
-  if (offers(own, need, new Set())) return true;
-  // "Decline it" where the question asks to approve that one request.
-  return need.verb === 'decline' && /^(?:decline|reject)(?:\s+(?:it|this|that|the request))?$/i.test(rest) && asks(ask, { verb: 'approve', refs: need.refs }, false);
-}
+const tokensOf = (s: string): string[] => s.toLowerCase().replace(/’/g, "'").match(/[\p{L}\p{N}][\p{L}\p{N}'_-]*/gu) ?? [];
+const set = (s: string) => new Set(s.split(' '));
+const YES = set('yes yep yeah yup ok okay sure ja approved agreed');
+const FILL = set('please now go ahead do it that this thanks thank you danke and of course sounds good to me fine great perfect');
+/** Other everyday words for a deploy. */
+const LIVE = set('ship live put them out');
+const ACTS = set('deploy restart approve decline close cancel start put ship send');
+/** A typed text with FF Factory's note that it was dictated taken off. */
+const typedOf = (s: string) => flat(s.replace(VOICE_LINE, ' ').replace(/^\s*\[voice:[^\]\n]*\]\s*/, ''));
+const YES_PHRASE = /^(?:go ahead|go for it|do it|do that|please do|of course|sounds good|(?:yes|ok|okay|sure),? you (?:can|may))\b/i;
 
-/** Whether words are about what `need` is, so that they may take an answer for it back. */
-export function touches(about: string, need: GateNeed): boolean {
-  if (/\b(?:everything|anything|all of (?:it|that|them))\b/i.test(about)) return true;
-  if (need.refs?.length) return need.refs.some((r) => mentions(about, r));
-  return /\b(?:re)?deploy|\brestart|\bportal\b|\blive\b/i.test(about);
-}
-
-/** Whether an answer says no more than yes, or thanks. */
-const agrees = (typed: string) => {
-  const rest = typed.replace(/👍|✅/gu, ' ').trim().replace(YES, '');
-  return !/\p{Extended_Pictographic}/u.test(rest) && !HOLDS.test(rest) && tokensOf(rest).every((t) => FILLER.has(t) || LIVE_FILLER.has(t));
-};
-
-/**
- * Whether a later message of the person's own typing takes back what they answered for `need` before it. When in doubt it
- * does: only a yes, a plain question, or words clearly about something else leave the answer standing.
- */
-export function revokes(typed: string, need: GateNeed): boolean {
-  const s = typed.replace(/\s+/g, ' ').trim();
-  if (agrees(s)) return false;
-  if (touches(s, need) || TAKES_BACK.test(s)) return true;
-  const holds = HOLDS.test(s);
-  if (/\?\s*$/.test(s)) return holds && /\b(?:it|this|that|them)\b/i.test(s);
-  if (tokensOf(s).some(isRef)) return holds;
-  return tokensOf(s).filter((t) => /[\p{L}\p{N}]/u.test(t)).length < 6 || (holds && /\b(?:it|this|that|them)\b/i.test(s));
-}
-
-/** Whether the answer to another card, a later one, takes back what `need` was allowed by: it is about it and is no plain go. */
-export function cardRevokes(asked: string, answer: string, need: GateNeed): boolean {
-  return touches(`${asked}\n${answer}`, need) && [asked, answer].some((s) => HOLDS.test(s) || TAKES_BACK.test(s));
+/** The yes at the start of a typed text and what it says beyond that, or undefined when it has anything but plain words. */
+function read(typed: string): { yes: boolean; rest: string[] } | undefined {
+  const s = typedOf(typed).replace(/👍|✅/gu, ' yes ').trim();
+  if (!s || /[^\p{Script=Latin}\p{Nd}\s.,!'’-]/u.test(s)) return undefined;
+  const phrase = YES_PHRASE.exec(s)?.[0];
+  const all = tokensOf(phrase ? s.slice(phrase.length) : s);
+  return { yes: !!phrase || all.some((t) => YES.has(t)), rest: all.filter((t) => !YES.has(t) && !FILL.has(t)) };
 }
 
 /** The option a typed "1" or "option 1" names (from 0), or undefined. */
-export const numbered = (typed: string) => {
-  const n = /^(?:option\s+)?(\d)\s*[.)]?$/i.exec(typed.trim())?.[1];
+const numbered = (typed: string) => {
+  const n = /^(?:option\s+)?(\d)\s*[.)]?$/i.exec(typedOf(typed))?.[1];
   return n === undefined ? undefined : Number(n) - 1;
 };
 
+/**
+ * Which option a person's reply to a card chose: its label (a click sends that), its number, or a plain yes that can mean one
+ * option only. A yes means an option that says yes, or that does what the question asks for ("May I deploy ..?" and "Deploy
+ * now"); any other word in it must be one of that option's label. Undefined when it is not clear, and for anything more.
+ */
+export function answered(ask: Card, said: string): number | undefined {
+  const own = typedOf(said);
+  const exact = ask.options.findIndex((o) => o.label === said.trim() || o.label.toLowerCase() === own.toLowerCase());
+  if (exact >= 0) return exact;
+  const n = numbered(said);
+  if (n !== undefined) return ask.options[n] ? n : undefined;
+  const r = read(said);
+  if (!r || r.rest.some((t) => /^(?:not?|never|nein|don't)$/.test(t))) return undefined;
+  const asks = /^(?:may|shall|should|can|could) i (?:now |please )?([a-z]+)\b/i.exec(flat(ask.question))?.[1]?.toLowerCase();
+  const fits = ask.options.flatMap((o, i) => {
+    const label = tokensOf(o.label);
+    if (!r.rest.every((t) => label.includes(t) || (LIVE.has(t) && allowed(o)?.verb === 'deploy'))) return [];
+    const says = r.rest.some((t) => ACTS.has(t));
+    return says || (r.yes && (YES.has(label[0] ?? '') || label[0] === asks)) ? [i] : [];
+  });
+  return fits.length === 1 ? fits[0] : undefined;
+}
+
+/** Whether the answer `said` to card `ask` is the person's go for exactly the call `need`. */
+export function cardCovers(ask: Card, said: string, need: GateNeed): boolean {
+  const i = answered(ask, said);
+  const given = i === undefined ? undefined : allowed(ask.options[i]);
+  return !!given && needKey(given) === needKey(need);
+}
+
+const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
+const PRAISE = /^(?:(?:very\s+)?(?:nice|great|good|cool|perfect|excellent|awesome|lovely)(?:\s+(?:work|job|one|stuff))?|well\s+done|thanks|thank\s+you|danke)[\s.!]*$/i;
+const ASKS_ONLY = /^(?:did|has|have|was|were|who|where|when|how)\b(?!\s+about\b)[^?]*\?$/i;
+
+/** Whether words are about what `need` is. */
+export function touches(about: string, need: GateNeed): boolean {
+  if (need.verb === 'job') return /\bops\b/i.test(about) || (need.text ?? '').split(/\W+/).some((t) => /^w\d+$/i.test(t) && mentions(about, t)) || !!need.refs?.some((r) => mentions(about, r));
+  if (need.refs?.length) return need.refs.some((r) => mentions(about, r));
+  return /\b(?:re-?)?deploy|\brestart|\blive\b/i.test(about);
+}
+
+/**
+ * Whether a later message of the person's own typing takes back what they answered for `need` before it. It does, unless it is
+ * a plain yes, thanks, a plain question, or about another request: when it is not clear, the orchestrator asks again.
+ */
+export function revokes(typed: string, need: GateNeed): boolean {
+  const s = typedOf(typed);
+  const r = read(s);
+  if (PRAISE.test(s) || (r?.yes && !r.rest.length)) return false;
+  if (TAKES_BACK.test(s)) return true;
+  if (ASKS_ONLY.test(s)) return false;
+  return touches(s, need) || !/\bw\d+\b/i.test(s);
+}
+
+/**
+ * Whether the answer to another, later card takes back what `need` was allowed by: that card is about it, and the answer does
+ * not allow it again. `gives`: what the answer chosen there allows; `could`: what any answer of it did.
+ */
+export function cardRevokes(asked: string, answer: string, need: GateNeed, gives?: GateNeed, could: readonly GateNeed[] = []): boolean {
+  if (gives && needKey(gives) === needKey(need)) return false;
+  return could.some((c) => needKey(c) === needKey(need)) || touches(`${asked}\n${answer}`, need);
+}
+
 const short = (s: string, max: number) => {
-  const one = s.replace(/\s+/g, ' ').trim();
+  const one = flat(s);
   return one.length > max ? `${one.slice(0, max).trimEnd()}...` : one;
 };
 /** `"Yes, deploy now" to card #29823: "May I put …?"`: what a decision's record says it rests on. */

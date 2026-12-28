@@ -11,6 +11,7 @@
 // server, so both and `node --test` load it.
 import { noteIndex, splitReply } from './replies.ts';
 import { MD_IMAGE } from './imagePaths.ts';
+import { allowsLine, parseAllows } from './cardGrant.ts';
 
 /** The tool's name; the transcript shows it as `mcp__<server>__ask_person`. */
 export const ASK_TOOL = 'ask_person';
@@ -76,6 +77,11 @@ export interface AskOption {
   description: string;
   /** The orchestrator's pick. At most one; it is shown first, marked "Recommended". */
   recommended?: boolean;
+  /**
+   * What choosing it lets the orchestrator do, in one of the fixed forms of shared/cardGrant.ts (w11794). The description ends
+   * with that in FF Factory's own words (allowsLine), so every place that draws the card shows it.
+   */
+  allows?: string;
 }
 
 export interface Ask {
@@ -158,7 +164,7 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
   if (!Array.isArray(o.options) || o.options.length < MIN_OPTIONS || o.options.length > MAX_OPTIONS) return { problem: `options: ${MIN_OPTIONS} to ${MAX_OPTIONS} (the page adds "${CHAT_MORE_LABEL}" itself)` };
   const options: AskOption[] = [];
   const warnings: string[] = [];
-  for (const [i, raw] of (o.options as { label?: unknown; description?: unknown; changes?: unknown; cost?: unknown; stills?: unknown; recommended?: unknown }[]).entries()) {
+  for (const [i, raw] of (o.options as { label?: unknown; description?: unknown; changes?: unknown; cost?: unknown; stills?: unknown; recommended?: unknown; allows?: unknown }[]).entries()) {
     const full = oneLine(raw?.label, LABEL_INPUT_CHARS);
     if (!full) return { problem: 'every option needs a label' };
     const label = shortenLabel(full);
@@ -172,7 +178,11 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
     if (mediaCount(written) > MAX_MEDIA) return { problem: tooMuchMedia(`option ${i + 1} ("${label}")`, mediaCount(written)) };
     // The full label rides in front of the words the option had, and the room grows by its length so those are not cut for it.
     const description = label === full ? (written ? withMedia(written, DESCRIPTION_CHARS) : '') : withMedia(`${full}${splitMedia(written).text ? ' - ' : ''}${written}`, DESCRIPTION_CHARS + full.length + 3);
-    options.push({ label, description, ...(raw?.recommended === true ? { recommended: true } : {}) });
+    const allows = typeof raw?.allows === 'string' && raw.allows.trim() ? raw.allows.replace(/\s+/g, ' ').trim() : undefined;
+    const says = allows === undefined ? undefined : parseAllows(allows);
+    if (says && 'problem' in says) return { problem: `option ${i + 1} ("${label}") ${says.problem}` };
+    const lets = allowsLine(allows);
+    options.push({ label, description: lets ? `${description}${description ? ' ' : ''}${lets}` : description, ...(raw?.recommended === true ? { recommended: true } : {}), ...(allows ? { allows } : {}) });
   }
   const picks = options.filter((x) => x.recommended);
   if (picks.length > 1) return { problem: 'mark ONE option recommended: the one you most prefer' };

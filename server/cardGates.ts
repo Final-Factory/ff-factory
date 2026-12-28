@@ -515,6 +515,8 @@ const NOTS = /\b(?:not|no|never|none|nothing|without|cannot)\b|n['’]t\b/gi;
 const GRAVE = /[$€£%]|\b(?:delet|remov|wip|eras|destroy|overwrit|spend|pay|cost|pric|money|dollar|euro|live\b|production|releas|publish|public|deploy|restart|player|save|backup|backed|merg|secur|token|access|passw|secret|credential|account)/i;
 /** Words that point at what stands beside the question: with another text beside it, it may ask something else. */
 const POINTS = /\b(this|that|these|those|it|its|them|above|below|attached|following|proposed|plan|design|version|build|go ahead|proceed|continue)\b/i;
+/** A choice between named answers says by itself what is chosen, whatever the words around it. */
+const CHOICE = /^\s*(?:which|what|who|where|how)\b/i;
 /**
  * w11794: whether card `now` asks its person the question(s) of `was` over again, so that a click on `was` answers it too: the
  * same questions with the same answers, each meaning the same. Its headline and context may be reworded only when each question
@@ -527,6 +529,8 @@ export function sameQuestion(now: AskedCard, was: AskedCard): boolean {
   if (!!now.asks?.length !== !!was.asks?.length || text(now) !== text(was)) return false;
   if ((now.previews ?? []).some((p) => !was.previews?.includes(p))) return false;
   if (sameCardText(now, was)) return true;
+  // A yes or a no is to what stands beside the question: "Nobody uses it" and "Everybody does" make two decisions of the same words.
+  if (asks(now).some((q) => !CHOICE.test(plain(q.question)))) return false;
   const beside = (r: AskedCard) => [r.question, r.about ?? '', r.after ?? '', ...asks(r).map((q) => q.about ?? '')].join('\n');
   const [fresh, old] = [beside(now), beside(was)];
   // What cannot be undone, costs money or goes to players: judged with the words beside it, so they must be the same.

@@ -1013,6 +1013,9 @@ export interface OpsStartOptions {
   skipRecovery?: boolean;
 }
 
+/** Whether what covered a call was an answer to a card (w11794: cardWords, `"Yes" to card #5: ...`), not a click on a message. */
+const byCard = (covered: unknown): covered is string => typeof covered === 'string' && covered.startsWith('"');
+
 interface OpsJob {
   by: Requester;
   at: string;
@@ -1033,6 +1036,8 @@ interface OpsJob {
    * machine job or diagnosis job has one, so fff-ops-priv refuses the deletion there.
    */
   freePlans?: string[];
+  /** w11794: opened by an answer to a card, which allowed exactly that: a follow-up needs its person's own turn or words. */
+  fromCard?: boolean;
   /** w10800: originating orchestrator session id that opened or last followed up on this job. */
   callerSessionId?: string;
 }
@@ -1733,13 +1738,16 @@ export class OpsWorker {
     if (fresh && followUp) throw new Error("fresh and follow_up are opposites: a new job (fresh, the default in your person's turn) or a follow-up on the open job");
     if (diagnose && followUp) throw new Error('diagnose opens a new read-only diagnosis job; a follow-up carries on the open job as it is (send it without diagnose)');
     const ids = this.workIdsOf(workIds);
-    const job: GateNeed = { verb: 'job', refs: ids };
+    const job: GateNeed = { verb: 'job', refs: ids, text: body };
     const own = this.d.personTurn(caller.id, words) || byRequest;
     // w11794: spent only once nothing below refuses the job.
-    const covered = own ? undefined : this.d.reactionCovers?.(caller.id, job, { peek: true });
+    let covered = own ? undefined : this.d.reactionCovers?.(caller.id, job, { peek: true });
+    // A card's answer allows its own text; the requests the job closes are part of what the person saw only when that names them.
+    const hidden = byCard(covered) ? ids.filter((id) => !new RegExp(`\\b${id}\\b`, 'i').test(body)) : [];
+    if (hidden.length) throw new Error(`work_ids: the card ${person.displayName} answered does not name ${hidden.join(', ')}; send exactly what it allows, without them`);
     const theirTurn = own || !!covered;
     // A card's answer allows the job that card asked, never more rights than a job has: a read-only one stays so, no file to delete.
-    const widens = own || (!!covered && !(typeof covered === 'string' && covered.startsWith('"')));
+    const widens = own || (!!covered && !byCard(covered));
     const jobOpen = !!this.job && this.job.by.userId.toLowerCase() === person.userId.toLowerCase() && this.now() - Date.parse(this.job.at) < OPS_LIMITS.jobMs;
     if (followUp && !jobOpen) {
       const why = !this.job ? 'there is no job yet' : this.job.by.userId.toLowerCase() !== person.userId.toLowerCase() ? `the job it has is ${this.job.by.displayName}'s` : `your last job ended (${OPS_LIMITS.jobMs / 3_600_000} hours)`;
@@ -1750,6 +1758,9 @@ export class OpsWorker {
     const need = () => this.d.personTurnNeed?.(caller.id, words) ?? `a turn ${person.displayName} started with a message of their own, or their own words that decided it quoted verbatim in words`;
     if (!diagnose && !theirTurn && jobOpen && this.now() - Date.parse(this.job!.at) >= OPS_LIMITS.harnessFollowUpMs) {
       throw new Error(`a follow-up in a harness turn (a check-in, a timer or a relayed report) is accepted only in the first ${OPS_LIMITS.harnessFollowUpMs / 60_000} minutes of the job; this job is older, so it needs a turn ${person.displayName} started with a message of their own: a new job, or follow_up: true there. What passes: ${need()}`);
+    }
+    if (!diagnose && !theirTurn && jobOpen && !fresh && this.job!.fromCard) {
+      throw new Error(`${person.displayName} opened this job with an answer to a card, which allows exactly what that card said and nothing more, so a follow-up needs a turn they started with a message of their own, or their own words: ${need()}`);
     }
     // w7289: a read-only diagnosis job (diagnose) opens in any turn, a harness turn included: reading needs nobody's approval.
     const opening = fresh || diagnose || !jobOpen || (theirTurn && !followUp);
@@ -1778,13 +1789,14 @@ export class OpsWorker {
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
     if (opening) {
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(diagnose ? { readOnly: true } : {}), callerSessionId: caller.id };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: body.replace(/\s+/g, ' ').slice(0, 120), ...(ids.length ? { workIds: ids } : {}), ...(diagnose ? { readOnly: true } : byCard(covered) ? { fromCard: true } : {}), callerSessionId: caller.id };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
     } else if (this.job) {
       // A follow-up within the job adds requests to it; one in the person's own turn lifts a read-only job's limit (w7289).
       if (ids.length) this.job.workIds = [...new Set([...(this.job.workIds ?? []), ...ids])];
       if (widens && this.job.readOnly) delete this.job.readOnly;
+      if (own) delete this.job.fromCard;
       if (this.job.freePlans) this.job.freePlans = keepFreePlans(this.job.freePlans, body);
       // w11657: the job has its own rights again after a read-only timer's turn. A harness follow-up that joins that turn while
       // it runs gives it none; the person's own does.
@@ -2226,7 +2238,7 @@ export class OpsWorker {
   private openGrantedJob(g: ReturnType<OpsWorker['grantFor']>, what: string, label: string) {
     this.cancelRecovery();
     this.inFlight = undefined;
-    this.job = { by: g.person, at: g.at.toISOString(), what, ...(g.ids.length ? { workIds: g.ids } : {}), callerSessionId: g.callerSessionId };
+    this.job = { by: g.person, at: g.at.toISOString(), what, ...(g.ids.length ? { workIds: g.ids } : {}), ...(byCard(g.answer) ? { fromCard: true } : {}), callerSessionId: g.callerSessionId };
     this.save();
     if (!isMidTurn(g.h.info)) {
       if (g.h.live) g.h.stop(true);
@@ -2323,7 +2335,7 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
     const asked = [...new Set((workIds ?? []).map((x) => x.trim().toLowerCase()).filter(Boolean))];
     const stray = asked.find((x) => !mine.includes(x));
     if (stray) throw new Error(`work_ids: ${stray} is not a request of this job (${mine.length ? mine.join(', ') : 'it names none'})`);
-    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}), ...(this.readOnlyNow() ? { readOnly: true } : {}) };
+    return { person: job.by, workIds: asked.length ? asked : [...mine], ...(job.callerSessionId ? { callerSessionId: job.callerSessionId } : {}), ...(this.readOnlyNow() ? { readOnly: true } : {}), ...(job.fromCard ? { fromCard: true } : {}) };
   }
 
   /**
@@ -2378,7 +2390,7 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
       delete h.info.sdkSessionId;
       delete h.info.otherRuntimeSession; // w11734: nor what the other runtime holds of an earlier job
       delete h.info.handOff;
-      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
+      this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.fromCard ? { fromCard: true } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A timer of ${person.displayName}'s job fired: a fresh conversation.` });
