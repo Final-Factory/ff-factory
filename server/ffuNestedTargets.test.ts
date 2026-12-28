@@ -131,7 +131,7 @@ test('w10356: a nested target a low pass leaves is said with the reason, once, b
 });
 
 const LAUNCHD = { pid: 3, ppid: 1, name: 'launchd', cmd: '/sbin/launchd' };
-const guard = (root: string) => ({ repo: path.join(root, 'repo'), home: path.join(root, 'home'), inUse: [], sandboxRoots: [], protect: [], keep: [] });
+const guard = (root: string) => ({ repo: path.join(root, 'repo'), home: path.join(root, 'home'), inUse: [], sandboxRoots: [], protect: [], keep: [], testRoot: root });
 
 test('w10356: beside a sweep of the same target the nested ones join it, and each is asked about again right before it goes', async (t) => {
   const root = setup(t);
@@ -291,4 +291,22 @@ test('w10356: the switch: on everywhere, daemon.json wins, a mistyped value only
   assert.equal(INSTALL_LEFTOVER_DEFAULTS.ffuNestedTargetMode, 'warn', 'a caller that says nothing removes nothing');
   assert.match(ffuNestedTargetModeLine({ ffuNestedTargetMode: 'off' }, 'darwin'), /: off \(daemon\.json ffuNestedTargetMode\)/);
   assert.match(ffuNestedTargetModeLine({}, 'darwin'), /: on \(the default\)/);
+});
+
+test("w11763: a worker's temp folder is told below the tests' own folder, wherever that lies; without one, anywhere in the path", async (t) => {
+  // As when a worker runs this file: everything lies in its ffa-<session> folder.
+  const root = path.join(setup(t), 'ffa-0a1b2c3d', 'install');
+  const worker = path.join(root, 'tmp', 'ffa-4e5f6a7b');
+  // A folder is asked about again right before it goes, under any rule, only when it lies in a worker's temp folder.
+  const asked = async (dir: string, testRoot?: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    let asks = 0;
+    const run = await runCleanup([{ path: dir, rule: 'x', why: 'x' }], { ...guard(root), testRoot }, async () => (asks++, undefined));
+    assert.deepEqual([run.removed.length, run.failed, fs.existsSync(dir)], [1, [], false]);
+    return asks;
+  };
+  const plain = await asked(path.join(root, 'cache'), root);
+  assert.ok((await asked(path.join(worker, 'cache'), root)) > plain, "a worker's folder below the tests' folder");
+  assert.ok((await asked(path.join(root, 'cache'))) > plain, 'no testRoot, as in the daemon: the whole path counts');
+  assert.ok((await asked(path.join(root, 'cache'), path.join(root, 'elsewhere'))) > plain, 'a path outside testRoot is judged whole');
 });
