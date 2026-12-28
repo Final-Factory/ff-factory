@@ -199,7 +199,7 @@ const HORIZON_DAYS = 120;
 const REMEMBER_DAYS = 400;
 /** What was removed within this counts toward the hour's cap, so a restart does not start a new one. */
 const CAP_WINDOW_MS = 55 * 60_000;
-/** What the lines of a removed copy name as their plan, in the record free-originals keeps. */
+/** What the lines of a removed copy name as their plan, in the record h4FreeOriginals.ts keeps. */
 const COPIES_PLAN = 'retention.deleteCopies';
 /** The other portal's word is good this long for a list, and for a deletion. */
 const SAID_LIST_MS = 26 * 3_600_000;
@@ -647,7 +647,7 @@ export class LargeFiles {
     return out;
   }
 
-  /** A line of the record free-originals keeps too (h4FreeOriginals.ts), on the disk before this returns. */
+  /** A line of the record h4FreeOriginals.ts keeps too, on the disk before this returns. */
   private async noteCopy(state: 'removing' | 'removed' | 'stays', line: object): Promise<void> {
     const dir = path.join(this.d.dataDir, DUPLICATES_DIR);
     await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
