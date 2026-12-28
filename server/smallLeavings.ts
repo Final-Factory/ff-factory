@@ -97,10 +97,10 @@ function names(dir: string): string[] {
 }
 
 /** Why the entries of `dir` cannot be judged, or undefined: they can, or it is not there. */
-function unread(dir: string): string | undefined {
+async function unread(dir: string): Promise<string | undefined> {
   if (isLink(dir)) return 'the folder is a link, which is never followed';
   try {
-    fs.readdirSync(dir);
+    await fs.promises.readdir(dir);
     return undefined;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
@@ -269,7 +269,7 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
   const runs = at('timing', 'runs');
   const runNames = names(runs).filter((n) => /^tr_[0-9a-z]+(?:\.tar\.gz)?$/i.test(withoutCleanSuffix(n)));
   const timed = runNames.length ? ((await reallyInside(o.root, runs)) ? timedHold(o) : 'the folder leads out of the install folder, or where it leads cannot be read') : undefined;
-  const runsUnread = !runNames.length && only === undefined && unread(runs);
+  const runsUnread = !runNames.length && only === undefined && (await unread(runs));
   if (runsUnread) add({ path: runs, base: at('timing'), why: "the old timed runs' results, not judged in this pass", held: runsUnread });
   if (timed) {
     // Said in one line, or nobody can tell a folder that is never judged from one with nothing old in it.
