@@ -105,6 +105,8 @@ const ACT_FIRST = /^(?:yes,?\s+)?(?:please\s+)?(?:(?:deploy|restart)\b|(?:approv
 const ASKS_TO = /\b(?:may|shall|should|can|could)\s+(?:i|we)\b|\bok(?:ay)?\s+(?:to|if)\b|\bwant\s+me\s+to\b|\bready\s+to\b/i;
 const asksForAct = (q: string) => q.split(/[.!]\s+/).some((x) => ACT_FIRST.test(x.trim()) || (!/^(?:which|what|who|where|how|why)\b/i.test(x.trim()) && ASKS_TO.test(x) && (PORTAL_ACT.test(x) || DECIDES.test(x))));
 
+/** Labels that say no. */
+const NAYS = /^(?:no|nope|nah|not|never|nothing|don['’]?t|do not|leave|keep|wait|hold|stop|skip|later|cancel)\b/i;
 /** Why a card may not go out as it is because of what its options allow, or undefined. `words` drops the stills from a text. */
 export function allowsRefusal(ask: Card, words: (s: string) => string = (s) => s): string | undefined {
   const giving = ask.options.filter((o) => allowed(o));
@@ -112,6 +114,7 @@ export function allowsRefusal(ask: Card, words: (s: string) => string = (s) => s
     const need = allowed(o)!;
     const beside = [o.label, words(o.description ?? '').replace(allowsLine(o.allows), ''), words(ask.question), ask.about ?? ''];
     const missing = (need.refs ?? []).filter((r) => !beside.some((t) => mentions(t, r)));
+    if (NAYS.test(o.label) && !(need.verb === 'close_cancelled' && /^cancel/i.test(o.label))) return `"${o.label}" reads as a no and allows "${o.allows}". Give the action to the answer that says yes to it, and name what it does in its label.`;
     if (missing.length) return `"${o.label}" allows "${o.allows}", and the card nowhere says what ${missing.join(' and ')} is. Name it in the question with what it is about.`;
     const tie = need.when ? undefined : ([beside[0]!, beside[2]!].map((t) => TIES.exec(t)?.[0]).find(Boolean) ?? [beside[1]!, beside[3]!].map(tieBeside).find(Boolean));
     if (tie) return `"${o.label}" allows "${o.allows}" right away, but the card also says "${flat(tie)}", which reads as a condition or another time. Say it without that, or leave out allows and ask when it is time${need.verb.startsWith('close') || need.verb === 'approve' || need.verb === 'decline' ? ' (or give the fact it waits for: "approve w5 when pr_merged owner/repo#12")' : ''}.`;
@@ -179,6 +182,16 @@ export function cardCovers(ask: Card, said: string, need: GateNeed): boolean {
 
 /** Words that take something back, or put it off. */
 export const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|think|second\s+thoughts|take\b.*\bback|sorry|oops|hmm+|rather|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
+/** Words of a question whose yes holds something back. */
+const HOLDS = /\b(?:hold|wait|stop|cancel|abort|undo|revert|skip|postpone|delay|pause|forget|ignore|take\b.*\bback|(?:last|previous) (?:answer|yes|click))\b/i;
+/** An answer that takes the person's last answer back. */
+export const TAKES_WHOLE = /\btake\b.*\bback\b|\b(?:undo|forget|scratch|ignore)\b/i;
+/** Whether `said` is a yes to a message or card that asks whether to hold something back. */
+export function holdsBack(asked: string, said: string): boolean {
+  if (TAKES_WHOLE.test(said)) return true;
+  const first = tokensOf(typedOf(said).replace(/👍\p{Emoji_Modifier}?|✅/gu, ' yes '))[0] ?? '';
+  return (YES.has(first) || YES_PHRASE.test(typedOf(said))) && asked.split(/(?<=[.!?])\s+|\n/).some((x) => /\?\s*$/.test(x.trim()) && HOLDS.test(x));
+}
 /** Words in the answer to another card that stop more than that card is about. */
 const STOPS = /\b(?:stop|halt|freeze|hold|pause|abort|wait|everything|anything)\b|\bcancel\s+(?:it\s+)?all\b/i;
 const PRAISE = /^(?:(?:very\s+)?(?:nice|great|good|cool|perfect|excellent|awesome|lovely)(?:\s+(?:work|job|one|stuff))?|well\s+done|thanks|thank\s+you|danke)[\s.!]*$/i;
@@ -190,7 +203,7 @@ const STATUS =
 export function touches(about: string, need: GateNeed): boolean {
   if (need.verb === 'job') return /\bops\b/i.test(about) || (need.text ?? '').split(/\W+/).some((t) => /^w\d+$/i.test(t) && mentions(about, t)) || !!need.refs?.some((r) => mentions(about, r));
   if (need.refs?.length) return need.refs.some((r) => mentions(about, r));
-  return /\b(?:re-?)?deploy|\brestart|\blive\b/i.test(about);
+  return /\b(?:re-?)?deploy|\brestart|\blive\b|\b(?:go(?:es|ing)?|put|roll(?:ed|ing)?|went) (?:\w+ )?out\b|\bpublish/i.test(about);
 }
 
 /** Words of nearly every card, which say nothing of what it is about. */

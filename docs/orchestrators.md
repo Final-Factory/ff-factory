@@ -5220,6 +5220,7 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     on Friday"; "the chat is away while it restarts" is a consequence and passes), when it does not name the request it allows something on, and when it asks for a deploy, a
     restart or a decision on a request and no option has `allows` (`nothing` says that this is meant). `checkAsk`
     refuses one on which FF Factory's line would not show whole (picture markup, invisible characters) or that writes such a line itself.
+    An option whose label says no ("No, leave it", "Not now") may allow nothing (`NAYS`).
   - *Rights.* An ops job it allows stays read-only if it was, gets no deletion plan from its text, and closes only requests its
     text names. A follow-up on a job a card opened needs the person's own turn or words.
   - *Life.* Two hours (`GRANT_MS`), once per action, spent as well when the action went through on the person's own words
@@ -5228,7 +5229,9 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     they write after it takes it back (`revokes`) unless it is a yes, thanks, a plain "did it go live?", or plainly about another
     request: it names one and shares no word with the card. When in doubt it is taken back: asking again costs one click. The
     answer to another card, and words in the person's other orchestrator chat, take it back when they say stop, wait or
-    "everything", or share a subject with it (`cardRevokes`); so do a 👎 on it and a newer card that asks the same. What was used is kept on the session (`cardUsed`),
+    "everything", or share a subject with it (`cardRevokes`). So do a yes to "should I hold it?" or "take back your last answer?", typed, clicked
+    or as a 👍 (`holdsBack`), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
+    asks the same. What was used is kept on the session (`cardUsed`),
     so a restart gives none back.
   - *Busy ops worker.* A deploy, a restart or a job refused only as busy spends nothing; when the worker's turn ends,
     `offerCards` tells the orchestrator once per refusal that the answer still stands, also after a portal restart. The gate looks again at the call.
@@ -5237,7 +5240,7 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     identical question again (`sameQuestion`: same question, options and descriptions, no new number, "not" or picture), a click
     of the last 30 minutes on the earlier card answers the new one (`needsYou.earlierSince`), once. A yes or no question, and a card on what deletes, costs, saves or
     goes live, must be the same in every word; only a choice ("Which project ...?") may have other words around it, and
-    its worker is told so with the answer. What they typed after the click about the same question, or to take it back, stops it.
+    its worker is told so with the answer. What they typed after the click about the same question, or to take it back, in either chat, stops it.
   - Tests: `server/cardGrant.test.ts`, `server/opsWorker.test.ts`.
 - **Tests:** `server/replies.test.ts` (the orchestrator's input for a reply and a reaction, on its own answer, a relayed
   worker update and the person's own message; the gates after each; the quote is data; w1039: a 👍 approving, a 👎

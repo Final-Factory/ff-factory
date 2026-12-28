@@ -95,7 +95,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
-import { allowed, allowsRefusal, answered, cardCovers, cardRevokes, cardWords, didIt, needKey, revokes, touches, unsays, withoutAllows } from '../shared/cardGrant.ts';
+import { allowed, allowsRefusal, answered, cardCovers, cardRevokes, cardWords, didIt, holdsBack, needKey, revokes, TAKES_WHOLE, touches, unsays, withoutAllows } from '../shared/cardGrant.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, personPart, parseCondition, type ConditionInput } from '../shared/conditional.ts';
@@ -345,6 +345,8 @@ interface LaterWords {
   could?: GateNeed[];
   /** Typed in answer to another card, rather than one of its answers chosen: read as strictly as any message. */
   typed?: boolean;
+  /** What a message that answers no card replies to. */
+  to?: string;
   /** Written in the person's other orchestrator chat. */
   elsewhere?: boolean;
 }
@@ -1499,20 +1501,33 @@ export class Orchestrators {
     const others: string[] = [];
     /** What they typed after it, newest first. */
     const typed: string[] = [];
-    for (const e of this.store.personMessagesBack(chat.info.id, this.now().getTime() - GRANT_MS)) {
+    const from = this.now().getTime() - GRANT_MS;
+    const chats = [chat, ...this.chatsOf(owner.userId).filter((x) => x.info.id !== chat.info.id)];
+    // Their no marks in either chat, each with the text of the message it is on.
+    const nos = chats.flatMap((x) => (x.info.cardUsed ?? []).flatMap((u) => {
+      const e = /^no \d+$/.test(u.key) ? this.store.eventAt(x.info.id, Number(u.key.slice(3))) : undefined;
+      return /^no \d+$/.test(u.key) ? [{ at: Date.parse(u.at), on: e && 'text' in e && typeof e.text === 'string' ? e.text : '' }] : [];
+    }));
+    const messages = chats.flatMap((x) => [...this.store.personMessagesBack(x.info.id, from)].map((e) => ({ e, x })));
+    for (const { e, x } of messages.sort((a, b) => Date.parse(b.e.t) - Date.parse(a.e.t) || Number(b.x !== chat) - Number(a.x !== chat))) {
       if (e.standsFor?.length || e.relay || !e.requestedBy || !same(e.requestedBy.userId, owner.userId)) continue;
       const said = personPart(e.text).trim();
       const c = clicked(said);
       if (!c) {
-        const card = this.cardUnder(chat.info.id, e, said);
+        const card = this.cardUnder(x.info.id, e, said);
+        const held = holdsBack(card ? card.ask.question : this.repliedTo(x.info.id, e), said);
         // An answer to another card is about that card, unless it names this request or this question's subject.
-        typed.push(card && answered(card.ask, said) !== undefined ? card.ask.question : said);
+        typed.push(held ? 'no' : card && answered(card.ask, said) !== undefined ? `${card.ask.question}\n${TAKES_WHOLE.test(said) ? 'no' : said}` : said);
         continue;
       }
+      if (x !== chat) continue;
       if (c.id !== w.id || seen.has(flat(c.asked))) continue;
       seen.add(flat(c.asked));
       // Words of theirs after the click that may take it back: what they say now is for the orchestrator to read and quote.
-      if (typed.some((s) => unsays(s, w.id, c.asked))) continue;
+      const labels = this.openFor(w).flatMap((o) => o.asks.flatMap((a) => (a.options ?? []).map((q) => q.label))).join(' ');
+      if (typed.some((s) => unsays(s, w.id, `${c.asked} ${labels}`))) continue;
+      const names = new RegExp(`\\b${w.id}\\b`, 'i');
+      if (nos.some((n) => n.at >= Date.parse(e.t) && (!/\bw\d+\b/i.test(n.on) || names.test(n.on) || holdsBack(n.on, 'yes')))) continue;
       if (this.clickUsed(chat, w, c.asked, e.t)) continue;
       if (flat(c.answer) && ` ${flat(note)} `.includes(` ${flat(c.answer)} `)) return { at: e.t, message: e.text, answer: c.answer };
       others.push(`"${clip(c.answer, 80)}"`);
@@ -5621,7 +5636,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const grant = this.armReaction(sessionId, seq, emoji, by);
     // w11794: a no also takes back an answer to a card before it (saidNo); taking the 👎 off does not give it again.
     const chat = this.sessions.get(sessionId);
-    if (isNo(emoji) && same(this.ownerOf(chat.info)?.userId ?? '', by.userId)) this.markCards(chat, [`no ${seq}`]);
+    // A yes to "should I hold it?" is a no to the action (w11794).
+    const marked = this.store.eventAt(sessionId, seq);
+    if ((isNo(emoji) || (isYes(emoji) && marked && 'text' in marked && typeof marked.text === 'string' && holdsBack(marked.text, 'yes'))) && same(this.ownerOf(chat.info)?.userId ?? '', by.userId)) this.markCards(chat, [`no ${seq}`]);
     this.sessions.send(sessionId, reactionText(by.displayName, emoji, quoted, !!grant), 'system', undefined, { requestedBy: by, joins: true });
     return true;
   }
@@ -5686,8 +5703,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const later: LaterWords[] = [];
     const since = this.now().getTime() - GRANT_MS;
     // A person has two orchestrator chats (their projects' and the portal's): a "stop" in the other one counts too.
-    const all = [chat, ...this.chatsOf(owner.userId).filter((c) => c.info.id !== id)].flatMap((c) => [...this.store.personMessagesBack(c.info.id, since)].map((e) => ({ e, elsewhere: c.info.id !== id })));
-    for (const { e, elsewhere } of all.sort((a, b) => Date.parse(b.e.t) - Date.parse(a.e.t))) {
+    const all = [chat, ...this.chatsOf(owner.userId).filter((c) => c.info.id !== id)].flatMap((c) => [...this.store.personMessagesBack(c.info.id, since)].map((e) => ({ e, chatId: c.info.id, elsewhere: c.info.id !== id })));
+    for (const { e, elsewhere, chatId } of all.sort((a, b) => Date.parse(b.e.t) - Date.parse(a.e.t) || Number(b.elsewhere) - Number(a.elsewhere))) {
       // A message sent again (w11755) is in the transcript at its own time too.
       if (e.standsFor?.length) continue;
       const said = personPart(e.text).trim();
@@ -5696,21 +5713,24 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         later.unshift({ said: click.answer, about: `${click.id} ${click.asked}` });
         continue;
       }
-      if (elsewhere) {
-        later.unshift({ said, elsewhere });
-        continue;
-      }
-      const card = e.requestedBy && same(e.requestedBy.userId, owner.userId) && !e.relay && !e.text.includes(SENT_MARK) ? this.cardUnder(id, e, said) : undefined;
+      const card = e.requestedBy && same(e.requestedBy.userId, owner.userId) && !e.relay && !e.text.includes(SENT_MARK) ? this.cardUnder(chatId, e, said) : undefined;
       if (!card) {
-        later.unshift({ said });
+        later.unshift({ said, ...(elsewhere ? { elsewhere } : {}), to: this.repliedTo(chatId, e) });
         continue;
       }
-      if (!seen.has(card.seq)) out.push({ ...card, said, at: e.t, answerSeq: e.seq, later: [...later] });
-      seen.add(card.seq);
+      if (!elsewhere && !seen.has(card.seq)) out.push({ ...card, said, at: e.t, answerSeq: e.seq, later: [...later] });
+      if (!elsewhere) seen.add(card.seq);
       const chose = card.ask.options[answered(card.ask, said) ?? -1];
       later.unshift({ said, about: `${splitMedia(card.ask.question).text}\n${card.ask.about ?? ''}`, ...(chose ? {} : { typed: true }), gives: allowed(chose), could: card.ask.options.flatMap((o) => allowed(o) ?? []) });
     }
     return out;
+  }
+
+  /** What a person's message answers: the message it quotes, else the orchestrator's last one before it. */
+  private repliedTo(id: string, e: { seq: number; text: string }): string {
+    const seq = splitReply(e.text, NOTE_MARKS).quote?.seq;
+    const ev = seq !== undefined && seq < e.seq ? this.store.eventAt(id, seq) : this.store.readTranscriptFrom(id, Math.max(0, e.seq - 60)).findLast((x) => x.seq < e.seq && x.kind === 'assistant');
+    return ev && 'text' in ev && typeof ev.text === 'string' ? ev.text : '';
   }
 
   /** The card of this orchestrator's a person's message replies to (its quote as FF Factory writes it), asked at most PROPOSAL_MAX_AGE_MS before. */
@@ -5748,7 +5768,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   /** Whether anything the person wrote after answer `c` takes it back for `need`. */
   private takenBack(c: { ask: Ask; said: string; later: LaterWords[] }, need: GateNeed): boolean {
     const given = this.givenBy(c);
-    return c.later.some((l) => (l.about === undefined && !l.elsewhere) || l.typed ? revokes(l.said, need, given) : cardRevokes(l.about ?? '', l.said, need, given, l.gives, l.could));
+    return c.later.some((l) => holdsBack(l.about ?? l.to ?? '', l.said) || ((l.about === undefined && !l.elsewhere) || l.typed ? revokes(l.said, need, given) : cardRevokes(l.about ?? '', l.said, need, given, l.gives, l.could)));
   }
 
   /**
@@ -5772,12 +5792,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /** Whether the person put a 👎 or ❌ after answer `c` on its card, or on a message about what `need` is. */
   private saidNo(chat: SessionHandle, c: { seq: number; at: string }, need: GateNeed): boolean {
-    return !!chat.info.cardUsed?.some((u) => {
+    const owner = this.ownerOf(chat.info);
+    return [chat, ...(owner ? this.chatsOf(owner.userId).filter((x) => x.info.id !== chat.info.id) : [])].some((x) => x.info.cardUsed?.some((u) => {
       const seq = /^no (\d+)$/.exec(u.key)?.[1];
       if (!seq || Date.parse(u.at) < Date.parse(c.at)) return false;
-      const e = Number(seq) === c.seq ? undefined : this.store.eventAt(chat.info.id, Number(seq));
-      return !e || touches('text' in e && typeof e.text === 'string' ? e.text : JSON.stringify('input' in e ? e.input : ''), need);
-    });
+      const e = x === chat && Number(seq) === c.seq ? undefined : this.store.eventAt(x.info.id, Number(seq));
+      const text = !e ? '' : 'text' in e && typeof e.text === 'string' ? e.text : JSON.stringify('input' in e ? e.input : '');
+      // As typed words are read: any no, unless it is plainly on another request.
+      return !e || !/\bw\d+\b/i.test(text) || touches(text, need) || holdsBack(text, 'yes');
+    }));
   }
 
   /**

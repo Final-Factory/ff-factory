@@ -108,6 +108,8 @@ export function mentions(text: string, ref: string): boolean {
   return forms.some((f) => new RegExp(`(?<![\\w])${esc(f)}(?![\\w])`, 'i').test(text));
 }
 
+/** Words of a proposal to put an action off. */
+const HOLDS_BACK = /\b(?:hold|wait|postpone|delay|pause|skip|abort|put (?:\w+ )?off)\b/i;
 /**
  * Whether a click covers `need`. Returns the sentence of the proposal it answered (the person's words for the record), or
  * undefined. A yes (👍 ✅) covers the action the message proposes: the verb and every ref in one sentence of an offer or a
@@ -125,7 +127,9 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
   else if (need.verb === 'decline') verb = VERBS.approve;
   else return undefined;
   if ((need.also ?? []).some((a) => !mentions(g.text, a))) return undefined;
-  const hit = sentencesOf(g.text).find((s) => refs.every((r) => mentions(s, r)) && verb(s, refs));
+  // A yes to "should I hold the deploy?" is no yes to the deploy (w11794).
+  const holds = (s: string) => g.yes && need.verb !== 'close_cancelled' && HOLDS_BACK.test(s);
+  const hit = sentencesOf(g.text).find((s) => refs.every((r) => mentions(s, r)) && verb(s, refs) && !holds(s));
   return hit ? hit : undefined;
 }
 

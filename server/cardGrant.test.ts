@@ -559,3 +559,89 @@ test('w11794: what resets, clears or gives rights is asked anew when the words b
   const card = (question: string, about: string) => ({ question: 'Pick one', about, asks: [{ question, about: '', options: [{ label: 'The red one', description: '' }, { label: 'The blue one', description: '' }] }] }) as unknown as WorkNeedsYou;
   for (const q of ['Which old map tiles should the worker clear first?', 'Which phone should be reset to factory state?', 'Who should get the admin role on the wiki?']) assert.equal(sameQuestion(card(q, 'Ben still uses them'), card(q, 'Nobody uses them')), false, q);
 });
+
+// ---- Found by the fourth security review ----------------------------------------------------------------------------------
+
+const said = (x: ReturnType<typeof rig>, text: string, id = x.id) => x.store.append(id, { kind: 'assistant', text } as Parameters<typeof x.store.append>[1]).seq;
+const plainCard = (question: string, label = 'Yes', no = 'No') => ({ question, about: 'Something came up', options: [{ label, description: '' }, { label: no, description: '' }] });
+
+test('w11794: a yes to "should I hold it?" takes the answer back: quoted, bare, as a thumbs up, or on a later card', (t) => {
+  for (const [q, a] of [['Should I hold the deploy until tomorrow?', 'Yes'], ['w5 is broken. Should I hold off on it?', 'Yes please'], ['Do you want me to skip the deploy after all?', 'yes'], ['Shall I wait with it until Ben has looked?', 'ok do that']] as const) {
+    assert.equal(standsAfter(t, 'deploy', (x) => {
+      const seq = said(x, q);
+      x.says(replyText(a, (x.o as unknown as { quoteOf(id: string, seq: number): Parameters<typeof replyText>[1] }).quoteOf(x.id, seq)));
+    }), false, `quoted: ${q}`);
+    assert.equal(standsAfter(t, 'deploy', (x) => void (said(x, q), x.says(a))), false, `bare: ${q}`);
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.o.react(x.id, said(x, q), '👍', true, LOTH)), false, `thumbs up: ${q}`);
+  }
+  for (const [q, a] of [['Should I hold off until Ben has looked?', 'Yes'], ['Do you want to take back your last answer?', 'Yes'], ['Cancel what you allowed a minute ago?', 'Yes, cancel it'], ['Forget your last yes?', 'Yes, forget it']] as const)
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.answers(x.card(plainCard(q, a)), a)), false, `card: ${q}`);
+  assert.equal(standsAfter(t, 'deploy', (x) => void (said(x, 'Should the map be blue?'), x.says('Yes'))), true);
+});
+
+test('w11794: a card answered in the person\'s other chat is read with its question, and a no mark there counts', (t) => {
+  const elsewhere = (f: (x: ReturnType<typeof rig>, there: string) => void) => {
+    const x = rig(t);
+    const [chat, there] = [x.o.personalFor(BEN, true), x.o.personalFor(BEN)];
+    const quoteOf = (id: string, seq: number) => (x.o as unknown as { quoteOf(id: string, seq: number, card: boolean): Parameters<typeof replyText>[1] }).quoteOf(id, seq, true);
+    const put = (id: string, input: Record<string, unknown>, words: string) => {
+      const seq = x.store.append(id, { kind: 'tool_use', toolUseId: `tu-${id}-${words}`, name: `mcp__sandboxes__${ASK_TOOL}`, input }).seq;
+      x.store.append(id, { kind: 'user', text: replyText(words, quoteOf(id, seq)), from: 'human', requestedBy: BEN } as Parameters<typeof x.store.append>[1]);
+    };
+    put(chat.info.id, CARD, 'Yes, deploy now');
+    chat.lastFrom = 'system';
+    const peek = () => !!x.o.reactionCovers(chat.info.id, DEPLOY, { peek: true });
+    assert.ok(peek());
+    f({ ...x, answers: (_: number, words: string) => put(there.info.id, plainCard(words.split('|')[0]!, words.split('|')[1]!), words.split('|')[1]!) } as unknown as ReturnType<typeof rig>, there.info.id);
+    return peek();
+  };
+  for (const c of ['Should the portal deploy wait for w5?|Yes', 'Hold the portal deploy until Ben has looked at it?|Yes', "When should today's portal fixes go live?|Tuesday"]) assert.equal(elsewhere((x) => void x.answers(0, c)), false, c);
+  assert.equal(elsewhere((x) => void x.answers(0, 'Which colour should the map have?|Blue')), true);
+  assert.equal(elsewhere((x, there) => void x.o.react(there, said(x, 'The portal deploy starts in a minute.', there), '👎', true, BEN)), false);
+});
+
+test('w11794: a later thumbs down takes it back, unless its message is plainly on another request', (t) => {
+  for (const m of ['Doing it as soon as the worker is free.', 'I will put the fixes out in a minute.', 'I deploy now.', 'w9 can go live with this deploy.'])
+    for (const e of ['👎', '❌']) assert.equal(standsAfter(t, 'deploy', (x) => void x.o.react(x.id, said(x, m), e, true, LOTH)), false, `${e} ${m}`);
+  assert.equal(standsAfter(t, 'deploy', (x) => void x.o.react(x.id, said(x, 'The map of w9 is blue.'), '👎', true, LOTH)), true);
+});
+
+test('w11794: an answer that reads as a no may allow nothing', () => {
+  const why = (label: string, allows: string) => {
+    const k = checkAsk({ question: Q, about: CARD.about, options: [{ label: 'Yes', description: '', recommended: true }, { label, description: '', allows }] });
+    return 'ask' in k ? allowsRefusal(k.ask) : undefined;
+  };
+  for (const l of ['No, leave it', 'No', 'Not now', 'Leave it as it is', 'Cancel', "Don't", 'Later']) assert.match(why(l, 'deploy') ?? '', /reads as a no/, l);
+  assert.doesNotMatch(why('Cancel w5', 'close_cancelled w5') ?? '', /reads as a no/);
+});
+
+test('w11794: a click on a worker\'s card is not recorded once the person took it back anywhere, or named another choice', async (t) => {
+  const kept = async (f: (x: ReturnType<typeof ledger>) => void) => {
+    const x = ledger(t, needs(ago(60 * MIN)));
+    x.clicks(FIRST);
+    f(x);
+    await x.note();
+    return !!x.w().needsYou!.answered;
+  };
+  const other = PROJECT_ASK.options[1]!.label;
+  assert.equal(await kept(() => {}), true);
+  assert.equal(await kept((x) => void x.answers(x.card(plainCard('Do you want to take back your last answer?')), 'Yes')), false);
+  assert.equal(await kept((x) => void (said(x, 'Should I hold w7 for now?'), x.says('Yes'))), false);
+  assert.equal(await kept((x) => void x.o.react(x.id, said(x, 'I pass your choice on now.'), '👎', true, LOTH)), false);
+  assert.equal(await kept((x) => void x.says(`I meant ${other}`)), false);
+  assert.equal(await kept((x) => void x.answers(x.card(plainCard('Which colour should the map have?', 'Blue')), 'Blue')), true);
+});
+
+test('w11794: other words for putting it out are about the deploy', (t) => {
+  for (const s of ['It should not go out before Friday', 'Ben wants to publish it on Friday']) assert.equal(standsAfter(t, 'deploy', (x) => void x.answers(x.card(plainCard(s + ', is that right?', 'Right')), 'Right')), false, s);
+});
+
+test('w11794: a thumbs up on "should I hold the deploy?" is no yes to a deploy', (t) => {
+  const up = (q: string) => {
+    const x = rig(t);
+    x.o.react(x.id, said(x, q), '👍', true, LOTH);
+    return !!x.peek();
+  };
+  assert.equal(up('Should I deploy the portal now?'), true);
+  for (const q of ['Should I hold the deploy until tomorrow?', 'Shall I wait with the deploy?', 'Shall I skip the deploy today?']) assert.equal(up(q), false, q);
+});
