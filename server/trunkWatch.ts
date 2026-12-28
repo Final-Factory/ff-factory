@@ -12,9 +12,10 @@
 // ciHoldsPass), as for an owner's hold (w7945).
 import type { Runner } from './githubTokens.ts';
 import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
+import { isFfu, linuxGpuNote } from './linuxGpuRun.ts';
 import { joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
 import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, commitTouchesFile, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
-import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, FIX_MARK, hasFixMark, isFix, isRevertBranch, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, prMatchesFixRequest, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
+import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, FIX_MARK, greenSince, hasFixMark, isFix, isRevertBranch, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, prMatchesFixRequest, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
 export const TRUNK_LOOK_MS = 2 * 60_000;
@@ -70,6 +71,8 @@ export interface TrunkWatchDeps {
   testBreakSince?: string;
   /** w11362: failing tests recorded in test_history for a specific trunk CI run (used to blame merged PRs on red mass-merge check). */
   trunkTestFailures?: (repo: string, runId: number) => Promise<{ test: string; file?: string }[]> | { test: string; file?: string }[];
+  /** w11800: when ffu main's Linux graphics card tests last finished. */
+  linuxGpuSince?: () => Promise<string | null>;
 }
 
 export class TrunkWatch {
@@ -640,11 +643,14 @@ export class TrunkWatch {
     }
     const probe = h.trunk?.probe;
     const probePassed = await this.probePassed(gh, c, h, passes, ofFix, now);
+    const trunkRuns = await this.trunkRuns(gh, c, c.trunkGreen, h.at);
+    const green = greenSince(trunkRuns, Date.parse(h.at) || 0);
+    if (green) trunkRuns[trunkRuns.indexOf(green)] = await this.withGpuNote(gh, c, green);
     return {
       now,
       tip,
       changedSinceBase,
-      trunkRuns: await this.trunkRuns(gh, c, c.trunkGreen, h.at),
+      trunkRuns,
       built: h.trunk?.kind === 'test' ? undefined : await this.built(gh, c, h.at),
       ...(fixLanded ? { fixMerged: fixLanded } : {}),
       ...(probe && probePassed ? { probePassed: { run: probe.run, ...(probe.pr ? { pr: probe.pr } : {}) } } : {}),
@@ -663,9 +669,25 @@ export class TrunkWatch {
       .sort((a, b) => (Date.parse(b.created_at ?? '') || 0) - (Date.parse(a.created_at ?? '') || 0));
     for (const r of runs.slice(0, 3)) {
       if (r.conclusion === 'cancelled' || r.conclusion === 'skipped') continue;
-      if (builtIn(c, await runJobs(gh, c, r.id))) return r;
+      const jobs = await runJobs(gh, c, r.id);
+      if (!builtIn(c, jobs)) continue;
+      const gpuNote = await linuxGpuNote(c.repo, jobs, r.status === 'completed', this.d.linuxGpuSince);
+      return gpuNote ? { ...r, gpuNote } : r;
     }
     return undefined;
+  }
+
+  /**
+   * w11800: `run` with what it left out of ffu's Linux graphics card tests, for the line that shows its green or red: one read of its
+   * jobs, only once a run decides something. Jobs that cannot be read are said, never taken for a pass.
+   */
+  private async withGpuNote(gh: Runner, c: RepoCi, run: ActionsRun): Promise<ActionsRun> {
+    if (!isFfu(c.repo)) return run;
+    const gpuNote = await runJobs(gh, c, run.id).then(
+      (jobs) => linuxGpuNote(c.repo, jobs, true, this.d.linuxGpuSince),
+      () => 'whether its Linux graphics card tests ran could not be read',
+    );
+    return gpuNote ? { ...run, gpuNote } : run;
   }
 
   private async massMerge(gh: Runner, c: RepoCi, h: CiHold, holderOpen: boolean, now: number) {
@@ -688,16 +710,18 @@ export class TrunkWatch {
     const since = Date.parse(h.mergedAt ?? '') || 0;
     const checks = await this.trunkRuns(gh, c, [c.trunkCheck.workflow], h.mergedAt ?? h.at);
     const afterMerge = checks.filter((r) => (Date.parse(r.created_at ?? '') || 0) >= since);
-    const green = afterMerge.find((r) => r.conclusion === 'success');
-    if (green) {
-      h.trunkCheck = { ...h.trunkCheck, state: 'green', run: green.id, ...(green.head_sha ? { sha: green.head_sha } : {}), at: new Date(now).toISOString() };
+    const passed = afterMerge.find((r) => r.conclusion === 'success');
+    if (passed) {
+      const green = await this.withGpuNote(gh, c, passed);
+      const { gpuNote: _n, ...was } = h.trunkCheck ?? {};
+      h.trunkCheck = { ...was, state: 'green', run: green.id, ...(green.gpuNote ? { gpuNote: green.gpuNote } : {}), ...(green.head_sha ? { sha: green.head_sha } : {}), at: new Date(now).toISOString() };
       if (h.cleared?.builtOnly) {
         const { builtOnly: _b, ...rest } = h.cleared;
         h.cleared = rest;
       }
       this.d.ledger.saveCiHold(h);
       if (!h.cleared) {
-        const why = trunkHoldClears(h, { now, trunkRuns: checks }, holderOpen) ?? `${c.trunk}'s check after the mass merge passed (run ${green.id})`;
+        const why = trunkHoldClears(h, { now, trunkRuns: [green] }, holderOpen) ?? `${c.trunk}'s check after the mass merge passed (run ${green.id})`;
         this.d.ledger.clearCiHold(h, why);
         this.log(`cleared ${h.id}: ${why}`);
       } else {
@@ -711,9 +735,11 @@ export class TrunkWatch {
     const failedRun = afterMerge.find((r) => r.conclusion === 'failure' && !(h.trunkCheck?.blamedRuns ?? []).includes(r.id));
     if (failedRun) {
       const failed = await this.inspectFailedMassMergeRun(gh, c, failedRun);
+      const { gpuNote } = await this.withGpuNote(gh, c, failedRun);
       h.trunkCheck = {
         state: 'red',
         run: failedRun.id,
+        ...(gpuNote ? { gpuNote } : {}),
         ...(failedRun.head_sha ? { sha: failedRun.head_sha } : {}),
         at: new Date(now).toISOString(),
         blamedRuns: [...(h.trunkCheck?.blamedRuns ?? []), failedRun.id].slice(-20),

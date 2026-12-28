@@ -422,9 +422,9 @@ export interface TrunkFacts {
   /** The trunk's tip (when read). */
   tip?: string;
   /** Trunk runs of the repo's trunkGreen workflows that finished after the hold began, newest first. */
-  trunkRuns?: readonly Pick<ActionsRun, 'id' | 'conclusion' | 'created_at' | 'head_sha' | 'path'>[];
+  trunkRuns?: readonly Pick<ActionsRun, 'id' | 'conclusion' | 'created_at' | 'head_sha' | 'path' | 'gpuNote'>[];
   /** The newest trunk run that built and linted the trunk (RepoCi.trunkBuild), whatever its tests did. */
-  built?: Pick<ActionsRun, 'id' | 'created_at' | 'head_sha' | 'path'>;
+  built?: Pick<ActionsRun, 'id' | 'created_at' | 'head_sha' | 'path' | 'gpuNote'>;
   /** w10234: the fix PR for a trunk-red hold merged onto the trunk. */
   fixMerged?: { pr?: number; sha?: string };
   /** w10270: the one pull request run let through under the hold passed the test (or, for a build break, built). */
@@ -434,6 +434,11 @@ export interface TrunkFacts {
   /** w10234: trunk changed the broken file after the failing runs (even if merged before the hold was set). */
   fileFixedOnTrunk?: { file: string; sha: string; date: string };
 }
+
+/** The newest green run created since `since`. */
+export const greenSince = <R extends Pick<ActionsRun, 'created_at' | 'conclusion'>>(runs: readonly R[] | undefined, since: number): R | undefined => (runs ?? []).find((r) => (Date.parse(r.created_at ?? '') || 0) >= since && r.conclusion === 'success');
+/** w11800: what the run a line names left out, said right after it. */
+const beside = (gpuNote: string | undefined) => (gpuNote ? `, but ${gpuNote}` : '');
 
 /** Why a trunk-red or mass-merge hold clears now, or undefined while it holds. (A 'prs' hold clears by ciHoldClears.) */
 export function trunkHoldClears(h: CiHold, f: TrunkFacts, holderOpen = true): string | undefined {
@@ -445,9 +450,9 @@ export function trunkHoldClears(h: CiHold, f: TrunkFacts, holderOpen = true): st
     if (h.phase !== 'checking') return undefined;
     // Green only from a run that started after the batch was marked merged: one from the half-merged trunk says nothing.
     const since = Date.parse(h.mergedAt ?? '') || 0;
-    const green = (f.trunkRuns ?? []).find((r) => (Date.parse(r.created_at ?? '') || 0) >= since && r.conclusion === 'success');
-    if (green) return `${c}'s check after the mass merge passed (run ${green.id}${green.head_sha ? ` at ${green.head_sha.slice(0, 10)}` : ''})`;
-    if (f.built && (Date.parse(f.built.created_at ?? '') || 0) >= since) return `${c} builds and lints after the mass merge (run ${f.built.id}${f.built.head_sha ? ` at ${f.built.head_sha.slice(0, 10)}` : ''}; its tests are not held for)`;
+    const green = greenSince(f.trunkRuns, since);
+    if (green) return `${c}'s check after the mass merge passed (run ${green.id}${green.head_sha ? ` at ${green.head_sha.slice(0, 10)}` : ''})${beside(green.gpuNote)}`;
+    if (f.built && (Date.parse(f.built.created_at ?? '') || 0) >= since) return `${c} builds and lints after the mass merge (run ${f.built.id}${f.built.head_sha ? ` at ${f.built.head_sha.slice(0, 10)}` : ''}; its tests are not held for)${beside(f.built.gpuNote)}`;
     return undefined;
   }
   if (h.kind !== 'trunk-red' || !h.trunk) return undefined;
@@ -464,10 +469,10 @@ export function trunkHoldClears(h: CiHold, f: TrunkFacts, holderOpen = true): st
   if (f.fileFixedOnTrunk) return `${c} changed ${f.fileFixedOnTrunk.file} at ${f.fileFixedOnTrunk.sha.slice(0, 10)} (${f.fileFixedOnTrunk.date}) after the failing runs: the fix is already on ${c}`;
   if (h.trunk.file && f.changedSinceBase?.includes(h.trunk.file)) return `${c} changed ${h.trunk.file} since the break${f.tip ? ` (now at ${f.tip.slice(0, 10)})` : ''}: the fix is in, or a revert`;
   const since = Date.parse(h.at) || 0;
-  const green = (f.trunkRuns ?? []).find((r) => (Date.parse(r.created_at ?? '') || 0) >= since && r.conclusion === 'success');
-  if (green) return `${c}'s own CI passed after the break (${workflowOf(green)} run ${green.id})`;
+  const green = greenSince(f.trunkRuns, since);
+  if (green) return `${c}'s own CI passed after the break (${workflowOf(green)} run ${green.id})${beside(green.gpuNote)}`;
   // w10234: a build-only check clears a build break, never a test break (the trunk already compiles when a test is broken).
-  if (h.trunk.kind !== 'test' && f.built && (Date.parse(f.built.created_at ?? '') || 0) >= since) return `${c} builds and lints again (${workflowOf(f.built)} run ${f.built.id})`;
+  if (h.trunk.kind !== 'test' && f.built && (Date.parse(f.built.created_at ?? '') || 0) >= since) return `${c} builds and lints again (${workflowOf(f.built)} run ${f.built.id})${beside(f.built.gpuNote)}`;
   if (quiet >= TRUNK_QUIET_MS) return `it lapsed: no run has failed on it for ${Math.round(quiet / 60_000)} min (new failures hold again)`;
   return undefined;
 }
@@ -546,7 +551,7 @@ export function massMergeGreenText(h: CiHold, trunk: string, refs: readonly stri
   const where = tc?.sha ? ` at ${tc.sha.slice(0, 10)}` : '';
   const run = tc?.run ? ` (run ${tc.run})` : '';
   return (
-    `${refs.join(', ')} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and the full check on merged ${trunk} passed${where}${run}. ` +
+    `${refs.join(', ')} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and the full check on merged ${trunk} passed${where}${run}${beside(tc?.gpuNote)}. ` +
     `This is your CI evidence — do not take a build slot or re-test ${trunk} yourself. Complete any after-merge steps and report DONE.`
   );
 }
@@ -557,7 +562,7 @@ export function massMergeRedText(h: CiHold, trunk: string, ref: string, failed: 
   const holder = h.id.replace(/\.h\d+$/, '');
   const mog = hadMergeOnGreen ? ' The after-merge report you left with merge_on_green was not filed.' : '';
   return (
-    `${ref} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and ${trunk}'s check failed${where} (run ${failed.run}: ${clip(failed.summary, 240)}). ` +
+    `${ref} merged in the mass merge of ${h.repo} (${h.id}, ${h.by}), and ${trunk}'s check failed${where} (run ${failed.run}: ${clip(failed.summary, 240)})${beside(h.trunkCheck?.gpuNote)}. ` +
     `The failure points to your pull request (${reasons.slice(0, 3).join('; ')}). ` +
     `Check the failure, coordinate with ${holder} or fix forward / revert on ${trunk}, and report what you find.${mog}`
   );
@@ -708,11 +713,11 @@ export function trunkHoldLine(h: CiHold): string {
   const trunk = repoTrunkName(h);
   const state = h.cleared
     ? h.kind === 'mass-merge' && h.cleared.builtOnly && h.trunkCheck?.state !== 'green'
-      ? `cleared for unmerged PRs ${at(h.cleared.at)} (built); merged PRs waiting on full ${trunk} check${h.trunkCheck?.state === 'red' ? ` (run ${h.trunkCheck.run} failed; waiting for green)` : ''}`
-      : `cleared ${at(h.cleared.at)}: ${h.cleared.why}${h.kind === 'mass-merge' && h.trunkCheck?.state === 'green' && h.trunkCheck.run && !h.cleared.why.includes(String(h.trunkCheck.run)) ? `; full ${trunk} check passed (run ${h.trunkCheck.run}${h.trunkCheck.sha ? ` at ${h.trunkCheck.sha.slice(0, 10)}` : ''})` : ''}`
+      ? `cleared for unmerged PRs ${at(h.cleared.at)} (built); merged PRs waiting on full ${trunk} check${h.trunkCheck?.state === 'red' ? ` (run ${h.trunkCheck.run} failed${beside(h.trunkCheck.gpuNote)}; waiting for green)` : ''}`
+      : `cleared ${at(h.cleared.at)}: ${h.cleared.why}${h.kind === 'mass-merge' && h.trunkCheck?.state === 'green' && h.trunkCheck.run && !h.cleared.why.includes(String(h.trunkCheck.run)) ? `; full ${trunk} check passed (run ${h.trunkCheck.run}${h.trunkCheck.sha ? ` at ${h.trunkCheck.sha.slice(0, 10)}` : ''})${beside(h.trunkCheck.gpuNote)}` : ''}`
     : h.kind === 'mass-merge'
       ? h.phase === 'checking'
-        ? `holding: merged ${at(h.mergedAt ?? h.at)}, ${trunk}'s check ${h.trunkCheck?.state === 'red' ? `failed (run ${h.trunkCheck.run}); waiting for green` : 'runs'}`
+        ? `holding: merged ${at(h.mergedAt ?? h.at)}, ${trunk}'s check ${h.trunkCheck?.state === 'red' ? `failed (run ${h.trunkCheck.run})${beside(h.trunkCheck.gpuNote)}; waiting for green` : 'runs'}`
         : 'holding: merging'
       : 'holding';
   const n = h.cancelled ? `; cancelled ${h.cancelled.pr} PR run${h.cancelled.pr === 1 ? '' : 's'}${h.cancelled.trunk ? ` and ${h.cancelled.trunk} ${trunk} run${h.cancelled.trunk === 1 ? '' : 's'}` : ''}` : '';

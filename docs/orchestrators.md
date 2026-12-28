@@ -2128,6 +2128,9 @@ It clears at the first of:
 - 45 minutes have passed with no new failure on it (`TRUNK_QUIET_MS`, w10270);
 - 6 hours have passed.
 
+When an ffu run had no `check (Linux)`, what the hold says of that run adds that the Linux graphics card tests did not run
+(w11800, docs/ci-metrics.md).
+
 Then every held request gets its CI wait back at once (`giveBackCiHeld`, w11474): with its merge on green, at the time it
 was first set, which is its place in the CI queue. No worker is woken. The queue merges today's trunk in and starts one
 fresh run, as runners free up; it wakes the worker only when that merge conflicts. A run that failed on the break itself is

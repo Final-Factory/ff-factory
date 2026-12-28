@@ -45,6 +45,11 @@ green on every merge while the full batch stays red):
   first lines, or under a "Cause" heading; of two that clash, the last merged; `ci_prs.blames`); the one pull request new in
   the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit. With none of
   these it reads `not established` (w10822): the merge at the head of the batch is never named as the culprit. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
+- **A run without ffu's `check (Linux)` says nothing about the Linux graphics card tests** (w11800, `server/linuxGpuRun.ts`).
+  While biscuit, the only CI computer with a Linux graphics card, is offline, ffu's `ci.yml` leaves that job out on main
+  (ffu#3942) and the run can still pass. Such a run never repairs a break that was red on that job only, so that break stays
+  open until the job runs green again, and the missing job is never a break. A test that was red on another system too is
+  repaired as before.
 - **A compile error on main is a clash with a newer merge (unless it compiled on another OS, below); an OOM / SIGKILL machine kill with no failed test is infrastructure.**
   The collector reads the failed jobs' logs of each red main run of the last 14 days once (`ci_runs.compile_error` and
   `ci_runs.machine_kill`: null = not read yet, empty = none) and the row shows the error or classifies it as infrastructure.
@@ -141,6 +146,13 @@ an earlier answer at once (`Promise.all`) and never loop over breaks or days wit
 ## Portal page
 
 Open **Dispatcher -> CI** (`web/src/components/CiMetrics.tsx`) for the compact scoreboard, daily trend bar charts with marked changes, before/after comparator by `#PR` or `YYYY-MM-DD`, top cost causes, and recent main breaks.
+
+Above the scoreboard it says whether ffu main's newest full run was green or red (w11800). If that run had no result of
+`check (Linux)`, the line adds "Linux graphics card tests not run (biscuit offline) since <time>": the time the last
+`check (Linux)` that passed or failed completed, from `ci_jobs`. It names biscuit only when the run's own `linux-gpu` job
+passed and `check (Windows)` is there; otherwise it says the reason is not known. The text scoreboard, `ci_breaks`, the
+daily regression brief, the trunk hold's messages and the `[ffu main RED]` message say the same. All of it comes from job
+data the collector already stores, or from at most one read of a run's jobs when a hold is decided, never from a page view.
 
 ## How w10223, w10073, and the daily FFU test-suite audit use it
 

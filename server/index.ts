@@ -59,6 +59,7 @@ import { TEST_HISTORY_CALL, cellTestHistoryAnswer, hubTestHistoryQuery, type Tes
 import { LOCAL_RUN_BODY_MAX, LOCAL_RUN_CALL, cellLocalRunAnswer, dropOldMoveBackup, moveLocalRuns, noteLocalRunStart, recordLocalRun, sendLocalRun, type LocalRunAsk, type LocalRunsDeps } from './testHistoryLocal.ts';
 import { TestHistory, FFU_REPO, repoNamed, queryTestHistory, recentPrGateTestFailures, recentTestPasses, trunkRunTestFailures, type QueryArgs } from './testHistory.ts';
 import { buildScoreboard, deriveMainBreaks } from './ciMetrics.ts';
+import { linuxGpuSince, readMainRun } from './linuxGpuRun.ts';
 import { TestHistoryCi, testHistorySettings } from './testHistoryCi.ts';
 import { CiMetricsCollector } from './ciMetricsCollect.ts';
 import { CiMetricsDailyJob } from './ciMetricsDaily.ts';
@@ -2274,6 +2275,7 @@ const blockerWatch = new BlockerWatch({
     testPasses: (repo, test, since) => recentTestPasses(testHistory, repo, test, since),
     trunkTestFailures: (repo, runId) => trunkRunTestFailures(testHistory, repo, runId),
     testBreakSince: store.settings.trunkTestWatchSince,
+    linuxGpuSince: () => linuxGpuSince((sql, ...args) => testHistory.allApart(sql, ...args)),
   }),
   // w9702 / w10758: the CI priority queue: PR gate runs past the free runners held back, admitted by priority on today's trunk.
   ciQueue,
@@ -2468,6 +2470,7 @@ const routeRequests = new RouteRequests({ store, sessions, orchestrators: agents
 // ffu's post-merge revert verdicts to the reverted PR's request (w4930).
 const ffuPostMerge = new FfuPostMergeWatch({
   cfg, store, identity, orchestrators: agents.orchestrators, reverts: batchReverts,
+  linuxGpuSince: () => linuxGpuSince((sql, ...args) => testHistory.allApart(sql, ...args)),
   // w7904: the culprit job's verdict labels the red main run's failures in the per-test history.
   onVerdict: (repo, v) => void testHistory.idle().then(() => testHistory.noteMainVerdict(repo, v)).catch((e: Error) => console.warn(`test history: ffu verdict: ${e.message}`)),
 });
@@ -3892,8 +3895,9 @@ route('GET', '/api/ci-metrics/breaks', async (_r, _m, url) => {
   const days = Math.min(90, Math.max(1, Number(url.searchParams.get('days')) || 7));
   const untilIso = new Date().toISOString();
   const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
-  const { breaks } = await deriveMainBreaks(testHistory, repo, sinceIso, untilIso);
-  return { repo, days, breaks };
+  const read = (sql: string, ...args: (string | number | null)[]) => testHistory.allApart(sql, ...args);
+  const [{ breaks }, mainRun] = await Promise.all([deriveMainBreaks(testHistory, repo, sinceIso, untilIso), readMainRun(read, repo, Date.now())]);
+  return { repo, days, breaks, ...(mainRun ? { mainRun } : {}) };
 });
 route('POST', '/api/ci-metrics/markers', async (req) => {
   const body = await readJson<{ repo?: string; at?: string; pr?: number; request?: string; label?: string }>(req, 16 * 1024);

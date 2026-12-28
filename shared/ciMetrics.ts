@@ -380,9 +380,30 @@ export interface BacklogThroughputRow {
   gatesPerMerge: number | null;
 }
 
+/** Why a run of ffu's main says nothing of the Linux graphics card tests, its job `check (Linux)` (w11800). */
+export interface LinuxGpuGap {
+  /** `not-run`: the run had no such job. `unfinished`: it had one that ended with no result (cancelled, skipped). */
+  state: 'not-run' | 'unfinished';
+  /** The run left the job out because biscuit, the only computer with a Linux graphics card, was offline. */
+  offline: boolean;
+  /** When the last one that finished, green or red, completed; null: not known. */
+  since: string | null;
+}
+
+/** Main's newest full run that finished green or red. */
+export interface MainRunState {
+  runId: number;
+  green: boolean;
+  completedAt: string;
+  /** Set when its Linux graphics card tests did not run: its green is no pass of them. */
+  linuxGpu?: LinuxGpuGap;
+}
+
 export interface CiScoreboardReply {
   repo: string;
   generatedAt: string;
+  /** ffu only (w11800). */
+  mainRun?: MainRunState;
   registryPath: string;
   today: CiWindowSnapshot;
   prev7d: CiWindowSnapshot;
@@ -398,6 +419,19 @@ export interface CiScoreboardReply {
   };
   comparisonNote?: string;
   retiredHistory?: { metricId: string; label: string; retiredAt?: string; retiredReason?: string; daysRecorded: number; lastDay?: string; lastValue?: number }[];
+}
+
+const utcMinute = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')}Z`;
+
+/** The line shown beside main's green or red when its Linux graphics card tests did not run (w11800). */
+export function linuxGpuText(g: LinuxGpuGap): string {
+  const what = g.state === 'unfinished' ? 'did not finish' : `not run (${g.offline ? 'biscuit offline' : 'reason not known'})`;
+  return `Linux graphics card tests ${what}${g.since ? `${g.state === 'unfinished' ? '; last finished' : ' since'} ${utcMinute(g.since)}` : ''}`;
+}
+
+/** Main's newest full run in a line, for the text scoreboard, ci_breaks and the daily check. */
+export function mainRunText(r: MainRunState): string {
+  return `main's newest full run: ${r.green ? 'green' : 'red'} (run ${r.runId}, finished ${utcMinute(r.completedAt)})${r.linuxGpu ? `. ${linuxGpuText(r.linuxGpu)}` : ''}`;
 }
 
 const minutesText = (m: number | null) => (m === null ? '—' : m < 120 ? `${m} min` : `${(m / 60).toFixed(1)} h`);

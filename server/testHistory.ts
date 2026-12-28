@@ -27,7 +27,8 @@ import type { SpendStore } from './spend.ts';
 import { readEnvironment, readReruns, type RerunVerdicts } from './breakEvidence.ts';
 import { buildScoreboard, deriveMainBreaks, formatScoreboardText } from './ciMetrics.ts';
 import type { MainCommit } from './mergeCoverage.ts';
-import { MAIN_BREAK_CAUSE_LABEL, MERGE_BREAK_CAUSES, NO_CULPRIT_LABEL } from '../shared/ciMetrics.ts';
+import { readMainRun } from './linuxGpuRun.ts';
+import { MAIN_BREAK_CAUSE_LABEL, mainRunText, MERGE_BREAK_CAUSES, NO_CULPRIT_LABEL } from '../shared/ciMetrics.ts';
 
 export const TEST_HISTORY_FILE = 'test-history.db';
 /** Per-test results are kept this long (a failing run's until its failures are labelled); the failures and their labels for good. */
@@ -2404,7 +2405,7 @@ export async function queryTestHistory(
     const days = Math.min(365, Math.max(1, Math.round(a.days ?? 7)));
     const untilIso = new Date(now).toISOString();
     const sinceIso = new Date(now - days * DAY).toISOString();
-    const { breaks } = await deriveMainBreaks(h, repo, sinceIso, untilIso);
+    const [{ breaks }, mainRun] = await Promise.all([deriveMainBreaks(h, repo, sinceIso, untilIso), readMainRun((sql, ...args) => h.allApart(sql, ...args), repo, now)]);
     const limit = Math.min(200, Math.max(1, Math.round(a.limit ?? 30)));
     const counted = breaks.filter((b) => !b.nonBlocking);
     const rows: Row[] = breaks
@@ -2422,7 +2423,7 @@ export async function queryTestHistory(
         red_runs: b.redRuns,
         log: b.logUnreadable ? 'not readable' : '',
       }));
-    return `Main breaks for ${repo} (last ${days} days, ${counted.length} distinct breaks, ${counted.filter((b) => MERGE_BREAK_CAUSES.some((c) => c === b.cause)).length} of them caused by a merge${breaks.length > counted.length ? `; and ${breaks.length - counted.length} flaky, blocked nothing, not counted as breaks` : ''}):\n${table(rows, '(no main breaks in window)')}`;
+    return `${mainRun ? `Now: ${mainRunText(mainRun)}\n` : ''}Main breaks for ${repo} (last ${days} days, ${counted.length} distinct breaks, ${counted.filter((b) => MERGE_BREAK_CAUSES.some((c) => c === b.cause)).length} of them caused by a merge${breaks.length > counted.length ? `; and ${breaks.length - counted.length} flaky, blocked nothing, not counted as breaks` : ''}):\n${table(rows, '(no main breaks in window)')}`;
   }
   if (a.query === 'ci_markers') {
     const repo = repoNamed(a.repo) ?? FFU_REPO;

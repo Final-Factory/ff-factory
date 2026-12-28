@@ -4114,6 +4114,8 @@ export interface MassMergeTrunkCheck {
   run?: number;
   sha?: string;
   at?: string;
+  /** w11800: the run's Linux graphics card tests did not run: said beside its green or red. */
+  gpuNote?: string;
   /** Failed trunk check run ids already inspected for blame so each failed run wakes blamed workers once. */
   blamedRuns?: number[];
   /** w11438: merged-in-batch request ids woken as blamed by a failed trunk check (so their `[fixes-trunk]` repair PRs pass through). */

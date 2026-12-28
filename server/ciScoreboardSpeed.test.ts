@@ -72,6 +72,9 @@ test('w10318: every figure of the scoreboard is what it was before its queries w
         assert.equal(w.mainHealth.nonBlockingFlakes, 0);
         delete w.mainHealth.nonBlockingFlakes;
       }
+      // And w11800 with main's newest full run, ffu's only.
+      assert.equal(!!sb.mainRun, repo === FFU_REPO, 'mainRun');
+      delete sb.mainRun;
       assert.equal(createHash('sha256').update(JSON.stringify(sb)).digest('hex').slice(0, 16), sha, `${repo} comparePr ${comparePr}`);
     }
   }, 0.3));

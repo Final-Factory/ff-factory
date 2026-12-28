@@ -49,6 +49,7 @@ import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts } from './batchRevert.ts';
 import type { Requester, WorkItem } from '../shared/types.ts';
 import { verdictLines } from '../shared/ciVerdict.ts';
+import { linuxGpuNote } from './linuxGpuRun.ts';
 
 const EVERY_MS = 3 * 60_000;
 /** The job of ffu's ci.yml whose log holds the verdict (its key; the job has no `name:`). */
@@ -212,6 +213,8 @@ export interface FfuPostMergeDeps {
   now?: () => number;
   /** w7904: every verdict read, for the per-test history's labels of the red run's failures (TestHistory.noteMainVerdict). */
   onVerdict?: (repo: string, v: PostMergeVerdict) => void;
+  /** w11800: when main's Linux graphics card tests last finished, for a red run that left them out. */
+  linuxGpuSince?: () => Promise<string | null>;
 }
 
 const short = (sha: string) => sha.slice(0, 10);
@@ -714,10 +717,11 @@ export class FfuPostMergeWatch {
       const at = first.completedAt ? ` at ${first.completedAt.slice(11, 16)}Z` : '';
       const legs = realRed.map((j) => cleanLine(j.name, 60)).join(', ');
       const why = realRed.map((j) => `${cleanLine(j.name, 60)}: ${causes.has(j) ? cleanLine(causes.get(j)!, 200) : 'cause not known'}`).join('; ');
+      const gpuNote = await linuxGpuNote(s.repo, jobs, run.status === 'completed', this.d.linuxGpuSince);
       const people = OPS_PEOPLE.map((id) => this.d.identity.requester(id)).filter((r): r is Requester => !!r);
       const to = people.length ? people : [this.d.identity.systemPayer()];
       const text =
-        `[ffu main RED] ffu ${BRANCH} is red: run ${run.id} (${short(run.sha)}) failed ${legs}, the first${at}. What its log says: ${why}. ` +
+        `[ffu main RED] ffu ${BRANCH} is red: run ${run.id} (${short(run.sha)}) failed ${legs}, the first${at}. What its log says: ${why}. ${gpuNote ? `${gpuNote}. ` : ''}` +
         `Its culprit bisect starts in culprit.yml as soon as check (Linux), check-oracle and check-release are done (a Windows-only or crosscompare red when the run ends), and FF Factory opens the revert once it names a merge. ` +
         `Until then every merge lands on a red main.${run.url ? ` Run: ${run.url}` : ''}`;
       console.warn(`ffu post-merge: ${text}`);

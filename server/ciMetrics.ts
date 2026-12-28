@@ -23,8 +23,10 @@ import {
   coverageText,
   type MainBreakSummary,
   type SpeedBreakdown,
+  mainRunText,
 } from '../shared/ciMetrics.ts';
 import { allTokens } from '../shared/spend.ts';
+import { readMainRun } from './linuxGpuRun.ts';
 import { deriveMainBreaks } from './mainBreaks.ts';
 import { mergeCoverageReader } from './mergeCoverage.ts';
 import type { ReadRows, Row, TestHistory } from './testHistory.ts';
@@ -646,13 +648,14 @@ async function scoreboardFrom(h: TestHistory, opts: ScoreboardOptions, read: Rea
   const todaySince = new Date(nowMs - DAY_MS).toISOString();
   const prev7Since = new Date(nowMs - 8 * DAY_MS).toISOString();
 
-  const [todayRes, prev7Res, trend, markerRows, backlogThroughput, coverageOf] = await Promise.all([
+  const [todayRes, prev7Res, trend, markerRows, backlogThroughput, coverageOf, mainRun] = await Promise.all([
     deriveWindowSnapshot(h, { repo: opts.repo, sinceIso: todaySince, untilIso, spend: opts.spend, read }),
     deriveWindowSnapshot(h, { repo: opts.repo, sinceIso: prev7Since, untilIso: todaySince, spend: opts.spend, read }),
     deriveDailyTrend(h, opts.repo, nowMs, Math.min(30, Math.max(1, opts.trendDays ?? 14)), read),
     read('SELECT id, repo, at, pr, request, label, by, created_at FROM ci_markers WHERE repo = ? ORDER BY at DESC LIMIT 50', opts.repo),
     deriveBacklogThroughput(read, opts.repo, prev7Since, untilIso),
     mergeCoverageReader(read, opts.repo, prev7Since, untilIso, percentile),
+    readMainRun(read, opts.repo, nowMs),
   ]);
   for (const w of [todayRes.snapshot, prev7Res.snapshot]) w.mainHealth.coverage = coverageOf(w);
 
@@ -745,6 +748,7 @@ async function scoreboardFrom(h: TestHistory, opts: ScoreboardOptions, read: Rea
   return {
     repo: opts.repo,
     generatedAt: untilIso,
+    ...(mainRun ? { mainRun } : {}),
     registryPath: 'shared/ciMetrics.ts',
     today: todayRes.snapshot,
     prev7d: prev7Res.snapshot,
@@ -762,6 +766,7 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
   const lines: string[] = [];
   lines.push(`CI Scoreboard (${s.repo}) — generated ${s.generatedAt.slice(0, 16)}Z | registry: ${s.registryPath}`);
   lines.push(`Today (24h): ${s.today.mergedPrs} merged PRs, ${s.today.totalRuns} CI runs | Prev 7d: ${s.prev7d.mergedPrs} merged PRs (${round1(s.prev7d.mergedPrs / 7)}/d), ${s.prev7d.totalRuns} CI runs`);
+  if (s.mainRun) lines.push(`Now: ${mainRunText(s.mainRun)}`);
   lines.push('');
   lines.push('metric | today | prev_7d | change | status | decision');
   for (const def of activeCiMetrics()) {

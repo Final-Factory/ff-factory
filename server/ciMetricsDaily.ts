@@ -17,7 +17,9 @@ import {
   activeCiMetrics,
   MAIN_BREAK_CAUSE_LABEL,
   MAIN_BREAK_CAUSES,
+  mainRunText,
   type CiWindowSnapshot,
+  type MainRunState,
 } from '../shared/ciMetrics.ts';
 import type { CiHold, WorkSource, WorkTriage } from '../shared/types.ts';
 
@@ -381,7 +383,7 @@ export class CiMetricsDailyJob {
           result.repos.push({ repo, findings, skipped: `daily cap (${MAX_DAILY_FILINGS}) reached` });
           continue;
         }
-        const filed = this.fileRegression(day, repo, findings, sb.today, sb.prev7d, now);
+        const filed = this.fileRegression(day, repo, findings, sb.today, sb.prev7d, now, sb.mainRun);
         if (filed.id) filedToday++;
         result.repos.push({ repo, findings, ...(filed.id ? { filed: filed.id } : { skipped: filed.skipped }) });
       }
@@ -402,6 +404,7 @@ export class CiMetricsDailyJob {
     today: CiWindowSnapshot,
     prev7d: CiWindowSnapshot,
     now: number,
+    mainRun?: MainRunState,
   ): { id?: string; skipped?: string } {
     const o = this.d.orchestrators;
     const store = this.d.store;
@@ -433,6 +436,7 @@ export class CiMetricsDailyJob {
       ...findings.map((f) => `- ${f.summary}`),
       '',
       `24h snapshot: ${today.mergedPrs} merged PRs, ${today.totalRuns} CI runs, ${today.mainHealth.breaks} main breaks (${today.mainHealth.mergeBreaks} caused by a merge), ${today.cost.totalRunnerHours} runner-h (${today.cost.waste.totalRunnerHours} wasted).`,
+      ...(mainRun ? [`Now: ${mainRunText(mainRun)}.`] : []),
       `Prev 7d baseline: ${prev7d.mergedPrs} merged PRs (${r1(prev7d.mergedPrs / 7)}/d), ${prev7d.mainHealth.breaks} breaks (${prev7d.mainHealth.mergeBreaks} caused by a merge), ${r2(prev7d.cost.totalRunnerHours / 7)} rh/d.`,
       '',
       'Top cost causes (last 24h):',

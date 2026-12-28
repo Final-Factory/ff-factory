@@ -6,6 +6,7 @@
 // begin in the same run are one break unless a merged fix blames different pull requests for them.
 import type { MainBreakCause, MainBreakSummary } from '../shared/ciMetrics.ts';
 import { isNonBlockingFlake, readBlames, readEnvironment, readReruns, readStepTimeout, type EnvironmentEvidence, type PrBlames, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
+import { isFfu, LINUX_GPU_JOB, linuxGpuOf, type JobSeen } from './linuxGpuRun.ts';
 import { MAIN_MOVED, type ReadRows, type Row, type TestHistory } from './testHistory.ts';
 
 const HOUR_MS = 3_600_000;
@@ -128,6 +129,8 @@ interface Episode {
   last: FailedTest | null;
   /** How many legs of that size the red run had. */
   legs: number;
+  /** w11800: red only on ffu's Linux graphics card job when that job last ran: a run without it says nothing of it. */
+  linuxGpuOnly: boolean;
   fixed: MainRunRow | null;
   /** The batch of the same workflow before the first red one: what broke it merged after that batch began. */
   before: MainRunRow | null;
@@ -175,16 +178,31 @@ function repairedIn(e: Episode, signs: RedSigns, legs: readonly number[]): boole
   return !!e.last && e.legs > 0 && legsLike(legs, e.last.legTests) >= e.legs;
 }
 
+/** What the runs say of ffu's Linux graphics card job, `check (Linux)`, which a run leaves out while its computer is offline (w11800). */
+interface LinuxGpuRuns {
+  /** The run is known to have no result of the job. */
+  skipped: (r: MainRunRow) => boolean;
+  /** `key` was red in `r` on that job and on no other. */
+  onlyThere: (r: MainRunRow, key: string) => boolean;
+}
+
 /** The episodes of one workflow's concluded runs, oldest run first. */
-function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => RedSigns, legsOf: (r: MainRunRow) => readonly number[]): Episode[] {
+function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => RedSigns, legsOf: (r: MainRunRow) => readonly number[], gpu: LinuxGpuRuns): Episode[] {
   const all: Episode[] = [];
   const open = new Map<string, Episode>();
   let before: MainRunRow | null = null;
+  /** The last run before this one with a result of the Linux graphics card job: what broke it may have merged since. */
+  let beforeGpu: MainRunRow | null = null;
   for (const run of runs) {
+    const skipped = gpu.skipped(run);
     if (!isRed(run)) {
-      for (const e of open.values()) e.fixed = run;
-      open.clear();
+      for (const [key, e] of open) {
+        if (skipped && e.linuxGpuOnly) continue;
+        e.fixed = run;
+        open.delete(key);
+      }
       before = run;
+      if (!skipped) beforeGpu = run;
       continue;
     }
     const signs = signsOf(run);
@@ -193,17 +211,19 @@ function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => Red
     if (signs.compile) now.add(COMPILE);
     if (signs.other) now.add(signs.other);
     for (const [key, e] of open) {
-      if (now.has(key) || signs.unjudged.has(key) || !repairedIn(e, signs, legs)) continue;
+      if (now.has(key) || signs.unjudged.has(key) || (skipped && e.linuxGpuOnly) || !repairedIn(e, signs, legs)) continue;
       e.fixed = run;
       open.delete(key);
     }
     for (const key of now) {
       let e = open.get(key);
+      const linuxGpuOnly = !skipped && gpu.onlyThere(run, key);
       if (!e) {
-        e = { key, reds: [], last: null, legs: 0, fixed: null, before };
+        e = { key, reds: [], last: null, legs: 0, linuxGpuOnly, fixed: null, before: linuxGpuOnly ? beforeGpu : before };
         open.set(key, e);
         all.push(e);
       }
+      if (!skipped) e.linuxGpuOnly = linuxGpuOnly;
       e.reds.push(run);
       const t = signs.tests.get(key);
       if (t) {
@@ -212,6 +232,7 @@ function episodesOf(runs: readonly MainRunRow[], signsOf: (r: MainRunRow) => Red
       }
     }
     before = run;
+    if (!skipped) beforeGpu = run;
   }
   return all;
 }
@@ -361,11 +382,29 @@ export async function deriveMainBreaks(
     });
   };
 
+  // ------------------------------------------------ ffu's Linux graphics card job (w11800)
+  const isJobRed = (j: Row) => j.conclusion === 'failure' || j.conclusion === 'timed_out';
+  /** Every main run's jobs, read only when one of the reds was red on that job. */
+  const allJobsOf =
+    isFfu(repo) && reds.some((r) => jobsOf(r).some((j) => j.name === LINUX_GPU_JOB && isJobRed(j)))
+      ? await perRun(`SELECT run_id, attempt, conclusion, name FROM ci_jobs INDEXED BY ci_jobs_run WHERE repo = ? AND run_id IN (${[...new Set(mainRuns.map((r) => r.runId))].join(',')})`, repo)
+      : null;
+  const gpu: LinuxGpuRuns = {
+    skipped: (r) => r.workflow === 'ci.yml' && !!allJobsOf && typeof linuxGpuOf(allJobsOf(r) as JobSeen[]) !== 'string',
+    onlyThere: (r, key) => {
+      if (!allJobsOf) return false;
+      const legs = failsOf(r).filter((f) => f.name === key);
+      if (legs.length) return legs.every((f) => f.mode === 'check-Linux');
+      const red = jobsOf(r).filter(isJobRed);
+      return red.length > 0 && red.every((j) => j.name === LINUX_GPU_JOB);
+    },
+  };
+
   // ------------------------------------------------ episodes
   // Each workflow on its own (w10304): ffu's hash check goes green on every merge while the full batch stays red.
   const episodesBy = (signs: (r: MainRunRow) => RedSigns) =>
     [...new Set(mainRuns.map((r) => r.workflow))]
-      .flatMap((w) => episodesOf(mainRuns.filter((r) => r.workflow === w), signs, legsOf))
+      .flatMap((w) => episodesOf(mainRuns.filter((r) => r.workflow === w), signs, legsOf, gpu))
       .filter((e) => e.reds[0]!.createdAt < untilIso && (!e.fixed || (e.fixed.completedAt ?? e.fixed.createdAt) > sinceIso));
   const episodes = episodesBy(signsOf);
   /** The flakes that blocked nothing, apart from the breaks: a real failure of the same test neither starts nor ends one (w11782). */
