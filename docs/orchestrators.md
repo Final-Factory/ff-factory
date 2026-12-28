@@ -1902,13 +1902,17 @@ groups, each minute, before the open pull request limit.
 - **Never grouped**: urgent or frantic requests; crashes, hangs and desyncs; a fix for a broken or flaky main; large
   requests; requests of different people; a request on any gate but the open pull request limit's, or whose words name a
   date, a hold or a person's go; one that others wait for; one from a player or a bot; reports, pair runs, timed runs,
-  Live views, builds, clean-ups, a pinned computer; one given a grant of its own (the ledger, spend, the main clone, heavy
+  Live views, builds, clean-ups, a pinned computer (the dispatcher may confirm a group whose members all have the same pin); one given a grant of its own (the ledger, spend, the main clone, heavy
   work, a slot or a bench), which a group's worker would carry to the others; requests queued for different computers; one
   that ever had a worker or has a pull request. Urgency, failures and a person's go are read from the brief too, not only
   from the title and the priority.
 - **A confirmed group**: the lead (highest priority, then oldest) takes its own turn. The others are Blocked on a `group`
   gate, and the limit on open pull requests counts the group once. A member that stops fitting leaves by itself; "Start now"
-  starts that one alone. When the lead leaves, the next leads. The row and `list_work` show the group, its members and why.
+  starts that one alone. When the lead leaves, the next leads. A group
+  runs on one computer: `decide_work pin` on any member, before or after the start, pins (or with `"none"` unpins) all of
+  them and says so, and is refused, changing nothing, when one of them cannot go there. A pin that comes another way (a
+  person's words with the start, a member's own constraints) is given to the others at the next look or start, and only one
+  that cannot go there leaves. To pin one alone, split it off first. The row and `list_work` show the group, its members and why.
 - **The start** gives the worker each member's request as filed, its notes, related requests and files, and links every
   member to it. The pull request has one `Request:` line for each, and each one's `Discord:` and `Report:` lines, so links,
   reports and notices reach every member as they do for one request.

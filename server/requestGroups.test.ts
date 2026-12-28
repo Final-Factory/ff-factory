@@ -238,6 +238,96 @@ test('w11771: off: nothing is proposed, confirmed groups are undone and every me
   assert.equal(e.told.length, 0);
 });
 
+/** `ledger` with computers to pin to, and w1 to w3 confirmed as one job. */
+function pinLedger(t: Parameters<typeof setup>[0]) {
+  const e = ledger(t, [1, 2, 3]);
+  (e.o as unknown as { machineIds: () => string[] }).machineIds = () => ['laptop', 'desk'];
+  e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2', 'w3'], why: 'one panel' });
+  const pins = () => [1, 2, 3].map((n) => e.w(n).machinePin?.ids.join());
+  const members = () => [1, 2, 3].map((n) => e.w(n).group?.members.join());
+  const pin = (n: number, on: string, note = 'its screen') => e.o.decide({ id: `w${n}`, pin: on, note } as Parameters<typeof e.o.decide>[0]);
+  return { ...e, pins, members, pin };
+}
+const WHOLE = Array(3).fill('w1,w2,w3');
+
+for (const n of [1, 2]) test(`w11771: a pin on ${n === 1 ? 'the lead' : 'a member that waits'} of a confirmed group pins the whole group, which stays one job`, (t) => {
+  const e = pinLedger(t);
+  assert.match(e.pin(n, 'laptop', 'lothsahn: start group g1 (w1, w2, w3) on the laptop'), /one job \(group g1\), so all of them are pinned to laptop/);
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.members()], [Array(3).fill('laptop'), WHOLE]);
+  assert.deepEqual([e.w(1).queuedFor?.needs, e.w(2).groupHeld?.needs, e.w(3).status], [['laptop'], ['laptop'], 'blocked']);
+  for (const m of [1, 2, 3]) {
+    assert.ok(e.w(m).log.some((l) => /pinned to laptop by the dispatcher with its whole group g1/.test(l)), `w${m} says so`);
+    assert.ok(!e.w(m).log.some((l) => /left group/.test(l)));
+  }
+  assert.deepEqual(e.o.groupToStart(e.w(1)).map((w) => w.id), ['w1', 'w2', 'w3']);
+});
+
+test('w11771: lifting the pin of one lifts it for the group, which stays one job', (t) => {
+  const e = pinLedger(t);
+  e.pin(2, 'laptop');
+  assert.match(e.pin(3, 'none'), /none of them is pinned now/);
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.members(), e.w(1).queuedFor?.needs, e.w(2).groupHeld?.needs], [Array(3).fill(undefined), WHOLE, undefined, undefined]);
+  assert.equal(e.o.groupToStart(e.w(1)).length, 3);
+});
+
+test('w11771: a pin another member cannot follow is refused and changes nothing', (t) => {
+  const e = pinLedger(t);
+  e.edit(3, { constraints: 'Must run on desk.' });
+  assert.throws(() => e.pin(1, 'laptop'), /w3 cannot go to laptop: it must run on desk .*None of them is pinned.*group_work split/);
+  assert.deepEqual([e.pins(), e.members()], [Array(3).fill(undefined), WHOLE]);
+});
+
+test("w11771: a person's computer for the lead, given with its start, takes the group along", (t) => {
+  const e = pinLedger(t);
+  e.o.pinByPerson(e.w(1), 'laptop', 'lothsahn: start these on the laptop');
+  assert.deepEqual(e.o.groupToStart(e.w(1)).map((w) => w.id), ['w1', 'w2', 'w3']);
+  assert.deepEqual(e.pins(), Array(3).fill('laptop'));
+});
+
+test("w11771: a member's own constraints pin the group at the next look; one that names another computer leaves", (t) => {
+  const e = pinLedger(t);
+  e.edit(2, { constraints: 'Must run on laptop.' });
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.members()], [Array(3).fill('laptop'), WHOLE]);
+  const f = pinLedger(t);
+  f.edit(1, { constraints: 'Must run on laptop.' });
+  f.edit(3, { constraints: 'Must run on desk.' });
+  f.o.groupPass();
+  assert.deepEqual([f.w(3).group, f.w(1).group?.members, f.w(2).machinePin?.ids], [undefined, ['w1', 'w2'], ['laptop']]);
+  assert.ok(f.w(3).log.some((l) => /left group g1: it is pinned to desk, and w1 to laptop/.test(l)));
+});
+
+test('w11771: when the lead starts elsewhere, a member that must run on another computer is not brought along', (t) => {
+  const e = pinLedger(t);
+  e.edit(3, { constraints: 'Must run on desk.' });
+  assert.deepEqual(e.o.groupToStart(e.w(1)).map((w) => w.id), ['w1', 'w2']);
+  assert.deepEqual(e.pins(), Array(3).fill(undefined));
+});
+
+test('w11771: requests pinned to one same computer may be confirmed as a group; a pin on only some is refused', (t) => {
+  const e = ledger(t, [1, 2]);
+  (e.o as unknown as { machineIds: () => string[] }).machineIds = () => ['laptop', 'desk'];
+  const pin = (n: number) => e.o.decide({ id: `w${n}`, pin: 'laptop', note: 'its screen' } as Parameters<typeof e.o.decide>[0]);
+  const confirm = () => e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2'], why: 'one panel' });
+  pin(1);
+  assert.throws(confirm, /w2 is not grouped: w1 is pinned to laptop, and it is not.*decide_work pin/);
+  pin(2);
+  assert.match(confirm(), /w1, w2 are one job/);
+  e.o.groupPass();
+  assert.deepEqual([e.w(1).group?.state, e.w(2).group?.state], ['confirmed', 'confirmed']);
+});
+
+test('w11771: a split member keeps the pin it had and goes on alone; the group keeps its own', (t) => {
+  const e = pinLedger(t);
+  e.pin(1, 'laptop');
+  e.o.groupWork({ action: 'split', ids: ['w3'], why: 'another crate' });
+  assert.deepEqual([e.w(3).status, e.w(3).queuedFor?.needs, e.w(1).group?.members], ['queued', ['laptop'], ['w1', 'w2']]);
+  e.pin(3, 'none');
+  assert.deepEqual(e.pins(), ['laptop', 'laptop', undefined]);
+});
+
 test('w11771: auto confirms without the dispatcher', (t) => {
   const e = ledger(t, [1, 2], 'auto');
   e.o.groupPass();
