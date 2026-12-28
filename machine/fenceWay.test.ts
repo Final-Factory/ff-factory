@@ -246,6 +246,7 @@ test('macOS: a place counts by each name the system has for it', { skip: process
   assert.ok(fs.existsSync(data + p.run), 'the second name is there');
   dirLink(p.own, path.join(p.run, 'one'));
   dirLink(data + p.run, path.join(p.person, 'data'));
+  fs.symlinkSync('../daemon', path.join(p.root, 'secrets', 'up'));
   dirLink(`${data}${p.run}/one`, path.join(p.person, 'one'));
   guard(t, p.input);
   for (const at of [`${data}${p.run}/one`, `${data.toLowerCase()}${p.run}/one`, path.join(p.person, 'data', 'one'), path.join(p.person, 'one'), `/.nofollow${p.run}`, `/.resolve/0${p.run}`]) await shut(p, at, at);
@@ -253,19 +254,22 @@ test('macOS: a place counts by each name the system has for it', { skip: process
   const { dev, ino } = fs.statSync(p.run);
   await shut(p, `/.vol/${dev}/${ino}`, 'by number');
   await plain(data + p.person, 'a folder no run writes');
+  await plain(data + path.join(p.root, 'secrets', 'up'), "the daemon's own link with `..` in it");
 });
 
 test('Windows: a short name, a long form and a mounted drive stay plain, and a junction that hides its target does not', { skip: win ? false : 'Windows only' }, async (t) => {
   // Before placeOf: hooks run in the order they are added, and no drive may be mounted in the folder when it is deleted.
   const mounts: string[] = [];
-  t.after(() => mounts.forEach((m) => assert.equal(spawnSync('mountvol', [m, '/D']).status, 0, m)));
+  t.after(() => assert.deepEqual(mounts.filter((m) => spawnSync('mountvol', [m, '/D']).status !== 0), [], 'still mounted'));
   const p = placeOf(t);
   const long = path.join(p.person, 'a folder with a long name');
   fs.mkdirSync(long);
   const short = spawnSync('cmd.exe', ['/d', '/c', `for %I in ("${long}") do @echo %~sI`], { encoding: 'utf8', windowsVerbatimArguments: true }).stdout.trim();
   const drive = path.parse(p.dir).root;
   const volume = spawnSync('mountvol', [drive, '/L'], { encoding: 'utf8' }).stdout.trim();
+  // On CI alone: a test killed midway would leave a person's whole drive in the temp folder.
   const mounted = (at: string): boolean => {
+    if (!process.env.CI) return false;
     fs.mkdirSync(at);
     const ok = spawnSync('mountvol', [at, volume]).status === 0;
     if (ok) mounts.push(at);

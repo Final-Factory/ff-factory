@@ -83,7 +83,8 @@ const plain = (p: string): string => (win ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\')
 const same = (a: string, b: string): boolean => a === b || (win && plain(a).toLowerCase() === plain(b).toLowerCase());
 /** A name of Windows' own form that `plain` leaves: a volume or a device, which path.resolve() does not take as one. */
 const device = (p: string): boolean => win && /^[\\/]{2}[?.][\\/]|^\\\?\?\\/.test(p);
-const DATA = /^\/System\/Volumes\/Data(?=\/|$)/i;
+/** Where macOS joins its data disk to the system's: what is above such a folder differs by which of its names it is reached. */
+const JOINED = /^\/System\/Volumes\/Data(?:\/[^/]+|\/(?:usr|System)\/.+)?$/i;
 /**
  * workersReach() by every name the system has for one place. macOS shows its data disk under a second name with no link to follow,
  * and has names at its root that stand for a file by number or change how the rest is looked up: what those lead to is not judged.
@@ -143,8 +144,7 @@ function* judge(given: string, follow: boolean, l: Fence): Way<boolean> {
   while (rest.length) {
     const name = rest.shift()!;
     if (name === '..') {
-      // What `..` leads to below macOS' second name of its data disk is not what the name says.
-      if ((yield* open(cur, l)) || (process.platform === 'darwin' && DATA.test(cur))) return true;
+      if ((yield* open(cur, l)) || (process.platform === 'darwin' && JOINED.test(cur))) return true;
       cur = path.dirname(cur);
       continue;
     }
