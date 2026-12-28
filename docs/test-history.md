@@ -214,7 +214,9 @@ label never replaces one a person or worker set.
   - the test passed again with nothing changed: a re-run at the same commit, the master batch's confirm run (its
     `flaky` list), or a local re-run with the same files;
   - or it passed after only test files or files outside the game changed (`Assets/Tests`, `Assets/TestsSlow`,
-    `Assets/Scripts/PlayModeTests`, any `/Tests/` folder, `scripts/`, `.github/`, docs).
+    `Assets/Scripts/PlayModeTests`, any `/Tests/` folder, `scripts/`, `.github/`, docs);
+  - and in CI nothing else can have fixed it (`ciVerdict`, w11789): the passing run is the same CI run run again, or main
+    stood still between the starts of the two runs (a pull request's run tests GitHub's merge of its head into main).
 - **`detect` (correct failure detection):**
   - the master batch's bisect named the merge that broke it (`culprits`);
   - or the test passed again after only game code changed (`Assets/` outside the test folders, `Packages/`,
@@ -223,7 +225,10 @@ label never replaces one a person or worker set.
   - both tests and game code changed;
   - the batch could not pin the failure (`unresolved`), or named it in no list;
   - a local run's branch base moved (origin/master was merged in);
-  - more than 300 files changed;
+  - in CI, main moved between the two runs or was merged into the branch, and nothing in the branch's own commits says
+    what fixed it; or the stored main commits (`ci_main_commits`, kept 30 days) do not cover both runs after 3 days;
+  - the change cannot be determined: 300 files or more changed, or GitHub has not got one of the commits (a force push);
+  - in ffu, the source file that holds the failing test changed (its test module is in the file with the code);
   - a local run where the failing test's own source file (`<Class>.cs`) was dirty in the run's changes, or differed
     between the failing and the passing run: the worker was writing or editing that test, so its pass says nothing about
     flakiness (w5457: one such run gave all 4 tests of PanelsHiddenHintTest a 1-of-32 "flake");
@@ -235,7 +240,7 @@ label never replaces one a person or worker set.
   Known gap (w5457): a local failure from stale state (an asset reverted without a re-import, a probe built before
   recompiling) changes no file, so it still reads as "nothing changed" and stays `fp`; the runs record nothing that tells
   it apart. A worker relabels such a failure by hand (`set_label`). Labels already written are not recomputed: the
-  labeller only decides pending failures.
+  labeller only decides pending failures (`relabel` below recomputes them).
 
   **A streak on the master line is no flake** (`labelStreaks`, w5465): a test that failed in 3 or more master-line
   batches in a row (master batches and release runs on master; one batch is one sha and finish time) loses its
@@ -252,8 +257,14 @@ label never replaces one a person or worker set.
 **What "passed again" and "what changed" mean, by source:**
 
 - **A pull request's line** is its branch. A later CI run of the same branch is the next run (master batches excluded).
-  What changed is the difference between the PR's own diff against master at the two heads, file by file, from GitHub's
-  compare.
+  What changed is GitHub's compare of the two commits themselves when only plain commits lie between them. When main was
+  merged in or the branch was rebased it is the difference between the PR's own diff against main at the two heads, file by
+  file. A head that is already in main has no diff against it, so then the change is unknown. When GitHub does not answer,
+  the failure stays pending and the next pass asks again.
+  Until w11789 only the diffs against main were read. The labeller often decides days later, when the pull request is
+  merged: both diffs were then empty, which read as "nothing changed", so `fp`. ffu PR #2925's 71 gate failures were called
+  false though its next commit fixed them. Of the 1,273 such labels stored on 2026-12-28, 8 had truly identical files.
+  Only a pass on the OS that failed counts (w11789), for ffu's runs, whose mode names the OS.
 - **A local line** is one machine, sandbox and branch. What changed is the difference between the two runs'
   fingerprints. Each run records every path that differs from the merge base with origin/master, with its blob hash.
 - **The master batch** labels its own failures from `verdict.json`.
@@ -359,3 +370,9 @@ portal records who set it in `labelled_by`, from the caller, never from the argu
 Ranks: the labeller (`auto`) < a worker < a person. A label replaces one of the same or a lower rank, so the labeller never
 replaces a hand label and a worker never replaces a person's. `false_positives` and `detections` show `by_worker` and
 `by_person`, the counts set by hand; `labelled_by = 'auto'` in SQL keeps only the labeller's.
+
+`{query: "relabel", days: 30}` recomputes the labeller's own labels with today's rules: local `fp` (w5467), and CI labels
+that a comparison with main decided (w11789). It reports how many change, from what to what, and the 7-day `fp` count before
+and after. It is a dry run unless `dryRun: false`, which writes, logs each change in `relabel_log` and names its `batch`;
+`{query: "relabel", batch, dryRun: false}` undoes that batch. Hand labels are never touched. A failure whose two commits
+GitHub did not answer for keeps its label and is counted as unread; run it again for those.

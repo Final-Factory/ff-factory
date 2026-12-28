@@ -11,7 +11,7 @@
 //
 // Every failure gets a label once what happened next shows it (labelFailures):
 // - fp (false positive): it passed again with nothing changed (a re-run, the master batch's confirm), or after only the
-//   test or files outside the game changed;
+//   test or files outside the game changed, and no other change (main moving under a pull request) could be what fixed it;
 // - detect (correct failure detection): the master batch's bisect named the merge that broke it, or it passed again after
 //   only game code changed;
 // - unknown: the evidence cannot say (both changed, the base moved, it never ran again). Never a guess.
@@ -444,7 +444,7 @@ CREATE INDEX IF NOT EXISTS ci_metric_history_metric ON ci_metric_history(repo, m
 
 export type Row = Record<string, string | number | null>;
 
-const PENDING_SQL = `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes
+const PENDING_SQL = `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes, r.ci_run AS ciRun, r.mode
   FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id WHERE f.label IS NULL ORDER BY r.finished LIMIT ?`;
 
 /** The longest the labeller works on the loop before it lets the loop run (w6415: 0.6 to 0.8 s blocks on 2026-11-27). */
@@ -476,11 +476,14 @@ export interface PendingFailure {
   sandbox: string | null;
   finished: string;
   changes: string | null;
+  ciRun: number | null;
+  mode: string | null;
 }
 
 /** What the next run of a failed test on its line shows: the first later pass, and whether any later run exists. */
 export interface NextPass {
   runId: number;
+  ciRun: number | null;
   source: Source;
   sha: string | null;
   base: string | null;
@@ -1317,16 +1320,18 @@ export class TestHistory {
     const local = f.source === 'local';
     const where = local ? "r.source = 'local' AND r.machine IS ? AND r.sandbox IS ? AND r.branch IS ?" : "r.source <> 'local' AND r.source <> 'master-batch' AND r.branch IS ?";
     const args = local ? [f.machine, f.sandbox, f.branch] : [f.branch];
+    // w11789: a pass on Linux says nothing about a failure on Windows, in the same CI run too.
+    const os = local ? undefined : osOfMode(f.mode);
     return {
-      sql: `SELECT r.id AS runId, r.source, r.sha, r.base, r.finished, r.changes, x.outcome FROM results x JOIN runs r ON r.id = x.run_id
-         WHERE x.test_id = ? AND r.finished > ? AND ${where} AND x.outcome IN ('pass', 'fail') ORDER BY r.finished LIMIT 50`,
-      args: [f.testId, f.finished, ...args],
+      sql: `SELECT r.id AS runId, r.source, r.ci_run, r.sha, r.base, r.finished, r.changes, x.outcome FROM results x JOIN runs r ON r.id = x.run_id
+         WHERE x.test_id = ? AND r.finished > ? AND ${where}${os ? ' AND r.mode LIKE ?' : ''} AND x.outcome IN ('pass', 'fail') ORDER BY r.finished LIMIT 50`,
+      args: [f.testId, f.finished, ...args, ...(os ? [`%-${os}`] : [])],
     };
   }
 
   private nextOf(rows: Row[]): { pass?: NextPass; later: number } {
     const pass = rows.find((r) => r.outcome === 'pass');
-    return { later: rows.length, ...(pass ? { pass: { runId: Number(pass.runId), source: pass.source as Source, sha: pass.sha as string | null, base: pass.base as string | null, finished: String(pass.finished), changes: pass.changes as string | null } } : {}) };
+    return { later: rows.length, ...(pass ? { pass: { runId: Number(pass.runId), ciRun: pass.ci_run === null ? null : Number(pass.ci_run), source: pass.source as Source, sha: pass.sha as string | null, base: pass.base as string | null, finished: String(pass.finished), changes: pass.changes as string | null } } : {}) };
   }
 
   /** Coverage from the game repo's test_select.py (master batch artifact coverage.json): each test class → the types it names. */
@@ -1381,7 +1386,7 @@ export class TestHistory {
   autoLocalFp(sinceIso: string): (PendingFailure & { oldReason: string | null; oldAt: string | null })[] {
     return this.db
       .prepare(
-        `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes, f.reason AS oldReason, f.labelled_at AS oldAt
+        `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes, r.ci_run AS ciRun, f.reason AS oldReason, f.labelled_at AS oldAt
          FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id
          WHERE r.source = 'local' AND f.label = 'fp' AND f.labelled_by = 'auto' AND r.finished >= ? ORDER BY r.finished`,
       )
@@ -1389,12 +1394,12 @@ export class TestHistory {
   }
 
   /** Write one relabel (the labeller's rank) and its log row together. */
-  relabelLogged(batch: string, f: PendingFailure & { oldReason?: string | null; oldAt?: string | null }, label: Label, reason: string) {
+  relabelLogged(batch: string, f: { id: number; test: string; oldLabel?: Label; oldReason?: string | null; oldAt?: string | null }, label: Label, reason: string) {
     this.tx(() => {
       if (!this.label(f.id, label, reason, 'auto')) return;
       this.db
         .prepare('INSERT OR REPLACE INTO relabel_log(batch, failure_id, test, old_label, old_reason, old_by, old_at, new_label, new_reason, at) VALUES(?,?,?,?,?,?,?,?,?,?)')
-        .run(batch, f.id, f.test, 'fp', f.oldReason ?? null, 'auto', f.oldAt ?? null, label, reason.slice(0, 500), new Date(this.now()).toISOString());
+        .run(batch, f.id, f.test, f.oldLabel ?? 'fp', f.oldReason ?? null, 'auto', f.oldAt ?? null, label, reason.slice(0, 500), new Date(this.now()).toISOString());
     });
   }
 
@@ -1403,10 +1408,10 @@ export class TestHistory {
     return this.tx(() => {
       let n = 0;
       const at = new Date(this.now()).toISOString();
-      for (const r of this.all('SELECT failure_id, old_label, old_reason, old_by, old_at, new_reason FROM relabel_log WHERE batch = ? AND reverted_at IS NULL', batch)) {
+      for (const r of this.all('SELECT failure_id, old_label, old_reason, old_by, old_at, new_label, new_reason FROM relabel_log WHERE batch = ? AND reverted_at IS NULL', batch)) {
         const u = this.db
-          .prepare("UPDATE failures SET label = ?, reason = ?, labelled_by = ?, labelled_at = ? WHERE id = ? AND label = 'unknown' AND labelled_by = 'auto' AND reason = ?")
-          .run(r.old_label, r.old_reason, r.old_by, r.old_at, r.failure_id, String(r.new_reason).slice(0, 500));
+          .prepare("UPDATE failures SET label = ?, reason = ?, labelled_by = ?, labelled_at = ? WHERE id = ? AND label = ? AND labelled_by = 'auto' AND reason = ?")
+          .run(r.old_label, r.old_reason, r.old_by, r.old_at, r.failure_id, r.new_label, String(r.new_reason).slice(0, 500));
         if (Number(u.changes) > 0) {
           n++;
           this.db.prepare('UPDATE relabel_log SET reverted_at = ? WHERE batch = ? AND failure_id = ?').run(at, batch, r.failure_id);
@@ -1466,8 +1471,93 @@ export const localRunKey = (machineId: string, sandbox: string, file: string) =>
 
 // ---------------------------------------------------------------- labelling
 
-/** The files a pull request's own change differs in between two of its head commits (CI), or undefined when unreadable. */
-export type PrDiff = (repo: string, a: string, b: string) => Promise<string[] | undefined>;
+/**
+ * What changed between two commits (CI): `files`, and `mainMoved` when the later one also took in other commits (main merged
+ * in, a rebase) that `files` leaves out. Undefined when it cannot be told. Throws when GitHub could not be asked: try again later.
+ */
+export type Between = { files: string[]; mainMoved: boolean };
+export type PrDiff = (repo: string, a: string, b: string, o?: { mainLine?: boolean; exactOnly?: boolean }) => Promise<Between | undefined>;
+
+/** Failed asks in a row after which a pass asks GitHub no more; what is left keeps its label (or stays pending). */
+const ASKS_FAILED = 3;
+
+/** `prDiff` for one pass: `unread` instead of a throw, and no more asks once GitHub does not answer. */
+function asker(prDiff: PrDiff): (...a: Parameters<PrDiff>) => Promise<Between | undefined | 'unread'> {
+  let failed = 0;
+  return async (...a) => {
+    if (failed >= ASKS_FAILED) return 'unread';
+    try {
+      const got = await prDiff(...a);
+      failed = 0;
+      return got;
+    } catch {
+      failed++;
+      return 'unread';
+    }
+  };
+}
+
+/**
+ * Whether main moved between the starts of two CI runs, from the stored main commits and runs (no GitHub call); undefined when
+ * they do not cover it. A pull request's run tests GitHub's merge of its head into main at the run's start. Only main's own
+ * line counts (first parents): the commits a merge brought in are older than the moment main got them.
+ */
+async function mainMovedBetween(read: ReadRows, repo: string, a: number | null, b: number | null): Promise<boolean | undefined> {
+  if (a === null || b === null) return undefined;
+  const r = (
+    await read(
+      `WITH RECURSIVE
+         s AS MATERIALIZED (SELECT (SELECT min(created_at) FROM ci_runs WHERE repo = ?1 AND run_id = ?2) AS a, (SELECT min(created_at) FROM ci_runs WHERE repo = ?1 AND run_id = ?3) AS b),
+         line(parents, at) AS (
+           SELECT parents, at FROM (SELECT parents, at FROM ci_main_commits WHERE repo = ?1 ORDER BY at DESC LIMIT 1)
+           UNION ALL
+           SELECT c.parents, c.at FROM line JOIN ci_main_commits c ON c.repo = ?1 AND c.sha = substr(line.parents, 1, instr(line.parents || ' ', ' ') - 1)
+            WHERE line.at > (SELECT a FROM s))
+       SELECT min(line.at) <= s.a AND max(line.at) > s.b AS covered, sum(line.at > s.a AND line.at <= s.b) AS moved FROM line, s`,
+      repo, a, b,
+    )
+  )[0];
+  if (Number(r?.moved ?? 0) > 0) return true;
+  return Number(r?.covered ?? 0) > 0 ? false : undefined;
+}
+
+/** In the reason of a failure that may have passed again only because main moved; mainBreaks.ts finds them by it. */
+export const MAIN_MOVED = 'but main moved in between';
+
+/** How long a failure waits for the stored main commits to reach its passing run: they come with main's next full run. */
+const MAIN_WAIT_DAYS = 3;
+
+/**
+ * The label of a CI failure that passed again in the CI run `p` (w11789), or 'unread' when GitHub did not answer or
+ * (`mayWait`) the stored main commits do not reach that far yet. fp needs
+ * proof that nothing else can have fixed it: the same CI run run again, or a change of only tests or outside files with main
+ * standing still. A Rust source file that changed and holds the failing test says neither (its test module is in it).
+ */
+export async function ciVerdict(
+  f: Pick<PendingFailure, 'test' | 'source' | 'repo' | 'sha' | 'ciRun'>,
+  p: Pick<NextPass, 'sha' | 'ciRun' | 'source'>,
+  ask: ReturnType<typeof asker>,
+  read: ReadRows,
+  o: { exactOnly?: boolean; mayWait?: boolean } = {},
+): Promise<{ label: Label; reason: string } | 'unread'> {
+  if (!f.repo || !f.sha || !p.sha) return { label: 'unknown', reason: 'passed again, but the commits are not recorded' };
+  const same = f.sha === p.sha;
+  if (same && f.ciRun !== null && f.ciRun === p.ciRun) return labelFromChange([], 'on a re-run at the same commit');
+  const between = same ? { files: [], mainMoved: false } : await ask(f.repo, f.sha, p.sha, { mainLine: f.source === 'release', exactOnly: o.exactOnly });
+  if (between === 'unread') return between;
+  const again = same ? 'on a re-run at the same commit' : `in CI at ${p.sha.slice(0, 9)}`;
+  const v = labelFromChange(between?.files, again);
+  const own = f.test.includes('::') ? ownRustSourceIn(f.test, between?.files ?? []).filter((x) => pathKind(x) === 'game') : [];
+  if (v.label === 'detect' && own.length) return { label: 'unknown', reason: `passed ${again} after the file that holds both the test and the code it tests changed (${own.slice(0, 2).join(', ')})` };
+  if (v.label !== 'fp') return v;
+  const pr = f.source === 'pr-gate' || p.source === 'pr-gate';
+  const moved = between?.mainMoved || (pr ? await mainMovedBetween(read, f.repo, f.ciRun, p.ciRun) : false);
+  if (moved === undefined && o.mayWait) return 'unread';
+  if (moved !== false) {
+    return { label: 'unknown', reason: `passed ${again}, ${MAIN_MOVED} (or may have), so another commit may have fixed it` };
+  }
+  return v;
+}
 
 /**
  * The one reason a local failure is not counted (w5457; lothsahn, w5467: "Flaky tests in local runs still matter! We want the
@@ -1486,19 +1576,105 @@ export function notTheGame(f: PendingFailure, p: NextPass): { label: Label; reas
  * changing only those the rules now call unknown. A hand label (worker or person) is never touched. Every change is logged in
  * relabel_log with the old label, so `revertRelabel` can undo the batch. dryRun reports without writing.
  */
-export function relabelLocalFp(h: TestHistory, o: { days?: number; dryRun: boolean; now?: number }): { batch: string; scanned: number; changed: { id: number; test: string; reason: string }[] } {
+export function relabelLocalFp(h: TestHistory, o: { days?: number; dryRun: boolean; now?: number; batch?: string }): { batch: string; scanned: number; changed: { id: number; test: string; finished: string; reason: string }[] } {
   const now = o.now ?? Date.now();
-  const batch = new Date(now).toISOString();
-  const changed: { id: number; test: string; reason: string }[] = [];
+  const batch = o.batch ?? new Date(now).toISOString();
+  const changed: { id: number; test: string; finished: string; reason: string }[] = [];
   const rows = h.autoLocalFp(new Date(now - (o.days ?? 30) * DAY).toISOString());
   for (const f of rows) {
     const p = h.nextOnLine(f).pass;
     const v = p && notTheGame(f, p);
     if (!v || v.label === 'fp') continue;
-    changed.push({ id: f.id, test: f.test, reason: v.reason });
+    changed.push({ id: f.id, test: f.test, finished: f.finished, reason: v.reason });
     if (!o.dryRun) h.relabelLogged(batch, f, v.label, v.reason);
   }
   return { batch, scanned: rows.length, changed };
+}
+
+type CiRelabelRow = { id: number; test: string; source: Source; repo: string; sha: string; ciRun: number | null; mode: string | null; finished: string; oldLabel: Label; oldReason: string; oldAt: string | null };
+
+/** GitHub asks a relabel has open at once. */
+const RELABEL_ASKS = 6;
+
+/**
+ * w11789: recompute the labeller's own CI labels that a comparison with today's main decided. Once both commits were in main
+ * it read every pair as "nothing changed": fp on a pull request's line, "only tests or other files" on a master-line streak.
+ * Rows are grouped by the two commits, so each pair is asked for once. A hand label is never touched; a pair GitHub did not
+ * answer for stays as it is (`unread`). Every change is in relabel_log.
+ */
+export async function relabelCi(
+  h: TestHistory,
+  prDiff: PrDiff,
+  o: { days: number; dryRun: boolean; now: number; batch: string },
+): Promise<{ scanned: number; unread: number; changed: { id: number; test: string; repo: string; source: Source; finished: string; from: Label; to: Label }[] }> {
+  const since = new Date(o.now - o.days * DAY).toISOString();
+  const rows = (await h.allApart(
+    `SELECT f.id, t.name AS test, r.source, r.repo, r.sha, r.ci_run AS ciRun, r.mode, r.finished, f.label AS oldLabel, f.reason AS oldReason, f.labelled_at AS oldAt
+     FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id
+     WHERE f.labelled_by = 'auto' AND r.source <> 'local' AND r.finished >= ? AND r.repo IS NOT NULL AND r.sha IS NOT NULL
+       AND ((f.label = 'fp' AND (f.reason LIKE 'passed in CI at %' OR f.reason LIKE 'passed on a re-run at the same commit%'))
+         OR (f.label = 'unknown' AND f.reason LIKE 'master line: %, then ran clean from % on, ${STREAK_NO_GAME}%'))
+     ORDER BY r.finished, f.id`,
+    since,
+  )) as unknown as CiRelabelRow[];
+  const groups = new Map<string, { next: string; rows: CiRelabelRow[] }>();
+  for (const f of rows) {
+    const streak = f.oldLabel === 'unknown';
+    const next = /(?:passed in CI at|ran clean from) ([0-9a-f]+)/.exec(f.oldReason)?.[1] ?? f.sha;
+    // A streak's batches share one clean commit; the change that counts starts at the last of them, the newest row.
+    const key = streak ? `${f.repo} streak ${f.test} ${next}` : `${f.repo} ${f.sha} ${next} ${f.ciRun} ${f.source}`;
+    const g = groups.get(key) ?? { next, rows: [] };
+    g.rows.push(f);
+    groups.set(key, g);
+  }
+  const ask = asker(prDiff);
+  const reader = h.reader(LABEL_READER_MS);
+  const breathe = breather(h);
+  const changed: Awaited<ReturnType<typeof relabelCi>>['changed'] = [];
+  let unread = 0;
+  const one = async ({ next, rows: g }: { next: string; rows: CiRelabelRow[] }) => {
+    const last = g.at(-1)!;
+    const streak = last.oldLabel === 'unknown';
+    let streakFiles: string[] | undefined;
+    let passes: Row[] = [];
+    if (streak) {
+      const got = await ask(last.repo, last.sha, next, { mainLine: true });
+      if (got === 'unread') return void (unread += g.length);
+      streakFiles = got?.files;
+    } else {
+      passes = await reader.read('SELECT sha, ci_run, source, mode FROM runs WHERE repo = ? AND sha >= ? AND sha < ? AND finished > ? ORDER BY finished LIMIT 50', last.repo, next, `${next}g`, last.finished);
+    }
+    for (const f of g) {
+      let v: { label: Label; reason: string } | 'unread';
+      if (streak) v = streakVerdict(Number(/failed in (\d+)/.exec(f.oldReason)?.[1] ?? STREAK), next, streakFiles);
+      else {
+        // The run that passed is not stored with the label: at the same commit, the same CI run where it ran again.
+        const onOs = passes.filter((x) => osOfMode(x.mode as string | null) === osOfMode(f.mode));
+        const p = (next === f.sha && onOs.find((x) => x.ci_run === f.ciRun)) || onOs[0];
+        if (!p && next === f.sha) v = { label: 'unknown', reason: 'passed again at the same commit, but no later run of it on this OS is stored' };
+        else v = await ciVerdict(f, { sha: next === f.sha ? f.sha : String(p?.sha ?? next), ciRun: p?.ci_run === undefined || p.ci_run === null ? null : Number(p.ci_run), source: (p?.source as Source | undefined) ?? f.source }, ask, reader.read, { exactOnly: true });
+      }
+      if (v === 'unread') {
+        unread++;
+        continue;
+      }
+      if (v.label === f.oldLabel) continue;
+      if (!o.dryRun) {
+        await breathe();
+        h.relabelLogged(o.batch, f, v.label, v.reason);
+      }
+      changed.push({ id: f.id, test: f.test, repo: f.repo, source: f.source, finished: f.finished, from: f.oldLabel, to: v.label });
+    }
+  };
+  try {
+    const left = [...groups.values()];
+    await Promise.all(Array.from({ length: RELABEL_ASKS }, async () => {
+      for (let g = left.shift(); g; g = left.shift()) await one(g);
+    }));
+  } finally {
+    reader.close();
+  }
+  return { scanned: rows.length, unread, changed };
 }
 
 /** Undo one relabel batch: put back each logged row's old label if it still carries the batch's. Answers how many it restored. */
@@ -1534,6 +1710,7 @@ export async function labelFailures(h: TestHistory, prDiff: PrDiff, now = Date.n
 async function labelPending(h: TestHistory, prDiff: PrDiff, now: number, limit: number, read: ReadRows): Promise<number> {
   let n = 0;
   const breathe = breather(h);
+  const ask = asker(prDiff);
   for (const f of await h.pendingApart(limit)) {
     await breathe();
     const old = ageDays(f.finished, now) > DECIDE_WITHIN_DAYS;
@@ -1559,19 +1736,21 @@ async function labelPending(h: TestHistory, prDiff: PrDiff, now: number, limit: 
       n += +(await labelWhenIdle(h, f.id, notGame.label, notGame.reason, 'auto'));
       continue;
     }
-    const again = f.source === 'local' ? 'in the next local run that passed' : `in CI at ${String(p.sha).slice(0, 9)}`;
+    const again = 'in the next local run that passed';
     let verdict: { label: Label; reason: string };
     if (f.source === 'local' && p.source === 'local') {
       if (f.sha && f.sha === p.sha && (f.changes ?? '') === (p.changes ?? '')) verdict = labelFromChange([], 'on a re-run');
       else if (!f.changes || !p.changes) verdict = { label: 'unknown', reason: 'passed again, but a run kept no record of its changes (too many changed files)' };
       else if (f.base !== p.base) verdict = { label: 'unknown', reason: "passed again after the branch's base moved (origin/master merged in), so the change cannot be told apart" };
       else verdict = labelFromChange(changedBetween(JSON.parse(f.changes), JSON.parse(p.changes)), again);
-    } else if (f.sha && f.sha === p.sha) verdict = labelFromChange([], 'on a re-run at the same commit');
-    else if (f.repo && f.sha && p.sha) verdict = labelFromChange(await prDiff(f.repo, f.sha, p.sha), again);
-    else verdict = { label: 'unknown', reason: 'passed again, but the commits are not recorded' };
+    } else {
+      const got = await ciVerdict(f, p, ask, read, { mayWait: ageDays(p.finished, now) < MAIN_WAIT_DAYS });
+      if (got === 'unread') continue;
+      verdict = got;
+    }
     n += +(await labelWhenIdle(h, f.id, verdict.label, verdict.reason, 'auto'));
   }
-  return n + (await labelStreaks(h, prDiff));
+  return n + (await labelStreaks(h, ask));
 }
 
 /**
@@ -1590,6 +1769,14 @@ export function ffuMainLabel(v: { verdict: string; culprit: string | null; pr: n
   return { label: 'unknown', reason: `ffu main: the culprit job said "${v.verdict}"${why}` };
 }
 
+/** A streak's label from the files that changed between its last failing batch and the clean one (undefined: unreadable). */
+function streakVerdict(batches: number, next: string, files: readonly string[] | undefined): { label: Label; reason: string } {
+  const game = files?.some((p) => pathKind(p) === 'game');
+  const why = game ? 'after a change to game code: a real failure a merge fixed' : files ? STREAK_NO_GAME : 'and the change between them could not be read';
+  return { label: game ? 'detect' : 'unknown', reason: `master line: failed in ${batches} batches in a row, then ran clean from ${next.slice(0, 9)} on, ${why}; not a flake (w5465)` };
+}
+const STREAK_NO_GAME = 'after only tests or other files changed';
+
 /** Master-line batches a test fails in a row before its failures stop counting as flakes (w5465). */
 const STREAK = 3;
 /** The master line: the batches and release runs on master (ffu's main since w7904), each running the whole suite. */
@@ -1607,7 +1794,7 @@ const BATCH = `r.sha || '|' || CASE WHEN r.repo = '${FFU_REPO}' THEN coalesce(r.
  * batch that ran without the failure, else unknown (still failing, only tests changed, or the diff unreadable). A batch
  * is one run's sha and finish time: the master batch keeps an EditMode and a smoke run side by side, and only failures.
  */
-export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<number> {
+export async function labelStreaks(h: TestHistory, ask: ReturnType<typeof asker>): Promise<number> {
   // Read apart, in two reads (w6415): the master line's failures of every test with an auto fp there, and its batches.
   const all = await h.allApart(
     `SELECT f.id, f.test_id, f.label, f.labelled_by, r.sha, r.repo, ${BATCH} AS batch FROM failures f JOIN runs r ON r.id = f.run_id WHERE ${MASTER_LINE}
@@ -1619,7 +1806,7 @@ export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<numb
   for (const f of all) byTest.set(Number(f.test_id), [...(byTest.get(Number(f.test_id)) ?? []), f]);
   // Each repository's own line (w7904): the game's batches never end an ffu test's streak.
   const batches = await h.allApart(`SELECT ${BATCH} AS batch, r.sha, r.repo, min(r.finished) AS finished FROM runs r WHERE ${MASTER_LINE} GROUP BY batch, r.repo ORDER BY finished, r.sha`);
-  const diffs = new Map<string, Promise<string[] | undefined>>();
+  const diffs = new Map<string, ReturnType<typeof ask>>();
   const breathe = breather(h);
   let n = 0;
   for (const fails of byTest.values()) {
@@ -1637,13 +1824,13 @@ export async function labelStreaks(h: TestHistory, prDiff: PrDiff): Promise<numb
         let reason = `master line: failed in ${batchesInRun} batches in a row and has not passed since, so not a flake (w5465)`;
         if (next && last) {
           const key = `${last.sha}..${next.sha}`;
-          if (!diffs.has(key)) diffs.set(key, last.repo ? prDiff(String(last.repo), String(last.sha), String(next.sha)) : Promise.resolve(undefined));
-          const paths = await diffs.get(key)!;
-          const game = paths?.some((p) => pathKind(p) === 'game');
-          label = game ? 'detect' : 'unknown';
-          reason = `master line: failed in ${batchesInRun} batches in a row, then ran clean from ${String(next.sha).slice(0, 9)} on, ${
-            game ? 'after a change to game code: a real failure a merge fixed' : paths ? 'after only tests or other files changed' : 'and the change between them could not be read'
-          }; not a flake (w5465)`;
+          if (!diffs.has(key)) diffs.set(key, last.repo ? ask(String(last.repo), String(last.sha), String(next.sha), { mainLine: true }) : Promise.resolve(undefined));
+          const got = await diffs.get(key)!;
+          if (got === 'unread') {
+            run = [];
+            return;
+          }
+          ({ label, reason } = streakVerdict(batchesInRun, String(next.sha), got?.files));
         }
         await h.idle();
         for (const f of flakes) n += +h.label(Number(f.id), label, reason, 'auto');
@@ -2124,11 +2311,12 @@ export async function queryTestHistory(
   by?: string,
   spend?: Pick<SpendStore, 'request'>,
   refreshPr?: (repo: string, pr: number) => Promise<CiPrRecord | undefined>,
+  prDiff?: PrDiff,
 ): Promise<string> {
   // A hand write waits for the writer thread's runs, so it never waits on their lock on the portal's loop.
   if (a.query === 'set_label' || a.query === 'relabel') {
     await h.idle();
-    return a.query === 'set_label' ? setLabelByHand(h, a, by) : relabelByHand(h, a, now, by);
+    return a.query === 'set_label' ? setLabelByHand(h, a, by) : relabelByHand(h, a, now, by, prDiff);
   }
   if (a.query === 'ci_mark') {
     await h.idle();
@@ -2256,10 +2444,10 @@ export function localRunTags(src: RunTagSource, machineId: string, sandbox: stri
 }
 
 /**
- * test_history relabel (w5467): recompute the labeller's own fp labels on local failures with today's rules, a dry run unless
+ * test_history relabel (w5467; CI failures since w11789): recompute the labeller's own labels with today's rules, a dry run unless
  * dryRun is false (writing needs a known caller). batch + dryRun false undoes one batch. Every change is in relabel_log.
  */
-export function relabelByHand(h: TestHistory, a: QueryArgs, now: number, by: string | undefined): string {
+export async function relabelByHand(h: TestHistory, a: QueryArgs, now: number, by: string | undefined, prDiff?: PrDiff): Promise<string> {
   const dry = a.dryRun !== false;
   if (a.batch) {
     if (dry) {
@@ -2270,9 +2458,25 @@ export function relabelByHand(h: TestHistory, a: QueryArgs, now: number, by: str
     return `Batch ${a.batch}: reverted ${revertRelabel(h, a.batch)} row(s), by ${by}.`;
   }
   if (!dry && (!by || labelRank(by) === 0)) throw new Error('relabel: the caller is not known');
-  const r = relabelLocalFp(h, { days: a.days ?? 30, dryRun: dry, now });
-  const byTest = new Map<string, number>();
-  for (const c of r.changed) byTest.set(classOf(c.test), (byTest.get(classOf(c.test)) ?? 0) + 1);
-  const top = [...byTest].sort((x, y) => y[1] - x[1]).slice(0, 15).map(([c, n]) => `${c}: ${n}`).join('; ');
-  return `${dry ? 'DRY RUN, nothing written' : `Written as batch ${r.batch} by ${by}`}: scanned ${r.scanned} auto fp local failure(s) of the last ${a.days ?? 30} days, ${r.changed.length} now unknown.\nBy class: ${top || 'none'}`;
+  const days = a.days ?? 30;
+  const local = relabelLocalFp(h, { days, dryRun: dry, now });
+  const ci = prDiff ? await relabelCi(h, prDiff, { days, dryRun: dry, now, batch: local.batch }) : undefined;
+  const count = (keys: string[]) => {
+    const by = new Map<string, number>();
+    for (const k of keys) by.set(k, (by.get(k) ?? 0) + 1);
+    return [...by].sort((x, y) => y[1] - x[1]);
+  };
+  const list = (rows: [string, number][]) => rows.map(([k, n]) => `${k}: ${n}`).join('; ') || 'none';
+  const week = new Date(now - 7 * DAY).toISOString();
+  const fp7 = Number((await h.allApart("SELECT count(*) AS n FROM failures f JOIN runs r ON r.id = f.run_id WHERE f.label = 'fp' AND r.finished >= ?", week))[0]?.n ?? 0);
+  const from7 = [...(ci?.changed ?? []).filter((c) => c.from === 'fp'), ...local.changed].filter((c) => c.finished >= week).length;
+  const after = dry ? fp7 - from7 : fp7;
+  return [
+    `${dry ? 'DRY RUN, nothing written' : `Written as batch ${local.batch} by ${by}`}: scanned ${local.scanned} auto fp local failure(s) of the last ${days} days, ${local.changed.length} now unknown.`,
+    ci
+      ? `CI: scanned ${ci.scanned}, ${ci.changed.length} change: ${list(count(ci.changed.map((c) => `${c.repo.split('/').at(-1)} ${c.source} ${c.from} to ${c.to}`)))}.${ci.unread ? ` ${ci.unread} left as they are: GitHub did not answer; run it again.` : ''}`
+      : 'CI: not looked at (this process has no GitHub reader).',
+    `False failures (fp) of the last 7 days: ${after + from7} before, ${after} after.`,
+    `By class: ${list(count([...local.changed, ...(ci?.changed ?? [])].map((c) => classOf(c.test))).slice(0, 15))}`,
+  ].join('\n');
 }

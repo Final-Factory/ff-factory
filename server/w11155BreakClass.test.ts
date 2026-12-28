@@ -98,7 +98,7 @@ async function classOf(o: {
     if (o.second?.alone) h.noteReruns(FFU_REPO, 7, 1, JSON.stringify({ passed: {}, failed: o.second.alone }));
     if (o.laterPass) ciRun(8, 'pr-gate', o.laterPr ?? 3447, o.laterPass.created, o.laterPass.done, 'success', on('gate-Linux'));
     if (o.handFp) for (const f of h.all('SELECT f.id FROM failures f JOIN tests t ON t.id = f.test_id WHERE t.name = ?', o.handFp)) h.label(Number(f.id), 'fp', 'a flake', 'worker:x');
-    if (o.label === 'auto') assert.ok((await labelFailures(h, async () => [])) > 0);
+    if (o.label === 'auto') assert.ok((await labelFailures(h, async () => ({ files: [], mainMoved: false }))) > 0);
     else if (o.label) {
       const mode = o.label === 'by hand' ? '%' : o.label.mode;
       const ids = h.all('SELECT f.id FROM failures f JOIN runs r ON r.id = f.run_id WHERE r.mode LIKE ?', mode);
