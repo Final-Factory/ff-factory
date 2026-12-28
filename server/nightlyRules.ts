@@ -275,7 +275,7 @@ export function scenarioBlock(r: NightlyResult): string[] {
 }
 
 const TODO = [
-  'What to do: reproduce it first (the repro line above, on a player built from the commit tested). Then either fix the game bug, or, when the scenario itself is wrong, fix the scenario and say why with the evidence. Never weaken an oracle to make a real regression pass.',
+  'What to do: reproduce it first (the repro line above, on a player built from the commit tested). Then, when the scenario itself is wrong, fix the scenario and say why with the evidence. When the game crashes, hangs, stalls or desyncs, fix it. Any other game bug is not fixed here: hand up a brief, for lothsahn reviews FF1 game changes before work starts (w100240). Never weaken an oracle to make a real regression pass.',
   'For the dispatcher: this is determinism-critical work; start its worker on Opus (model opus). One worker may take several nightly requests from the same night (decide_work link).',
 ];
 
@@ -432,7 +432,7 @@ export function brokenNightDraft(rep: NightlyReport, runId?: string): IntakeDraf
         ...(runId ? [`- The run request: ${runId}.`] : []),
         `- The commit tested is ${releaseLine(rep.release)}.`,
         '',
-        'What to do: find whether the cause is in the game (a startup error, a failed build of master: fix it like any regression, red before and green after) or in the lab (the machine, the scripts in scripts/nightly, a missing tool or file: fix the lab). Rerun a few scenarios on a player built from that commit to show which (python3 scripts/nightly/ffnightly.py run --scenario <id> --no-retry). Do not change any oracle or allowlist to make the night pass.',
+        'What to do: find whether the cause is in the game (a startup error, a failed build of master: fix it like any regression, red before and green after; a game bug that is no crash, hang, stall, desync or failed build is handed up, not fixed, w100240) or in the lab (the machine, the scripts in scripts/nightly, a missing tool or file: fix the lab). Rerun a few scenarios on a player built from that commit to show which (python3 scripts/nightly/ffnightly.py run --scenario <id> --no-retry). Do not change any oracle or allowlist to make the night pass.',
       ].join('\n'),
       7800,
     ),

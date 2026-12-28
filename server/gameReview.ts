@@ -13,7 +13,7 @@
  * report's own kind or by the title, never by the brief, which names crashes in passing.
  */
 import type { GameChangeKind, GameReviewMode, WorkItem } from '../shared/types.ts';
-import { HOLD_WHY } from '../shared/gameHold.ts';
+import { GAME_BRIEF, HOLD_WHY } from '../shared/gameHold.ts';
 import { readsAsFfuWork } from '../shared/capacity.ts';
 import { structuredFailure, wordFailure } from './failurePriority.ts';
 import { repoKey } from './openPrLimit.ts';
@@ -337,4 +337,6 @@ export function reviewLine(at: 'filing' | 'merge', w: Pick<WorkItem, 'id' | 'tit
 
 /** What a request that starts by itself is told: the game change it may find is not its to build. */
 export const HAND_UP =
-  'Game review (w11793): this request may change tests, scenarios, tooling and docs. A change to the game itself (its code, assets, data or text) needs a reviewer first, unless it fixes a crash, hang or stall: when you find one is needed, do not build it; hand it up with hand_up_requests, with the cause and the change you propose. A pull request that changes the game without that approval is not merged.';
+  'Game review (w11793): this request may change tests, scenarios, tooling and docs. A change to the game itself (its code, assets, data or text) needs a yes from a person first (w100240), unless it fixes a crash, hang, stall or desync: when you find one is needed, do not build it; hand up a brief with hand_up_requests: ' +
+  GAME_BRIEF +
+  '. A pull request that changes the game without that approval is not merged.';
