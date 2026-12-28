@@ -259,7 +259,7 @@ import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
 import { FolderLock, folderLockMode } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
-import { doorHolds, doorMode, doorRefusal, type DoorLink, type Owners } from './door.ts';
+import { doorHolds, doorMode, doorRefusal, type DoorLink, type Gone, type Owners } from './door.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
@@ -12747,6 +12747,9 @@ export class Daemon {
       return session && this.labels.session(session);
     },
   };
+  private readonly gone: Gone = (id, files) =>
+    // sync-ok: two looks, only for the removal of an agent nobody has a label for
+    !this.entries.has(id) && !(files && [path.join(this.hostsRoot, id), ...this.sessionTemps(id)].some((p) => fs.existsSync(p)));
   private readonly doorSaid = new Set<string>();
 
   /** w11567 step 2: whether what this portal asks is its own to ask (machine/door.ts); what it is not is logged, and refused once FF_LINK_DOOR says so. */
@@ -12754,7 +12757,7 @@ export class Daemon {
     const mode = doorMode(process.env.FF_LINK_DOOR);
     if (mode === 'off') return true;
     const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: true };
-    const no = doorRefusal(msg, link, this.labels);
+    const no = doorRefusal(msg, link, this.labels, this.gone);
     if (!no) return true;
     if (doorHolds(mode, no, link)) {
       log(`${shown(msg.type)}: refused: ${no.why}`);

@@ -993,8 +993,10 @@ the page used to show a login form for it, a second sign-in that could not work.
   - **Whose what has no label is** (w11567, `machine/ownerRecord.ts`): an agent from before the labels, one whose host folder is
     gone, and every light folder. Each daemon writes its own down in `owners.json` in its app folder, which no worker can write
     to: at its start every agent in its hosts folder, then each agent it starts, a light folder when it makes one, and every 15 s
-    all its light folders (on a root it shares, those it made). An agent two scopes claim counts as nobody's. An agent not seen for 60 days leaves it. What is asked
-    of an agent (`machine/door.ts`) goes by its label, else by this record; of a light folder or a file in it, by this record.
+    all its light folders (on a root it shares, those it made). An agent two scopes claim counts as nobody's. An agent not seen
+    for 60 days leaves it. What is asked of an agent (`machine/door.ts`) goes by its label, else by this record; of a light folder
+    or a file in it, by this record. A late stop of an agent that no longer runs here and that nothing names finds nothing to do
+    and is let through, its removal only once no host or temp folder of it is left.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
