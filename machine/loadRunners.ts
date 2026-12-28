@@ -16,6 +16,7 @@
 // on GitHub (labels, registration) changes. What is suspended is kept in <root>/tmp-daemon/ci-load-gate.json (w8348), so a daemon
 // restarted while they are suspended resumes them.
 import os from 'node:os';
+import { MEM_GATE_DEFAULTS, MemGate, MemLooks, type MemGateNumbers, type MemGateSettings, type MemSnapshot, type MemTraffic } from './memGate.ts';
 import { daemonStateFile, readDaemonState, writeDaemonState, writeDaemonStateLater } from './daemonState.ts';
 import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensus } from './benchRunners.ts';
 import { startedText } from './hostGuard.ts';
@@ -48,42 +49,6 @@ export const LOTHDESKTOP_GATE: LoadGateSettings = { pauseAtPct: 70, resumeBelowP
  * 2026-11-07 to 2026-11-29.
  */
 export const LOAD_GATES: Record<string, LoadGateSettings> = {};
-
-/**
- * w10285: memory admission gate for shared low-RAM CI hosts (e.g. biscuit, 26.5 GB RAM + 8 GB swap).
- * Suspends idle runner listeners while available RAM or swap free is below the CI job's headroom (never touches a
- * running CI job, never changes runner count), and resumes them automatically once memory recovers.
- */
-export interface MemGateSettings {
-  /** Suspend idle runners when available RAM falls below this (GB). */
-  pauseBelowAvailGB: number;
-  /** Resume idle runners once available RAM reaches at least this (GB). */
-  resumeAtAvailGB: number;
-  /** Suspend idle runners when swap free (with SwapTotal > 0) falls below this (GB). */
-  pauseBelowSwapGB: number;
-  /** Resume idle runners once swap free reaches at least this (GB). */
-  resumeAtSwapGB: number;
-  /** The runners gated: their root folder's last part matches. */
-  runners: RegExp;
-}
-
-export interface MemSnapshot {
-  availGB: number;
-  totalGB: number;
-  swapFreeGB?: number;
-  swapTotalGB?: number;
-}
-
-/** biscuit (26.5 GB RAM + 8 GB swap): pause idle ffu-* runners when free RAM < 13 GB (10 GB CI + 3 GB reserve) or swap free < 1 GB. */
-export const BISCUIT_MEM_GATE: MemGateSettings = {
-  pauseBelowAvailGB: 13,
-  resumeAtAvailGB: 15,
-  pauseBelowSwapGB: 1.0,
-  resumeAtSwapGB: 1.5,
-  runners: /^ffu-/i,
-};
-
-export const MEM_GATES: Record<string, MemGateSettings> = { biscuit: BISCUIT_MEM_GATE };
 
 /**
  * w5916: a person's hold on this machine (config placement.hold, or a drain set by hold_machine), as the portal last said
@@ -150,8 +115,12 @@ export interface LoadGateDeps {
   settings: LoadGateSettings | undefined;
   /** w10285: memory admission gate for idle CI runners on low-RAM shared hosts. */
   memGate?: MemGateSettings;
-  /** w10285: current available RAM and swap snapshot, for memGate. */
+  /** w11788: the numbers swap's filling is read by where no gate is set (Unity starts ask, swapFilling). */
+  memNumbers?: MemGateNumbers;
+  /** w10285: current available RAM and swap snapshot, for memGate and swapFilling. */
   mem?(): MemSnapshot | undefined;
+  /** w11788: swap-out and memory pressure counters, for the gate's log lines. */
+  memTraffic?(): MemTraffic | undefined;
   procs(): Promise<Proc[]>;
   /** An uncached listing for the look after a suspend (procs may answer with the listing taken before it). */
   freshProcs?(): Promise<Proc[]>;
@@ -204,6 +173,8 @@ const sameRoot = (a: string, b: string) => a.replace(/\\/g, '/').replace(/\/+$/,
 
 export class LoadGate {
   private readonly d: LoadGateDeps;
+  private readonly memGate?: MemGate;
+  private readonly memLooks: MemLooks;
   private st: LoadGateState;
   private ticking = false;
   private samples: { at: number; pct: number }[] = [];
@@ -229,6 +200,8 @@ export class LoadGate {
 
   constructor(d: LoadGateDeps) {
     this.d = d;
+    this.memGate = d.memGate && new MemGate(d.memGate);
+    this.memLooks = new MemLooks(d.memGate ?? d.memNumbers ?? MEM_GATE_DEFAULTS);
     const s = d.read();
     const h = s?.hold;
     this.st = {
@@ -303,6 +276,11 @@ export class LoadGate {
     }
   }
 
+  /** w11788: whether this computer's swap fills quickly now; undefined: not known (just started, or no look lately). */
+  swapFilling(): boolean | undefined {
+    return this.memLooks.filling(this.d.now());
+  }
+
   /** The mean of the samples over the last `ms`, or undefined while fewer than `ms` of samples are held. */
   private mean(ms: number): number | undefined {
     const now = this.d.now();
@@ -350,26 +328,29 @@ export class LoadGate {
         why = `CPU ${lo.toFixed(0)}% over the last ${g.resumeOverMs / 1000} s (under ${g.resumeBelowPct}%)`;
       }
     }
-    const mg = this.d.memGate;
+    const mg = this.memGate;
+    const m = this.d.mem?.();
+    if (m) this.memLooks.add(m, now, this.d.memTraffic?.());
     if (!mg) {
       if (this.st.memClosed) {
         this.st = { ...this.st, memClosed: false };
         this.d.write(this.st);
       }
     } else {
-      const m = this.d.mem?.();
       if (m) {
-        const swapLow = !!(m.swapTotalGB && m.swapTotalGB > 0 && m.swapFreeGB !== undefined && m.swapFreeGB < mg.pauseBelowSwapGB);
-        const swapOk = !m.swapTotalGB || m.swapFreeGB === undefined || m.swapFreeGB >= mg.resumeAtSwapGB;
-        if (!this.st.memClosed && (m.availGB < mg.pauseBelowAvailGB || swapLow)) {
-          this.st = { ...this.st, memClosed: true, since: new Date(now).toISOString() };
-          const swapNote = m.swapTotalGB ? `, swap ${m.swapFreeGB?.toFixed(1) ?? '?'} of ${m.swapTotalGB.toFixed(1)} GB free` : '';
-          this.d.log(`ci mem gate: ${m.availGB.toFixed(1)} of ${m.totalGB.toFixed(1)} GB RAM available${swapNote}: idle CI runners wait until >= ${mg.resumeAtAvailGB} GB RAM and >= ${mg.resumeAtSwapGB} GB swap free (w10285)`);
+        const look = mg.look(m, !!this.st.memClosed, now, this.memLooks);
+        if (look.changed) {
+          const n = mg.settings;
+          const seen = `${m.availGB.toFixed(1)} of ${m.totalGB.toFixed(1)} GB RAM available${m.swapTotalGB ? `, swap ${m.swapFreeGB?.toFixed(1) ?? '?'} of ${m.swapTotalGB.toFixed(1)} GB free` : ''}`;
+          const shutMin = this.st.since ? Math.round((now - Date.parse(this.st.since)) / 60_000) : undefined;
+          this.st = { ...this.st, memClosed: look.closed, since: new Date(now).toISOString() };
+          if (look.closed) {
+            this.d.log(`ci mem gate: ${seen}: ${look.changed}: idle CI runners wait until >= ${n.resumeAtAvailGB} GB RAM and >= ${n.resumeAtSwapGB} GB swap free, or >= ${n.plentyAvailGB} GB RAM whatever swap is free, for ${n.windowSeconds} s (w10285, w11788)`);
+          } else {
+            why = `${look.changed}, ${seen}`;
+            this.d.log(`ci mem gate: open again${shutMin !== undefined ? ` after ${shutMin} min` : ''}: ${why}`);
+          }
           this.d.write(this.st);
-        } else if (this.st.memClosed && m.availGB >= mg.resumeAtAvailGB && swapOk) {
-          this.st = { ...this.st, memClosed: false, since: new Date(now).toISOString() };
-          this.d.write(this.st);
-          why = `memory recovered (${m.availGB.toFixed(1)} GB available${m.swapTotalGB && m.swapFreeGB !== undefined ? `, swap ${m.swapFreeGB.toFixed(1)} GB free` : ''})`;
         }
       }
     }
@@ -379,7 +360,7 @@ export class LoadGate {
     const scaled = (root: string) => !!this.d.scaledOff?.(root) && !this.d.opsRunner?.(root);
     // The hold drains every runner but an operations runner; the CPU/mem gates only their own (w3305, w10285); the ci_runners setting the
     // runners it scaled down (w9551).
-    const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root))) || (memClosed && !!mg && mg.runners.test(base(root))) || scaled(root);
+    const wants = (root: string) => (held && !this.d.opsRunner?.(root)) || (cpuClosed && !!g && g.runners.test(base(root))) || (memClosed && !!mg && mg.settings.runners.test(base(root))) || scaled(root);
     // w7060: mustResume is a listener that took a job as it was suspended and whose resume failed: resumed whatever the gate says.
     // w8348: an entry from the old <root>/tmp file (old) is resumed whatever the gate says, and suspended again by this look if
     // the gate or a hold wants it: a forged one never stands for a listener that is in fact running (review of w8348)

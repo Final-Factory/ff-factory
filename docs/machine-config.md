@@ -341,7 +341,7 @@ its value. The machine's credential stays in `<root>\secrets`, and the vault sta
 
 - `daemon`: daemon.json's chosen keys (`CONFIG_DAEMON_KEYS`). These are the feature switches (`FEATURE_KEYS`, which the
   baseline already compares) and the per-machine choices `sandboxIdleStopMinutes`, `sessionSweep`, `cleanup`,
-  `hostGuard`, `voice`, `ownRunners` and `compileCache` (w7864: `{ "url": "http://host:port", "gb": 10, "off": true, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-Wl,--compress-debug-sections=zlib" } }`, the `cargoEnv` shown being the default: a `cargoEnv` given replaces it whole, so one that leaves a key out misses CI's entries;
+  `hostGuard`, `voice`, `ownRunners`, `memGate` (w11788, docs/unity-lifecycle.md "CI runners and memory") and `compileCache` (w7864: `{ "url": "http://host:port", "gb": 10, "off": true, "cargoEnv": { "CARGO_PROFILE_DEV_DEBUG": "line-tables-only", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-Wl,--compress-debug-sections=zlib" } }`, the `cargoEnv` shown being the default: a `cargoEnv` given replaces it whole, so one that leaves a key out misses CI's entries;
   all four optional: the machine's LAN compile cache server, its local disk cap, a switch for no compile cache at all and the CARGO_* the slots export
   with the cache on, which must equal CI's (the default is ffu's `ci.yml` check job's, the same on every platform: `CARGO_PROFILE_DEV_DEBUG` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`; sccache also hashes CI's `CARGO_TERM_COLOR`, so parity needs ffu #1639, which drops it); see
   `docs/ffu-sandboxes.md` "The compile cache"). A key left out is unset in daemon.json.
@@ -410,7 +410,7 @@ and each portal setting that is not sizing, per OS. This stage only warns and ch
 
 | Kind | What | Why it may differ |
 |---|---|---|
-| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds, `rustBuildJobs` (w5768, docs/worker-caps.md: a cap on parallel rustc and linker jobs, set on biscuit only) | hardware (w6603) |
+| Sizing | agents, editors, sandboxes, disk thresholds, a cache trim's kept builds, `memGate` (w11788), `rustBuildJobs` (w5768, docs/worker-caps.md: a cap on parallel rustc and linker jobs, set on biscuit only) | hardware (w6603) |
 | Hardware | sandbox drive: Dev Drive V: on LothDesktop and LothLaptop, ReFS F: on BEAST | the disks each computer has (w6603) |
 | OS | the fences (`workerFence` seatbelt on macOS, `workerIntegrity` low on Windows, `writeLock` on Linux); every key in `OS_KEYS` | each acts on one OS only |
 | Role | `winCiFirst` (acts on LothDesktop only, `WIN_CI_FIRST`); `runnerPriority` (never enforced on BEAST) | the machine's job, not its OS |

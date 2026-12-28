@@ -55,6 +55,8 @@ export const DAEMON_CHOICE_KEYS = [
   'unitySlotsDir',
   // w5768: the machine's cap on parallel rustc and linker jobs (unset on all but the machine its memory limits).
   'rustBuildJobs',
+  // w11788: the memory gate's numbers, which follow the computer's RAM and swap.
+  'memGate',
   // w7745 (w7780 review F1): the switches an explicit flag holds below the machine standard, kept by the file too.
   'machineStandardKeep',
 ] as const;

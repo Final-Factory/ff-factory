@@ -59,7 +59,11 @@ export function slotsDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir
  * 64 GB with 3 builds), so above 85% of 64 GB the next launch would page.
  */
 export const UNITY_RAM_PCT = 85;
-/** w10285: Linux swap left free, below which no new launch is granted (biscuit, 26.5 GB RAM + 8 GB swap). */
+/**
+ * w10285: Linux swap left free, below which no new launch is granted (biscuit, 26.5 GB RAM + 8 GB swap), unless
+ * plenty of RAM is available and swap is known not to be filling (w11788, machine/memGate.ts): old pages stay in swap
+ * long after memory is free.
+ */
 export const SWAP_MIN_FREE_GB = 1;
 /** w10901: a granted run whose Unity has not shown yet is claimed in the build gate this long: CI's steps wait on claims. */
 export const PENDING_CLAIM_MS = 10 * 60_000;
@@ -360,6 +364,10 @@ export interface AssessInput {
   memTotalGB?: number;
   swapFreeGB?: number;
   swapTotalGB?: number;
+  /** w11788: available RAM from which low free swap is ignored (machine/memGate.ts unityPlentyGB); absent: never ignored. */
+  plentyAvailGB?: number;
+  /** w11788: swap is filling quickly (LoadGate.swapFilling); only a `false` lets low free swap be ignored. */
+  swapFilling?: boolean;
   ciJobs?: number;
   ciParked?: number;
   /** w10901: who holds the exclusive bench ticket now: a parked job waits for its end, so its own starts do not wait for the job. */
@@ -552,12 +560,13 @@ export function ramUsedPct(platform: NodeJS.Platform = process.platform, total =
 }
 
 /** RAM % and swap: what holds every new Unity launch, whatever it is. */
-function ramOrSwapReason(input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'swapFreeGB' | 'swapTotalGB'>): string | undefined {
+function ramOrSwapReason(input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'memFreeGB' | 'plentyAvailGB' | 'swapFilling' | 'swapFreeGB' | 'swapTotalGB'>): string | undefined {
   const cap = input.ramLimitPct ?? UNITY_RAM_PCT;
   if (input.ramPct !== undefined && input.ramPct >= cap) {
     return `RAM ${input.ramPct}% used${input.ramWords ? ` (${input.ramWords})` : ''}; new Unity launches wait below ${cap}%`;
   }
-  if (input.swapTotalGB && input.swapTotalGB > 0 && input.swapFreeGB !== undefined && input.swapFreeGB < SWAP_MIN_FREE_GB) {
+  const swapIgnored = input.swapFilling === false && input.plentyAvailGB !== undefined && (input.memFreeGB ?? 0) >= input.plentyAvailGB;
+  if (input.swapTotalGB && input.swapTotalGB > 0 && input.swapFreeGB !== undefined && input.swapFreeGB < SWAP_MIN_FREE_GB && !swapIgnored) {
     return `swap ${input.swapFreeGB.toFixed(1)} of ${input.swapTotalGB.toFixed(1)} GB free (under ${SWAP_MIN_FREE_GB} GB); new Unity launches wait until swap pressure clears`;
   }
   return undefined;
@@ -565,11 +574,11 @@ function ramOrSwapReason(input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ra
 
 /**
  * Why a new Unity launch must wait on memory, or undefined when it fits. Enforces: (1) the RAM % ceiling (UNITY_RAM_PCT),
- * (2) the Linux swap floor (SWAP_MIN_FREE_GB when swap is present), and (3) w10285, w10901: room for what it grows to beside
+ * (2) the Linux swap floor (SWAP_MIN_FREE_GB when swap is present, unless RAM is plenty and swap is not filling), and (3) w10285, w10901: room for what it grows to beside
  * the CI jobs here and the memory builds and other Unity claimed (shared/unityMemory.ts, the portal's placement rule too).
  */
 export function unityMemBlockReason(
-  input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'memFreeGB' | 'memTotalGB' | 'swapFreeGB' | 'swapTotalGB' | 'ciJobs'> & Pick<UnityMemInput, 'ciClaimGB' | 'ciGrow' | 'otherClaimGB' | 'waitedLong'>,
+  input: Pick<AssessInput, 'ramPct' | 'ramLimitPct' | 'ramWords' | 'memFreeGB' | 'memTotalGB' | 'swapFreeGB' | 'swapTotalGB' | 'plentyAvailGB' | 'swapFilling' | 'ciJobs'> & Pick<UnityMemInput, 'ciClaimGB' | 'ciGrow' | 'otherClaimGB' | 'waitedLong'>,
   kind: UnityMemKind = 'interactive',
   count = 1,
 ): string | undefined {
@@ -1062,6 +1071,9 @@ export interface ArbiterDeps {
   ramWords?(): string | undefined;
   /** w10285: available RAM / swap in GB and active CI jobs (w10901: and parked ones) for CI-aware Unity launch admission. */
   memSnapshot?(): { availGB: number; totalGB: number; swapFreeGB?: number; swapTotalGB?: number } | undefined;
+  /** w11788: see AssessInput. */
+  plentyAvailGB?(totalGB: number): number;
+  swapFilling?(): boolean | undefined;
   ciJobs?(): number | undefined;
   ciParked?(): number | undefined;
   /** w10901: AssessInput.timed and editorMinFreeGB, read at each look. */
@@ -1294,7 +1306,7 @@ export class UnitySlots {
       now: this.d.now(),
       ramPct: this.d.ramPct(),
       ramLimitPct: this.d.ramLimitPct,
-      ...(mem ? { memFreeGB: mem.availGB, memTotalGB: mem.totalGB, swapFreeGB: mem.swapFreeGB, swapTotalGB: mem.swapTotalGB } : {}),
+      ...(mem ? { memFreeGB: mem.availGB, memTotalGB: mem.totalGB, swapFreeGB: mem.swapFreeGB, swapTotalGB: mem.swapTotalGB, plentyAvailGB: this.d.plentyAvailGB?.(mem.totalGB), swapFilling: this.d.swapFilling?.() } : {}),
       ...(ciJobs !== undefined ? { ciJobs } : {}),
       ...(ciParked !== undefined ? { ciParked } : {}),
       ...(timed ? { timed } : {}),
