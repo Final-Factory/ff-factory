@@ -141,11 +141,11 @@ For the ops worker, after the deploy that carries w1078. Never print a token: la
 
 ## claude.ai connectors (w516)
 
-On a token of a claude.ai account (or, before w1078, a stored login), Claude Code loads that account's **claude.ai connectors** by
+On a stored claude.ai login, Claude Code loads that account's **claude.ai connectors** by
 itself: Gmail, Google Drive, Google Calendar, Claude Docs and any other connected on claude.ai, as `mcp__claude_ai_*`
 tools. An orchestrator's built-in tools are only Read, Glob, Grep, Write and Edit (no tool search), and, as measured below, every connector tool goes into every turn.
 Measured on 2026-10-06 (`orchestratorOptions` on a test config, one fresh session per role started with a one-word
-prompt on BEAST's stored login, which w1078 retired; the token path loads the same connectors; input tokens of its first request after the connectors connected):
+prompt on BEAST's stored login, which w1078 retired; input tokens of its first request after the connectors connected):
 
 | | with the connectors | without | tools |
 |---|---|---|---|
@@ -154,7 +154,7 @@ prompt on BEAST's stored login, which w1078 retired; the token path loads the sa
 
 The 58 connector tools (Gmail 30, Google Drive 11, Google Calendar 9, Claude Docs 8) and Claude Docs' instructions were
 41,297 tokens. Orchestration never uses them, so they are **off for people's orchestrators and the dispatcher by
-default**, and on for workers and standing agents (Ben's creator outreach, w106 and w121, used Gmail). Config
+default**, and allowed for workers and standing agents whose work names them (Ben's creator outreach, w106 and w121, used Gmail). Config
 `claudeAiConnectors` sets it per role (the orchestrator and the dispatcher, plus `workers` and `standing`):
 
 ```json
@@ -167,8 +167,15 @@ agent (which reaches a machine's daemon with the launch spec). It does not touch
 in config.json only, not `set_app_config`: it changes what tools an agent has. A malformed value stops the server at
 start (`checkConnectorConfig`, `server/config.ts`).
 
-Since w11747 a worker or standing agent gets them only when its work names Gmail, Drive, Calendar, e-mail or outreach, or when the
-config says `true` for its role; unset no longer means every one (docs/worker-base.md, "Plugins and MCP servers by task").
+Since w11747 a worker or standing agent gets them only when its work names Gmail, Drive, Calendar, e-mail or outreach. For those
+two roles `true` is the same as unset, and `false` keeps them out of that work too. The MCP allowlist holds in every case
+(docs/worker-base.md, "Plugins and MCP servers by task").
+
+**A vault token never loads them.** Claude Code does not fetch connectors when `CLAUDE_CODE_OAUTH_TOKEN` holds a `claude setup-token`
+token, and those are the tokens the vault keeps (sourced: code.claude.com/docs/en/mcp, "Use MCP servers from claude.ai", read
+2026-12-27). Seen on LothDesktop the same day: a live worker on a vault token with nothing turned off had no `mcp__claude_ai_*`
+tool, and no worker home there held a trace of a connector. So since w1078 outreach work has Gmail only where a session runs on a
+stored `/login`.
 
 ## When a change takes effect
 
