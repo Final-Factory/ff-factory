@@ -145,6 +145,7 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
+import { adjustOpenPrLimit, endOpenPrAdjust, openPrAdjusts, openPrLimitNow, type OpenPrAdjustState, type OpenPrReadings } from './openPrAdjust.ts';
 import { atWork, firstStart, hadWorker, limitedRepoOf, mayOpenPr, OPEN_PR_LIVE_MS, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -7408,7 +7409,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       ...(b.on && (b.kind === 'request' || b.kind === 'lock') ? { on: b.on } : {}),
       ...(b.holder && b.kind === 'lock' ? { holder: b.holder.trim().toLowerCase() } : {}),
       ...(b.until ? { until: new Date(Date.parse(b.until)).toISOString() } : {}),
-      what: clip(b.what.trim(), 200),
+      what: clip(b.what.trim(), b.kind === 'openprs' ? 600 : 200),
       at,
       by,
       ...(sha ? { sha } : {}),
@@ -12743,6 +12744,9 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** When each had its turn, or was last let go. */
   private readonly openPrLast = new Map<string, number>();
   private openPrPassAt?: number;
+  /** What the limit adjusts itself by (w11769, server/openPrAdjust.ts), and where its state is kept; unset: every limit is fixed. */
+  openPrAdjust?: { readings: (repo: string) => OpenPrReadings | undefined; load: (repo: string) => OpenPrAdjustState | undefined; save: (repo: string, state: OpenPrAdjustState) => void };
+  private readonly openPrAdjustStates = new Map<string, OpenPrAdjustState | undefined>();
   private readonly openPrSaid = new Map<string, string>();
   /** By repository: which started requests were being worked on, as of `at` (w11769). */
   private readonly openPrAtWork = new Map<string, { at: number; count?: string; is: Map<string, boolean> }>();
@@ -12768,6 +12772,46 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return (w) => is.get(w.id) ?? true;
   }
 
+  private openPrAdjustState(key: string, repo: string): OpenPrAdjustState | undefined {
+    if (!this.openPrAdjustStates.has(key)) this.openPrAdjustStates.set(key, this.openPrAdjust?.load(repo));
+    return this.openPrAdjustStates.get(key);
+  }
+
+  /** The minute look's step (w11769): moves each limit that adjusts itself by what the plans just showed, for the next look. */
+  private adjustOpenPrLimits(all: ReadonlyMap<string, { plan: OpenPrPlan; candidates: readonly WorkItem[] }>) {
+    const by = this.openPrAdjust;
+    if (!by) return;
+    const fixed = openPrLimits(this.d.cfg.placement?.openPrLimit);
+    const adjusts = openPrAdjusts(this.d.cfg.placement?.openPrAdjust);
+    const keep = (repo: string, key: string, state: OpenPrAdjustState, say: readonly string[]) => {
+      this.openPrAdjustStates.set(key, state);
+      for (const line of say) console.log(line);
+      try {
+        by.save(repo, state);
+      } catch (e) {
+        console.warn(`open pull request limit of ${repo}: its state could not be kept for a restart: ${(e as Error).message}`);
+      }
+    };
+    for (const key of new Set([...fixed.keys(), ...adjusts.keys(), ...this.openPrAdjustStates.keys()])) {
+      const adjust = adjusts.get(key);
+      const limit = fixed.get(key);
+      if (!adjust || !limit) {
+        const ended = endOpenPrAdjust(limit?.repo ?? key, this.openPrAdjustState(key, key), limit?.limit);
+        if (ended) keep(key, key, ended.state, ended.say);
+        continue;
+      }
+      const at = all.get(key);
+      if (!at) continue;
+      const count = at.plan.unknown ? undefined : this.openPrCount?.(limit.repo);
+      const did = adjustOpenPrLimit({
+        repo: limit.repo, fixed: limit.limit, adjust, state: this.openPrAdjustState(key, limit.repo), readings: by.readings(limit.repo),
+        open: count && count !== 'off' ? count.open : undefined, held: at.plan.room ? 0 : at.candidates.length, now: this.now().getTime(),
+      });
+      if (!did.changed) continue;
+      keep(limit.repo, key, did.state, did.say);
+    }
+  }
+
   /**
    * What each limited repository may start now, worked out afresh; undefined when nothing counts open pull requests here.
    * `starting`: a request whose other gates its start already passed.
@@ -12777,7 +12821,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!count) return undefined;
     const limits = openPrLimits(this.d.cfg.placement?.openPrLimit);
     const counts = new Map<string, OpenPrCount | undefined>();
-    for (const [key, { repo }] of limits) {
+    const adjusts = this.openPrAdjust ? openPrAdjusts(this.d.cfg.placement?.openPrAdjust) : undefined;
+    for (const [key, { repo, limit }] of limits) {
+      const adjust = adjusts?.get(key);
+      if (adjust) limits.set(key, { repo, ...openPrLimitNow(limit, adjust, this.openPrAdjustState(key, repo), this.openPrAdjust!.readings(repo), this.now().getTime()) });
       const c = count(repo);
       if (c === 'off') limits.delete(key);
       else counts.set(key, c);
@@ -12948,6 +12995,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (plan.unknown) console.warn(`${line}. Without a count, work neither stops for good nor starts all at once`);
       else console.log(line);
     }
+    this.adjustOpenPrLimits(plans.all);
     const did: [string, string][] = [];
     const held = [...this.store.openWork.values()].filter((w) => w.status === 'blocked' && gatesOf(w).some((g) => g.kind === 'openprs')).sort(capacityOrder);
     for (const w of held) {

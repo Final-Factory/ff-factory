@@ -3,6 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
+import { openPrAdjusts, READINGS_EVERY_MS, readOpenPrReadings, type OpenPrAdjustState, type OpenPrReadings } from './openPrAdjust.ts';
 import { openPrLimits, openPrNames, type OpenPrCount } from './openPrLimit.ts';
 import { blamesOf, compileErrorIn, jobEnvironmentIn, joinEnvironment, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type JobEnvironment, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import { classifyMachineFailure, REAL_FAILURE, tempLeakOf } from './rerunGuard.ts';
@@ -521,6 +522,8 @@ function dayMinus(isoDay: string, days: number): string {
 /** More open pull requests than this many pages hold are over any limit already. */
 const OPEN_PR_PAGES = 10;
 const openPrMeta = (repo: string) => `open_prs:${repo.toLowerCase()}`;
+const readingsMeta = (repo: string) => `open_pr_readings:${repo.toLowerCase()}`;
+const adjustMeta = (repo: string) => `open_pr_adjust:${repo.toLowerCase()}`;
 
 export class CiMetricsCollector {
   private timer?: NodeJS.Timeout;
@@ -601,6 +604,50 @@ export class CiMetricsCollector {
     }
   }
 
+  /**
+   * w11769: reads what a limit adjusts itself by, from the test history database alone, once this look has read the
+   * repository's pull requests and runs. A look that failed leaves the last readings, whose age says so.
+   */
+  private async takeOpenPrReadings(repos: readonly string[]) {
+    const limits = openPrLimits(this.d.cfg.placement?.openPrLimit);
+    const read = new Set(repos.map((r) => r.toLowerCase()));
+    for (const key of openPrAdjusts(this.d.cfg.placement?.openPrAdjust).keys()) {
+      const repo = limits.get(key)?.repo;
+      if (!repo || !read.has(key)) continue;
+      const now = (this.d.now ?? Date.now)();
+      const last = Date.parse(this.openPrReadings(repo)?.at ?? '');
+      if (now >= last && now - last < READINGS_EVERY_MS) continue;
+      try {
+        const r = await readOpenPrReadings(this.d.history, repo, now, (id) => this.d.store?.work.get(id)?.firstStartAt);
+        this.d.history.setMeta(readingsMeta(repo), JSON.stringify(r));
+      } catch (e) {
+        this.d.log?.(`open pull request limit: could not take ${repo}'s merge readings: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  private metaJson<T>(key: string): T | undefined {
+    try {
+      return (JSON.parse(this.d.history.meta(key) ?? 'null') as T | null) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  openPrReadings(repo: string): OpenPrReadings | undefined {
+    const r = this.metaJson<OpenPrReadings>(readingsMeta(repo));
+    return r && Number.isFinite(Date.parse(r.at)) && [r.merged, r.breaks, r.mergedDay].every(Number.isFinite) && (r.waitMin === null || Number.isFinite(r.waitMin)) ? r : undefined;
+  }
+
+  openPrAdjustState(repo: string): OpenPrAdjustState | undefined {
+    const s = this.metaJson<OpenPrAdjustState>(adjustMeta(repo));
+    return s && Number.isInteger(s.value) && Number.isFinite(Date.parse(s.at)) && typeof s.under === 'string' && Array.isArray(s.moves) ? s : undefined;
+  }
+
+  saveOpenPrAdjustState(repo: string, state: OpenPrAdjustState) {
+    this.d.history.setMeta(adjustMeta(repo), JSON.stringify(state));
+  }
+
   /** The last count of a repository's open pull requests, whatever its age (w11690); 'off' with test history off, when none is taken. */
   openPrs(repo: string): OpenPrCount | 'off' | undefined {
     if (!testHistorySettings(this.d.cfg).enabled) return 'off';
@@ -640,6 +687,7 @@ export class CiMetricsCollector {
         totals.steps += r.steps;
         totals.prs += r.prs;
       }
+      await this.takeOpenPrReadings(repos);
       if (totals.runs || totals.prs) {
         this.d.log?.(`ci metrics: recorded ${totals.runs} runs (${totals.jobs} jobs, ${totals.steps} steps), ${totals.prs} PRs`);
       }

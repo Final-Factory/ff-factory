@@ -54,6 +54,8 @@ export function openPrNames(p: { title?: unknown; body?: unknown; branch?: unkno
 export interface RepoLimit {
   repo: string;
   limit: number;
+  /** Where the number comes from, for the gate and the log (w11769); unset: placement.openPrLimit. */
+  why?: string;
 }
 
 /** A start refused because its request is held on the limit: auto-dispatch takes it as handled, not as a failure. */
@@ -246,7 +248,7 @@ export function planOpenPrs(x: {
   turns: ReadonlyMap<string, number>;
   last: ReadonlyMap<string, number>;
 }): OpenPrPlan {
-  const { key, limit: { repo, limit }, count, now } = x;
+  const { key, limit: { repo, limit, why = 'placement.openPrLimit' }, count, now } = x;
   const starting = x.of.filter((w) => !hadWorker(w) && x.underWay(w.id));
   const age = count ? now - Date.parse(count.at) : undefined;
   let room: number;
@@ -258,12 +260,12 @@ export function planOpenPrs(x: {
     const coming = onePerWorker(x.of.filter((w) => mayOpenPr(w, key, now) && !named.has(w.id.toLowerCase()) && (x.atWork?.(w) ?? true)));
     const pending = opened.length + coming.length + starting.length;
     room = Math.max(0, limit - count.open - pending);
-    what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (placement.openPrLimit)${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
+    what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (${why})${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
   } else {
     unknown = count ? `the last count is from ${count.at.slice(0, 16)}Z, over ${OPEN_PR_COUNT_OLD_MS / 60_000} min old` : 'they have not been counted yet';
     const last = Math.max(0, ...x.of.map((w) => firstStart(w) ?? 0));
     room = !starting.length && now - last >= OPEN_PR_TRICKLE_MS ? 1 : 0;
-    what = `${repo} may have ${limit} open pull requests (placement.openPrLimit), but ${unknown}: one request starts every ${OPEN_PR_TRICKLE_MS / 60_000} min until a new count`;
+    what = `${repo} may have ${limit} open pull requests (${why}), but ${unknown}: one request starts every ${OPEN_PR_TRICKLE_MS / 60_000} min until a new count`;
   }
   const order = [...x.candidates].sort(capacityOrder);
   const had = (w: WorkItem) => (x.turns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS;
