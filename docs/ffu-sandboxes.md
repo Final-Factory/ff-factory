@@ -748,6 +748,14 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   build and the pressure normal, before it goes anywhere else: before `placement.prefer`, the spread by room, and although
   `placement.avoid` keeps other work off it (`server/placement.ts` `emptySlotFirst`). Never past a hold, the agent limit, a
   computer the request is pinned to or cannot run on (a game player on a Mac that starts none), or a worker that goes on where it was.
+- **Also for work queued or started elsewhere.** The computers a queue entry names (`queuedFor.needs`) are those the dispatcher said
+  can take the work, not the only ones: while the slot stands empty, auto-dispatch, the capacity ping and `decide_work queue` offer
+  such FFU work to it too (`server/exclusionAudit.ts` `needsLetEmptySlot`). Not for work queued with `needs_only`, a pin, a worker,
+  a move to another computer, a leg, timing, GPU or load work, or whose words (a group: any member's) name one of those computers,
+  rule this one out or say it needs another system ("needs Windows", for a Mac). A dispatcher's own start elsewhere is refused once a request when the empty
+  slot can take it; the same call again goes through. A start that passes the slot over logs why ("whose ffu slot stands empty").
+- **A free slot's size.** The daemon's look measures a free slot whose target changed since its size was read, once a change, so a
+  warm slot released under memory pressure is not asked for a cold build's free disk (`machine/ffuSlots.ts` `sizeFree`).
 - **CPU.** The computer's first FFU build does not wait for a CPU that other agents fill (`server/placement.ts` `forFirstFfu`).
   Other work, and a second FFU build, wait as before, and so does a portal that counts another project's agents there.
 - **The agent place.** The main daemon keeps each project's reserve free at all times, not only for 5 minutes after it refused

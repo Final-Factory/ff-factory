@@ -21,7 +21,7 @@
 import { liveCrashHolds } from './crashHolds.ts';
 import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
 import type { WorkItem } from '../shared/types.ts';
-import { barredWorkOf } from '../shared/capacity.ts';
+import { barredWorkOf, gpuWorkOf, isFfuCargoWork, loadWorkOf } from '../shared/capacity.ts';
 import { workBarText } from '../shared/workSettings.ts';
 import { exclusionText, namesMachine, textExclusions } from './machineWords.ts';
 
@@ -215,6 +215,71 @@ export function needsUnreasoned(w: Subject, needs: readonly string[], facts: Exc
     else if (!r) out.push({ source: 'queuedFor.needs', machine: id, keep: false, reason: `left out of its needs (${[...named].join(', ')}): ${NONE}` });
   }
   return out;
+}
+
+/**
+ * w11648: whether FFU work queued for other computers may go to `id`, whose ffu slots stand empty (Computer.emptyFfuSlot). The
+ * `needs` of a queue entry are the computers the dispatcher said can take it, not the only ones that can: on 2026-12-28 m3's
+ * slot stood empty for 45 to 83 minutes, four times, while such work waited for LothDesktop or started elsewhere. They bind
+ * where anything says so: `needs_only`, a pin, words that name one of them, rule `id` out or speak of another system, a worker
+ * that began it there (w2049) or a move to one of them, a leg, timing, GPU or load work, or a live reason that keeps it off `id`
+ * (exclusionReason; but placement.avoid, which an empty slot passes as in emptySlotFirst).
+ */
+export function needsLetEmptySlot(w: WorkItem, id: string, needs: readonly string[], facts: ExclusionFacts): boolean {
+  if (w.needs !== 'agent' || w.pair || w.legs?.length || w.timedLeg || w.timedMark?.timed || w.sessionIds?.length || w.resumeOn || w.machinePin) return false;
+  const queue = [w.queuedFor, w.openPrHeld, w.groupHeld];
+  const at = placeId(id);
+  if (queue.some((q) => q?.only) || (w.handedBack?.to && placeId(w.handedBack.to) !== at)) return false;
+  if (!isFfuCargoWork(w) || gpuWorkOf(w) || loadWorkOf(w)) return false;
+  const known = facts.computers.map((c) => c.id);
+  const words = [w.title, w.brief, w.constraints, ...(w.notes ?? []).map((n) => n.text)];
+  if (needs.some((n) => words.some((t) => namesMachine(t, n, known)))) return false;
+  if (textExclusions({ ...w, brief: `${w.title}\n${w.brief}` }, undefined, known)[at]) return false;
+  const platform = facts.computers.find((c) => placeId(c.id) === at)?.platform;
+  if (words.some((t, i) => otherSystem(t, platform, i === 0) || idRuledOut(t, at)) || queue.some((q) => noteTies(q?.why ?? '', needs, at, platform, known))) return false;
+  const { [at]: _avoided, ...avoid } = facts.prefs.avoid ?? {};
+  return !exclusionReason(id, w, { ...facts, prefs: { ...facts.prefs, avoid } });
+}
+
+/** What names a system, and words that belong to one alone. `windows` in small letters is also what a game's panels are called. */
+const SYSTEMS: Record<string, { name: string; own?: RegExp }> = {
+  win32: {
+    name: String.raw`Windows|WINDOWS|windows(?=[- ](?:only|pc|computer|build|machine)\b)|PCs?|x64|x86(?:[-_]64)?|AVX\d*|NVIDIA|Nvidia`,
+    own: /\b(?:[Ww]in(?:32|64)|[Mm][Ss][Vv][Cc]|[Vv]isual [Ss]tudio|[Dd]irect ?[Xx]|[Dd]3[Dd]1[12]|[Dd][Xx]1[12])\b|\.(?:dll|exe)\b|\bwindows[- ]only\b/,
+  },
+  linux: { name: '[Ll]inux|[Uu]buntu|WSL|wsl' },
+  darwin: { name: String.raw`[Mm]acs?|[Mm]ac ?OS|OS ?X|[Dd]arwin|[Aa]rm64|ARM64|aarch64|[Aa]pple [Ss]ilicon` },
+};
+const NEEDS = String.raw`\b(?:[Nn]eeds?|[Rr]equires?|[Mm]ust|[Oo]nly)\b[^.;,\n]{0,25}?\b`;
+const RULED_OUT = String.raw`\b(?:[Nn]ot|[Nn]ever|[Nn]o|[Cc]annot|[Cc]an't|[Ww]on't|[Dd]oesn't|[Ee]xcept|[Ww]ithout)(?: (?:be|do|run|runs|use|build|builds|built|work|works|start|tested|this|it|for|on|under|in|a|an|the|any))* `;
+const NOT_ON = String.raw`\b(?:[Nn]ot|[Cc]annot|[Cc]an['’]t|[Dd]oesn['’]t|[Dd]on['’]t|[Ww]on['’]t)(?: (?!the\b)\w+){0,2} (?:on|for|under) (?:an? |the |any )?`;
+const RUN_ON = String.raw`\b(?:(?:[Rr]un|[Tt]est|[Cc]heck|[Bb]uild|[Rr]eproduce|[Ss]tart|[Tt]ry|[Vv]erify|(?:has|have) to \w+)(?: \w+){0,2} (?:on|under)|[Uu]se) (?:an? |the )?`;
+/** Part of a queue note that says who has no room now: it ends with the wait, so it ties nothing. */
+const NO_ROOM = /\b(?:full|busy|taken|in use|not free|(?:no|has|have|without) (?:\w+ ){0,3}(?:room|slots?|places?))\b/i;
+
+const ruledOut = (text: string, name: string): boolean => new RegExp(`(?:${RULED_OUT}|${NOT_ON})(?:${name})\\b`).test(text);
+/** "cannot run on m3": the computer `id` itself ruled out, in small or capital letters. */
+const idRuledOut = (text: string | undefined, id: string): boolean =>
+  !!text && ruledOut(text, id.replace(/[^\w]/g, '\\$&').replace(/[a-z]/gi, (c) => `[${c.toUpperCase()}${c.toLowerCase()}]`));
+
+/**
+ * Whether `text` ties work to a system other than `platform`, or rules `platform` out (w11648). A system's name counts beside
+ * a word of need, or alone in a `title`; "red on ubuntu" or "differs between Windows and Mac" ties nothing.
+ */
+function otherSystem(text: string | undefined, platform: string | undefined, title = false): boolean {
+  if (!text) return false;
+  return Object.entries(SYSTEMS).some(([p, { name, own }]) => {
+    if (p === platform) return ruledOut(text, name);
+    return new RegExp(`${NEEDS}(?:${name})\\b|${RUN_ON}(?:${name})\\b|\\b(?:${name})(?: (?:PC|computer|machine))? is (?:needed|required)\\b|\\b(?:${name})[- ]only\\b${title ? `|\\b(?:${name})\\b` : ''}`).test(text) || !!own?.test(text);
+  });
+}
+
+/** Whether the notes work was queued with tie it to its `needs` or keep it off `id`; what they say of room now is left out. */
+function noteTies(why: string, needs: readonly string[], id: string, platform: string | undefined, known: readonly string[]): boolean {
+  // A note is about computers, never a game's panels: `windows` is the system there.
+  if (otherSystem(why.replace(/\b(?:needs?|requires?|must|only|for|on) windows\b/gi, 'needs Windows'), platform)) return true;
+  const lasting = why.split(/[.;,:\n]|\b(?:and|but|so)\b/).filter((c) => !NO_ROOM.test(c));
+  return lasting.some((c) => (/\b(?:only|needs?|must|requires?)\b/i.test(c) && needs.some((n) => namesMachine(c, n, known))) || idRuledOut(c, id) || !!textExclusions({ brief: c } as WorkItem, undefined, known)[id]);
 }
 
 /** w6754: config placement.exclusions as the audit reads it (the settings in force); unset is warn. */

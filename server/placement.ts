@@ -569,6 +569,8 @@ export interface RoomNow {
    * not for every one, so the rest are not WRONG and decide_work queue does not refuse them (shared/workState.ts roomShares).
    */
   slots?: Record<string, number>;
+  /** w11648: whether `w`, queued for the computers in `needs`, may go to `id` all the same, whose ffu slots stand empty (exclusionAudit.ts needsLetEmptySlot). */
+  emptySlotLets?: (id: string, w: WorkItem, needs: readonly string[]) => boolean;
 }
 
 /** The holds a person or FF Factory set (placement.hold, paused machines, coming builds): they also stop resumes there. */
@@ -1260,7 +1262,7 @@ export function roomForWork(r: RoomNow, w: Pick<WorkItem, 'needs' | 'title' | 'b
   const unfit: { id: string; why: string }[] = [];
   const first = r.ffuAgent?.length && w.needs === 'agent' && !w.pair && isFfuCargoWork(w) ? r.ffuAgent : []; // w11648
   for (const id of [...roomIds(r, w.needs ?? 'game', effectivePriority(w), w.id), ...first]) {
-    if (want?.length && !want.includes(id.toLowerCase())) continue;
+    if (want?.length && !want.includes(id.toLowerCase()) && !(r.fit?.[id]?.emptyFfuSlot && r.emptySlotLets?.(id, w as WorkItem, want))) continue;
     const why = unfitWhy(w, id, r.fit, needs);
     if (why) unfit.push({ id, why });
     else ids.push(id);

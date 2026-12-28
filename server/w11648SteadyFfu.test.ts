@@ -292,6 +292,33 @@ test('w11648: a release records the size of what was built, and the report gives
   }
 });
 
+test('w11648: the daemon measures a free slot released unmeasured, once, and keeps the size', (t) => {
+  const { root, remote } = world(t);
+  let walks = 0;
+  const as = (session: string, min: number, steady: boolean, whole = true) => {
+    const d = at(root, session, NOW + min * MIN, { live, max: 1, owners: { aaaa1111: own('active') } });
+    Object.assign(d.facts!, { warnFreeGB: 5, ...(steady ? { steadyFfu: true } : {}) });
+    d.freeGB = () => 100;
+    d.admission = { mode: () => 'on', sizeOf: () => (walks++, { gb: whole ? 9 : 2, whole }), log: () => undefined };
+    return d;
+  };
+  takeSlot(as('aaaa1111', 0, false), { remote });
+  fs.mkdirSync(slotTarget(root, 'slot1'), { recursive: true });
+  const size = (d: ReturnType<typeof as>) => slotsReport(d).slots[0].targetBytes;
+  walks = 0;
+  assert.equal(size(as('', 10, true)), undefined, 'held: its build is still writing');
+  releaseSlot(as('aaaa1111', 20, false)); // memory pressure: no steadyFfu in its facts
+  walks = 0;
+  assert.equal(size(as('', 21, false)), undefined, 'not without the setting');
+  assert.equal(size(as('aaaa1111', 21, true)), undefined, "a worker's own list measures nothing");
+  assert.equal(walks, 0);
+  assert.equal(size(as('', 22, true, false)), undefined, 'a walk cut short says nothing');
+  assert.equal(size(as('', 23, true)), 9 * GB);
+  assert.equal(walks, 2);
+  assert.equal(size(as('', 25, true)), 9 * GB);
+  assert.equal(walks, 2, 'kept: one walk a change');
+});
+
 // ---- the CPU rule (server/placement.ts)
 
 const m3 = (over: Partial<Computer> = {}): Computer => ({

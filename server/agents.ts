@@ -16,7 +16,7 @@ import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigL
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
-import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
+import { crashHoldsLine, liveCrashHoldList, needsLetEmptySlot, type ExclusionFacts } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
 import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, movedAtStartNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
@@ -1574,7 +1574,7 @@ export class Agents {
       identity,
       options: this.orchestratorOptions,
       places: () => ({ machines: machines.list() }),
-      exclusionFacts: () => ({ crashHolds: liveCrashHoldList(this.store.work.values()), prefs: this.placement(), config: this.cfg.placement ?? {}, computers: this.places() }),
+      exclusionFacts: () => this.exclusionFacts(),
       recentCommits: () => this.recentCommits,
       room: () => this.roomNow(),
       roomFacts: () => this.roomFacts(),
@@ -8015,6 +8015,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const lines = away.map((a) => a!.line).join(', ');
     const pin = this.pinOf(w);
     const named = needs.find((n) => namesMachine(pin?.ids, placeId(n)));
+    // w11648: queued with needs_only, no other computer can take it: kept for them as a pin is.
+    if (!pin && w.queuedFor!.only) {
+      this.orchestrators.awayKeptNotice(w, placeId(needs[0]!), lines, `queued with needs_only: ${w.queuedFor!.why ?? 'no reason given'}`, undefined, needs.map(placeId));
+      return [];
+    }
     if (named) {
       this.orchestrators.awayKeptNotice(w, placeId(named), lines, pin!.why);
       return [];
@@ -14679,8 +14684,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           for: z.string().optional().describe("ask: who it is for (user id or name) when not the requester (\"Ask ben\"); required once the question was handed on (w2867)."),
           no_previews: z.string().max(300).optional().describe('ask: only for a question about nothing visual on a request with review stills or clips: why no preview applies (w2478); never for a design pick.'),
           into: z.string().optional().describe('merge: the open request it repeats.'),
-          session_ids: z.array(z.string()).optional().describe('link: the workers already doing it. block, on a request with several workers: the workers the blocker is about; only their check-ins are held, the others keep theirs (a check-in for their own long job, w3120).'),
-          needs: z.array(z.string()).max(12).optional().describe('queue: the computers (machine ids) that can take it, when only some can (a Mac, BEAST); queue is refused while any of them (any computer, without needs) has room. On an active request with a worker: a leg there, kept until a worker starts for it there (w1863).'),
+          session_ids: z.array(z.string()).optional().describe('link: the workers already doing it. block, on a request with several workers: the workers the blocker is about; only their check-ins are held (w3120).'),
+          needs: z.array(z.string()).max(12).optional().describe('queue: the machine ids that can take it, when only some can (a Mac, BEAST); refused while one of them (any computer, without needs) has room. On a request with a worker: a leg there, kept until one starts it (w1863).'),
+          needs_only: z.boolean().optional().describe('queue: no computer but needs can take it; why in note'),
           drop_leg: z.boolean().optional().describe('queue: drop its leg for needs.'),
           pair_legs: z.number().optional(),
           pair_menus: z.string().max(300).optional().describe('unstarted pair run: menus its legs click, or "none"'),
@@ -14972,7 +14978,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const queued = this.sessions.queued();
     const readRoom = () => {
       const { buildHolds: _, ...extras } = this.roomExtras();
-      return { room: this.roomNow(), ...extras };
+      return { room: this.roomNow(), emptySlotLets: this.emptySlotLets(), ...extras };
     };
     return workLiveAll([...this.store.work.values()], {
       session: (id) => this.store.sessions.get(id),
@@ -15039,7 +15045,22 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     for (const [id, f] of Object.entries(r.fit ?? {})) if (f.ffuSlotFree) keys.add(`ffu:${id}`);
     for (const k of [...this.roomSeen.keys()]) if (!keys.has(k)) this.roomSeen.delete(k);
     for (const k of keys) if (!this.roomSeen.has(k)) this.roomSeen.set(k, now);
-    return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])) };
+    return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])), ...(Object.values(r.fit ?? {}).some((f) => f.emptyFfuSlot) ? { emptySlotLets: this.emptySlotLets() } : {}) };
+  }
+
+  private exclusionFacts(): ExclusionFacts {
+    return { crashHolds: liveCrashHoldList(this.store.work.values()), prefs: this.placement(), config: this.cfg.placement ?? {}, computers: this.places() };
+  }
+
+  /** w11648: RoomNow.emptySlotLets, its facts read once, on the first request that asks. */
+  private emptySlotLets(): NonNullable<RoomNow['emptySlotLets']> {
+    let facts: ExclusionFacts | undefined;
+    const lets = (w: WorkItem, id: string, needs: readonly string[]) => !this.pinOf(w) && needsLetEmptySlot(w, id, needs, (facts ??= this.exclusionFacts()));
+    return (id, w, needs) => {
+      // The members of its group start with it, on one computer: each must be free to go there.
+      const mates = w.group && w.group.state !== 'proposed' ? w.group.members.filter((m) => m !== w.id) : [];
+      return lets(w, id, needs) && mates.every((m) => { const x = this.store.work.get(m); return !x || !isOpen(x) || lets(x, id, needs); });
+    };
   }
 
   /** What the page and the live state read besides `room`: the agent-slot room and the held computers (w1089, w1098). */
@@ -15213,7 +15234,7 @@ ${this.worldBrief(true)}
 ## Dispatching
 - You get \`[work request]\` (a person's orchestrator filed a request, with the server's overlap check), \`[work update]\` (its requester added to, re-prioritised, cancelled or reopened one), \`[ledger]\` (capacity may have freed while requests are queued, a blocked request's blocker cleared, or a request is queued while a computer has room), and the harness's notices (\`[app restarted]\`, \`[machines]\`, \`[unity]\`, \`[unity blocked]\`, \`[host]\`). \`[wake_me]\`: your own check-in. \`[timer <id> "<title>"]\` messages are your own standing timers firing (set_timer; docs/orchestrators.md, "Timers"): do the job; their turn carries no one's authority, so destructive and admin tools still need a person's own words.
 - For each new request, check list_work, list_sandboxes and list_machines for work already in flight, then do exactly one: start it (start_agent with its work_id and a complete brief: goal, done-criteria, constraints, the skill to use), give it to a worker whose earlier work it continues (message_agent with work_id), or decide_work: merge it into the open request it repeats, link the workers already doing it, queue it, block it, ask its requester (only when you cannot choose; at most 3 questions, each with its answers), reject it (say why), or done (nothing is needed).
-- Three kinds of waiting, never mixed (w643, Lothsahn's rule; docs/orchestrators.md "Waiting, Queued, Blocked"). **Waiting on input**: a PERSON must act (an approval, an answer, a design decision, a permission, a reboot or login a worker declared with waiting_on_person, w691): decide_work ask, saying on whom in for (w2867), for a question of your own (a pick between designs: each answer shows its own still, w2664); such a worker declares it, never a wake_me check-in. **A worker's wait on a person reaches that person by itself** (w1378): its question, files and PRs go to their orchestrator as \`[needs you]\` once, and their answer resumes the worker; do not decide_work ask again for it (a question while it is unanswered is folded in, no second message), and a \`[work update]\` that says the answer was "sent to its worker" needs no message_agent from you. Never drop one because they are slow (w11569). **Queued**: capacity ONLY, no computer that could take it has a free place: decide_work queue, with needs naming the computers that can take it when only some can. **Waiting for a free sandbox, slot, editor, RAM or computer is capacity, so it is Queued, never Blocked** (w1089, lothsahn: "I see a number of items that are blocked waiting on sandboxes, but they're all in use. These should be in a queued state, not blocked."): never block on a guessed time ("04:35 UTC, a free sandbox") or a full computer; the server refuses that and the queue starts it on the first place that frees, in order. "Has room" is one test everywhere, the Capacity block's ROOM or BUSY (list_sandboxes, system_status): a queue is refused for a computer showing ROOM, a request left queued while one has room is flagged to you as WRONG STATE, and a computer shown ROOM but HELD (config placement.hold, with who and why: the m5 held for Ben's testing) takes no new work, which a Queued request says. Re-check room when a \`[ledger] Capacity may have freed\` ping arrives (a worker finished a turn or ended, after a quiet spell of a few minutes) and whenever you act. Room a request cannot run on is no room for it, and its Queued line says why (w1944): no Mac for an MP scenario (a Mac refuses its multiplayer client), no m5 for timed work. **Blocked**: it waits on a THING, never a person and never capacity: decide_work block with blocker {kind, ref, what}: a request finishing or reporting (request, ref "w633", on "done" or "report") (a wait for its milestone, not its close, such as "once the 1.0 release is out", is on "report" with what naming the milestone, "live on Steam with its notes posted": the other request stays open for its after-checks, w3289), a deploy (deploy: the portal; ref a machine id for its daemon update; automatic since w1634, never Waiting on a person), a machine offline or asleep (machine), a Claude account's usage limit (usage), a lock such as the nightly lab.lock (lock: ref its name, holder the request holding it, until when to look again), a time (time: until), CI on a PR (ci: ref "owner/repo#123"), or a PR MERGING (pr: ref "owner/repo#123"; a request closes after its PR merges, so "wait for #1291" is pr, not the request). "Queued until w633 reports" is a block. Several things (w727's PR and w752) are one block with blockers [..], or add_blocker on a blocked request: it starts only when ALL have cleared. **Gates outlive a hold** (w754, w750: lothsahn lifted a hold with "unblock the release" while w727's PR was still open, and the work started): a person's "go" or "unblock" lifts the HOLD (ask) only. While a gate is open the request stays Blocked (the server puts it back and refuses start_agent, message_agent and link, saying why; the person's words reach the worker when it resumes). Only a person saying in their own words to start it anyway lets you pass override_gate with those words; check list_work for "Blocked on". **A worker whose request waits only on other requests or PRs does not poll**: blocking it cancels its pending check-ins and it ends its turn (it may call blocked_on itself); never tell a worker to keep checking with wake_me. A blocked request starts by itself: on \`[ledger] wNNN … is unblocked\` start it (or queue it if no place fits) and resume its worker with message_agent; a blocker that stalls or closes without delivering stalls the request or asks its requester, and its people are told.
+- Three kinds of waiting, never mixed (w643, Lothsahn's rule; docs/orchestrators.md "Waiting, Queued, Blocked"). **Waiting on input**: a PERSON must act (an approval, an answer, a design decision, a permission, a reboot or login a worker declared with waiting_on_person, w691): decide_work ask, saying on whom in for (w2867), for a question of your own (a pick between designs: each answer shows its own still, w2664); such a worker declares it, never a wake_me check-in. **A worker's wait on a person reaches that person by itself** (w1378): its question, files and PRs go to their orchestrator as \`[needs you]\` once, and their answer resumes the worker; do not decide_work ask again for it (a question while it is unanswered is folded in, no second message), and a \`[work update]\` that says the answer was "sent to its worker" needs no message_agent from you. Never drop one because they are slow (w11569). **Queued**: capacity ONLY, no computer that could take it has a free place: decide_work queue, with needs naming the computers that can take it when only some can (needs_only: no other ever could). **Waiting for a free sandbox, slot, editor, RAM or computer is capacity, so it is Queued, never Blocked** (w1089, lothsahn: "I see a number of items that are blocked waiting on sandboxes, but they're all in use. These should be in a queued state, not blocked."): never block on a guessed time ("04:35 UTC, a free sandbox") or a full computer; the server refuses that and the queue starts it on the first place that frees, in order. "Has room" is one test everywhere, the Capacity block's ROOM or BUSY (list_sandboxes, system_status): a queue is refused for a computer showing ROOM, a request left queued while one has room is flagged to you as WRONG STATE, and a computer shown ROOM but HELD (config placement.hold, with who and why: the m5 held for Ben's testing) takes no new work, which a Queued request says. Re-check room when a \`[ledger] Capacity may have freed\` ping arrives (a worker finished a turn or ended) and whenever you act. Room a request cannot run on is no room for it, and its Queued line says why (w1944): no Mac for an MP scenario (a Mac refuses its multiplayer client), no m5 for timed work. **Blocked**: it waits on a THING, never a person and never capacity: decide_work block with blocker {kind, ref, what}: a request finishing or reporting (request, ref "w633", on "done" or "report") (a wait for its milestone, not its close, such as "once the 1.0 release is out", is on "report" with what naming the milestone, "live on Steam with its notes posted": the other request stays open for its after-checks, w3289), a deploy (deploy: the portal; ref a machine id for its daemon update; automatic since w1634, never Waiting on a person), a machine offline or asleep (machine), a Claude account's usage limit (usage), a lock such as the nightly lab.lock (lock: ref its name, holder the request holding it, until when to look again), a time (time: until), CI on a PR (ci: ref "owner/repo#123"), or a PR MERGING (pr: ref "owner/repo#123"; a request closes after its PR merges, so "wait for #1291" is pr, not the request). "Queued until w633 reports" is a block. Several things (w727's PR and w752) are one block with blockers [..], or add_blocker on a blocked request: it starts only when ALL have cleared. **Gates outlive a hold** (w754, w750: lothsahn lifted a hold with "unblock the release" while w727's PR was still open, and the work started): a person's "go" or "unblock" lifts the HOLD (ask) only. While a gate is open the request stays Blocked (the server puts it back and refuses start_agent, message_agent and link, saying why; the person's words reach the worker when it resumes). Only a person saying in their own words to start it anyway lets you pass override_gate with those words; check list_work for "Blocked on". **A worker whose request waits only on other requests or PRs does not poll**: blocking it cancels its pending check-ins and it ends its turn (it may call blocked_on itself); never tell a worker to keep checking with wake_me. A blocked request starts by itself: on \`[ledger] wNNN … is unblocked\` start it (or queue it if no place fits) and resume its worker with message_agent; a blocker that stalls or closes without delivering stalls the request or asks its requester, and its people are told.
 - **Where and when work runs is yours, never a person's** (w2648, lothsahn: "Use and schedule resources based on what you have. Don't ask for permission."): a card whose answers differ only in machines, legs, sandboxes or waiting is refused; take the one that starts now. Re-mark an unstarted pair run with decide_work pair_legs and pair_menus.
 - Agent states (list_sandboxes, list_machines): Working (mid-turn, or between turns with its own work going: a background job such as CI or a build, or its wake_me check-in; the line says what and when), Needs you (a permission), Queued (a message to it waits for a free agent slot), Blocked (a message to it waits for its machine: offline, or its daemon outdated), Idle (finished, nothing pending: free for new work), Stopped. Never give new work to a worker Working between turns, Queued or Blocked, or start new work in its sandbox, unless the request is its own (it carries on there). Idle workers and free sandboxes take new work.
 - Ids: Say what every id is, every time: a request id like w293, a PR number, a commit, a worker or session id or a sandbox name always comes with what it is in plain English, "w293 (stopping people from chatting with the dispatcher)", on every appearance, not only the first (\`/ff-agents:evidence-gate\`, lessons/say-what-an-id-is.md). Your decide_work notes, which the requester's orchestrator reads, follow it.
@@ -15829,6 +15850,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       role: BeltRole;
       from: 'orchestrator' | 'human';
       actor: (forUser?: string, workId?: string) => Requester;
+      /** Auto-dispatch's own start: it filled an empty ffu slot first already (w11648). */
+      auto?: true;
     },
     claim: StartClaim,
   ): Promise<string> {
@@ -16015,6 +16038,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // w2168: timed work is placed by the timing order when it starts too: an idle small computer first, never a busy big one.
     const timedOrder = a.extra_agent ? undefined : computers.once(() => this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt));
     if (timedOrder) throw new Error(this.keepTimedBrief(w, a.prompt, timedOrder));
+    if (!opts.auto && opts.from !== 'human' && role === 'dispatcher' && w && !a.extra_agent && !a.pair_sandboxes?.length) {
+      const passed = computers.once(() => this.emptySlotPassed(w, a.prompt, pinTarget));
+      if (passed) throw new Error(passed);
+    }
     // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
     // start is recorded as the next request, so its id is known now too.
     if (role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
@@ -16210,6 +16237,63 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     return this.assessOnce(() => this.assessAutoDispatchNow(w, trigger, this.assessPass!));
   }
 
+  /** Why auto-dispatch starts no worker for `w` on `id`, which has room it fits (roomForWork), or undefined. A game start's own holds are read beside it. */
+  private startBar(id: string, w: WorkItem, prompt: string, places: readonly Computer[], memo?: HoldMemo): string | undefined {
+    const kind: NeedKind = w.needs === 'agent' ? 'agent' : 'game';
+    const bar = barredWorkOf(workBarsOf(id), { ...w, needs: kind }, prompt, id);
+    if (bar) return workBarText(id, bar);
+    return this.awayProblem(id, w)
+      ?? (needsWindow(w, prompt) ? windowLacks(id, this.store.machines.get(id)?.desktop) : undefined)
+      ?? this.ffuSlotProblem(id, { ...w, needs: kind }, prompt, places)
+      ?? this.reservedProblem(id, w)
+      ?? this.timedPinProblem(id, timedKind(needsTimed(w, prompt)))
+      ?? pinRefusal(w.id, this.pinOf(w), id)
+      ?? this.timedOrderProblem(id, w, prompt)
+      ?? this.legHoldProblem(id, w, kind === 'game' ? 'sandbox' : 'seat', memo)
+      ?? (kind === 'agent' && !this.machines.offersLight(id) ? `${id} makes no light agent folder` : undefined);
+  }
+
+  /**
+   * w11648: the computer whose ffu slots stand empty while steady_ffu is to keep one building, for FFU work `w`, with why `w`
+   * cannot start there (none: it can). Undefined when no computer has such a slot, or `w` builds no FFU.
+   */
+  private emptySlotFor(w: WorkItem, prompt: string, memo?: HoldMemo): { id: string; why?: string } | undefined {
+    if (w.needs !== 'agent' || w.pair || !isFfuCargoWork(w, prompt)) return undefined;
+    const places = this.places();
+    const empty = places.filter((p) => p.emptyFfuSlot).map((p) => p.id);
+    if (!empty.length) return undefined;
+    const pinIds = this.pinOf(w)?.ids ?? queuedNeeds(w) ?? [];
+    const { ids, unfit } = roomForWork(memo ? (memo.facts ??= this.roomFacts()) : this.roomFacts(), w, pinIds);
+    const seen = empty.map((id) => ({
+      id,
+      why: ids.includes(id) ? this.startBar(id, w, prompt, places, memo)
+        : unfit.find((u) => u.id === id)?.why ?? (pinIds.length && !pinIds.map(placeId).includes(id) ? `it is for ${pinIds.join(' or ')}` : 'it has no agent place for it now'),
+    }));
+    return seen.find((x) => !x.why) ?? seen[0];
+  }
+
+  /** Requests whose start elsewhere was refused once for an empty ffu slot: the second goes through, so the slot can never block one. */
+  private readonly emptySlotTold = new Set<string>();
+
+  /**
+   * w11648: the dispatcher starts FFU work on `on` while another computer's ffu slot stands empty (Computer.emptyFfuSlot) and
+   * can take it: refused, once a request. Else logged with why that computer was passed over, for a read of the gap later.
+   */
+  private emptySlotPassed(w: WorkItem, prompt: string, on: string | undefined): string | undefined {
+    if (!on || w.sessionIds.length) return undefined;
+    const left = this.emptySlotFor(w, prompt);
+    if (!left || left.id === placeId(on)) return undefined;
+    const why = left.why
+      ?? (!this.emptySlotLets()(left.id, { ...w, brief: `${w.brief}\n${prompt}` }, [placeId(on)]) ? `its words, a pin or what it needs keep it on ${on}` : undefined)
+      ?? (this.emptySlotTold.has(w.id) ? 'the dispatcher asked again' : undefined);
+    if (why) {
+      console.log(`[placement] ${w.id} goes to ${on}, not to ${left.id}, whose ffu slot stands empty: ${why} (w11648)`);
+      return undefined;
+    }
+    this.emptySlotTold.add(w.id);
+    return `${w.id} can start on ${left.id}: its ffu slot stands empty, it has room and nothing in the request keeps it off, and that computer is to have one FFU build going whenever work waits (w11648). Start it there (machine: "${left.id}"). If it must run on ${on}, pin it with the reason (decide_work pin; pin_words when a person named it) or make the same call again: this is said once a request.`;
+  }
+
   private assessAutoDispatchNow(w: WorkItem, trigger: AutoDispatchTrigger, memo: HoldMemo): 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>) {
     const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
     if (mode === 'off') return 'wake_model';
@@ -16219,7 +16303,13 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const pin = this.pinOf(fresh);
     const pinIds = pin?.ids ?? queuedNeeds(fresh) ?? [];
     const machineIds = this.machines.list().map((m) => m.id);
-    const allPinnedAway = pinIds.length > 0 && pinIds.every((id: string) => !!this.awayProblem(id, fresh));
+    const prompt = autoDispatchPrompt(fresh);
+    // w11648: queued for computers that are all away, it may still go to one whose ffu slot stands empty.
+    const emptySlotTakes = () => {
+      const left = pin ? undefined : this.emptySlotFor(fresh, prompt, memo);
+      return !!left && !left.why;
+    };
+    const allPinnedAway = pinIds.length > 0 && pinIds.every((id: string) => !!this.awayProblem(id, fresh)) && !emptySlotTakes();
     const openRelatedLiveWorker = (fresh.relatedIds ?? []).some((rid) => {
       const r = this.store.work.get(rid.trim().toLowerCase());
       return !!r && isOpen(r) && isFor(r, fresh.requestedBy.userId) && this.workersOn(r).length > 0;
@@ -16249,7 +16339,6 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // Short-circuit before expensive roomFacts()/places() calculation if the request already defers to the model.
     const earlyDefer = earlyDeferReason(fresh, trigger, earlyCtx);
     const kind: NeedKind = fresh.needs === 'agent' ? 'agent' : 'game';
-    const prompt = autoDispatchPrompt(fresh);
 
     const plan: AutoDispatchPlan = earlyDefer
       ? { decision: 'defer_to_model', reason: earlyDefer }
@@ -16266,15 +16355,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
 
         const allPlaces = this.places();
         for (const id of fitting.ids) {
-          if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt, id)) continue;
-          if (this.awayProblem(id, fresh)) continue;
-          if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-          if (this.ffuSlotProblem(id, { ...fresh, needs: kind }, prompt, allPlaces)) continue;
-          if (this.reservedProblem(id, fresh)) continue;
-          if (this.timedPinProblem(id, timed)) continue;
-          if (pinRefusal(fresh.id, pin, id)) continue;
-          if (this.timedOrderProblem(id, fresh, prompt)) continue;
-          if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat', memo)) continue;
+          if (this.startBar(id, fresh, prompt, allPlaces, memo)) continue;
           if (kind === 'game') {
             if (this.pairHoldProblem(id, fresh, memo)) continue;
             if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed, memo)) continue;
@@ -16282,7 +16363,6 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
             if (!sb) continue;
             fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
           } else {
-            if (!this.machines.offersLight(id)) continue;
             fittingMachines.push({ id });
           }
         }
@@ -16301,6 +16381,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
         return assessWork(fresh, trigger, ctx);
         })();
     this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
+    if (plan.decision === 'start') {
+      const left = this.emptySlotFor(fresh, prompt, memo);
+      if (left && left.id !== placeId(plan.machine)) console.log(`[auto-dispatch] ${fresh.id} goes to ${plan.machine}, not to ${left.id}, whose ffu slot stands empty: ${left.why ?? 'it fits there too'} (w11648)`);
+    }
     if (mode !== 'live') return 'wake_model';
 
     // w11690: the open pull request limit lets it go again at each free place; with its computers all away, the first time told the dispatcher.
@@ -16332,7 +16416,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
             title: jobTitle(fresh.id, fresh.title, { clip: true }),
             prompt,
           },
-          { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy },
+          { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy, auto: true },
         );
         this.autoDispatch.recordLiveOutcome(fresh.id, 'started', res);
         return 'handled';

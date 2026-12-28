@@ -1494,6 +1494,7 @@ export function slotsReport(d: FfuSlotDeps): FfuSlotsReport {
   noteRuns(d, st0, c);
   const verdict = new Map(st0.slots.map((s) => [s, judgeSlot(d, s, c)] as const));
   limitContended(d, st0, c, verdict);
+  sizeFree(d, st0);
   const refusedTo = freeSlotWaits(d, st0, st0.slots.filter((s) => !s.holder && verdict.get(s)!.free && !overSlotCount(s.id, d.max)));
   const slots = st0.slots.map((s): FfuSlotView => {
     const held = refusedTo.get(s.id);
@@ -2602,6 +2603,36 @@ function sizeReported(d: FfuSlotDeps, s: FfuSlot): { targetBytes?: number; sized
   const mtime = targetMtime(d.root, s.id);
   if (mtime < 0) return { targetBytes: 0, sizedAt: new Date(d.now()).toISOString() };
   return s.sized?.mtime === mtime ? { targetBytes: Math.round(s.sized.gb * 1024 ** 3), sizedAt: s.sized.at } : {};
+}
+/** How long the daemon's look waits for the slots' lock to keep a size it measured: a take under way holds it for minutes. */
+const SIZE_KEEP_WAIT_MS = 2_000;
+/**
+ * w11648: a free slot whose target is not the one its size was measured on is measured by the daemon's look, once a change:
+ * a release measures only with steadyFfu in its facts (none under memory pressure), and a clean-up changes the target after
+ * it. Such a warm slot read as cold until the next take, so FFU starts were asked for a cold build's free space.
+ */
+function sizeFree(d: FfuSlotDeps, st: FfuSlotState): void {
+  if (d.session || !d.facts?.steadyFfu) return;
+  for (const s of st.slots) {
+    const mtime = targetMtime(d.root, s.id);
+    if (s.holder || mtime < 0 || s.sized?.mtime === mtime || judgeLate(d)) continue;
+    const m = (d.admission?.sizeOf ?? ((x: string) => targetSizeGB(x, { budgetMs: GROWTH_WALK_MS })))(slotTarget(d.root, s.id));
+    // A walk cut short still proves a warm target once it counted that much; less says nothing.
+    if (!m.whole && m.gb < FFU_WARM_TARGET_MIN_GB) continue;
+    const sized = sizedAs(m, d.now(), mtime);
+    try {
+      withLock({ ...d, lockUntil: d.now() + SIZE_KEEP_WAIT_MS }, () => {
+        const now = readSlotState(d.root);
+        const same = now.slots.find((x) => x.id === s.id);
+        if (!same || same.holder || targetMtime(d.root, s.id) !== mtime) return;
+        same.sized = sized;
+        writeSlotState(d.root, now);
+      });
+    } catch (e) {
+      if (!(e instanceof LockBusy)) d.say(`ffu-slot: ${s.id}'s size not kept: ${(e as Error).message}\n`); // the next look measures it again
+    }
+    s.sized = sized;
+  }
 }
 const sizedAs = (m: TargetSize, now: number, mtime: number) => ({ gb: Math.round((m.whole ? m.gb : Math.max(m.gb, FFU_COLD_BUILD_GB)) * 10) / 10, whole: m.whole, at: new Date(now).toISOString(), mtime });
 
