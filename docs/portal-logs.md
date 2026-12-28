@@ -222,6 +222,25 @@ and Grep tools); a `cd` into the folder is refused. What the guard lets a worker
 `devdrive.json`, `root.json` and `moved.json`; never `daemon.json` (the machine token), `gh-app/`, `hosts/` (other
 workers' messages), `max-events.jsonl`, the update bundles or a `secrets` folder, and no write, delete or run there.
 
+What may stand in the same command as such a read (w11785, from w11666's count of 53 refusals in 24 hours). It is judged the same on
+Windows, macOS and Linux (`server/daemonReadsForms.test.ts`):
+
+| Form | Verdict |
+|---|---|
+| `git -C <daemon>/src log` beside a read-only git command of another clone, in either order | Passes |
+| `<read> \| awk '{print $1, $NF}'` (with or without `-F`) | Passes: columns only, in single quotes |
+| Any other awk | Refused: `>` in an awk program writes a file, `\|` and `system()` run commands |
+| `<read> \| sed -n '1,5p'`, and `sed -n '1,5p' <another file>` beside a read | Passes: line numbers only |
+| `<read> \| sed 's/a/b/'`, and any other sed | Refused: sed's `w` writes a file, its `e` runs a command, `-i` rewrites |
+| `L=<daemon>/logs/daemon.log; grep x $L` (PowerShell: `$L = '<path>'; Get-Content $L`) | Passes: judged with the path filled in. Only plain paths set at the very start, under one letter or a name such as `LOG`, `DIR`, `FILE`; `${L%...}` and `PATH=` are refused |
+| `ls <daemon>/logs; ls <another folder>`, and other plain reads beside one | Passes |
+| `cp <daemon>/logs/daemon.log "$TMPDIR/"` | Passes: named readable files, into `$TMPDIR` by that name only (`$env:TEMP` in PowerShell). A written-out target, `-r` or `mv` is refused |
+| `python3 <daemon>/trusted/bench/bench_queue.py status` | Refused: it runs a program of the daemon's folder. Run your own clone's copy |
+
+A refusal starts with "Instead," and what to run. Reading programs are refused with the flags that make them write or run
+something (`sort -o`, `uniq <in> <out>`, `less -o`, `rg --pre`, `git grep -O`, `git log --output`), and so is a PowerShell listing
+of the whole folder piped to `Select-String` or `Get-Content`, which would read the closed files.
+
 ### A picture a page could not show: `[media]` and `[image]` lines (w2576)
 
 Ben, 2026-10-30: "a lot of previews in the waiting on input are not showing their preview images". No agent has a
