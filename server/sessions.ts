@@ -2156,9 +2156,10 @@ export class SessionManager {
   roomMove?: (s: SessionHandle, q: QueuedSend, hold: string, now: number) => true | string | undefined;
   /**
    * w11745: a message about to go to a worker whose requests are moving away, or (`queued`) to one that never ran and has none
-   * left: true when it went with the move, or to the workers that have them now, so nothing starts here. Set by Agents.
+   * left: what sends it with the move, or to the workers that have them now, so nothing starts here; undefined when it goes on. The
+   * question changes nothing, so the drain asks it inside its memo of places. Set by Agents.
    */
-  takenOff?: (s: SessionHandle, q: QueuedSend, queued: boolean) => boolean;
+  takenOff?: (s: SessionHandle, q: QueuedSend, queued: boolean) => (() => void) | undefined;
   /**
    * w5328 (server/deployResume.ts): a gate resume whose request waited for another computer's daemon update goes to that
    * computer: `true` when its work moved there (dropped here), a string while it waits for room or the machine there (the
@@ -2863,7 +2864,9 @@ export class SessionManager {
         continue;
       }
       // w1749: an orchestrator's automatic compaction goes first; its messages go once it is done.
-      if (this.takenOff && free(() => this.takenOff!(s, q, true))) {
+      const elsewhere = this.takenOff?.(s, q, true);
+      if (elsewhere) {
+        free(elsewhere);
         drop();
         continue;
       }
@@ -3033,7 +3036,11 @@ export class SessionManager {
       return '';
     }
     // w11745: its requests are moving to another computer now: the message goes with them.
-    if (this.takenOff?.(s, { uuid: randomUUID(), id, text, from, at: new Date().toISOString(), why: 'its request is moving', ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}) }, false)) return '';
+    const elsewhere = this.takenOff?.(s, { uuid: randomUUID(), id, text, from, at: new Date().toISOString(), why: 'its request is moving', ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}) }, false);
+    if (elsewhere) {
+      elsewhere();
+      return '';
+    }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
       this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
     if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');

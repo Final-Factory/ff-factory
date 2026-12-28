@@ -7404,22 +7404,31 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * or not: sent now it would start the worker the move is taking them from. And one `queued` for a worker that never ran, with
    * every request moved off it, goes to the workers that have them (leaveToOwners), so a slot coming free starts no second one.
    */
-  private takenOff(h: SessionHandle, q: QueuedSend, queued: boolean): boolean {
+  private takenOff(h: SessionHandle, q: QueuedSend, queued: boolean): (() => void) | undefined {
     const info = h.info;
-    if (info.kind !== 'worker') return false;
+    if (info.kind !== 'worker') return undefined;
     const moving = this.roomMoving.get(info.id);
-    if (moving) {
-      this.absorbMoved(moving, q);
-      return true;
-    }
-    if (!queued || !neverRan(info) || h.live || isMidTurn(info)) return false;
+    if (moving) return () => this.absorbMoved(moving, q);
+    if (!queued || !neverRan(info) || h.live || isMidTurn(info)) return undefined;
     // By the ledger's own record of the move, whatever its title names. One with an open request, or none ever moved, goes on.
-    const open = [...this.store.work.values()].filter(isOpen);
-    const gone = open.filter((w) => offSince(w, info.id));
-    if (!gone.length || open.some((w) => onRequest(w, info.id))) return false;
-    this.leaveToOwners(info, [], gone, 'it never began, and they moved off it', true, q);
-    return true;
+    const gone = (this.movedOffNow().get(info.id) ?? []).filter((w) => isOpen(w) && offSince(w, info.id));
+    if (!gone.length || [...this.store.work.values()].some((w) => isOpen(w) && onRequest(w, info.id))) return undefined;
+    return () => this.leaveToOwners(info, [], gone, 'it never began, and they moved off it', true, q);
   }
+
+  /** The open requests moved off each worker, read once per change of the ledger: a drain asks for every message it holds. */
+  private movedOffNow(): Map<string, WorkItem[]> {
+    if (this.movedOffIndex?.rev !== this.store.workRev) {
+      const of = new Map<string, WorkItem[]>();
+      for (const w of this.store.work.values()) {
+        if (!w.movedOff || !isOpen(w)) continue;
+        for (const id of Object.keys(w.movedOff)) of.set(id, [...(of.get(id) ?? []), w]);
+      }
+      this.movedOffIndex = { rev: this.store.workRev, of };
+    }
+    return this.movedOffIndex.of;
+  }
+  private movedOffIndex?: { rev: number; of: Map<string, WorkItem[]> };
 
   /**
    * w11745: stops worker `h`, whose start is on its way to its computer, before its work moves to `to`, and waits for its
