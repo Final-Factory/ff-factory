@@ -49,7 +49,7 @@ import { startHandling, type Handling } from './handling.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { guardFiles, readFenced, readPlain, readsPlain } from '../server/fenceGuard.ts';
+import { guardFiles, readFencedLater, readPlain, readsPlain } from '../server/fenceGuard.ts';
 import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { gitDays } from '../server/gitRetention.ts';
@@ -109,7 +109,8 @@ import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
-import { childGitHomeDir, childGitLaunch, runPlaces, socketFenceProblem } from './childGit.ts';
+import { Remembered } from './diskLook.ts';
+import { childGitHomeDir, childGitLaunch, type PlacesInput, runPlaces, socketFenceProblem } from './childGit.ts';
 import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
@@ -1341,6 +1342,10 @@ const may = (d) => { const f = path.join(d, '.w11579-' + process.pid); try { fs.
 for (const d of w.closed) if (may(d)) bad.push('could write ' + d);
 for (const d of w.open) if (!may(d)) bad.push('could not write ' + d);
 if (bad.length) { console.error(bad.join(', ')); process.exit(1); }`;
+
+/** w11743: every fs call by path and every git asks for these: on a busy disk each look held the daemon, for up to 66 s. */
+const runPlacesKept = new Remembered((f: PlacesInput, look) => runPlaces(f, look));
+const gitDirKept = new Remembered((f: { root?: string; parentRoot?: string }, look) => agentGitPathDir(f.root, process.platform, look.exists, f.parentRoot));
 
 export class Daemon {
   private readonly cfg: DaemonConfig;
@@ -5672,7 +5677,7 @@ export class Daemon {
 
   /** w11561: where runs are fenced, `work` reads what they can write inside their fence too; `own`: the daemon's folders it reads itself. */
   private async closedReads<T>(own: string[], work: () => Promise<T>): Promise<T> {
-    return fencesAll(this.cfg) ? readFenced(own, work) : work();
+    return fencesAll(this.cfg) ? readFencedLater(own, work) : work();
   }
 
   /** w11194: what is left of a closed worker's temp folder is saved as one archive, then goes (machine/closedTempPack.ts has the rule). */
@@ -11628,22 +11633,27 @@ export class Daemon {
     return readPlain(() => this.childGitNow(run));
   }
   private childGitNow(run?: LaunchSpec): GitLaunch | GitRefusal {
-    const root = this.cfg.root!;
-    const work = [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])];
-    // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
-    if (this.fenceInTheMaking) return { ...runPlaces({ root, appDir: appDirOfConfig(this.cfg), work }), refuse: "this project's daemon starts git only inside the worker fence, which is being set up (w11555)" };
-    const enforced = this.readFenceEnforced();
-    return childGitLaunch({
-      platform: process.platform,
-      root,
+    const input: PlacesInput = {
+      root: this.cfg.root!,
       appDir: appDirOfConfig(this.cfg),
-      work,
+      work: [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])],
+      platform: process.platform,
+    };
+    const places = runPlacesKept.of(input);
+    // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
+    if (this.fenceInTheMaking) return { ...places, refuse: "this project's daemon starts git only inside the worker fence, which is being set up (w11555)" };
+    // Windows' labels are the fence there: nothing below asks.
+    const enforced = process.platform !== 'win32' && this.readFenceEnforced();
+    return childGitLaunch({
+      ...input,
+      platform: process.platform,
+      places,
       held: this.socketGap(),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
       ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),
       lowNode: this.gitLowNode(), // from its making on: the rest of lowSetup works through it
-      lowGitDir: this.agentGitDir(),
+      lowGitDir: gitDirKept.of({ root: this.cfg.root, parentRoot: this.pinnedToolParents().parentRoot }),
       env: process.env,
     });
   }
