@@ -71,7 +71,8 @@ export class H4Forward {
     this.d = d;
   }
 
-  private active(): boolean {
+  /** Whether old links lead to the project's portal now. */
+  active(): boolean {
     const cfg = this.d.cfg();
     return isPortalOnlyHub(cfg) && cfg.hub?.forwardLegacyFinalFactory !== false && !!this.d.projects.cellOf(HUB_PROJECT);
   }

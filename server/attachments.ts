@@ -593,9 +593,10 @@ export class AttachmentStore {
 
   /**
    * w11647: one stored file and every record of it, when all of them may go as they are now. Its name and date are on disk before the
-   * records go, and the records before the file. False, and nothing changed, when one is kept.
+   * records go, and the records before the file. Without `gone` no words are left: the other portal has the file, it is not gone.
+   * False, and nothing changed, when one is kept.
    */
-  async expire(ids: string[], due: (records: AttachmentRecord[]) => boolean, gone: { at: string; days: number }): Promise<boolean> {
+  async expire(ids: string[], due: (records: AttachmentRecord[]) => boolean, gone?: { at: string; days: number }): Promise<boolean> {
     const sha = this.records.get(ids[0])?.sha256;
     const mine = () => this.all().filter((r) => r.sha256 === sha);
     const may = () => {
@@ -603,12 +604,13 @@ export class AttachmentStore {
       return now.length > 0 && now.every((r) => ids.includes(r.id) && !this.pinned.has(r.id)) && due(now);
     };
     if (!sha || !may()) return false;
-    for (const r of mine()) this.expired[r.id] = { name: r.name, size: r.size, at: gone.at, days: gone.days, sha256: r.sha256 };
-    const undo = () => {
+    if (gone) for (const r of mine()) this.expired[r.id] = { name: r.name, size: r.size, at: gone.at, days: gone.days, sha256: r.sha256 };
+    const undo = async () => {
+      if (!gone) return;
       for (const id of ids) delete this.expired[id];
-      return fileWrites.writeJson(this.expiredFile, this.expired);
+      await fileWrites.writeJson(this.expiredFile, this.expired);
     };
-    await fileWrites.writeJson(this.expiredFile, this.expired);
+    if (gone) await fileWrites.writeJson(this.expiredFile, this.expired);
     if (!may()) {
       await undo();
       return false;

@@ -163,7 +163,7 @@ import { servePage, serveStatic, webBuild, type WebBrand } from './webStatic.ts'
 import { whileCleaning } from './whileCleaning.ts';
 import { MEDIA_FILE, placeholderSvg, removedMedia, removedText } from './mediaRetention.ts';
 import { readRuns } from './h4Files.ts';
-import { EXCHANGE_MAX_BYTES, LARGE_FILES_CALL, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
+import { askCopy, EXCHANGE_MAX_BYTES, LARGE_FILES_CALL, LargeFiles, startLargeFiles, swapWords } from './largeFiles.ts';
 import { retentionSettings } from './retention.ts';
 import { appendCleanupLogOffLoop, staleAtFile, biggestConsumers, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, sessionTempDir, staleUnityLibraries, tempFolderSession, volumeStat, type CleanupGuard } from './cleanup.ts';
 import { fileKey, fileStamps, forgetKey } from './fileStamps.ts';
@@ -1669,15 +1669,23 @@ const largeFiles = new LargeFiles({
   ...(peerSplit ? { moved: { splitAt: peerSplit.at, runs: () => readRuns(cfg.dataDir) } } : {}),
   splitAt: splitAtNow,
   free: async () => (await volumeStat(cfg.dataDir))?.free,
+  losesChats: () => dataGuardSettings(cfg).deleteChats,
   log: (line) => console.log(line),
 });
 if (!isDryRun) {
-  const swap = async () => {
-    if (!isPortalOnlyHub(cfg)) return;
-    const cell = projects.cellOf(HUB_PROJECT);
-    if (cell && cellProxy) await swapWords(largeFiles, (body) => cellProxy.call(cell, 'POST', '/internal/large-files', body, true, LARGE_FILES_CALL));
+  const theirs = () => {
+    const cell = isPortalOnlyHub(cfg) ? projects.cellOf(HUB_PROJECT) : undefined;
+    return cell && cellProxy ? (body: unknown) => cellProxy.call(cell, 'POST', '/internal/large-files', body, true, LARGE_FILES_CALL) : undefined;
   };
-  startLargeFiles(largeFiles, { swap, settings: () => retentionSettings(cfg), log: (line) => console.warn(line) });
+  const swap = async () => {
+    const call = theirs();
+    if (call) await swapWords(largeFiles, call);
+  };
+  const copies = async () => {
+    const call = theirs();
+    if (call) await largeFiles.batchCopies((q) => askCopy(q, call), () => !!h4Forward?.active());
+  };
+  startLargeFiles(largeFiles, { swap, copies, settings: () => retentionSettings(cfg), log: (line) => console.warn(line) });
 }
 
 /**
@@ -5181,6 +5189,8 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
               largeFiles: {
                 maxBytes: EXCHANGE_MAX_BYTES,
                 answer: async (body: unknown) => {
+                  const asked = (body as { copy?: unknown } | undefined)?.copy;
+                  if (asked) return { status: 200, body: { copy: await largeFiles.confirmCopy(asked) } };
                   const bad = await largeFiles.take(body);
                   return bad ? { status: 400, body: { error: bad } } : { status: 200, body: (await largeFiles.word()) ?? {} };
                 },
