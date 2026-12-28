@@ -76,8 +76,7 @@ export function needsUnityBridge(works: readonly { repo?: string; title?: string
 /** The names in an `mcpServers` object of a JSON file; [] when there is none to read. */
 function serverNames(file: string, at: (j: Record<string, unknown>) => unknown): string[] {
   try {
-    // sync-ok: small files, read once as a session starts, inside buildOptions (synchronous); that runs in the agent host,
-    // and on the daemon's loop only for the sessions it still runs in its own process
+    // sync-ok: small files, once as a session starts, in the synchronous buildOptions (agent host; the daemon for its in-process sessions)
     const s = at(JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>);
     return s && typeof s === 'object' && !Array.isArray(s) ? Object.keys(s) : [];
   } catch {
