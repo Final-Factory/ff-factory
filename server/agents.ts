@@ -16,7 +16,7 @@ import { driftOutsideConfig, machineConfigFolder, machineHoldsOf, machineConfigL
 import { deployLead, deployStayNote, deployWaitLine } from './deployResume.ts';
 import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
-import { crashHoldsLine, liveCrashHoldList } from './exclusionAudit.ts';
+import { crashHoldsLine, liveCrashHoldList, needsLetEmptySlot, type ExclusionFacts } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
 import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, movedAtStartNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
@@ -1574,7 +1574,7 @@ export class Agents {
       identity,
       options: this.orchestratorOptions,
       places: () => ({ machines: machines.list() }),
-      exclusionFacts: () => ({ crashHolds: liveCrashHoldList(this.store.work.values()), prefs: this.placement(), config: this.cfg.placement ?? {}, computers: this.places() }),
+      exclusionFacts: () => this.exclusionFacts(),
       recentCommits: () => this.recentCommits,
       room: () => this.roomNow(),
       roomFacts: () => this.roomFacts(),
@@ -14972,7 +14972,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const queued = this.sessions.queued();
     const readRoom = () => {
       const { buildHolds: _, ...extras } = this.roomExtras();
-      return { room: this.roomNow(), ...extras };
+      return { room: this.roomNow(), emptySlotLets: this.emptySlotLets(), ...extras };
     };
     return workLiveAll([...this.store.work.values()], {
       session: (id) => this.store.sessions.get(id),
@@ -15039,7 +15039,17 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     for (const [id, f] of Object.entries(r.fit ?? {})) if (f.ffuSlotFree) keys.add(`ffu:${id}`);
     for (const k of [...this.roomSeen.keys()]) if (!keys.has(k)) this.roomSeen.delete(k);
     for (const k of keys) if (!this.roomSeen.has(k)) this.roomSeen.set(k, now);
-    return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])) };
+    return { ...r, since: Object.fromEntries([...keys].map((k) => [k, this.roomSeen.get(k)!])), ...(Object.values(r.fit ?? {}).some((f) => f.emptyFfuSlot) ? { emptySlotLets: this.emptySlotLets() } : {}) };
+  }
+
+  private exclusionFacts(): ExclusionFacts {
+    return { crashHolds: liveCrashHoldList(this.store.work.values()), prefs: this.placement(), config: this.cfg.placement ?? {}, computers: this.places() };
+  }
+
+  /** w11648: RoomNow.emptySlotLets, its facts read once, on the first request that asks. */
+  private emptySlotLets(): NonNullable<RoomNow['emptySlotLets']> {
+    let facts: ExclusionFacts | undefined;
+    return (id, w, needs) => !this.pinOf(w) && needsLetEmptySlot(w, id, needs, (facts ??= this.exclusionFacts()));
   }
 
   /** What the page and the live state read besides `room`: the agent-slot room and the held computers (w1089, w1098). */
@@ -15829,6 +15839,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       role: BeltRole;
       from: 'orchestrator' | 'human';
       actor: (forUser?: string, workId?: string) => Requester;
+      /** Auto-dispatch's own start: it filled an empty ffu slot first already (w11648). */
+      auto?: true;
     },
     claim: StartClaim,
   ): Promise<string> {
@@ -16015,6 +16027,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // w2168: timed work is placed by the timing order when it starts too: an idle small computer first, never a busy big one.
     const timedOrder = a.extra_agent ? undefined : computers.once(() => this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt));
     if (timedOrder) throw new Error(this.keepTimedBrief(w, a.prompt, timedOrder));
+    if (opts.auto === undefined && role === 'dispatcher' && w && !a.extra_agent && !a.pair_sandboxes?.length) {
+      const passed = computers.once(() => this.emptySlotPassed(w, a.prompt, pinTarget));
+      if (passed) throw new Error(passed);
+    }
     // The title is the job (w575): "wNNN: <description>", checked before anything starts. Without a work_id the
     // start is recorded as the next request, so its id is known now too.
     if (role === 'dispatcher' && !a.title?.trim()) throw new Error(TITLE_HELP);
@@ -16210,6 +16226,63 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     return this.assessOnce(() => this.assessAutoDispatchNow(w, trigger, this.assessPass!));
   }
 
+  /** Why auto-dispatch starts no worker for `w` on `id`, which has room it fits (roomForWork), or undefined. A game start's own holds are read beside it. */
+  private startBar(id: string, w: WorkItem, prompt: string, places: readonly Computer[], memo?: HoldMemo): string | undefined {
+    const kind: NeedKind = w.needs === 'agent' ? 'agent' : 'game';
+    const bar = barredWorkOf(workBarsOf(id), { ...w, needs: kind }, prompt, id);
+    if (bar) return workBarText(id, bar);
+    return this.awayProblem(id, w)
+      ?? (needsWindow(w, prompt) ? windowLacks(id, this.store.machines.get(id)?.desktop) : undefined)
+      ?? this.ffuSlotProblem(id, { ...w, needs: kind }, prompt, places)
+      ?? this.reservedProblem(id, w)
+      ?? this.timedPinProblem(id, timedKind(needsTimed(w, prompt)))
+      ?? pinRefusal(w.id, this.pinOf(w), id)
+      ?? this.timedOrderProblem(id, w, prompt)
+      ?? this.legHoldProblem(id, w, kind === 'game' ? 'sandbox' : 'seat', memo)
+      ?? (kind === 'agent' && !this.machines.offersLight(id) ? `${id} makes no light agent folder` : undefined);
+  }
+
+  /**
+   * w11648: the computer whose ffu slots stand empty while steady_ffu is to keep one building, for FFU work `w`, with why `w`
+   * cannot start there (none: it can). Undefined when no computer has such a slot, or `w` builds no FFU.
+   */
+  private emptySlotFor(w: WorkItem, prompt: string, memo?: HoldMemo): { id: string; why?: string } | undefined {
+    if (w.needs !== 'agent' || w.pair || !isFfuCargoWork(w, prompt)) return undefined;
+    const places = this.places();
+    const empty = places.filter((p) => p.emptyFfuSlot).map((p) => p.id);
+    if (!empty.length) return undefined;
+    const pinIds = this.pinOf(w)?.ids ?? queuedNeeds(w) ?? [];
+    const { ids, unfit } = roomForWork(memo ? (memo.facts ??= this.roomFacts()) : this.roomFacts(), w, pinIds);
+    const seen = empty.map((id) => ({
+      id,
+      why: ids.includes(id) ? this.startBar(id, w, prompt, places, memo)
+        : unfit.find((u) => u.id === id)?.why ?? (pinIds.length && !pinIds.map(placeId).includes(id) ? `it is for ${pinIds.join(' or ')}` : 'it has no agent place for it now'),
+    }));
+    return seen.find((x) => !x.why) ?? seen[0];
+  }
+
+  /** Requests whose start elsewhere was refused once for an empty ffu slot: the second goes through, so the slot can never block one. */
+  private readonly emptySlotTold = new Set<string>();
+
+  /**
+   * w11648: the dispatcher starts FFU work on `on` while another computer's ffu slot stands empty (Computer.emptyFfuSlot) and
+   * can take it: refused, once a request. Else logged with why that computer was passed over, for a read of the gap later.
+   */
+  private emptySlotPassed(w: WorkItem, prompt: string, on: string | undefined): string | undefined {
+    if (!on || w.sessionIds.length) return undefined;
+    const left = this.emptySlotFor(w, prompt);
+    if (!left || left.id === placeId(on)) return undefined;
+    const why = left.why
+      ?? (this.pinOf(w) || !needsLetEmptySlot({ ...w, brief: `${w.brief}\n${prompt}` }, left.id, [placeId(on)], this.exclusionFacts()) ? `its words, a pin or what it needs keep it on ${on}` : undefined)
+      ?? (this.emptySlotTold.has(w.id) ? 'the dispatcher asked again' : undefined);
+    if (why) {
+      console.log(`[placement] ${w.id} goes to ${on}, not to ${left.id}, whose ffu slot stands empty: ${why} (w11648)`);
+      return undefined;
+    }
+    this.emptySlotTold.add(w.id);
+    return `${w.id} can start on ${left.id}: its ffu slot stands empty, it has room and nothing in the request keeps it off, and that computer is to have one FFU build going whenever work waits (w11648). Start it there (machine: "${left.id}"). If it must run on ${on}, pin it with the reason (decide_work pin) or make the same call again: this is said once a request.`;
+  }
+
   private assessAutoDispatchNow(w: WorkItem, trigger: AutoDispatchTrigger, memo: HoldMemo): 'handled' | 'wake_model' | (() => Promise<'handled' | 'wake_model'>) {
     const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
     if (mode === 'off') return 'wake_model';
@@ -16219,7 +16292,13 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const pin = this.pinOf(fresh);
     const pinIds = pin?.ids ?? queuedNeeds(fresh) ?? [];
     const machineIds = this.machines.list().map((m) => m.id);
-    const allPinnedAway = pinIds.length > 0 && pinIds.every((id: string) => !!this.awayProblem(id, fresh));
+    const prompt = autoDispatchPrompt(fresh);
+    // w11648: queued for computers that are all away, it may still go to one whose ffu slot stands empty.
+    const emptySlotTakes = () => {
+      const left = pin ? undefined : this.emptySlotFor(fresh, prompt, memo);
+      return !!left && !left.why;
+    };
+    const allPinnedAway = pinIds.length > 0 && pinIds.every((id: string) => !!this.awayProblem(id, fresh)) && !emptySlotTakes();
     const openRelatedLiveWorker = (fresh.relatedIds ?? []).some((rid) => {
       const r = this.store.work.get(rid.trim().toLowerCase());
       return !!r && isOpen(r) && isFor(r, fresh.requestedBy.userId) && this.workersOn(r).length > 0;
@@ -16249,7 +16328,6 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // Short-circuit before expensive roomFacts()/places() calculation if the request already defers to the model.
     const earlyDefer = earlyDeferReason(fresh, trigger, earlyCtx);
     const kind: NeedKind = fresh.needs === 'agent' ? 'agent' : 'game';
-    const prompt = autoDispatchPrompt(fresh);
 
     const plan: AutoDispatchPlan = earlyDefer
       ? { decision: 'defer_to_model', reason: earlyDefer }
@@ -16266,15 +16344,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
 
         const allPlaces = this.places();
         for (const id of fitting.ids) {
-          if (barredWorkOf(workBarsOf(id), { ...fresh, needs: kind }, prompt, id)) continue;
-          if (this.awayProblem(id, fresh)) continue;
-          if (needsWindow(fresh, prompt) && windowLacks(id, this.store.machines.get(id)?.desktop)) continue;
-          if (this.ffuSlotProblem(id, { ...fresh, needs: kind }, prompt, allPlaces)) continue;
-          if (this.reservedProblem(id, fresh)) continue;
-          if (this.timedPinProblem(id, timed)) continue;
-          if (pinRefusal(fresh.id, pin, id)) continue;
-          if (this.timedOrderProblem(id, fresh, prompt)) continue;
-          if (this.legHoldProblem(id, fresh, kind === 'game' ? 'sandbox' : 'seat', memo)) continue;
+          if (this.startBar(id, fresh, prompt, allPlaces, memo)) continue;
           if (kind === 'game') {
             if (this.pairHoldProblem(id, fresh, memo)) continue;
             if (this.timedHoldProblem(id, fresh, !!fresh.timedLeg || !!timed, memo)) continue;
@@ -16282,7 +16352,6 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
             if (!sb) continue;
             fittingMachines.push({ id, sandbox: `${id}/${sb.id}` });
           } else {
-            if (!this.machines.offersLight(id)) continue;
             fittingMachines.push({ id });
           }
         }
@@ -16301,6 +16370,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
         return assessWork(fresh, trigger, ctx);
         })();
     this.autoDispatch.recordWorkPlan(fresh.id, trigger, plan, mode);
+    if (plan.decision === 'start') {
+      const left = this.emptySlotFor(fresh, prompt, memo);
+      if (left && left.id !== placeId(plan.machine)) console.log(`[auto-dispatch] ${fresh.id} goes to ${plan.machine}, not to ${left.id}, whose ffu slot stands empty: ${left.why ?? 'it fits there too'} (w11648)`);
+    }
     if (mode !== 'live') return 'wake_model';
 
     // w11690: the open pull request limit lets it go again at each free place; with its computers all away, the first time told the dispatcher.
@@ -16332,7 +16405,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
             title: jobTitle(fresh.id, fresh.title, { clip: true }),
             prompt,
           },
-          { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy },
+          { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy, auto: true },
         );
         this.autoDispatch.recordLiveOutcome(fresh.id, 'started', res);
         return 'handled';

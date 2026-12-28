@@ -183,6 +183,8 @@ export interface WorkLiveFacts {
    * timed work: Agents.pairHoldProblem, timedHoldProblem, as start_agent refuses it), or undefined.
    */
   roomHeld?: (id: string, w: WorkItem) => string | undefined;
+  /** w11648: whether `w`, queued for the computers in `needs`, may go to `id` all the same, whose ffu slots stand empty (RoomNow.emptySlotLets). */
+  emptySlotLets?: (id: string, w: WorkItem, needs: readonly string[]) => boolean;
   /**
    * Why a Queued pair run has no placement at all now (w4468, server/placement.ts pairNoPlacement), or undefined: it is then
    * Stalled with that reason, not Queued, since no freed sandbox can start it.
@@ -1023,7 +1025,7 @@ function queueLive(s: SessionInfo, q: QueueWait): WorkLive {
 }
 
 /** The computers with room for `w` (of `wanted`, when named): those it can run on (`fits`), and those it cannot, with why. */
-type RoomFacts = Pick<WorkLiveFacts, 'room' | 'agentRoom' | 'heldRoom' | 'reservedRoom' | 'roomFit' | 'roomSlots' | 'roomHeld'>;
+type RoomFacts = Pick<WorkLiveFacts, 'room' | 'agentRoom' | 'heldRoom' | 'reservedRoom' | 'roomFit' | 'roomSlots' | 'roomHeld' | 'emptySlotLets'>;
 
 /**
  * The computers a Queued request waits for: its queuedFor.needs, except for a pair run not yet started (w4468), whose room is
@@ -1044,7 +1046,7 @@ function roomFor(w: WorkItem, f: RoomFacts, wanted: readonly string[] | undefine
   const known = kind === 'game' ? f.room : f.agentRoom;
   // A computer reserved for higher work (w1643) is room only for a request whose priority now reaches its level.
   const reserved = (f.reservedRoom ?? []).filter((r) => r.for.includes(kind) && (!needs?.length || needs.includes(r.id.toLowerCase())));
-  const room = [...(known ?? []), ...through, ...reserved.filter((r) => admitsPriority(r.min, effectivePriority(w))).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()));
+  const room = [...(known ?? []), ...through, ...reserved.filter((r) => admitsPriority(r.min, effectivePriority(w))).map((r) => r.id)].filter((id) => !needs?.length || needs.includes(id.toLowerCase()) || (!!f.roomFit?.[id]?.emptyFfuSlot && !!f.emptySlotLets?.(id, w, needs)));
   // w1944: a computer it cannot run on (a Mac for an MP scenario, the m5 for timed work) is no room for it, and says why.
   const unfit = room.map((id) => ({ id, why: unfitWhy(w, id, f.roomFit, needs) })).filter((x): x is { id: string; why: string } => !!x.why);
   // w2358: nor is room start_agent refuses it (a sandbox held for an older pair run or for timed work): w2363 read "beast has

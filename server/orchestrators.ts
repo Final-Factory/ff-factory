@@ -15510,7 +15510,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   /** RoomNow as the live states read it (shared/workState.ts WorkLiveFacts), for roomShares (w1944). */
   private liveRoom(r: RoomNow) {
     const away = Object.fromEntries(this.machineIds().flatMap((id) => { const a = this.d.machineAway?.(placeId(id)); return a ? [[placeId(id), a] as const] : []; }));
-    return { ...(this.d.heldFor ? { roomHeld: this.d.heldFor } : {}), ...(Object.keys(away).length ? { away } : {}), room: r.game, agentRoom: r.agent, heldRoom: r.held, ...(r.reserved ? { reservedRoom: r.reserved } : {}), ...(r.fit ? { roomFit: r.fit } : {}), ...(r.slots ? { roomSlots: r.slots } : {}), now: this.now().getTime() };
+    return { ...(this.d.heldFor ? { roomHeld: this.d.heldFor } : {}), ...(r.emptySlotLets ? { emptySlotLets: r.emptySlotLets } : {}), ...(Object.keys(away).length ? { away } : {}), room: r.game, agentRoom: r.agent, heldRoom: r.held, ...(r.reserved ? { reservedRoom: r.reserved } : {}), ...(r.fit ? { roomFit: r.fit } : {}), ...(r.slots ? { roomSlots: r.slots } : {}), now: this.now().getTime() };
   }
 
   /** When each request was last flagged Queued while a computer had room (at most once an hour each). */

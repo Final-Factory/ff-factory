@@ -21,7 +21,7 @@
 import { liveCrashHolds } from './crashHolds.ts';
 import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
 import type { WorkItem } from '../shared/types.ts';
-import { barredWorkOf } from '../shared/capacity.ts';
+import { barredWorkOf, gpuWorkOf, isFfuCargoWork, loadWorkOf } from '../shared/capacity.ts';
 import { workBarText } from '../shared/workSettings.ts';
 import { exclusionText, namesMachine, textExclusions } from './machineWords.ts';
 
@@ -215,6 +215,22 @@ export function needsUnreasoned(w: Subject, needs: readonly string[], facts: Exc
     else if (!r) out.push({ source: 'queuedFor.needs', machine: id, keep: false, reason: `left out of its needs (${[...named].join(', ')}): ${NONE}` });
   }
   return out;
+}
+
+/**
+ * w11648: whether FFU work queued for other computers may go to `id`, whose ffu slots stand empty (Computer.emptyFfuSlot). The
+ * `needs` of a queue entry are the computers the dispatcher said can take it, not the only ones that can: on 2026-12-28 m3's
+ * slot stood empty for 45 to 83 minutes, four times, while such work waited for LothDesktop or started elsewhere. They bind
+ * where anything says so: a pin, words that name one of them, a worker that began it there (w2049), a leg, timing, GPU or load
+ * work, or a live reason that keeps it off `id` (exclusionReason).
+ */
+export function needsLetEmptySlot(w: WorkItem, id: string, needs: readonly string[], facts: ExclusionFacts): boolean {
+  if (w.needs !== 'agent' || w.pair || w.legs?.length || w.timedLeg || w.timedMark?.timed || w.sessionIds?.length || w.resumeOn || w.machinePin) return false;
+  if (!isFfuCargoWork(w) || gpuWorkOf(w) || loadWorkOf(w)) return false;
+  const known = facts.computers.map((c) => c.id);
+  const words = [w.title, w.brief, w.constraints, ...(w.notes ?? []).map((n) => n.text)];
+  if (needs.some((n) => words.some((t) => namesMachine(t, n, known)))) return false;
+  return !exclusionReason(id, w, facts);
 }
 
 /** w6754: config placement.exclusions as the audit reads it (the settings in force); unset is warn. */
