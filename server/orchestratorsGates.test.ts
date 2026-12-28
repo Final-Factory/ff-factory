@@ -1403,15 +1403,17 @@ test("w11750: a pull request another live worker waits on, or one linked only to
   assert.match(String(await arm(mine.h, 'w10702', 3546)), /merge on green \(w2045\)/, 'its worker has left it');
 });
 
-test('w11750: a worker arms the grouped pull request it opened itself (dd82c030 on ffu#3646), by its own call and GitHub’s creation time', async (t) => {
+test('w11750: a worker arms the grouped pull request it opened itself (dd82c030 on ffu#3646) at once, before the ledger sweep links it', async (t) => {
   const { env, store, health, ffu, arm } = await grouped(t, ['w11034', 'w9999']);
   const a = await startedFor(env, 'w11034');
-  const from = new Date(Date.now() + 60_000).toISOString();
-  const at = new Date(Date.now() + 120_000).toISOString();
-  store.prOpenCalls = async (sid) => (sid === a.id ? [{ from, at, text: `ff-pr: https://github.com/${ffu}/pull/3646 head 59bbe7e (mergeable), base main`, isError: false }] : []);
-  health.createdAt = '2026-12-01T00:00:00Z';
-  await assert.rejects(arm(a.h, 'w11034', 3646), /#3646 is not yours/, 'ff-pr push printed one that was there already');
-  health.createdAt = new Date(Date.now() + 90_000).toISOString();
+  const url = `https://github.com/${ffu}/pull/3646`;
+  const push = (id: string, text: string) => {
+    store.append(a.id, { kind: 'tool_use', toolUseId: id, name: 'Bash', input: { command: 'ff-pr push --base main --title x --body-file b.md' } });
+    store.append(a.id, { kind: 'tool_result', toolUseId: id, text, isError: false });
+  };
+  push('p1', `ff-pr: ${url} head 59bbe7e (mergeable), base main`);
+  await assert.rejects(arm(a.h, 'w11034', 3646), /#3646 is not yours/, 'ff-pr push pushed to one that was there already');
+  push('p2', `ff-pr: opened ${url}\nff-pr: ${url} head 59bbe7e (mergeable), base main`);
   await assert.rejects(arm(a.h, 'w11034', 3647), /#3647 is not yours/, 'not the one it opened');
   health.requests = ['w9999'];
   await assert.rejects(arm(a.h, 'w11034', 3646), /#3646 is not yours/, 'for a request it does not hold');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openedInCall, branchCarriesRequest, mergeOwnerCheck, mergeOwnerProblem, mergeTimeProblem, priorWorkerCiPrsFromLog, type MergeOwner } from './mergeOwner.ts';
+import { openedAt, branchCarriesRequest, mergeOwnerCheck, mergeOwnerProblem, mergeTimeProblem, priorWorkerCiPrsFromLog, type MergeOwner } from './mergeOwner.ts';
 import { prHealthOf } from './blockerWatch.ts';
 
 /** w5549 (w5451 item 17): merge on green merges only the calling worker's own pull request, by its head as GitHub reads it. */
@@ -113,12 +113,10 @@ test("w11750: priorWorkerCiPrsFromLog reads w10702's own lines of 2026-12-25", (
   assert.deepEqual(priorWorkerCiPrsFromLog(['03:00 worker a4fb23aa: w10702: still open: waits; o/r#9 is blocked on CI on o/r#9'], '40112b53', 'w10702'), []);
 });
 
-test('w11750: openedInCall needs the URL in the call’s own output and GitHub’s creation time inside the call', () => {
-  const call = { from: '2026-12-25T11:06:20Z', at: '2026-12-25T11:07:10Z', text: 'ff-pr: https://github.com/Final-Factory/ffu/pull/3646 head abc', isError: false };
-  const ref = 'Final-Factory/ffu#3646';
-  assert.equal(openedInCall(ref, '2026-12-25T11:06:46Z', [call]), true);
-  assert.equal(openedInCall(ref, '2026-12-25T09:00:00Z', [call]), false, 'it was there before the push');
-  assert.equal(openedInCall(ref, undefined, [call]), false);
-  assert.equal(openedInCall('Final-Factory/ffu#364', '2026-12-25T11:06:46Z', [call]), false);
-  assert.equal(openedInCall(ref, '2026-12-25T11:06:46Z', [{ ...call, isError: true }]), false);
+test('w11750: openedAt takes only a call that opened the pull request', () => {
+  const r = { at: '2026-12-25T11:07:10Z', text: 'ff-pr: opened https://github.com/Final-Factory/ffu/pull/3646', isError: false };
+  assert.equal(openedAt('final-factory/ffu#3646', [r]), r.at);
+  assert.equal(openedAt('Final-Factory/ffu#364', [r]), undefined);
+  assert.equal(openedAt('Final-Factory/ffu#3646', [{ ...r, isError: true }]), undefined);
+  assert.equal(openedAt('Final-Factory/ffu#3646', []), undefined);
 });

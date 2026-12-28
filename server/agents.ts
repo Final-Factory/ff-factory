@@ -54,7 +54,7 @@ import { WORK_LIVE_LABEL, queuedNeeds, WORK_LIVE_STATES, asksAPerson, benchWaitO
 import { prsIn, reportTail, whoOf, type NeedsYouWait } from './needsYou.ts';
 import { declineMatches, declineNotes } from './declines.ts';
 import { addedLines, asksLookOk, decidedRefusal, notesSettle, personNotes, quoteCovered, quotedPhrases, relatedRequests, settledRefusal } from './priorDecisions.ts';
-import { openedInCall } from './mergeOwner.ts';
+import { openedAt } from './mergeOwner.ts';
 import { authRefused, isRescueSession, statusLinesIn, stillOpenIn } from './ledgerRules.ts';
 import { ciWaitGates } from './resumable.ts';
 import { sweepEnded } from './heavyWork.ts';
@@ -3032,7 +3032,7 @@ export class Agents {
     const arming = typeof a.merge_on_green === 'string' && a.merge_on_green.trim() !== '';
     // w5549: each ci: pull request's head as GitHub reads it, for merge on green's check that it is the worker's own.
     const prHeads = new Map<string, PrHealth | undefined>();
-    const opened: string[] = [];
+    const opened = new Map<string, string>();
     for (const raw of prs) {
       const m = /^\s*ci:\s*/i.exec(raw);
       // w8060: a merge wait's pull request is read too, so a wait on the worker's own PR merging is refused (workerBlocked).
@@ -3053,7 +3053,8 @@ export class Agents {
         const refused = await this.mergeEvidenceProblem(ref);
         if (refused) throw new Error(refused);
         // w11750: a pull request this worker opened is its own whatever its branch is called (dd82c030 on Final-Factory/ffu#3646).
-        if (openedInCall(ref, problem?.pr?.createdAt, await this.store.prOpenCalls(sessionId))) opened.push(ref.toLowerCase());
+        const at = openedAt(ref, await this.store.prCreateResults(sessionId));
+        if (at) opened.set(ref.toLowerCase(), at);
       }
     }
     const out = this.orchestrators.workerBlocked(sessionId, {
@@ -3068,7 +3069,7 @@ export class Agents {
       ...(head ? { head } : {}),
       ...(typeof a.merge_on_green === 'string' && a.merge_on_green.trim() ? { mergeOnGreen: a.merge_on_green } : {}),
       prHeads,
-      ...(opened.length ? { opened } : {}),
+      ...(opened.size ? { opened } : {}),
     });
     this.blockerWatch?.kick();
     return warnings.length ? `${out} WARNING: ${warnings.join(' ')}` : out;

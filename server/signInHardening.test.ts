@@ -212,15 +212,22 @@ const FUNNEL = { ...TAILNET, 'tailscale-funnel-request': '?1' };
 test('a real portal: recovery at its console, the sign-in, the waiting link, and who the health check names the commit to', { timeout: 180_000 }, async (t) => {
   const base = tmpDir('ffsb-signin-portal-');
   fs.mkdirSync(path.join(base, 'data'));
-  await new Auth(path.join(base, 'data'), { trustProxy: false }).setUser('ann', PW, { role: 'owner' }, { admin: true });
+  const seed = new Auth(path.join(base, 'data'), { trustProxy: false });
+  await seed.setUser('ann', PW, { role: 'owner' }, { admin: true });
+  await seed.setUser('bob', 'bobs own password', { role: 'owner' });
   const { url, env } = await startPortal(t, base);
   const post = (p: string, body: unknown, headers: Record<string, string>) => fetch(url + p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
   const login = (password: string, headers: Record<string, string> = TAILNET) => post('/api/login', { username: 'ann', password }, headers);
   const health = async (headers: Record<string, string> = {}) => (await (await fetch(`${url}/api/health`, { headers })).json()) as Record<string, unknown>;
 
-  // Locked out by guesses from everywhere, with the password forgotten: the console's reset link still lets them in.
-  for (let i = 1; i <= 12; i++) await login('not a password', { ...OUTSIDE, 'x-forwarded-for': `198.51.100.${i}` });
+  // Locked out, with the password forgotten: the console's reset link still lets them in. The lock is the 15 minutes of the
+  // name at this address, not the name's backoff, whose first second a busy computer outlasts (w11539). Bob's sign-in
+  // clears the address itself, which would refuse the link too.
+  for (let i = 1; i < PAIR_MAX_FAILURES; i++) assert.equal((await login('not a password', OUTSIDE)).status, 401);
+  await post('/api/login', { username: 'bob', password: 'bobs own password' }, OUTSIDE);
+  assert.equal((await login('not a password', OUTSIDE)).status, 401);
   assert.equal((await login(PW, OUTSIDE)).status, 429);
+  for (let i = 1; i <= 12; i++) await login('not a password', { ...OUTSIDE, 'x-forwarded-for': `198.51.100.${i}` });
   const cli = spawnSync(process.execPath, [path.join(import.meta.dirname, 'user.ts'), 'ann', '--link'], { env, encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stdout + cli.stderr);
   assert.doesNotMatch(cli.stdout + cli.stderr, /#t=/, 'the link is not printed');
@@ -231,7 +238,7 @@ test('a real portal: recovery at its console, the sign-in, the waiting link, and
   assert.ok(cookies.length === 2 && cookies.every((c) => c.startsWith('__Host-')), cookies.map(pair).map((c) => c.split('=')[0]).join());
   const jar = cookies.map(pair).join('; ');
   assert.equal((await fetch(`${url}/api/me`, { headers: { ...OUTSIDE, cookie: jar } })).status, 200);
-  assert.equal((await login('a brand new password', { ...OUTSIDE, cookie: jar })).status, 200, 'and that browser is not held by the name’s backoff');
+  assert.equal((await login('a brand new password', { ...OUTSIDE, 'x-forwarded-for': '203.0.113.8', cookie: jar })).status, 200, 'and that browser is not held by the name’s backoff');
 
   const direct = await health();
   assert.match(String(direct.sha), /^[0-9a-f]{7,}/);

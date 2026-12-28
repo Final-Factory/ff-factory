@@ -46,6 +46,7 @@ import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
+import { withOtherLedgers } from './otherLedger.ts';
 import { ScheduledRunsWatch } from './scheduledRuns.ts';
 import { BatchReverts } from './batchRevert.ts';
 import { RouteRequests } from './routeRequests.ts';
@@ -2250,6 +2251,7 @@ agents.orchestrators.ciQueueListing = () => agents.orchestrators.ciElsewhere ?? 
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
 const blockerWatch = new BlockerWatch({
   store,
+  otherLedgers: (ref, h) => withOtherLedgers({ cfg, store }, ref, h),
   orchestrators: agents.orchestrators,
   // w9701 / w10234: PR CI held while a repo's trunk does not build or has a broken test, and an operator's mass merge.
   trunkWatch: new TrunkWatch({
@@ -2328,7 +2330,7 @@ agents.tokenMarks = {
   },
 };
 // A ci: wait is checked against its pull request when set (w907): a conflict or a push that did not land is refused.
-agents.prHealth = (ref) => ghPrHealth(ref, ghRunner(undefined, `the head of ${ref}`));
+agents.prHealth = async (ref) => withOtherLedgers({ cfg, store }, ref, await ghPrHealth(ref, ghRunner(undefined, `the head of ${ref}`)));
 // w4498: merge on green runs the merge's Evidence check when it is armed, so a PR that would be refused is refused then.
 agents.prEvidence = (ref) => ghEvidenceRefusal(ref, ghRunner(undefined, `the Evidence check of ${ref}`), () => portalPrEvidence({ dataDir: cfg.dataDir, run: runProc }));
 // Whether the blocker watch can read CI at all (w889): measured at start and every half hour, said loudly when it cannot.

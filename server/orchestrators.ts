@@ -10397,7 +10397,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   workerBlocked(
     sessionId: string,
-    a: { request?: string; requests?: string[]; reports?: string[]; prs?: string[]; deploys?: string[]; disk?: boolean; ffuSlot?: boolean; what: string; head?: string; mergeOnGreen?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; opened?: readonly string[] },
+    a: { request?: string; requests?: string[]; reports?: string[]; prs?: string[]; deploys?: string[]; disk?: boolean; ffuSlot?: boolean; what: string; head?: string; mergeOnGreen?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; opened?: ReadonlyMap<string, string> },
   ): string {
     const w = this.workerRequest(sessionId, a.request, 'blocked_on', { reopen: true });
     const what = (a.what ?? '').split(/ +/).join(' ').trim();
@@ -10949,7 +10949,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     head: string | undefined,
     report: string | undefined,
     prHeads?: ReadonlyMap<string, PrHealth | undefined>,
-    opened?: readonly string[],
+    opened?: ReadonlyMap<string, string>,
   ): { merge?: true; rearmed?: true; note?: string } {
     const inArm = this.d.mergeOnGreenPilot?.(w.id) === true;
     const ciOnly = gates.length === 1 && gates[0].kind === 'ci';
@@ -10979,7 +10979,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w5549, w11343: only the worker's own pull request, by its head as GitHub reads it (Agents.declareBlocked) and FF Factory's own records, never the worker's word or an editable PR title/body.
     const ref = gates[0].ref!;
     const pr = prHeads?.get(ref);
-    const owned = mergeOwnerCheck(ref, pr, this.mergeOwnerOf(w, sessionId, opened?.includes(ref.toLowerCase()) ? { ref, at: pr?.createdAt } : undefined));
+    const owned = mergeOwnerCheck(ref, pr, this.mergeOwnerOf(w, sessionId, opened?.has(ref.toLowerCase()) ? { ref, at: opened.get(ref.toLowerCase())! } : undefined));
     if (!owned.ok) {
       console.warn(`ledger: ${w.id}: merge_on_green refused on ${ref} for worker ${sessionId}: ${owned.problem}`);
       throw new Error(mergeOwnerRefusal(ref, owned.problem));
@@ -11099,7 +11099,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** w5549, w11343: what FF Factory's own records say is the worker's: its sandbox's branch, its held requests' branches, and PRs owned by held requests in the ledger. */
-  private mergeOwnerOf(w: WorkItem, sessionId: string, opened?: { ref: string; at?: string }): MergeOwner {
+  private mergeOwnerOf(w: WorkItem, sessionId: string, opened?: { ref: string; at: string }): MergeOwner {
     const i = this.store.sessions.get(sessionId);
     const sb = i?.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox) : undefined;
     const h = holdsOf(sessionId, this.workOfWorker(sessionId), this.store.work);
@@ -11136,7 +11136,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
     }
     // w11750: one it opened counts for the request it was on then (ownerAt, as the ledger's own links), if it still holds it.
-    const openedFor = opened?.at ? ownerAt(this.workOfWorker(sessionId), opened.at) : undefined;
+    const openedFor = opened ? ownerAt(this.workOfWorker(sessionId), opened.at) : undefined;
     return {
       request: w.id,
       ...(othersPrs.size ? { othersPrs: [...othersPrs] } : {}),

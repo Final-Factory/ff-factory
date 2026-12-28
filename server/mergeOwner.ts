@@ -41,8 +41,8 @@ export interface MergeOwner {
    */
   ownedPrs?: readonly string[];
   /**
-   * w11750: pull requests (`owner/repo#N`, lower case) this worker itself opened while on a request it still holds: its
-   * own `gh pr create` or `ff-pr push` printed the URL, and GitHub says it was created during that call (openedInCall).
+   * w11750: pull requests (`owner/repo#N`, lower case) this worker itself opened while on a request it still holds, by the
+   * record of its own `gh pr create` and `ff-pr push` calls (openedAt).
    */
   openedPrs?: readonly string[];
   /** w11750: pull requests whose CI another live worker waits on now (its own open gate): never merged on ledger links. */
@@ -52,24 +52,13 @@ export interface MergeOwner {
 /** A log line made from a report's own status line: "03:00 worker a4fb23aa: w10702: still open: blocked on CI on o/r#1". */
 const REPORTED_CI_WAIT = /^(?:\d{2}-\d{2} )?\d{2}:\d{2} worker ([0-9a-z-]+): (w\d+): still open: blocked on CI on ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)/i;
 
-/** How far GitHub's clock and the transcript's may differ when openedInCall compares them. */
-const OPEN_SLACK_MS = 30_000;
-
 /**
- * w11750: whether one of a session's own calls opened `ref`: a `gh pr create` or `ff-pr push` whose output names it, with
- * GitHub's creation time inside the call. The output alone is no proof: `ff-pr push` prints an existing pull request's
- * URL too, and a command can print any URL.
+ * w11750: when one of a session's own calls opened `ref` (its latest), from Store.prCreateResults: the record the ledger's
+ * `via: 'worker'` links are made from. Asked when merge on green is armed because the sweep that writes those links runs
+ * minutes later, and a worker waits on CI seconds after `ff-pr push`.
  */
-export function openedInCall(ref: string, createdAt: string | undefined, calls: readonly { from: string; at: string; text: string; isError: boolean }[]): boolean {
-  const made = Date.parse(createdAt ?? '');
-  if (!Number.isFinite(made)) return false;
-  return calls.some(
-    (c) =>
-      !c.isError &&
-      made >= Date.parse(c.from) - OPEN_SLACK_MS &&
-      made <= Date.parse(c.at) + OPEN_SLACK_MS &&
-      prUrlsIn(c.text).some((u) => `${u.repo}#${u.number}`.toLowerCase() === ref.toLowerCase()),
-  );
+export function openedAt(ref: string, results: readonly { at: string; text: string; isError: boolean }[]): string | undefined {
+  return results.filter((e) => !e.isError && prUrlsIn(e.text).some((u) => `${u.repo}#${u.number}`.toLowerCase() === ref.toLowerCase())).at(-1)?.at;
 }
 
 export type MergeOwnerResult = { ok: true; via: string } | { ok: false; problem: string };
@@ -126,8 +115,10 @@ export function mergeOwnerCheck(ref: string, h: PrHealth | undefined, o: MergeOw
   if (game && priorSandbox.includes(head)) return { ok: true, via: 'prior worker sandbox branch' };
   if (o.sourceBranch && !SHARED_BRANCH.test(o.sourceBranch) && o.sourceBranch === head) return { ok: true, via: 'source branch' };
   if ((o.heldSourceBranches ?? []).some((b) => !!b && !SHARED_BRANCH.test(b) && b === head)) return { ok: true, via: 'held request source branch' };
-  if (branchCarriesRequest(head, o.request)) return { ok: true, via: `branch carries ${o.request}` };
-  const otherHeld = (o.heldRequests ?? []).find((id) => id.toLowerCase() !== o.request.toLowerCase() && branchCarriesRequest(head, id));
+  // w11746: a number the other ledger used too does not prove whose branch it is.
+  const carries = (id: string) => !h.others?.includes(id.toLowerCase()) && branchCarriesRequest(head, id);
+  if (carries(o.request)) return { ok: true, via: `branch carries ${o.request}` };
+  const otherHeld = (o.heldRequests ?? []).find((id) => id.toLowerCase() !== o.request.toLowerCase() && carries(id));
   if (otherHeld) return { ok: true, via: `branch carries held request ${otherHeld}` };
   const refLower = ref.toLowerCase();
   // w11750: a ledger link says an earlier worker had it; one that a live worker waits on now is that worker's to merge.
@@ -137,6 +128,8 @@ export function mergeOwnerCheck(ref: string, h: PrHealth | undefined, o: MergeOw
   const mine = new Set([o.request, ...(o.heldRequests ?? [])].map((id) => id.toLowerCase()));
   const elsewhere = !!h.requests?.length && !h.requests.some((id) => mine.has(id.toLowerCase()));
   if (!others && !elsewhere && (o.openedPrs ?? []).some((p) => p.toLowerCase() === refLower)) return { ok: true, via: 'opened by this worker' };
+  if (h.others?.length && branchCarriesRequest(head, o.request))
+    return { ok: false, problem: `its head branch is ${head}, but another ledger used the number ${o.request} too and work on ${repo} is that ledger's, so the name does not prove it is yours` };
   const yours = [game && sandbox.length ? `your sandbox's branch (${sandbox.join(', ')})` : undefined, `a branch named for ${o.request} (${o.request}-<what>)`].filter(Boolean).join(' or ');
   return { ok: false, problem: `its head branch is ${head}, which is not ${yours}: it is not your request's pull request` };
 }

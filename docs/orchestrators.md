@@ -2381,8 +2381,9 @@ from the other pilots, server/mergeOnGreen.ts) is in the arm:
   guard (server/guard.ts) cannot tell apart.
 - w11750: a pull request on a grouped branch (`w11297-power-links`) is also the worker's when an earlier worker's report line on
   the request it holds waited on its CI (`worker <other>: <request>: still open: blocked on CI on <PR>`, the only form a grouped
-  worker leaves on the sibling requests), or when the worker opened it itself: its own `gh pr create` or `ff-pr push` printed
-  it and GitHub's creation time falls inside that call (`openedInCall`, `Store.prOpenCalls`), for a request it still holds.
+  worker leaves on the sibling requests), or when the worker opened it itself while on a request it still holds, by the record
+  the sweep's `via: 'worker'` links are made from (`Store.prCreateResults`, w11746). Arming reads that record itself
+  (`openedAt`): the sweep runs minutes later, and a worker waits on CI seconds after `ff-pr push`.
   A dispatcher's CI wait and a `Request:` line prove nothing here, though the line does pick who is woken for a conflict
   (`ownsPr`). A pull request whose CI another live worker waits on is refused on these links and on the ledger's (`othersPrs`).
   The journal says which proof passed: `merge_on_green armed on <PR> ... (ledger-owned PR)` or `(opened by this worker)`.
@@ -2718,7 +2719,8 @@ Each request is linked to the pull requests its workers open (`WorkItem.prs`: re
 
 - its description has a line `Request: w293` (the brief of every worker started with a `work_id` asks for it:
   `requestLineRule`, `server/work.ts`), or `Part of: w293` for a PR that is one step of the request (below); or
-- the request's own worker opened it: a `gh pr create` in the worker's transcript printed its URL, after the request was
+- the request's own worker opened it: a `gh pr create` in the worker's transcript printed its URL, or its `ff-pr push`
+  printed `ff-pr: opened <url>` (w11746; a push to a PR already open prints no such line), after the request was
   filed, while the worker was on this request (a worker that did several requests in a row owns each PR for the latest
   request filed by the time it ran the command, `ownerAt`); or
 - its head branch is the request's own branch (an intake request's `ffbox/...`); or
@@ -2729,13 +2731,16 @@ Each request is linked to the pull requests its workers open (`WorkItem.prs`: re
   part, a plan, docs only, a design, an investigation, diagnostics, a follow-up, a draft, "do not merge") links the PR as
   a `Part of:` one: its merge leaves the request open.
 
-**A number two ledgers used** (w11742). The main portal and Final Factory's own portal both used some numbers before each
+**A number two ledgers used** (w11742, w11746). The main portal and Final Factory's own portal both used some numbers before each
 had its own block (w11590, `usedTwice`), and both read the game's and this app's PRs. For such a number, a PR that only
 names it (`Request:` line or title) counts in the PR's own ledger alone: this app's PRs are the main portal's, every other
 repo's a project's. A link already stored the other way is dropped, with a line in the request's log. A PR the request's own
 worker opened counts wherever it is. In any other project's portal every number outside its own block is treated so, and a
-project's portal that has not heard its numbers yet leaves such a request for a later pass (`otherLedgers`,
-`server/ledgerSweep.ts`). Final Factory's w11540, held and never started, was closed on Final-Factory/ff-factory#2912,
+project's portal that has not heard its numbers yet leaves such a request for a later pass. The rule is `otherLedgers`
+in `server/otherLedger.ts`; whatever turns a number in a PR's text, title or branch into a request, and acts on it, asks it:
+the ledger sweep; every PR health read (`PrHealth.others`: who is told of conflicts, handed the PR or woken for it, which
+merge wait is refused as one's own, whose PR merge on green may merge); and the master batch's and the post-merge check's
+lookup of the request behind a PR that broke the build. Final Factory's w11540, held and never started, was closed on Final-Factory/ff-factory#2912,
 which said `Request: w11540` for the main portal's w11540. A request no worker started still closes on a PR of its own
 ledger that names it: that is a person's own PR.
 

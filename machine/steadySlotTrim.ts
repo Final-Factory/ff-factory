@@ -9,6 +9,9 @@
  * there), a slot slots.json does not name, and a state that cannot be read are left whole. The checks are asked before the slots'
  * lock is taken and again under it while the removal goes; at the next one a waiting take ends it.
  *
+ * It also runs with nobody in line, once free disk is under what the portal asks for a new FFU start there (`startShort`): a start
+ * refused for that never reaches this computer, so nothing here would ask for the trim that lets it in.
+ *
  * It runs by the minute in the root's own daemon. A take the disk refused stands in the shared slots.json as a waiter marked `disk`,
  * from every project's workers, so that mark is the whole request: nothing else can be asked for through it.
  */
@@ -38,6 +41,8 @@ export interface SteadySlotTrimDeps {
   low: () => boolean;
   /** Free disk is under the floor for new FFU work (cargoFloorGB). Unknown is not short. */
   short: () => Promise<boolean>;
+  /** Free disk is under what the portal asks before it starts a new FFU worker here (steadyFloorGB): how much of what. Unknown is not short. */
+  startShort: () => Promise<string | undefined>;
   /** The slot rule's plan of a low pass, for these slots only. */
   plan: (slots: string[]) => Promise<CleanupItem[]>;
   /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a busy slot never takes it. Under the lock they are asked again. */
@@ -73,6 +78,8 @@ const gb = (b: number) => `${(b / 1024 ** 3).toFixed(1)} GB`;
 export class SteadySlotTrim {
   private ticking = false;
   private nextAt = 0;
+  /** After a trim for a start (`startShort`) found nothing: only that reason waits, never a take the disk refuses meanwhile. */
+  private startNextAt = 0;
   private said = '';
   private d: SteadySlotTrimDeps;
   constructor(d: SteadySlotTrimDeps) {
@@ -104,7 +111,9 @@ export class SteadySlotTrim {
       }
       const asks = state.waiters?.filter((w) => w.disk) ?? [];
       const waiter = asks.find((w) => now() - (Date.parse(w.seen) || 0) < STEADY_TRIM_ASK_MS) ?? (asks.length && (await this.d.short()) ? asks[0] : undefined);
-      const why = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : undefined;
+      const asked = waiter ? `the disk refused the take of worker ${waiter.session}` : this.d.low() ? 'the disk is low' : undefined;
+      const forStart = !asked && now() >= this.startNextAt && state.slots.some((s) => !s.holder);
+      const why = asked ?? (forStart ? await this.d.startShort() : undefined);
       if (!why) return undefined;
       const freed = state.slots.filter((s) => !s.holder && s.freedContended);
       if (freed.length) this.once(`ffu slot trim (w11648): ${freed.map((s) => `${s.id}: kept though ${why}: freed from ${s.freedFrom ?? 'a worker'}, which may still build there`).join('; ')}`);
@@ -119,7 +128,9 @@ export class SteadySlotTrim {
         for (const r of run.removed) this.d.log(`ffu slot trim (w11648): ${s.id}: ${gb(r.bytes)} removed, because ${why}: ${r.why}`);
         if (run.failed.length) this.once(`ffu slot trim (w11648): ${s.id}: ${run.removed.length ? 'the rest is kept' : 'kept'}: ${run.failed.map((f) => f.why).join('; ')}`);
       }
-      this.nextAt = now() + (out.removed.length || out.failed.length ? STEADY_TRIM_EVERY_MS : STEADY_TRIM_IDLE_MS);
+      const idle = !out.removed.length && !out.failed.length;
+      if (idle && forStart) this.startNextAt = now() + STEADY_TRIM_IDLE_MS;
+      else this.nextAt = now() + (idle ? STEADY_TRIM_IDLE_MS : STEADY_TRIM_EVERY_MS);
       if (out.removed.length) {
         this.said = '';
         this.d.record({ at: new Date(now()).toISOString(), trigger: 'steady-slot-trim', why, removed: out.removed.length, freedBytes: out.bytes, removedAll: out.removed, failed: out.failed.length, failedAll: out.failed });
