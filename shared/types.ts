@@ -4650,8 +4650,11 @@ export interface WorkTriage {
 
 /** w11793: whether functional changes to a repository's game wait for a reviewer: not looked at, logged only (warn) or held (on). */
 export type GameReviewMode = 'off' | 'warn' | 'on';
-/** What a request asks of the game (server/gameReview.ts). `game` and `unclear` wait for a reviewer. */
-export type GameChangeKind = 'game' | 'unclear' | 'crash' | 'hang' | 'stall' | 'desync' | 'trunk' | 'tests' | 'tooling' | 'docs' | 'stills' | 'diagnosis';
+/**
+ * What a request asks of the game (server/gameReview.ts). `game` and `unclear` wait for a reviewer; `other`: work for another
+ * repository, looked at only if its pull request changes this one's game.
+ */
+export type GameChangeKind = 'game' | 'unclear' | 'crash' | 'hang' | 'stall' | 'desync' | 'trunk' | 'tests' | 'tooling' | 'docs' | 'stills' | 'diagnosis' | 'other';
 
 /** w11793: a game request's review record, written by the server at filing; no tool of a worker's changes it. */
 export interface WorkGameReview {

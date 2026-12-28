@@ -69,8 +69,19 @@ export function reviewOf(repo: string | undefined, cfg: GameReviewConfig | undef
 export function reviewOfWork(w: Pick<WorkItem, 'ledger' | 'repo' | 'title' | 'brief'>, gameRepo: string | undefined, cfg: GameReviewConfig | undefined): RepoReview | undefined {
   if (w.ledger === 'portal') return undefined;
   if (w.repo?.trim()) return reviewOf(w.repo, cfg);
-  // A request that names no repository and reads as FFU work is FFU's, as the open pull request limit reads it.
-  return readsAsFfuWork(w) ? undefined : reviewOf(gameRepo, cfg);
+  // A title that names FF1 is FF1's, whatever else it names; one that opens with FFU is FFU's, even if it needs a game sandbox.
+  if (!FF1.test(w.title) && (/^ffu\b/i.test(plainTitle(w.title)) || readsAsFfuWork(w))) return undefined;
+  return reviewOf(gameRepo, cfg);
+}
+const FF1 = /\bff1\b|\bfinal-factory\/finalfactory\b/i;
+
+/**
+ * The record of the game project's work for another repository: nothing at filing. Its pull request on the game's own
+ * repository is held like any other, since the repository was read from what the request says of itself.
+ */
+export function recordOther(w: WorkItem, gameRepo: string | undefined, cfg: GameReviewConfig | undefined, at: string): void {
+  const rule = w.ledger === 'portal' ? undefined : reviewOf(gameRepo, cfg);
+  if (rule) w.gameReview = { kind: 'other', why: w.repo?.trim() ? `it was filed for ${w.repo.trim().slice(0, 80)}` : 'its text reads as FFU work', mode: rule.mode, held: false, at };
 }
 
 /** The value of config `gameReview`, checked; undefined puts every repository back on its default. */
@@ -116,23 +127,34 @@ const STALL = /\bstall(?:s|ed|ing)?\b/i;
 /** More than the fix: with one of these a crash title also changes the game, so a person looks. */
 const MORE = /\b(?:adds?|adding|new|introduces?|re-?balances?|redesigns?|also|increases?|decreases?|raises?|lowers?|nerfs?|buffs?|re-?works?|replaces?)\b/i;
 /** Crash words about the reporting of crashes. */
-const REPORTING = /\bcrash(?:es)?(?:['’]s)? (?:dumps?|reports?|reporters?|uploads?|logs?|are not sent)\b/i;
+const REPORTING =
+  /\bcrash(?:es)?(?:['’]s)? (?:dumps?|reports?|reporters?|uploads?|logs?|are (?:not )?(?:sent|reported))\b|\b(?:hangs?|freezes?|desyncs?) (?:reporters?|uploads?|are (?:not )?(?:sent|reported)|reports? (?:is|are|was|were|do|does|go|goes|never|not)\b)/i;
 
 // BAL-mid-lifeastwo, CLIP-W2681, MP-W1782-circuit-blueprint: the nightly lab's scenario ids.
-const TESTS = /\b(?:(?:BAL|CLIP|MP|SOLO|DECK|VIS)-[\w-]+|tests?|testing|test-?cases?|fixtures?|scenarios?|flak(?:y|es?|iness)|(?:edit|play)mode|census|audits?|soak|repro)\b/i;
+const TESTS = /\b(?:(?:BAL|CLIP|MP|SOLO|DECK|VIS)-[\w-]+|tests?|testing|test-?cases?|regression checks?|fixtures?|scenarios?|flak(?:y|es?|iness)|(?:edit|play)mode|census|audits?|soak|repro)\b/i;
 const TOOLING =
   /\b(?:nightly|bench(?:es|mark\w*)?|ci|github actions?|workflows?|build scripts?|build_player|player slots?|test_player_slots|[\w-]+\.(?:py|sh|yml|yaml)|runners?|harness|merge gate|art exporter|editor tools?|profil(?:er|ing) (?:tool|script|run)s?|release notes|version bump|bump the version|steam (?:build|upload|branch)|cache reuse)\b/i;
 const DOCS = /\b(?:docs?|documentation|readme|changelog|claude\.md|agents\.md|how ?to ?play|wiki|specs?|patch notes)\b/i;
-const STILLS = /\b(?:stills?|screenshots?|reference (?:captures?|clips?|shots?|images?)|captures?|footage|how to film)\b/i;
+// One "still" is a picture only as a noun ("a still of the menu"): "the card still lists Charge" is a bug in the game.
+const STILLS =
+  /\b(?:stills|(?:an?|one|each|every|the|new|reference) still(?=\s*(?:$|[.,;:()]|(?:of|for|from|image|picture|frame)\b))|screenshots?|reference (?:captures?|clips?|shots?|images?)|captures? (?:of|for)|(?:ui|screen|visual) evidence|footage|how to film)\b|^captures?\b/i;
+/** What a title's opening ("clip: ...") says it makes. */
+const EVIDENCE = /^(?:clips?|proofs?|ff1 reference)$/i;
 const NOUNS: readonly [DeclaredKind, RegExp][] = [
   ['stills', STILLS],
   ['tests', TESTS],
   ['tooling', TOOLING],
   ['docs', DOCS],
 ];
-const RELEASE = /^(?:release\b|cut (?:a |the )?release\b|(?:\d+\.){2,3}\d+\s*$|(?:a )?(?:quick|urgent|new) (?:dev )?(?:release|build)\b|push a new (?:dev )?build\b)/i;
+const RELEASE = /^(?:release\b|v?\d+(?:\.\d+)+ release(?=\s*(?:$|[(:,]|(?:on|to|via)\b))|cut (?:a |the )?release\b|(?:\d+\.){2,3}\d+\s*$|(?:a )?(?:quick|urgent|new) (?:dev )?(?:release|build)\b|push a new (?:dev )?build\b)/i;
 const DIAGNOSIS =
   /^(?:please )?(?:investigate|find out|why|diagnose|research|report|measure|profile|audit|look into|check (?:whether|if|why|that)|compare|review|list|explain|triage|estimate|work out|figure out|is|are|does|do|what|how|where|which|when)\b/i;
+/**
+ * Openings that run or read the game as it is, whatever verbs the rest holds ("Verify Land mode keeps paths", "Time the
+ * frame-cap fix"). Not "Play a sound when ...", "Time the waves to the music" or "Read-only mode for blueprints".
+ */
+const RUNS =
+  /^(?:please )?(?:verify\b|settle by (?:a )?runs?\b|read-only(?::| (?:analysis|audit|check|count|investigation|look|replay|report|research|review|search|study|survey)\b)|timed (?:a\/b|check|comparison|runs?)\b|time (?:how|(?:the|an?) (?!.*\b(?:to|with|so|when)\b))|play (?:the|through|as|an?) (?!.*\b(?:sounds?|music|animations?|effects?|jingles?|cues?|voices?|clips?|alerts?|alarms?|when|whenever|if)\b)|record (?:a|the) (?:clip|video)\b|answer (?!.*\b(?:when|if)\b))/i;
 /** A verb that changes something: with one, a diagnosis or a clause about something else is a change. */
 const CHANGES =
   /\b(?:fix(?:e[sd])?|fixing|implement\w*|build it|adds?|make|makes|change[sd]?|remove[sd]?|restore[sd]?|repair\w*|stops?|no longer|let|lets|allow\w*|enforce\w*|keeps?|give|gives|show|shows|port|ports|re-?work\w*|replace[sd]?|disable[sd]?|enable[sd]?|raise[sd]?|lower\w*|increase\w*|reduce\w*|credit|transfer|skip|hide|move[sd]?|guard|harden|re-?balance\w*|re-?design\w*|tune[sd]?|tweak\w*|introduce\w*|nerf\w*|buff\w*|rename[sd]?|swap\w*|convert\w*|improve\w*|speed up|turns? (?:on|off))\b/i;
@@ -165,6 +187,7 @@ function nounChange(title: string): GameChange | undefined {
   const t = plainTitle(title);
   const hit = (s: string) => NOUNS.find(([, re]) => re.test(s));
   const head = /^([^:]{1,60}):\s/.exec(t)?.[1];
+  if (head && EVIDENCE.test(head)) return { kind: 'stills', why: `its title is about stills ("${head}")` };
   const lead = head ? hit(head) : undefined;
   if (lead) return { kind: lead[0], why: `its title is about ${lead[0]} ("${said(lead[1], head!)}")` };
   const about = hit(t);
@@ -177,6 +200,16 @@ function nounChange(title: string): GameChange | undefined {
   if (/\b(?:by|from|in|after|on|with|per|for)\b/i.test(before) && CHANGES.test(before)) return undefined;
   return { kind: about[0], why: `its title is about ${about[0]} ("${said(about[1], t)}")` };
 }
+
+/** "..., and fix what breaks": a later part that orders a change. "keeps" and "fixed" say what is looked at. */
+const thenChanges = (t: string) =>
+  t
+    .split(/[;:,(/]|\b(?:and|then|or)\b/i)
+    .slice(1)
+    .some((p) => {
+      const m = CHANGES.exec(p.trim());
+      return m?.index === 0 && !/(?:s|ed)$/i.test(m[0]);
+    });
 
 /** Sources that start by themselves to find out what is wrong: a change to the game they find is handed up. */
 const DIAGNOSES: Partial<Record<NonNullable<WorkItem['source']>['kind'], string>> = {
@@ -200,6 +233,7 @@ export function changeOf(w: Pick<WorkItem, 'title' | 'source' | 'triage' | 'repo
   if (kind && DIAGNOSES[kind]) return { kind: 'diagnosis', why: DIAGNOSES[kind]! };
   const noun = nounChange(w.title);
   if (noun) return noun;
+  if (RUNS.test(t) && !thenChanges(t)) return { kind: 'diagnosis', why: `its title asks to run or read the game as it is ("${said(RUNS, t)}")` };
   const asks = CHANGES.test(t);
   if (asks) return { kind: 'game', why: `its title asks for a change ("${said(CHANGES, t)}") that is not named as tests, tooling, docs, stills or a crash, hang or stall fix` };
   if (DIAGNOSIS.test(t)) return { kind: 'diagnosis', why: `its title asks to find something out ("${said(DIAGNOSIS, t)}")` };

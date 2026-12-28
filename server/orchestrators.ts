@@ -96,7 +96,7 @@ import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './ben
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
 import type { GamePr, GamePrReader } from './gameReviewMerge.ts';
-import { askedIn, changeOf, clearedToChange, DECLARABLE, type DeclaredKind, HAND_UP, type Known, mergeVerdict, recordReview, reviewLine, reviewOf, reviewOfWork, wordsAskFor } from './gameReview.ts';
+import { askedIn, changeOf, clearedToChange, DECLARABLE, type DeclaredKind, HAND_UP, type Known, mergeVerdict, recordOther, recordReview, reviewLine, reviewOf, reviewOfWork, wordsAskFor } from './gameReview.ts';
 import { GAME_ASK, type GameMergeAnswer, heldForGame, HOLD_WHY } from '../shared/gameHold.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
@@ -2081,7 +2081,7 @@ export class Orchestrators {
   private reviewGame(w: WorkItem, k: Known = {}) {
     if (w.gameReview) return;
     const rule = reviewOfWork(w, this.d.cfg.repo?.url, this.d.cfg.gameReview);
-    if (!rule) return;
+    if (!rule) return recordOther(w, this.d.cfg.repo?.url, this.d.cfg.gameReview, this.now().toISOString());
     // A nightly failure always starts, to find the cause: a kind an owner has switched to held is held as its fix, at the merge.
     if (w.source?.kind === 'nightly' && !rule.exempt((k.change ?? changeOf(w)).kind)) k = { ...k, change: { kind: 'diagnosis', why: 'the nightly lab filed it to find the cause' } };
     console.log(recordReview(w, rule, k, this.isReviewer, this.now().toISOString()));

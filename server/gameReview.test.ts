@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { WorkItem, WorkSourceKind } from '../shared/types.ts';
-import { askedIn, changeOf, gameFiles, mergeVerdict, plainTitle, readGameReview, recordReview, reviewOf, reviewOfWork, wordsAskFor, type Known } from './gameReview.ts';
+import { askedIn, changeOf, gameFiles, mergeVerdict, plainTitle, readGameReview, recordOther, recordReview, reviewOf, reviewOfWork, wordsAskFor, type Known } from './gameReview.ts';
 import { readGamePr, UNLISTED } from './gameReviewMerge.ts';
 import { asksGameReview, gameGate, gameReviewRefusal } from '../machine/gameReviewGate.ts';
 import { TOKEN_ENV } from '../machine/daemonRpc.ts';
@@ -83,6 +83,74 @@ test('w11793: an exempt word in passing exempts nothing', () => {
   assert.equal(kind('Add a mining ship and its tests'), 'game');
   // The brief is not read: it names crashes in passing.
   assert.equal(changeOf(work('Add a mining ship', { brief: 'This fixes a crash. Tests only.' })).kind, 'game');
+});
+
+test('w11793: the 7-day replay (w100256): a bug that "still" happens is no picture', () => {
+  for (const title of [
+    'Mass Driver hover card still lists Charge',
+    'Escape in a station drag box still orders a move',
+    'The still lists Charge',
+    'Belts still drop items in the menu',
+    'Pressing Escape captures the pointer',
+    'Read-only mode for blueprints',
+    'Play a sound when a ship docks',
+    'Time the enemy waves to the music',
+    'Play the tutorial and fix what breaks',
+    'Verify Land mode keeps paths, then change its cursor',
+    'Belts drop items since the 0.50 release',
+    'Restore the camera of the 0.49 release',
+    'Crash reports are sent wrongly',
+    'Desync reports are never sent',
+  ])
+    assert.equal(recorded(title).approval?.state, 'pending', title);
+  for (const title of ['A still of the build menu', 'New stills of the build menu', 'Capture the build menu at 1080p']) assert.equal(kind(title), 'stills', title);
+});
+
+test('w11793: the 7-day replay (w100256): checks, films, timings and reference pictures start, and their pull request may not change the game', () => {
+  const cases: [string, string][] = [
+    ['Regression check: rebuilt building settings and crafters refitted on load (#4917, #4920)', 'tests'],
+    ['Regression check: ore and settings carried through upgrades', 'tests'],
+    ['Guarding tests for the Hotbar and the research card', 'tests'],
+    ['FF1 reference: remote mining laser (for w10657)', 'stills'],
+    ['FF1 reference stills & clip of Dyson collector disc (w10443)', 'stills'],
+    ['UI evidence for the crafter recipe slots', 'stills'],
+    ['clip: a black hole swallowing a station', 'stills'],
+    ['0.50 release (0.50.0.123) on pre-1.0 via FFBox', 'tooling'],
+    ['Read-only: what the review rule would have held', 'diagnosis'],
+    ['Settle by a run: which piece FF1 turns on the first tile', 'diagnosis'],
+    ['Time the Unlimited frame-cap fix', 'diagnosis'],
+    ['Timed A/B of the frame-cap fix', 'diagnosis'],
+    ['Play the station group controls', 'diagnosis'],
+    ['Record a clip of a black hole swallowing a station', 'diagnosis'],
+    ['Answer Intel on the driver leak', 'diagnosis'],
+    ['Verify Land mode keeps paths (#4848)', 'diagnosis'],
+  ];
+  for (const [title, want] of cases) {
+    assert.equal(kind(title), want, title);
+    const w = recorded(title);
+    assert.equal(w.approval, undefined, title);
+    assert.equal(mergeVerdict({ files: ['Assets/Scripts/UI/Panels/Hotbar.cs'], works: [{ w, merged: [] }], rule: ON, reviewer: isLoth }).what, 'refuse', title);
+  }
+});
+
+test('w11793: FFU by its opening, FF1 when named; FFU work whose pull request changes FF1 is held at the merge', () => {
+  const of = (title: string, o: Partial<WorkItem> = {}) => reviewOfWork(work(title, o), GAME, undefined)?.repo;
+  assert.equal(of('FFU clean-up: drop the unused shaders', { needs: 'game' }), undefined);
+  assert.equal(of('FFU and FF1: belts drop items'), GAME);
+  assert.equal(of('Fix the belt speed in FF1, as FFU has it'), GAME);
+  assert.equal(of('FFU and FF1: belts drop items', { repo: 'Final-Factory/ffu' }), undefined, 'a repository named is the one');
+  const cfg = { [GAME]: { mode: 'on' } } as const;
+  const w = work('FFU: belts drop items');
+  recordOther(w, GAME, cfg, T);
+  assert.deepEqual([w.gameReview?.kind, w.gameReview?.held, w.approval], ['other', false, undefined]);
+  const verdict = (files: string[]) => mergeVerdict({ files, works: [{ w, merged: [] }], rule: ON, reviewer: isLoth }).what;
+  assert.equal(verdict(['Assets/Scripts/Belt.cs']), 'refuse');
+  assert.equal(verdict(['docs/a.md']), 'pass');
+  for (const [ledger, repo] of [['portal', GAME], [undefined, 'someone/else']] as const) {
+    const p = work('Tidy the dashboard', { ledger });
+    recordOther(p, repo, cfg, T);
+    assert.equal(p.gameReview, undefined);
+  }
 });
 
 test('w11793: each source that starts by itself is a diagnosis; a run for another request is a test', () => {
