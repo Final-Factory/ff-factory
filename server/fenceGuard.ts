@@ -228,7 +228,10 @@ function pathOf(v: unknown): string | undefined {
   const p = typeof v === 'string' ? v : Buffer.isBuffer(v) ? v.toString() : v instanceof URL ? fileURLToPath(v) : v instanceof Uint8Array ? Buffer.from(v).toString() : undefined;
   if (p === undefined || path.isAbsolute(p)) return p;
   // Joined, `..` would go before a link in front of it is followed; Windows takes it away so itself.
-  return process.platform === 'win32' ? path.join(process.cwd(), p) : `${process.cwd()}/${p}`;
+  if (process.platform !== 'win32') return `${process.cwd()}/${p}`;
+  // `D:name` is below the folder that drive is at, which path.resolve() knows; it drops a separator at the end.
+  const at = path.resolve(p);
+  return /[\\/]\.?$/.test(p) && !at.endsWith('\\') ? `${at}\\` : at;
 }
 
 /** Which of a call's paths the system follows through a link at their last name; the other calls change the link itself. */
@@ -439,7 +442,7 @@ async function passedLater(fn: string, args: unknown[]): Promise<Passed | undefi
     const key = `${follows(fn, i)} ${p}`;
     if (p !== undefined && !reach.has(key)) reach.set(key, await wayReachedLater(p, follows(fn, i), l));
   }
-  const c = passed(fn, args, (p, follow) => reach.get(`${follow} ${p}`) ?? workersReach(p, l), () => false);
+  const c = passed(fn, args, (p, follow) => reach.get(`${follow} ${p}`) ?? p !== '', () => false);
   if (c?.fn !== 'mkdir' || !(args[1] as { recursive?: boolean } | undefined)?.recursive) return c;
   const there = await fs.promises.lstat(c.at).then((s) => s.isDirectory(), () => false);
   return there ? { fn: '', at: c.at, args: [] } : c;

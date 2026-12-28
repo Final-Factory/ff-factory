@@ -12,7 +12,8 @@
  * What stays between this look and the call: every place on a way judged plain stands outside the folders open to runs, so no run can
  * change it before the call. A program outside the fence, the person's own included, can. The folders open to runs are those
  * remembered up to ten seconds ago (machine/diskLook.ts). What the system shows no link for is not seen: a Linux bind mount, the
- * folder behind a drive letter made with `subst`, a hard link.
+ * folder behind a drive letter made with `subst`, a hard link. Nor is a local disk under a network name, or what lies between a
+ * junction outside those folders that lstat shows as a plain folder and its end, when that end is a drive's root or gone.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,6 +80,18 @@ function* real(p: string): Way<string | undefined> {
 
 const plain = (p: string): string => (win ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:)/i, '') : p);
 const same = (a: string, b: string): boolean => a === b || (win && plain(a).toLowerCase() === plain(b).toLowerCase());
+/** A name of Windows' own form that `plain` leaves: a volume or a device, which path.resolve() does not take as one. */
+const device = (p: string): boolean => win && /^[\\/]{2}[?.][\\/]|^\\\?\?\\/.test(p);
+/**
+ * workersReach() by every name the system has for one place. macOS shows its data disk under a second name with no link to follow,
+ * and has names at its root that stand for a file by number or change how the rest is looked up: what those lead to is not judged.
+ */
+function reach(p: string, l: Fence): boolean {
+  if (workersReach(p, l)) return true;
+  if (process.platform !== 'darwin') return false;
+  const at = path.resolve(p).replace(/^(?:\/System\/Volumes\/Data(?=\/|$))+/i, '') || '/';
+  return /^\/\.(?:vol|nofollow|resolve)(?:\/|$)/i.test(at) || workersReach(at, l);
+}
 const rootOf = (p: string): string => path.parse(p).root;
 const namesIn = (p: string): string[] => p.split(win ? /[\\/]/ : '/').filter((n) => n && n !== '.');
 
@@ -92,9 +105,9 @@ function* deepest(p: string): Way<{ dir: string; at: string | undefined; rest: s
 
 /** Whether runs can write `p`, as written or by its folder's real name. */
 function* open(p: string, l: Fence): Way<boolean> {
-  if (workersReach(p, l)) return true;
+  if (reach(p, l)) return true;
   const { at, rest } = yield* deepest(p);
-  return at !== undefined && workersReach(path.join(at, ...rest), l);
+  return at !== undefined && reach(path.join(at, ...rest), l);
 }
 
 /** Windows has two spellings of one name: a short one, and one with dots or spaces at its end that it drops. */
@@ -113,11 +126,11 @@ function* mounted(at: string): Way<string | 'unknown'> {
 }
 
 function* judge(given: string, follow: boolean, l: Fence): Way<boolean> {
-  if (workersReach(given, l)) return true;
+  if (reach(given, l)) return true;
   // Windows takes `..` away before it looks at a link; the others after.
   const p = win ? path.resolve(plain(given)) : given;
   const { dir, at: top, rest: below } = yield* deepest(p);
-  if (top !== undefined && workersReach(path.join(top, ...below), l)) return true;
+  if (top !== undefined && reach(path.join(top, ...below), l)) return true;
   // A separator at the end has the system follow a link at the last name.
   const last = follow || /[\\/]\.?$/.test(given);
 
@@ -154,19 +167,21 @@ function* judge(given: string, follow: boolean, l: Fence): Way<boolean> {
     if (typeof is === 'string') {
       if (win && is === 'folder') {
         const on = yield* mounted(at);
-        if (on === 'unknown') return true;
+        // It is a link of its own, so its place counts as one's does.
+        if (on === 'unknown' || (on !== at && (yield* open(at, l)))) return true;
         cur = on;
       } else cur = at;
       continue;
     }
     if (is.to === undefined || ++links > MAX_LINKS || (yield* open(at, l))) return true;
+    if (device(plain(is.to))) return true;
     const to = win ? path.resolve(cur, plain(is.to)) : is.to;
     if (path.isAbsolute(to)) {
       cur = win ? ((yield* real(rootOf(to))) ?? rootOf(to)) : rootOf(to);
       rest = [...namesIn(to.slice(rootOf(to).length)), ...rest];
     } else rest = [...namesIn(to), ...rest];
   }
-  return links ? yield* open(cur, l) : workersReach(cur, l);
+  return links ? yield* open(cur, l) : reach(cur, l);
 }
 
 /**

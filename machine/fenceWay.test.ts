@@ -9,6 +9,7 @@ import { guardFiles, readFenced, readFencedLater } from '../server/fenceGuard.ts
 import { pinnedOps } from '../server/fsLink.ts';
 import { removeTree } from '../server/proc.ts';
 import { setGitLauncher } from '../server/safeGit.ts';
+import { wayReached } from '../server/fenceWay.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { type PlacesInput, runPlaces } from './childGit.ts';
 
@@ -115,7 +116,9 @@ test('a folder left again by `..` counts as the system takes it', { skip: win ? 
   fs.mkdirSync(path.join(p.run, 'x'));
   fs.symlinkSync('../root/sandboxes/a/x/../../../daemon', path.join(p.person, 'back'));
   fs.symlinkSync(path.join(p.run, 'x'), path.join(p.person, 'x'));
+  fs.symlinkSync('none/../../root/sandboxes/a', path.join(p.person, 'gone'));
   guard(t, p.input);
+  assert.ok(wayReached(path.join(p.person, 'gone', 'f')), 'a folder that is not there yet, left again');
   await shut(p, path.join(p.person, 'back'), 'in a link');
   assert.equal(await done(() => fs.writeFileSync(`${p.person}/x/../../../daemon/kept`, 'x')), false);
   const cwd = process.cwd();
@@ -143,7 +146,9 @@ test('the last name is judged as each call takes it', async (t) => {
     assert.ok(await done(() => fs.promises.rename(link, path.join(p.person, 'moved'))));
     assert.ok(await done(() => fs.unlinkSync(path.join(p.person, 'moved'))));
   }
-  if (!win) assert.equal(await done(() => fs.promises.rm(`${folder}/`, { recursive: true })), false, 'a separator at the end goes on through it');
+  if (!win) assert.equal(await done(() => fs.rmSync(`${folder}/`, { recursive: true })), false, 'a separator at the end goes on through it');
+  assert.equal(await done(() => fs.mkdtempSync(`${folder}${path.sep}`)), false, 'a new folder below it');
+  assert.deepEqual(fs.readdirSync(p.run), files ? ['f'] : []);
   assert.ok(await done(() => fs.promises.rm(folder)), 'the link itself is the daemon\'s to take away');
   assert.ok(fs.existsSync(p.run));
 });
@@ -234,6 +239,20 @@ test("the daemon's own writes stay plain in every layout an install has", async 
   }
 });
 
+test('macOS: a place counts by each name the system has for it', { skip: process.platform === 'darwin' ? false : 'macOS only' }, async (t) => {
+  const p = placeOf(t);
+  const data = '/System/Volumes/Data';
+  assert.ok(fs.existsSync(data + p.run), 'the second name is there');
+  dirLink(p.own, path.join(p.run, 'one'));
+  dirLink(data + p.run, path.join(p.person, 'data'));
+  dirLink(`${data}${p.run}/one`, path.join(p.person, 'one'));
+  guard(t, p.input);
+  for (const at of [`${data}${p.run}/one`, `${data.toLowerCase()}${p.run}/one`, path.join(p.person, 'data', 'one'), path.join(p.person, 'one'), `/.nofollow${p.run}`, `/.resolve/0${p.run}`]) await shut(p, at, at);
+  const { dev, ino } = fs.statSync(p.run);
+  await shut(p, `/.vol/${dev}/${ino}`, 'by number');
+  await plain(data + p.person, 'a folder no run writes');
+});
+
 test('Windows: a short name, a long form and a mounted drive stay plain, and a junction that hides its target does not', { skip: win ? false : 'Windows only' }, async (t) => {
   const p = placeOf(t);
   const long = path.join(p.person, 'a folder with a long name');
@@ -249,6 +268,10 @@ test('Windows: a short name, a long form and a mounted drive stay plain, and a j
   const hides = path.join(p.person, 'hides');
   dirLink(p.own, path.join(p.run, 'one'));
   fs.symlinkSync(`\\\\?\\Global\\${path.join(p.run, 'one')}`, hides, 'junction');
+  fs.symlinkSync(`\\\\?\\Global\\${drive}`, path.join(p.run, 'drive'), 'junction');
+  dirLink(p.run, path.join(p.person, 'folder'));
+  const byVolume = symLink(path.join(volume, path.relative(drive, p.run), 'one'), path.join(p.person, 'volume'), 'dir');
+  t.diagnostic(`by volume: ${byVolume}`);
   t.diagnostic(`hidden junction: lstat link ${fs.lstatSync(hides).isSymbolicLink()}`);
   guard(t, p.input);
   await plain(short, 'short name');
@@ -261,6 +284,13 @@ test('Windows: a short name, a long form and a mounted drive stay plain, and a j
     await shut(p, through(p.run), 'mounted, a run folder');
   }
   await shut(p, hides, 'hidden');
+  await shut(p, path.join(p.person, 'folder', 'drive', path.relative(drive, p.own)), "a drive's root");
+  if (byVolume) await shut(p, path.join(p.person, 'volume'), 'by volume');
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(p.run);
+  assert.equal(await done(() => fs.promises.writeFile(`${drive.slice(0, 2)}by-drive`, 'x')), false, "a name below a drive's own folder");
+  process.chdir(cwd);
 });
 
 test('a path with no link in its folder costs one look more at most', async (t) => {
