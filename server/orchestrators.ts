@@ -6424,7 +6424,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
 
   /** The open requests that go where `w` goes: the others of its confirmed or started group (w11771). */
   private pinMates(w: WorkItem): WorkItem[] {
-    return w.group && w.group.state !== 'proposed' ? this.groupMembers(w).filter((x) => x.id !== w.id && isOpen(x) && !this.pastGroup(x)) : [];
+    return w.group && w.group.state !== 'proposed' && !this.pastGroup(w) ? this.groupMembers(w).filter((x) => x.id !== w.id && isOpen(x) && !this.pastGroup(x)) : [];
   }
 
   /** Throws, before anything is pinned, when one of `w`'s group cannot go to `m` with it. */
@@ -7040,7 +7040,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.pin !== undefined) {
       const it = this.requireWork(input.id);
       // Started past its group's gate on a person's word, it goes alone, and so does its pin (w11771).
-      const pinned = this.setPin(it, input.pin, input.note, !!input.override_gate?.trim() && it.group?.state === 'confirmed' && it.group.lead !== it.id);
+      const past = !!input.override_gate?.trim() && (input.action === 'queue' || input.action === 'link');
+      const pinned = this.setPin(it, input.pin, input.note, past && it.group?.state === 'confirmed' && it.group.lead !== it.id);
       let decided = '';
       try {
         if (input.action) decided = this.decide({ ...input, pin: undefined });
@@ -13143,7 +13144,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** Why `w` may not be in a group with `mates`, or undefined: groupExcluded, and work in flight it may repeat (the start would refuse it). */
-  private groupProblem(w: WorkItem, facts: GroupFacts, pinnedAs = this.groupPinned(w)): string | undefined {
+  private groupProblem(w: WorkItem, facts: GroupFacts, pinnedAs = this.groupPinned(w, facts)): string | undefined {
     const no = groupExcluded(w, { ...facts, pinProblem: (x) => this.groupPinProblem(x, pinnedAs) });
     if (no) return no;
     const mates = new Set(w.group?.members ?? []);
@@ -13163,10 +13164,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return w.group?.state === 'confirmed' && w.group.lead !== w.id && !gatesOf(w).some((g) => g.kind === 'group');
   }
 
-  /** The member whose computer a confirmed group follows: the first pinned one still in it (its lead first), else `w` itself. */
-  private groupPinned(w: WorkItem): WorkItem | undefined {
+  /** The member whose computer a confirmed group follows: the first pinned one that stays in it (its lead first), else `w` itself. */
+  private groupPinned(w: WorkItem, facts: GroupFacts): WorkItem | undefined {
     if (!w.group || w.group.state === 'proposed') return undefined;
-    return this.groupMembers(w).find((m) => isOpen(m) && !this.pastGroup(m) && this.pinIds(m)) ?? w;
+    return this.groupMembers(w).find((m) => isOpen(m) && !this.pastGroup(m) && this.pinIds(m) && !this.groupProblem(m, facts, m)) ?? w;
   }
 
   /** A group runs on one computer: a pin keeps `w` out unless `as`, whose place the group takes, has the same one (w11771). */
@@ -13312,7 +13313,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       if (w.group.state === 'started' || this.groupMembers(w).some((m) => facts.underWay!(m.id))) continue;
       const past = this.pastGroup(w);
       if (w.group.state === 'confirmed' && mode !== 'off' && !past) {
-        const pinned = this.groupPinned(w);
+        const pinned = this.groupPinned(w, facts);
         if (pinned) this.shareGroupPin(pinned, facts);
       }
       const why = mode === 'off' ? 'grouping is switched off (placement.grouping)' : past ? 'it no longer waits for the group' : this.groupProblem(w, facts);

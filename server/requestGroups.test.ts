@@ -362,6 +362,36 @@ test('w11771: requests pinned to one same computer may be confirmed as a group; 
   assert.deepEqual([e.w(1).group?.state, e.w(2).group?.state], ['confirmed', 'confirmed']);
 });
 
+test('w11771: a pinned member that leaves for another reason takes only itself out; the others stay one job, unpinned', (t) => {
+  const e = pinLedger(t);
+  e.o.pinByPerson(e.w(3), 'desk', 'lothsahn: w3 on the desk computer');
+  e.edit(3, { priority: 'urgent' });
+  e.o.groupPass();
+  assert.deepEqual([e.w(3).group, e.w(1).group?.members, e.w(2).group?.state], [undefined, ['w1', 'w2'], 'confirmed']);
+  assert.deepEqual(e.pins(), [undefined, undefined, 'desk']);
+});
+
+test('w11771: override_gate without a start does not make a pin the member\'s own: the group moves, and is unpinned, together', (t) => {
+  const e = pinLedger(t);
+  e.pin(1, 'desk');
+  const over = (pin: string) => e.o.decide({ id: 'w2', pin, note: 'its screen', override_gate: 'lothsahn: w2 on the laptop' } as Parameters<typeof e.o.decide>[0]);
+  assert.match(over('laptop'), /all of them are pinned to laptop/);
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.members()], [Array(3).fill('laptop'), WHOLE]);
+  assert.match(over('none'), /none of them is pinned now/);
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.members()], [Array(3).fill(undefined), WHOLE]);
+});
+
+test('w11771: a member queued past the gate is pinned alone, also before the minute pass has seen it', (t) => {
+  const e = pinLedger(t);
+  e.o.decide({ id: 'w2', action: 'queue', note: 'no room', override_gate: 'lothsahn: start w2 now' } as Parameters<typeof e.o.decide>[0]);
+  e.pin(2, 'laptop');
+  assert.deepEqual(e.pins(), [undefined, 'laptop', undefined]);
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.w(1).group?.members], [[undefined, 'laptop', undefined], ['w1', 'w3']]);
+});
+
 test('w11771: a split member keeps the pin it had and goes on alone; the group keeps its own', (t) => {
   const e = pinLedger(t);
   e.pin(1, 'laptop');
