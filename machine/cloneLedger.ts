@@ -175,10 +175,10 @@ export class CloneLedger {
   }
 
   /** Its turn begins. Written at once: a daemon that stops in the middle goes on with the next clone. */
-  begin(dir: string, now: number): void {
+  async begin(dir: string, now: number): Promise<void> {
     const said = this.said(dir);
     this.all().set(dir, { turn: now, ...(said !== undefined ? { said } : {}) });
-    this.save();
+    await this.save();
   }
 
   /** Keeps what was said of it. `was`: its stamp from before it was judged; none, or one that no longer holds, keeps no verdict. */
@@ -197,16 +197,17 @@ export class CloneLedger {
     }
   }
 
-  save(): void {
+  /** Off the event loop (w11778). One pass saves at a time. */
+  async save(): Promise<void> {
     if (!this.file) return;
     const tmp = `${this.file}.tmp-${process.pid}`;
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify({ version: VERSION, clones: Object.fromEntries(this.all()) }), { flush: true });
-      fs.renameSync(tmp, this.file);
+      await fs.promises.mkdir(path.dirname(this.file), { recursive: true });
+      await fs.promises.writeFile(tmp, JSON.stringify({ version: VERSION, clones: Object.fromEntries(this.all()) }), { flush: true });
+      await fs.promises.rename(tmp, this.file);
     } catch (e) {
       try {
-        fs.rmSync(tmp, { force: true });
+        await fs.promises.rm(tmp, { force: true });
       } catch {
         // the next save writes over it
       }

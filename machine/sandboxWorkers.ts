@@ -138,7 +138,9 @@ function writeNote(file: string, note: Note): void {
 export function renewNote(dir: string, worker: string, note: Note): boolean {
   const file = noteFile(dir, worker);
   const tmp = `${file}.${process.pid}.again.tmp`;
-  if (!fs.existsSync(file)) return false;
+  const is = readNote(dir, worker);
+  if (!is && !fs.existsSync(file)) return false;
+  if (is && is.at > note.at) return true; // noted since this was asked
   fs.writeFileSync(tmp, JSON.stringify(note));
   fs.renameSync(tmp, file);
   return true;
@@ -463,7 +465,8 @@ export class SandboxWorkers {
       const note = this.noteOf(session);
       const others = p.light && !(await fs.promises.readdir(p.path).catch(() => ['?'])).length ? await fs.promises.readdir(notesDir(p.path)).catch(() => []) : [];
       const own = path.basename(noteFile(p.path, session));
-      if (!others.some((n) => n.endsWith('.json') && n !== own) && (await this.renew(p.path, session, note).catch(() => false))) this.unwritten.delete(id);
+      const left = others.length > 0 && (!others.includes(WHOLE) || others.some((n) => n.endsWith('.json') && n !== own));
+      if (!left && (await this.renew(p.path, session, note).catch(() => false))) this.unwritten.delete(id);
       else if (live()) this.ran(id, session);
     } finally {
       this.renewing.delete(key);

@@ -5205,12 +5205,16 @@ export class Daemon {
     for (const [id, e] of this.entries) if (e.s.live && e.spec?.sandbox) this.workersOf.ran(e.spec.sandbox, id);
   }
 
+  private notingAll = false;
   /** w11778: the same every 30 s, its file calls off the event loop. */
   private async noteWorkersAgain(): Promise<void> {
     for (const [id, e] of this.entries)
       if (e.s.live && e.spec?.sandbox) void this.workersOf.stillRuns(e.spec.sandbox, id, () => !!this.entries.get(id)?.s.live).catch((x: Error) => log(`note of worker ${id}: ${x.message}`));
     if (!this.welcomed || !this.gameOwner()) return;
+    if (this.notingAll) return;
+    this.notingAll = true;
     await this.workersOf.noteAllLater().catch((x: Error) => log(`notes of workers: ${x.message}`));
+    this.notingAll = false;
     void this.workersOf.look();
   }
 

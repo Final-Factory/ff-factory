@@ -526,7 +526,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
           // Nothing is deleted on its mark: the next passes judge it from the start, as one that just had its turn.
           const why = await undoRename(dir, borrowers);
           d.log(`the closed worker's clone ${dir}, renamed for a delete that was cut short, ${why ? `stays: ${why}` : 'has its own name again and is judged anew'}`);
-          if (!why) ledger.begin(withoutCleanSuffix(dir), now());
+          if (!why) await ledger.begin(withoutCleanSuffix(dir), now());
           continue;
         }
         if (norm(dir) === norm(session)) continue;
@@ -580,7 +580,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         continue;
       }
       p.judged++;
-      ledger.begin(dir, now());
+      await ledger.begin(dir, now());
       let verdict: ({ said: string } & Said) | undefined;
       const say: Say = (said, o = {}) => {
         if (said && ledger.said(dir) !== said) d.log(said);
@@ -599,7 +599,7 @@ export async function sweepClosedClones(d: ClosedClonesDeps): Promise<{ dir: str
         d.log(`the closed worker's clone ${dir} could not be judged: ${reason(e)}`);
       }
     }
-    ledger.save();
+    await ledger.save();
   }
   p.removed = d.act ? done.length : 0;
   if (d.act) for (const { dir } of done) old.delete(dir);

@@ -1124,6 +1124,20 @@ const CLAIM_SETTLE_MS = 250;
 /** A look older than this says nothing of who waits now (w11487). */
 const MEM_TURN_FRESH_MS = 2 * 60_000;
 
+/** One thing at a time per request file, for the workers' calls (slotRpcHandlers) and the look's removal of a gone holder (w11778). */
+const turns = new Map<string, Promise<unknown>>();
+function inTurn<T>(dir: string, id: string, act: () => Promise<T>): Promise<T> {
+  // Two ids that differ only in case are one file on Windows and macOS.
+  const key = path.resolve(reqFile(dir, id.toLowerCase()));
+  const done = (turns.get(key) ?? Promise.resolve()).then(act);
+  const tail = done.then(() => undefined, () => undefined);
+  turns.set(key, tail);
+  void tail.then(() => {
+    if (turns.get(key) === tail) turns.delete(key);
+  });
+  return done;
+}
+
 export class UnitySlots {
   private readonly d: ArbiterDeps;
   /** This arbiter's own mark in arbiter.json: another one writing the same mailbox is told apart by it. */
@@ -1181,18 +1195,38 @@ export class UnitySlots {
       } catch {
         continue;
       }
-      const f = await readJsonAsync<RequestFile>(file);
-      if (!f || f.id !== id || !Number.isInteger(f.pid) || f.pid <= 0) {
-        // Half-written by a client that crashed: gone once it is old.
-        if (now - mtime > stale) await rmLater(file);
+      const broken = (r: RequestFile | undefined) => !r || r.id !== id || !Number.isInteger(r.pid) || r.pid <= 0;
+      const whyGone = (r: RequestFile, at: number) => (!this.d.alive(r.pid) ? `its process ${r.pid} is gone` : now - at > stale ? `no heartbeat for ${Math.round((now - at) / 1000)} s` : undefined);
+      let f = await readJsonAsync<RequestFile>(file);
+      if (!f || broken(f)) {
+        // Half-written by a client that crashed: gone once it is old, unless it was filed anew since.
+        if (now - mtime > stale)
+          await inTurn(this.d.dir, id, async () => {
+            if (broken(await readJsonAsync<RequestFile>(file))) await rmLater(file);
+          });
         continue;
       }
       const grant = await readJsonAsync<{ grantedAt: string }>(grantFile(this.d.dir, id));
       const deny = await readJsonAsync<{ why: string }>(denyFile(this.d.dir, id));
       const label = String(f.label || `pid ${f.pid}`).slice(0, 120);
-      const gone = !this.d.alive(f.pid) ? `its process ${f.pid} is gone` : now - mtime > stale ? `no heartbeat for ${Math.round((now - mtime) / 1000)} s` : undefined;
+      let gone = whyGone(f, mtime);
+      // Asked again in its turn: a holder that came back while the disk was slow was told that it holds its slot, and keeps it.
+      if (gone)
+        gone = await inTurn(this.d.dir, id, async () => {
+          const at = await fs.promises.stat(file).then((x) => x.mtimeMs, () => undefined);
+          const is = await readJsonAsync<RequestFile>(file);
+          if (at !== undefined && is && !broken(is)) {
+            const still = whyGone(is, at);
+            if (!still) {
+              f = is;
+              mtime = at;
+              return undefined;
+            }
+          }
+          for (const x of [file, grantFile(this.d.dir, id), denyFile(this.d.dir, id)]) await rmLater(x);
+          return gone;
+        });
       if (gone) {
-        for (const x of [file, grantFile(this.d.dir, id), denyFile(this.d.dir, id)]) await rmLater(x);
         if (grant && !deny) {
           const text = `freed ${f.count} Unity slot(s) of "${label}" (${f.holder}): ${gone}`;
           this.d.log?.(`unity slots: ${text}`);
@@ -1785,23 +1819,14 @@ export function rpcMailbox(env: NodeJS.ProcessEnv = process.env): SlotMailbox {
  */
 export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: () => void } = {}): Record<string, (c: Caller, b: Record<string, unknown>) => unknown> {
   const now = o.now ?? (() => Date.now());
-  const turns = new Map<string, Promise<unknown>>();
   const own = <T>(c: Caller, b: Record<string, unknown>, act: (id: string, f: RequestFile | undefined) => Promise<T>): Promise<T> => {
     const id = String(b.id ?? '');
     if (!ID.test(id)) throw new RpcRefused(`not a slot id: "${id.slice(0, 80)}"`);
-    // Two ids that differ only in case are one file on Windows and macOS.
-    const key = id.toLowerCase();
-    const done = (turns.get(key) ?? Promise.resolve()).then(async () => {
+    return inTurn(dir, id, async () => {
       const f = await readJsonAsync<RequestFile>(reqFile(dir, id));
       if (f && f.session !== c.session) throw new RpcRefused(`slot request ${id} is another session's`, 403);
       return act(id, f);
     });
-    const tail = done.then(() => undefined, () => undefined);
-    turns.set(key, tail);
-    void tail.then(() => {
-      if (turns.get(key) === tail) turns.delete(key);
-    });
-    return done;
   };
   return {
     'slots/status': async () => ({ arbiter: freshArbiter(await readJsonAsync<ArbiterFile>(arbiterFile(dir)), now()) }),

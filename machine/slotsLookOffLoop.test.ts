@@ -15,7 +15,7 @@ import { benchQueueDir } from './benchQueue.ts';
 import { runPlaces } from './childGit.ts';
 import { heavyBarReader, writeHeavyBar } from './heavyBar.ts';
 import { UnityMemory } from './memClaims.ts';
-import { type ArbiterDeps, denyFile, grantFile, reqFile, UnitySlots } from './unitySlots.ts';
+import { type ArbiterDeps, denyFile, grantFile, reqFile, slotRpcHandlers, UnitySlots } from './unitySlots.ts';
 
 const NOW = Date.parse('2026-12-28T07:32:00Z');
 
@@ -148,3 +148,22 @@ test('the word of the heavy work bar is kept off the loop, and the last one give
   assert.deepEqual([...seen], []);
   assert.deepEqual(['s1', 's2'].map(heavyBarReader(root, NOW)), [undefined, 'b']);
 });
+
+for (const op of ['slots/touch', 'slots/request'])
+  test(`a silent holder that comes back during the look (${op}) keeps what it is told it holds`, async (t) => {
+    const { dir } = pc(t);
+    ask(dir, 'back', { session: 's1', age: 3_600_000 });
+    fs.writeFileSync(grantFile(dir, 'back'), JSON.stringify({ grantedAt: new Date(NOW - 3_600_000).toISOString() }));
+    const call = slotRpcHandlers(dir, { now: () => NOW })[op]!;
+    let came = 0;
+    const real = fs.promises.readFile;
+    t.after(() => void (fs.promises.readFile = real));
+    // It comes while the look waits on the disk for its grant file, after its old heartbeat was read.
+    fs.promises.readFile = (async (...a: Parameters<typeof real>) => {
+      if (String(a[0]) === grantFile(dir, 'back') && !came++) await call({ session: 's1', sandbox: 'x' } as never, { id: 'back', pid: 7, count: 1 });
+      return real(...a);
+    }) as typeof real;
+    await slotsOf(t, { dir }).tick();
+    assert.ok(came);
+    assert.ok(fs.existsSync(reqFile(dir, 'back')) && fs.existsSync(grantFile(dir, 'back')));
+  });

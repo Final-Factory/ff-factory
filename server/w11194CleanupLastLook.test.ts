@@ -164,7 +164,7 @@ test('w11194: a refused push is not tried again on every pass, and a lender goes
   // x first, so that what o needs is read before o goes; then o, which borrows from a; then a.
   fs.writeFileSync(path.join(o, '.git', 'objects', 'info', 'alternates'), `${path.join(a, '.git', 'objects').replace(/\\/g, '/')}\n`);
   const l = new CloneLedger(w.file);
-  for (const [i, c] of [x, o, a].entries()) l.begin(c, w.d.now!() - 5000 + i * 1000);
+  for (const [i, c] of [x, o, a].entries()) await l.begin(c, w.d.now!() - 5000 + i * 1000);
   const p = await w.pass({ ...on, rescue: async (dir) => pushed(dir) });
   assert.equal(p.removed, 3, w.log.join('\n'));
 });
