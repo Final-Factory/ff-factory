@@ -5200,16 +5200,17 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     ready or waits for the person ("w5 needs your approval.") with a go behind it ("Shall I go ahead?", "OK?"). What stands behind the action
     must be known to leave it as it is (`goesOnPlainly`): "Should the deploy be called off?", "Shall I approve w5 for deletion?", "I'd
     deploy, but CI is red", "Shall I deploy if the tests pass?" and "Shall I deploy, or nix it?" cover nothing, and the orchestrator asks
-    again. A condition anywhere in the sentence ("If Ben agrees, shall I approve w5?", "Shall I deploy (once w7 lands)?") covers nothing,
+    again. A condition in the sentence, in the words the lists know ("If Ben agrees, shall I approve w5?", "Shall I deploy (once w7 lands)?") covers nothing,
     unless it is the person's own yes ("once you agree") or the fact the call itself waits for (`waitsFor`). A new way to say "call it off" in that sentence needs no new word in a list. Text the message quotes, strikes out or hides
     proposes nothing (`ownWords`), nor does a reported question ("Ben asked: may I deploy?"). A deploy and a restart are the portal's own:
     "Shall I restart the worker on w5?" is neither. The lists of ways to hold an action back still refuse as well.
-    A line behind another's label ("Ben: can we deploy?", "New request w7: Can we restart the server?") proposes nothing either.
+    A line behind a label that names a person or a new request ("Ben: can we deploy?", "New request w7: Can we restart the server?")
+    proposes nothing either.
     Limit: a statement in a sentence of its own is read only for the ways to say no that the lists know ("No.", "Not yet.", "Only if CI goes
     green.", "But CI is red.", "I think it is a bad idea."; `turnsIt`), so
-    an orchestrator that argues against its own question in other words can still be taken at the question.
-    So can a player's or colleague's question it repeats with no quote marks or label ("Can we deploy? That is what Ben asks."), and an
-    "it" in a sentence that does not say what it is ("My session hangs. Shall I restart it?"): name the thing, and quote what others wrote.
+    an orchestrator that argues against its own question in other words can still be taken at the question, and so can a condition in words they do not know.
+    So can a player's or colleague's question it repeats with no quote marks or such a label ("Can we deploy? That is what Ben asks.", "w7 is new: Can we restart the server?"), and an
+    "it" after a message that named the portal ("The portal is up again. My session hangs. Shall I restart it?"): name the thing, and quote what others wrote.
     A 👎 or ❌ is no yes to anything: it covers only declining an intake request whose *approval* the message proposed
     ("Shall I approve w5?" then 👎, with nothing else asked in that sentence: `update_work decline`, the only other answer to it); on "decline w5?" it does nothing.
     So "Once w1037 lands, I can close w983 as handled; say if you want that." and a 👍 let the orchestrator record

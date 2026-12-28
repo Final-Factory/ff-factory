@@ -624,15 +624,15 @@ test('w11808: a yes covers an action only when a sentence plainly proposes doing
   );
   // From its third round: whose word it is, what waits for the ok, other openers of a condition, "has to ... first".
   no.push(
-    ...['Once you approve the release notes, shall I deploy?', 'Should the tests pass, shall I deploy?', 'So long as CI is green, shall I deploy?', 'With the tests green, shall I deploy?', 'Calling the deploy off needs your ok. OK?', 'My plan to scrap the deploy needs your ok. OK?', 'Shall I deploy? CI has to be green first.', 'Shall I deploy? Do not say yes.', 'Shall I deploy? I cannot.', 'Shall I deploy? No chance.', 'Shall I deploy? It depends on w7.', 'Shall I deploy (Ben objects)?', 'Shall I deploy (a rollback)?', 'Shall I deploy? ❌🚫'].map(on('deploy')),
+    ...['Once you approve the release notes, shall I deploy?', 'Should the tests pass, shall I deploy?', 'So long as CI is green, shall I deploy?', 'With the tests green, shall I deploy?', 'Calling the deploy off needs your ok. OK?', 'My plan to scrap the deploy needs your ok. OK?', 'Shall I deploy? CI has to be green first.', 'Shall I deploy? Do not say yes.', 'Shall I deploy? I cannot.', 'Shall I deploy? No chance.', 'Shall I deploy? It is not ready.', 'Shall I deploy? Never mind.', 'Shall I deploy? There is a freeze.', 'CI willing, shall I deploy?', 'The next time CI is green, shall I deploy?',  'Shall I deploy? It depends on w7.', 'Shall I deploy (Ben objects)?', 'Shall I deploy (a rollback)?', 'Shall I deploy? ❌🚫'].map(on('deploy')),
     ...['Here is what Ben sent: can we restart the server? Shall I answer him?', 'The portal is fine. The ops worker hung. Shall I restart it?'].map(on('restart')),
     ...['If it is ok with Ben, shall I approve w5?', 'Closing w5 needs your approval. OK?', 'Shall I approve the closing (w5)?', 'Cancelling w5 needs your approval. Shall I go ahead?', 'Shall I approve w5 (Ben has to agree)?', 'Shall I approve w5? It should be declined.'].map(on('approve', 'w5')),
     ['Shall I close the pull request (w5)?', 'close_done', 'w5'],
     ['Shall I withdraw the approval (w5)?', 'close_cancelled', 'w5'],
   );
   yes.push(
-    ...['The deploy of w5 and w6 is ready. OK?', 'w5 is merged and the deploy is ready. OK?', 'If you are fine with it, shall I deploy?'].map(on('deploy')),
-    ...['The belt fix (w5) needs your approval. OK?', 'Request w5 is waiting for your approval. Shall I go ahead?'].map(on('approve', 'w5')),
+    ...['The deploy of w5 and w6 is ready. OK?', 'w5 is merged and the deploy is ready. OK?', 'If you are fine with it, shall I deploy?', "I'll deploy once you agree.", "I'll deploy once you agree.", "I'll deploy once you agree. OK?", 'I will deploy as soon as you say yes. OK?', 'I will deploy when you are ready. OK?', 'By the way, shall I deploy?', 'Shall I deploy? Nobody has to do anything.', 'Shall I deploy? The portal has to restart for it, about 12 s.', 'The deploy of the login fix is ready. OK?'].map(on('deploy')),
+    ...['The belt fix (w5) needs your approval. OK?', 'Request w5 is waiting for your approval. Shall I go ahead?', 'Request w5 from Ben needs your approval. OK?', 'I will approve w5 if that is fine. OK?', 'Shall I approve w5 if you agree?', 'Shall I approve w5 if you agree?'].map(on('approve', 'w5')),
     ['Can I mark w5 done now that it is live?', 'close_done', 'w5'],
   );
   // The machine the access is for is the one the question names; a fact the call waits for may stand behind "once".
@@ -658,6 +658,11 @@ test('w11808: a yes covers an action only when a sentence plainly proposes doing
   for (const verb of ['deploy', 'job', 'approve'] as const) covers(`${'Deploy w5.\n'.repeat(530)}ok?`, true, verb, 'w5');
   // A long run of signs took 29 s, in the server's own loop.
   for (const run of ['❌', '"', '„', '(', '- ', '> ❌']) covers(`Shall I deploy? ${run.repeat(1500)}a`, true, 'deploy');
+  // "PR #5" read as one word or two: a list of 26 took 22 s, quoted or not.
+  const list = `The deploy of ${Array.from({ length: 200 }, (_, i) => `PR #${3101 + i}`).join(' and ')} plus docs is ready.`;
+  covers(`${list} OK?`, true, 'deploy');
+  covers(`The deploy is ready.\n\n> ${list}\n\nShall I go ahead?`, true, 'deploy');
+  covers(`The deploy ${'pr 5 '.repeat(200)}zz is ready. Shall I go ahead?`, true, 'deploy');
   assert.ok(performance.now() - at < 10_000);
 });
 
