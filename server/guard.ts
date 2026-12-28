@@ -2677,7 +2677,7 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
     const steps = shellSteps(text, ctx?.shell);
     const other = endsAsAnother(text, steps, ctx?.session);
     if (other) return other;
-    const refused = checkShellText(steps ? withDirSpaces(text, ctx?.shell === 'PowerShell') : text, ctx);
+    const refused = checkShellText(steps ? withDirSpaces(text, ctx?.shell === 'PowerShell') : text, ctx, undefined, false, !!steps);
     if (refused || !steps) return refused;
     const again = (read: ShellStep[], follow = false): string | undefined => {
       const before = ctx?.deletes?.splice(0) ?? [];
@@ -2711,8 +2711,25 @@ function checkReading(command: string, ctx: ShellContext | undefined, ps: boolea
   return refused && /\bFFU_DIR\b|\bffu-slot\b/.test(command) ? refused.replace(PLAIN_FORM, () => FFU_FORM) : refused;
 }
 
-/** `steps`: the same command word by word (w11665, server/shellSteps.ts), judged instead of its text's pieces. */
-function checkShellText(command: string, ctx?: ShellContext, steps?: readonly ShellStep[], follow = false): string | undefined {
+/**
+ * w11786: the indexes of the words from `from` on that are an output redirect (`2>&1`, `>/dev/null`, `*>&1`) or the file of
+ * one written apart (`> out.txt`). A quoted word is an argument, and `>(...)` is one too: neither counts.
+ */
+function redirectWords(words: readonly string[], from: number): number[] {
+  const out: number[] = [];
+  for (let i = from; i < words.length; i++) {
+    if (!/^(?:\d+|[*&])?>(?!\()/.test(words[i])) continue;
+    out.push(i);
+    if (/^(?:\d+|[*&])?>[>&|]?$/.test(words[i]) && i + 1 < words.length) out.push(++i);
+  }
+  return out;
+}
+
+/**
+ * `steps`: the same command word by word (w11665, server/shellSteps.ts), judged instead of its text's pieces.
+ * `stepsFollow`: this is the text's reading and the steps are judged after it, so a push's redirects may be left out here.
+ */
+function checkShellText(command: string, ctx?: ShellContext, steps?: readonly ShellStep[], follow = false, stepsFollow = false): string | undefined {
   // w8934: a worker that may not change an owner-only repo is read strictly first (ownerOnlyStrict).
   if (steps) {
     const strict = ctx?.ownerOnly?.length ? ownerOnlyStrict(command, ctx, steps, follow) : undefined;
@@ -2782,6 +2799,14 @@ function checkShellText(command: string, ctx?: ShellContext, steps?: readonly Sh
 
     const pushAt = gitPushAt(lower);
     if (pushAt >= 0) {
+      // w11786: `git push origin --delete w1-x 2>&1 | tail -2` was refused for a branch named "2>&1". The steps have no
+      // redirects in them already, and read quotes as the shell does: without them (text that does not parse) nothing is left out.
+      if (stepsFollow) {
+        for (const i of redirectWords(words, pushAt + 1).reverse()) {
+          raw.splice(i, 1);
+          lower.splice(i, 1);
+        }
+      }
       // The repo this push goes to: `git -C <dir>` or the tracked cwd, and the remote when a refspec follows it.
       let pushDir = dir;
       let pushLost = dir === undefined ? lost : undefined;
