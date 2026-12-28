@@ -42,6 +42,11 @@ export const NONE_MARK = 'no other computer can take it now (w2046)';
  * moves (the portal journal), so 15 min covers what was measured; past it the move goes as before (w2046).
  */
 export const HOME_WAIT_MS = 15 * 60_000;
+/**
+ * w11745: how long an urgent or frantic request stays where a room move put it. It had no limit (w5260), so a computer that
+ * refused the new worker sent it on after MOVE_AFTER_MS: one request went to three computers in two minutes on 2026-12-27.
+ */
+export const URGENT_MOVE_AGAIN_MS = 5 * 60_000;
 
 /** The mark a Queued line carries while a released waiting worker waits for its own computer: the ledger does not flag it WRONG. */
 export const HOME_MARK = 'it waits for a sandbox on its own computer (w4738)';
@@ -308,8 +313,8 @@ export class MoveGuard {
     for (const id of ids) this.moved.set(id, { at: now, to });
   }
 
-  /** Why a room move of these requests waits (one moved within HOME_WAIT_MS), or undefined. */
-  movedLately(ids: string[], now: number): string | undefined {
+  /** Why a room move of these requests waits (one moved within `wait`), or undefined. */
+  movedLately(ids: string[], now: number, wait = HOME_WAIT_MS): string | undefined {
     for (const id of ids) {
       const m = this.moved.get(id);
       if (!m) continue;
@@ -317,7 +322,8 @@ export class MoveGuard {
         this.moved.delete(id);
         continue;
       }
-      return `${WARM_MARK}: ${id} moved to ${m.to} ${Math.round((now - m.at) / 60_000)} min ago and moves at most once per wait; it moves again at ${new Date(m.at + HOME_WAIT_MS).toISOString().slice(11, 16)}Z if no seat has freed`;
+      if (now - m.at >= wait) continue;
+      return `${WARM_MARK}: ${id} moved to ${m.to} ${Math.round((now - m.at) / 60_000)} min ago and moves at most once per wait; it moves again at ${new Date(m.at + wait).toISOString().slice(11, 16)}Z if no seat has freed`;
     }
     return undefined;
   }

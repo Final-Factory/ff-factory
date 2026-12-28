@@ -13,7 +13,7 @@ import type { LaunchSpec } from '../server/launch.ts';
 import { inProject, projectEnv } from '../server/projectRun.ts';
 import { gitExecFile, gitSpawnSync, setOwnGitEnv, setGitLauncher } from '../server/safeGit.ts';
 import type { SessionHandle } from '../server/sessions.ts';
-import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
+import { STOPPED_BEFORE_START, type FromDaemon, type ToDaemon } from '../server/machineProtocol.ts';
 import type { SandboxPoolSettings, SessionInfo } from '../shared/types.ts';
 import { ghBriefLine, NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { tmpDir } from '../server/testTmp.ts';
@@ -607,4 +607,36 @@ test("a real child's own git keeps the project's token when another run is sent 
     assert.equal(projectEnv().GH_TOKEN, 'the-projects');
     assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN, 'the environment every project shares holds no login (w11567)');
   });
+});
+
+test('w11745: a session stopped on purpose while its start waits here (its admission, its files) starts nothing; a later message starts it', async (t) => {
+  const c = childDaemon(t, { sharedRoot: true });
+  const d = c.x as unknown as { sending: Map<string, Promise<void>>; startRefusal(): undefined; placeMoved(): undefined; runPlace(): undefined; fence: { startGate(): object } };
+  d.startRefusal = d.placeMoved = d.runPlace = () => undefined;
+  d.fence.startGate = () => ({});
+  const cwd = path.join(c.root, 'sandboxes');
+  (c.x as unknown as { cfg: { parentAdmission?: string } }).cfg.parentAdmission = undefined;
+  let open!: () => void;
+  const gate = () => d.sending.set('s1', new Promise<void>((r) => (open = r)));
+  const idle = async () => {
+    open();
+    for (let n = 0; n < 500 && d.sending.has('s1'); n++) await new Promise((r) => setTimeout(r, 5));
+  };
+  gate();
+  c.run('s1', { cwd });
+  c.x.onMessage({ type: 'stop', sessionId: 's1' });
+  await idle();
+  assert.equal(c.started.length, 1, 'a stop that is not on purpose (a move to another account) loses no message');
+  gate();
+  c.run('s1', { cwd });
+  c.x.onMessage({ type: 'stop', sessionId: 's1', pending: true });
+  await idle();
+  assert.equal(c.started.length, 1, 'stopped before it started');
+  assert.deepEqual(c.sent.filter((m) => m.type === 'failed').map((m) => [m.sessionId, m.error]), [['s1', STOPPED_BEFORE_START]]);
+  gate();
+  c.run('s1', { cwd });
+  c.x.onMessage({ type: 'stop', sessionId: 's1', pending: true });
+  c.run('s1', { cwd });
+  await idle();
+  assert.equal(c.started.length, 2, 'only the message sent after the stop');
 });

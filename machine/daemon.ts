@@ -33,7 +33,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, NOT_RUNNING, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, NOT_RUNNING, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, STOPPED_BEFORE_START, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
@@ -1377,6 +1377,11 @@ export class Daemon {
   );
   /** Per session, the sends still fetching their attachments: later messages wait for them, so the order holds. */
   private readonly sending = new Map<string, Promise<void>>();
+  /** w11745: how often each session was stopped on purpose (or removed) while a message to it was in `sending`: those start nothing. */
+  private readonly sendsStopped = new Map<string, number>();
+  private stopSending(id: string) {
+    if (this.sending.has(id)) this.sendsStopped.set(id, (this.sendsStopped.get(id) ?? 0) + 1);
+  }
   private attempt = 0;
   private lastPong = 0;
   /** When the link heartbeat last ran: a beat that comes late was a stall here, not the portal's silence (w4926). */
@@ -13177,7 +13182,18 @@ export class Daemon {
         // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
         const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
         const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        // w11745: stopped on purpose while this message waited (its admission, its slot, its files): it starts nothing. A stop
+        // used to reach only a running process, so a worker taken off its request in those seconds started all the same.
+        const stops = this.sendsStopped.get(id) ?? 0;
+        const stopped = () => (this.sendsStopped.get(id) ?? 0) !== stops;
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
+          if (stopped()) {
+            log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
+            lease?.refused();
+            if (portal.sentTo.has(id)) this.out({ type: 'failed', sessionId: id, error: STOPPED_BEFORE_START, uuid: msg.uuid });
+            this.awake();
+            return;
+          }
           try {
             const why = refusal();
             if (why) {
@@ -13248,7 +13264,7 @@ export class Daemon {
         const parentFile = this.cfg.parentAdmission;
         if (parentFile && !this.entries.get(id)?.s.live) {
           before = (before ?? Promise.resolve()).then(async () => {
-            if (this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
+            if (stopped() || this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
             parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
           });
         }
@@ -13257,7 +13273,7 @@ export class Daemon {
         const sandbox = msg.spec.sandbox;
         if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
           before = (before ?? Promise.resolve()).then(async () => {
-            if (this.entries.get(id)?.s.live || refusal()) return;
+            if (stopped() || this.entries.get(id)?.s.live || refusal()) return;
             lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
             leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
           });
@@ -13266,7 +13282,7 @@ export class Daemon {
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
         // message sent meanwhile waits its turn behind this one.
         const job = (before ?? Promise.resolve()).then(async () => {
-          if (!files.length) return deliver();
+          if (!files.length || stopped()) return deliver();
           const why = refusal();
           if (why) return deliver();
           let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
@@ -13571,12 +13587,14 @@ export class Daemon {
         return;
       }
       case 'stop':
+        if (msg.pending) this.stopSending(msg.sessionId);
         this.entries.get(msg.sessionId)?.s.stop();
         this.awake();
         return;
       case 'remove': {
         const e = this.entries.get(msg.sessionId);
         const portal = this.portals.only;
+        this.stopSending(msg.sessionId);
         if (msg.split) portal.partKnown.add(msg.sessionId);
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays
