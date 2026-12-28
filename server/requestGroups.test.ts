@@ -390,3 +390,9 @@ test('w11771: a lead much like its mates starts by itself: they are no duplicate
   await e.call(e.dispatcher().info, 'group_work', { action: 'confirm', ids: ['w1', 'w2'], why: 'one panel' });
   assert.equal(typeof e.agents.assessAutoDispatch(e.store.work.get('w1')!, 'capacity_freed'), 'function');
 });
+
+test('w11771: a request raised to urgent by what waits on it (w11770) is not grouped', () => {
+  const of = [belt(1), belt(2)];
+  assert.equal(groupExcluded(of[0]), undefined);
+  assert.match(groupExcluded({ ...of[0], raised: { to: 'urgent', by: 'w9' } } as WorkItem) ?? '', /urgent/);
+});

@@ -123,12 +123,15 @@ function rowsState(s: AppState): AppState {
   return { ...s, sessions, work };
 }
 
-async function rowsPage(page: Page) {
+async function rowsPage(page: Page, change: (w: WorkItem) => WorkItem = (w) => w) {
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
     const server = ws.connectToServer();
     server.onMessage((raw) => {
       const e = JSON.parse(String(raw)) as ServerEvent;
-      if (e.type === 'state') return ws.send(JSON.stringify({ type: 'state', state: rowsState(e.state) } satisfies ServerEvent));
+      if (e.type === 'state') {
+        const state = rowsState(e.state);
+        return ws.send(JSON.stringify({ type: 'state', state: { ...state, work: state.work?.map(change) } } satisfies ServerEvent));
+      }
       if (e.type === 'session' || e.type === 'session_removed' || e.type === 'work') return;
       ws.send(raw);
     });
@@ -183,4 +186,19 @@ test('a low request says low beside its id, and its detail sets the priority (w2
   const file = test.info().outputPath('dispatcher-priority.png');
   await panel.getByTestId('work-w1097').screenshot({ path: file });
   await test.info().attach('dispatcher-priority', { path: file, contentType: 'image/png' });
+});
+
+test('a request others wait on shows the priority it goes at and who waits, and its detail keeps its own (w11770)', async ({ page }) => {
+  await rowsPage(page, (w) => (w.id === 'w1097' ? { ...w, raised: { to: 'urgent', by: 'w1104', through: 'w1105' } } : w));
+  const row = page.locator('.dispatcher-panel').getByTestId('work-w1097');
+  await expect(row.getByTestId('work-raised-w1097')).toHaveText(' · urgent: w1104 (urgent) waits on it through w1105');
+  await expect(row.getByTestId('work-low-w1097')).toHaveCount(0);
+  await row.getByRole('button', { name: /Someday: tidy the dashboard/ }).click();
+  await expect(row.getByRole('combobox', { name: 'Priority of w1097' })).toHaveValue('low');
+  await expect(row).toContainText('It goes back to low by itself when nothing higher waits on it.');
+
+  await settle(page);
+  const file = test.info().outputPath('dispatcher-raised.png');
+  await row.screenshot({ path: file });
+  await test.info().attach('dispatcher-raised', { path: file, contentType: 'image/png' });
 });

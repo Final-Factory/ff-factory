@@ -931,10 +931,12 @@ export interface Config {
    * which no new request starts there, or "off"; unset: Final-Factory/ffu 25, every other repository none
    * (server/openPrLimit.ts). Set with placement.openPrLimit. `openPrAdjust` (w11769): repository to how that limit adjusts itself
    * between a floor and a ceiling; unset: Final-Factory/ffu in the log only (server/openPrAdjust.ts). Set with placement.openPrAdjust.
+   * `raiseBlockers` (w11770): 'off' ends "Blockers first", where a request goes at the highest priority of what waits on it
+   * (server/blockerRaises.ts); unset, it is on.
    * `grouping` (w11771): off, propose (the default) or auto: whether small related requests are grouped into one job
    * (server/requestGroups.ts). Set with placement.grouping.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; grouping?: 'off' | 'propose' | 'auto'; openPrLimit?: Record<string, number | 'off'>; openPrAdjust?: Record<string, { mode: 'on' | 'log' | 'off'; floor: number; ceiling: number }> };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; grouping?: 'off' | 'propose' | 'auto'; openPrLimit?: Record<string, number | 'off'>; openPrAdjust?: Record<string, { mode: 'on' | 'log' | 'off'; floor: number; ceiling: number }>; raiseBlockers?: 'off' };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {

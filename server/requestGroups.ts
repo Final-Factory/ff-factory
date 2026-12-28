@@ -3,6 +3,7 @@
 // decides, from the requests' own words and with no model call, so it answers the same whichever model dispatches;
 // Orchestrators.groupPass proposes or makes the groups, starts them as one and takes them apart again.
 
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import { gatesOf } from '../shared/blockers.ts';
 import { needsBuild, needsLive, needsTimed, readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, type WorkGroup, type WorkItem } from '../shared/types.ts';
@@ -104,7 +105,7 @@ export function groupExcluded(w: WorkItem, facts: GroupFacts = {}): string | und
   if (hadWorker(w)) return 'it already had a worker';
   if (w.prs?.some((p) => p.via)) return 'it has a pull request already';
   if (!SENT_STATES.has(w.status)) return `it is ${w.status}`;
-  if (atLeast(w.priority, 'urgent')) return `it is ${w.priority}`;
+  if (atLeast(effectivePriority(w), 'urgent')) return `it is ${effectivePriority(w)}`;
   if (w.openPrPass) return `${w.openPrPass.by} asked to start it now`;
   const words = `${w.title}\n${w.brief}`;
   // A failure is looked for in the title and by the triage's own reading: a brief may name an old crash in passing.

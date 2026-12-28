@@ -136,6 +136,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'placement.grouping': 'off',
   'placement.openPrLimit': { 'Final-Factory/ffu': 30 },
   'placement.openPrAdjust': { 'Final-Factory/ffu': { mode: 'on', floor: 20, ceiling: 50 } },
+  'placement.raiseBlockers': 'off',
   'orchestrator.compactAtTokens': 200000,
   'orchestrator.compactAtTurnUsd': 5,
   'orchestrator.compactIdleSeconds': 300,
