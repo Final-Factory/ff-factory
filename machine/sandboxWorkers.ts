@@ -140,7 +140,7 @@ export function renewNote(dir: string, worker: string, note: Note): boolean {
   const tmp = `${file}.${process.pid}.again.tmp`;
   const is = readNote(dir, worker);
   if (!is && !fs.existsSync(file)) return false;
-  if (is && is.at > note.at) return true; // noted since this was asked
+  if (is && is.at > note.at && is.at <= Date.now()) return true; // noted since this was asked
   fs.writeFileSync(tmp, JSON.stringify(note));
   fs.renameSync(tmp, file);
   return true;
@@ -465,7 +465,8 @@ export class SandboxWorkers {
       const note = this.noteOf(session);
       const others = p.light && !(await fs.promises.readdir(p.path).catch(() => ['?'])).length ? await fs.promises.readdir(notesDir(p.path)).catch(() => []) : [];
       const own = path.basename(noteFile(p.path, session));
-      const left = others.length > 0 && (!others.includes(WHOLE) || others.some((n) => n.endsWith('.json') && n !== own));
+      const goes = (w: string) => w === UNRECORDED || this.strange(w); // the notes `ran` may remove
+      const left = others.length > 0 && (!others.includes(WHOLE) || others.some((n) => n.endsWith('.json') && n !== own && goes(decodeURIComponent(n.slice(0, -5)))));
       if (!left && (await this.renew(p.path, session, note).catch(() => false))) this.unwritten.delete(id);
       else if (live()) this.ran(id, session);
     } finally {

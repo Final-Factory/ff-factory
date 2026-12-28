@@ -25,7 +25,7 @@ function calls(t: TestContext): string[] {
   return seen;
 }
 
-const NOW = 1_800_000_000_000;
+const NOW = 1_790_000_000_000;
 
 function workers(t: TestContext, d: Partial<SandboxWorkersDeps> & { light?: boolean } = {}) {
   const root = tmpDir('w11778-notes-', t);
@@ -95,6 +95,10 @@ test('an agent folder that was emptied gets its notes marked as whole', async (t
   const seen = calls(t);
   await w.stillRuns('s1', 'me', () => true);
   assert.deepEqual(seen.splice(0), [], 'and is only renewed from then on');
+  writeWorkers(dir, ['known'], { at: 1 });
+  seen.splice(0);
+  await w.stillRuns('s1', 'me', () => true);
+  assert.deepEqual(seen.splice(0), [], 'beside a known worker too');
 });
 
 test('a late renewal leaves a newer note alone', (t) => {
@@ -102,6 +106,9 @@ test('a late renewal leaves a newer note alone', (t) => {
   writeWorkers(dir, ['me'], { at: NOW + 5 });
   assert.equal(renewNote(dir, 'me', { at: NOW }), true);
   assert.equal(note('me').at, NOW + 5);
+  writeWorkers(dir, ['me'], { at: Date.now() + 3_600_000 });
+  renewNote(dir, 'me', { at: NOW });
+  assert.equal(note('me').at, NOW, 'one from before the clock was put back is corrected');
 });
 
 test('one note of a worker is written at a time', async (t) => {
