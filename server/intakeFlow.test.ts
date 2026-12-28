@@ -1033,6 +1033,18 @@ test('desync PR policy: its own daily count, inside the FFBox cap and the duplic
   assert.equal(work().length, 4, 'the FFBox daily cap applies to desync PRs too');
 });
 
+test("w100240: a nightly regression carries the lab's own crash, hang or desync into the game review; one it did not name stays a diagnosis, told to hand the fix up", (t) => {
+  const game = 'Final-Factory/FinalFactory';
+  const { intake, work, cfg } = setup(t, { nightly: { enabled: true } });
+  Object.assign(cfg, { repo: { ...cfg.repo, url: `https://github.com/${game}.git` }, gameReview: { [game]: { mode: 'on' } } });
+  intake.onNightly(night('2026-09-30', NSHA('a'), [fail('S2-passive-fleet-fires', { reason: 'the player crashed (SIGSEGV)' }), fail('A1-station-ride-in-flight', { reason: 'expected 12 items, saw 9' })]));
+  const kinds = Object.fromEntries(work().map((w) => [/S2-|A1-/.exec(`${w.title} ${w.brief}`)?.[0], w.gameReview?.kind]));
+  assert.deepEqual(kinds, { 'S2-': 'crash', 'A1-': 'diagnosis' });
+  const rules = workerRules(work()[0])!;
+  assert.match(rules, /Any other game bug you do not fix: lothsahn reviews FF1 game changes before work starts \(w100240\)\. Hand up a brief with hand_up_requests: what players see now/);
+  assert.match(rules, /begin the line with `game change:`/);
+});
+
 test('desync PR policy: what each class ends with; a class 3 PR with a cost goes back to the intake for a developer', async (t) => {
   const { intake, work, o, call, dispatcher, store, sessions, heard, attention } = await setupOnMachine(t, { ffbox: { enabled: true }, reviewers: ['ben', 'lothsahn'] });
   const startOn = async (n: number) => {

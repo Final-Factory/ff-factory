@@ -52,6 +52,9 @@ Every kind but `game` and `unclear` can be switched to held with `exempt: { "<ki
 - **`desync` is not lothsahn's words.** They named crashes, hangs and stalls. Desyncs are exempt by the orchestrators'
   reading of the earlier intake rule. `"desync": false` holds them.
 - **`trunk` was added while building this**, so that a red trunk does not wait for a person.
+- A nightly failure counts as `crash`, `hang` or `desync` when the lab's own oracle line or desync reports say so for every
+  result in the request. A worker's word does not. If the worker finds a crash the lab did not name, the request is a
+  `diagnosis`, and its fix waits for one approval at the merge.
 - A fix kind comes from the report's own kind or from the title, never from the brief, which often names a crash in passing.
   A title that also adds or rebalances something is not a plain fix and is held.
 - An orchestrator may declare a kind for an unclear request (`change_kind` when it files), but only `tests`, `tooling`,
@@ -60,6 +63,20 @@ Every kind but `game` and `unclear` can be switched to held with `exempt: { "<ki
 
 A nightly or merge review job is told at its start to fix scenarios and tests, and to hand up a game fix with
 `hand_up_requests`. The handed-up request is then held like any other. Filing it is not approving it.
+
+## What workers are told
+
+FF Factory's prompts and briefs say the same as the check (w100240), in one wording kept in `shared/gameHold.ts`: a
+functional change to FF1 needs a person's yes before work starts; tests, tooling, reference stills and fixes for crashes,
+hangs, stalls and desyncs do not. Any other FF1 bug is investigated, reproduced and handed up as a brief that says what
+players see now, what would change, which players and saves are affected, the evidence, and whether FFU has it too.
+
+- **Asking for the yes.** An intake worker that found the cause ends with `DESIGN-QUESTION: game change: <what would
+  change>`. The request becomes a pending approval, with one card to the reviewers. Approve starts the fix and clears the
+  merge; Decline closes the request. A `DESIGN-QUESTION` without those words stays a question, and its answer is not a yes.
+- **The pull request's line.** An FF1 pull request that touches game files carries `Game change: fixes a <crash, hang,
+  stall or desync>: <what stopped>` or `Game change: approved by <name> (w<request>)`. The `evidence-gate` skill's
+  `pr_evidence.py` refuses the merge without it. The portal does not read that line: it checks its own record.
 
 ## A person's own words
 
