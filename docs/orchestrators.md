@@ -1770,12 +1770,13 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
 - **Room** is the limit, less the open pull requests, less the starts whose pull request is still to come: a start under
   way, a request started in the last 24 hours that is being worked on and has no pull request, and one whose pull request
   is newer than the count. So one merge frees one start. **Being worked on** (w11769, `atWork`) is a live state of Working,
-  of Queued, or of Blocked on nothing but an ffu build slot or its computer's own queue. One that waits on another request,
-  a date or a person, is paused, or sleeps until a check-in holds no place, and holds one again when it works again: on
+  of Queued, or of Blocked on no gate (its computer's queue, a resume on its way) or on an ffu build slot alone; a worker
+  whose computer dropped off for a moment still counts. One that waits on another request,
+  a date or a person, is paused, or sleeps until a check-in with no sandbox kept holds no place, and holds one again when it works again: on
   2026-12-28 about 16 of the 23 places kept for started requests were held by such ones, by an orchestrator's list, while
-  new work waited. Requests that share one worker hold one place, and one that an open pull request names (its `Request:` or
+  new work waited. Requests with the same newest worker hold one place, since it works through them in turn, and one that an open pull request names (its `Request:` or
   `Part of:` line, title or branch) holds none, since that pull request is counted. The states are read once a count, every
-  5 minutes. Several blocked requests that resume together can take a repository over its limit for a while: nothing new
+  5 minutes. Several blocked requests that resume together, or one worker with several pull requests, can take a repository over its limit for a while: nothing new
   starts there until it is under it again. Places go by priority, then age. A request free to start for 30 minutes that found no computer
   stops keeping the next one from trying, and stays Queued itself while there is any room; every start checks the limit
   again, so many Queued never start past it. With no room left all are held again. When there is room

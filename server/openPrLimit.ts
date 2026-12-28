@@ -3,7 +3,7 @@
 // lands before new work begins (lothsahn, 2026-12-27: "Let's do your recommendations including limiting the number of open
 // prs"). This file decides; Orchestrators.openPrPass and openPrStart hold and release.
 
-import { gatesOf, onRequest } from '../shared/blockers.ts';
+import { gatesOf, newestFirst } from '../shared/blockers.ts';
 import { readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, priorityRank, type WorkItem } from '../shared/types.ts';
 import type { WorkLive } from '../shared/workState.ts';
@@ -193,28 +193,38 @@ export function mayOpenPr(w: WorkItem, key: string, now: number): boolean {
 }
 
 /**
- * Whether a started request is being worked on, so its pull request is on its way (w11769). One that waits on another
- * request, a date or a person, is paused, or sleeps until a check-in opens none until it works again, and counts again then:
- * about 16 of 23 places were held by such requests while new work waited (an orchestrator's list, 2026-12-28). A wait in a computer's queue or for an ffu
- * build slot is short and ends in more work, so it keeps its place. With no live state known, it does too.
+ * Whether a started request is being worked on, so its pull request is on its way (w11769). One Blocked on another request, a
+ * date or the like, waiting on a person, paused, or asleep until a check-in opens none until it works again, and counts
+ * again then: about 16 of 23 places were held by such requests while new work waited (an orchestrator's list, 2026-12-28).
+ * Blocked with no gate (a computer's queue, a resume or a message on its way) or on an ffu build slot alone is short and ends
+ * in more work, so it keeps its place. `linkDown`: its worker's computer has just dropped off (a daemon update, a portal
+ * restart), which reads as a stopped worker while it still runs.
  */
-export function atWork(w: WorkItem, live: WorkLive | undefined, midTurn: boolean): boolean {
-  if (!live) return true;
-  if (live.state === 'queued') return true;
-  if (live.state === 'working') return !live.inReview && !live.backlog;
-  if (live.state !== 'blocked') return false;
-  const gates = gatesOf(w);
-  return midTurn || (gates.length > 0 && gates.every((g) => g.kind === 'ffuslot'));
+export function atWork(w: WorkItem, live: WorkLive | undefined, linkDown: boolean): boolean {
+  switch (live?.state) {
+    case undefined:
+    case 'queued':
+      return true;
+    case 'working':
+      return !live!.inReview && !live!.backlog;
+    case 'blocked':
+      return gatesOf(w).every((g) => g.kind === 'ffuslot');
+    case 'stalled':
+      return linkDown && w.status !== 'stalled';
+    default:
+      return false;
+  }
 }
 
-/** One of each group that shares a worker: it opens their pull requests one after another. */
+/** One of each group with the same newest worker: it opens their pull requests one after another. */
 function onePerWorker(of: readonly WorkItem[]): WorkItem[] {
   const seen = new Set<string>();
   return of.filter((w) => {
-    const workers = w.sessionIds.filter((id) => onRequest(w, id));
-    const shared = workers.some((id) => seen.has(id));
-    for (const id of workers) seen.add(id);
-    return !shared;
+    const worker = newestFirst(w)[0];
+    if (!worker) return true;
+    if (seen.has(worker)) return false;
+    seen.add(worker);
+    return true;
   });
 }
 

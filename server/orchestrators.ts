@@ -149,6 +149,7 @@ import { openQuestionsOf } from './reports.ts';
 import { LET_GO, PLACES_SLICE, runSliced, runWhole, type Steps } from './slices.ts';
 import { auditExclusions, exclusionMode, exclusionReason, markText, needsUnreasoned, warnLine, type ExclusionFacts, type ExclusionVerdict } from './exclusionAudit.ts';
 import { waitingItems } from '../shared/waiting.ts';
+import { ownLedgerIds } from './otherLedger.ts';
 import type { WorkLive } from '../shared/workState.ts';
 import { DISK_CLEANUP_FLOOR_GB, REPORT_KINDS, WORK_PRIORITIES, asWorkPriority, atLeast, priorityIndex, questionFor, type ReportKind, type ReportSummary } from '../shared/types.ts';
 import { FOR_YOU_CHARS, FOR_YOU_KEPT, forYouId, splitForYou } from '../shared/forYou.ts';
@@ -12720,8 +12721,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (!kept || kept.count !== count || now - kept.at >= OPEN_PR_LIVE_MS) {
       const ask = of.filter((w) => mayOpenPr(w, key, now));
       const live = ask.length ? this.d.workLiveOf?.(ask) : undefined;
-      const midTurn = (w: WorkItem) => w.sessionIds.some((id) => onRequest(w, id) && ['running', 'starting'].includes(this.store.sessions.get(id)?.status ?? ''));
-      kept = { at: now, count, is: new Map(ask.map((w) => [w.id, atWork(w, live?.get(w.id), midTurn(w))])) };
+      const linkDown = (w: WorkItem) => newestFirst(w).some((id) => {
+        const machine = this.store.sessions.get(id)?.machineId;
+        return !!machine && this.d.machineOnline?.(machine) === false && !this.d.machineOfflineLong?.(machine);
+      });
+      kept = { at: now, count, is: new Map(ask.map((w) => [w.id, atWork(w, live?.get(w.id), linkDown(w))])) };
       this.openPrAtWork.set(key, kept);
     }
     const { is } = kept;
@@ -12763,7 +12767,10 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const facts = this.trunkFixFacts(limit.repo);
       for (const w of of) exempt.set(w.id, openPrExempt(w, { waitedOn, fixesTrunk: () => this.isTrunkFixWork(w, limit.repo, undefined, undefined, facts) }));
       const candidates = of.filter((w) => !exempt.get(w.id) && (w.id === starting || openPrCandidate(w)) && !underWay(w.id));
-      const plan = planOpenPrs({ key, limit, count: counts.get(key), now: this.now().getTime(), of, candidates, underWay, atWork: this.openPrAtWorkIn(key, of, counts.get(key)?.at), turns: this.openPrTurns, last: this.openPrLast });
+      const count = counts.get(key);
+      // A number both ledgers used may be the other's (w11742).
+      const names = count?.names && ownLedgerIds(this.d, limit.repo, count.names);
+      const plan = planOpenPrs({ key, limit, count: count && { ...count, names }, now: this.now().getTime(), of, candidates, underWay, atWork: this.openPrAtWorkIn(key, of, count?.at), turns: this.openPrTurns, last: this.openPrLast });
       all.set(key, { plan, candidates });
     }
     return {

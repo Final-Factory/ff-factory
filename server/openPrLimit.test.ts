@@ -81,11 +81,13 @@ test('w11769: only a started request that is being worked on holds a place', () 
   const w = started('w1', MIN);
   const on = (...blockers: WorkBlocker[]) => started('w1', MIN, { status: 'blocked', blocked: blockers[0], alsoBlocked: blockers.slice(1) });
   for (const state of ['working', 'queued'] as const) assert.equal(atWork(w, live(state), false), true, state);
-  for (const state of ['waiting', 'sleeping', 'paused', 'stalled', 'followup', 'blocked'] as const) assert.equal(atWork(w, live(state), false), false, state);
+  for (const state of ['waiting', 'sleeping', 'paused', 'stalled', 'followup'] as const) assert.equal(atWork(w, live(state), false), false, state);
   assert.equal(atWork(w, undefined, false), true, 'no live state known: it counts, as before');
   assert.equal(atWork(w, live('working', { inReview: true }), false), false, 'its question is being checked');
   assert.equal(atWork(w, live('working', { backlog: true }), false), false, 'its follow-ups wait to be filed');
-  assert.equal(atWork(w, live('blocked'), true), true, "mid-turn in a computer's queue");
+  assert.equal(atWork(w, live('blocked'), false), true, "in a computer's queue, or its resume on its way");
+  assert.equal(atWork(w, live('stalled'), true), true, 'its computer dropped off a moment ago: its worker still runs');
+  assert.equal(atWork(on(gate('request', 'w2')), live('blocked'), true), false, 'blocked stays blocked whatever its computer does');
   assert.equal(atWork(on(gate('ffuslot', 'm3')), live('blocked'), false), true);
   for (const kind of ['request', 'time', 'machine', 'deploy', 'usage'] as const) assert.equal(atWork(on(gate(kind, 'x')), live('blocked'), false), false, kind);
   assert.equal(atWork(on(gate('ffuslot', 'm3'), gate('request', 'w2')), live('blocked'), false), false, 'a slot and a request');
@@ -103,6 +105,8 @@ test('w11769: requests that share one worker hold one place', () => {
   assert.equal(plan({ open: 20, of }).room, 3);
   assert.equal(plan({ open: 20, of, idle: ['w1'] }).room, 3, 'the one worked on still holds it');
   assert.equal(plan({ open: 20, of, idle: ['w1', 'w2'] }).room, 4);
+  const past = (id: string, now: string) => started(id, MIN, { sessionIds: ['s1', now], links: { s1: { at: ago(9 * MIN) }, [now]: { at: ago(MIN) } } as unknown as WorkItem['links'] });
+  assert.equal(plan({ open: 20, of: [past('w1', 's2'), past('w2', 's3'), item('w9')] }).room, 3, 'a worker both had before is not shared now');
 });
 
 test('w11769: a started request that an open pull request names is not counted twice', () => {
@@ -223,6 +227,7 @@ test('w11769: blocked starts free their places, count again once they work again
   const e = counted(t, 22);
   putRequests(e.store, [row(1), row(2), row(3), row(4), row(5), row(6)]);
   for (const id of ['w1', 'w2', 'w3']) e.start(id, { sessionIds: [`s-${id}`], links: { [`s-${id}`]: { at: ago(MIN) } } as unknown as WorkItem['links'] });
+  for (const id of ['w1', 'w2']) e.store.putWork({ ...e.store.work.get(id)!, status: 'blocked', blocked: gate('request', 'w99') });
   e.at.live = { w1: 'blocked', w2: 'blocked', w3: 'working' };
   e.o.openPrPass();
   assert.deepEqual(['w4', 'w5', 'w6'].map(e.status), ['queued', 'queued', 'blocked'], '25 less 22 open less w3');
@@ -238,6 +243,23 @@ test('w11769: blocked starts free their places, count again once they work again
   e.o.openPrPass();
   assert.deepEqual(['w4', 'w5', 'w6'].map(e.status), ['blocked', 'blocked', 'blocked'], 'both resumed at once: no new work starts');
   assert.match(e.store.work.get('w6')!.blocked!.what, /3 started requests whose pull request is still to come/);
+});
+
+test('w11769: a computer that dropped off a moment ago frees no place; one away for long does', (t) => {
+  const e = counted(t, 24);
+  putRequests(e.store, [row(1), row(2)]);
+  const d = (e.o as unknown as { d: { machineOnline?: (id: string) => boolean; machineOfflineLong?: (id: string) => boolean } }).d;
+  let long = false;
+  d.machineOnline = () => false;
+  d.machineOfflineLong = () => long;
+  e.store.putSession({ ...e.dispatcher().info, id: 's1', kind: 'worker', status: 'stopped', machineId: 'm3' });
+  e.start('w1');
+  e.at.live = { w1: 'stalled' };
+  e.o.openPrPass();
+  assert.equal(e.status('w2'), 'blocked');
+  long = true;
+  e.at.now += OPEN_PR_LIVE_MS;
+  assert.deepEqual(e.o.openPrPass().map(([id]) => id), ['w2']);
 });
 
 test("w11769: the portal's own live states are read for the started requests, a running worker's as working", (t) => {
