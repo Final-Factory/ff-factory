@@ -262,7 +262,10 @@ test('w10523: a ticket its owner let go while no helper held it stays let go', {
 
 test('w10523: a helper that dies under a running daemon is replaced at once, one at a time, and one that keeps dying is retried with a growing wait', { timeout: 60_000 }, async (t) => {
   const m = machine(t);
-  const p = m.proxy();
+  // The daemon's clock moves only here (w11787): on a busy computer the second helper took longer to start than the wait
+  // between two tries (2.5 s after a recovery), so a third one was right and the count below was not.
+  let now = Date.now();
+  const p = m.proxy({ now: () => now });
   const a = await p.take(ME, { mode: 'shared', what: 'build', ownerPid: job(t).pid });
   const g = await granted(p, ME, a.handle);
   await m.killHelpers(true);
@@ -275,7 +278,7 @@ test('w10523: a helper that dies under a running daemon is replaced at once, one
   assert.equal(m.kids.length, 2, 'not again within the wait');
   assert.equal((await p.state(ME, { handle: a.handle })).kind, 'granted', 'the queue keeps the ticket meanwhile');
   assert.equal(queueTickets(benchLockDir(m.root), up).length, 1, 'and the daemon still counts it');
-  m.skip(RESTORE_RETRY_MS[0] + 1_000);
+  now += RESTORE_RETRY_MS[0] + 1_000;
   const both = await Promise.all([p.restoreAll(), p.restoreAll()]);
   assert.equal(both[0] + both[1], 1, 'one helper, though asked twice');
 });
