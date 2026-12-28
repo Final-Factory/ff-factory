@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -260,8 +261,9 @@ let launchPumpSoon = false;
 
 export function launchTurn<T>(fn: (w: LaunchWait) => Promise<T>, urgent: () => boolean = () => false): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    // w11567: bound, since a waiting launch is started by whoever pumps, and that may be another project's work.
     const ahead = launchWaiting.length + (launchLanes.person ? 1 : 0) + (launchLanes.routine ? 1 : 0);
-    launchWaiting.push({ queuedAt: Date.now(), ahead, urgent, run: (w) => fn(w).then(resolve, reject) });
+    launchWaiting.push({ queuedAt: Date.now(), ahead, urgent, run: AsyncResource.bind((w: LaunchWait) => fn(w).then(resolve, reject)) });
     pumpLaunches();
   });
 }
