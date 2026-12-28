@@ -171,6 +171,7 @@ export function heldBeforeMerge(d: PrDeps, pr: ClashPr, runs: readonly WorkflowR
       try {
         const since = greenSince(runs);
         if (!since) throw new Error('no creation time of its green gate run');
+        // sync-ok: runs in the worker's own `ff-pr merge` process, never on the daemon's loop
         read = { m: trunkMove(d, pr, since, () => (copy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pr-history-')), 'copy.git'))) };
       } catch (e) {
         read = { failed: e as Error };
@@ -243,6 +244,7 @@ export function heldBeforeMerge(d: PrDeps, pr: ClashPr, runs: readonly WorkflowR
   } finally {
     if (copy) {
       try {
+        // sync-ok: runs in the worker's own `ff-pr merge` process, never on the daemon's loop
         fs.rmSync(path.dirname(copy), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       } catch {
         /* the temp folder's own clean-up takes it */

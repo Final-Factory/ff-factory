@@ -113,6 +113,7 @@ const KNOWN: Record<string, [number, string]> = {
   'machine/lowIntegrity.ts': [2, "reads: where the daemon user's gh keeps its login, for a Low worker's GH_CONFIG_DIR (w5430)"],
   'machine/prFlow.ts': [1, 'names APPDATA in the gh refusal (w5430, reads)'],
   'machine/evidenceGate.ts': [3, 'reads plugin and skill paths'],
+  'machine/clashGate.ts': [1, "ff-pr merge's history copy for a shallow clone (w11697): the worker's own TMPDIR, inside the root, removed after"],
   'machine/ffuRemerge.ts': [1, "ff-pr push's folder for keep_sorted.py while it runs (w11720): the worker's own TMPDIR, inside the root, removed after"],
   'machine/ffuSlots.ts': [1, "reads only (w5616, review w7456): cargo's default home, ~/.cargo, when the agent's environment names no CARGO_HOME; a Medium agent's take records it in slots.json to compare with the next taker's, and nothing is written there"],
   'machine/firefox.ts': [1, 'reads the Firefox profile path'],
