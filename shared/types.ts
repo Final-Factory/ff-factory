@@ -347,6 +347,11 @@ export interface SessionInfo {
    * orchestrator's chat feed while it slept. Delivered to the orchestrator on its next real turn and then cleared.
    */
   displayDigest?: string[];
+  /**
+   * w11794: what this chat's person's answers to cards already did (a card's seq and the action, or a request and the answer's
+   * time), so that each does it once, a portal restart in between included (Orchestrators.spendCards).
+   */
+  cardUsed?: { key: string; at: string }[];
   /** w11585: words this chat's person wrote in All projects, routed here with the hub's signed proof (Orchestrators.deliverRouted). */
   routedWords?: {
     id: string;
@@ -3751,6 +3756,11 @@ export interface WorkNeedsYou {
   foldedInto?: { sessionId: string; seq: number };
   /** w11569: when its person first had this very question, however often it was asked again since: their words after it count. */
   since?: string;
+  /**
+   * w11794: when its person first had this same question on a card of its worker's that this one replaced unanswered, however
+   * this one is worded around it: a click of theirs on that card answers this one too, also while this one is in review.
+   */
+  earlierSince?: string;
   /** w11569: when its worker was asked, once, whether it still needs the answer (its report no longer waited on it). */
   stillAsked?: string;
   /** Who it waits on, as the page and the message name them. */

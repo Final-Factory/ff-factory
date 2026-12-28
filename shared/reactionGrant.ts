@@ -53,7 +53,7 @@ const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * stands right before the verb and the sentence ends after the portal, so nothing else rides along ("... and wipe its
  * data"). It says no when in doubt: the person can still ask in words.
  */
-function startsPortalOf(s: string, refs: readonly string[]): boolean {
+export function startsPortalOf(s: string, refs: readonly string[]): boolean {
   if (/\b(not|never|without|leave|instead|rather|once|after|until|unless|when|if|started|stop)\b|n['’]t\b/i.test(s)) return false;
   if (refs.length !== 1) return false;
   const id = `["'\u201c\u2018\`(]*(?<![\\w-])${esc(refs[0])}(?![\\w-])["'\u201d\u2019\`)]*`;

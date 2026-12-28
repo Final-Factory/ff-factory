@@ -1680,7 +1680,10 @@ export class Agents {
       },
       personTurn: (id, words, o) => this.personTurn(id, words, o),
       personTurnNeed: (id, words, o) => this.orchestrators.ownWordsNeed(id, words, o),
-      reactionCovers: (id, need) => this.orchestrators.reactionCovers(id, need),
+      reactionCovers: (id, need, o) => this.orchestrators.reactionCovers(id, need, o),
+      cardSpent: (id, need) => this.orchestrators.cardSpent(id, need),
+      opsBusy: (id, need) => this.orchestrators.opsBusy(id, need),
+      offerCards: () => this.orchestrators.offerCards([...this.sessions.sessions.values()].filter((s) => opsAllowedOrchestrator(s.info)).map((s) => s.info.id)),
       startableCells: () => this.startableCells?.() ?? [],
       file: path.join(cfg.dataDir, 'ops-worker.json'),
       // A job sent for ledger requests (w631): open or stalled ones only; its DONE lines for them close them.
@@ -13827,7 +13830,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       if (ctx.role !== 'personal') return;
       const c = ctx.sessionId ? this.sessions.get(ctx.sessionId) : undefined;
       // w5507: a turn a relayed message joined takes their words quoted.
-      if (c && this.orchestrators.turnOwnWords(c, words).own) return;
+      if (c && this.orchestrators.turnOwnWords(c, words).own) {
+        if (delegationId) this.orchestrators.cardSpent(c.info.id, { verb: 'approve_delegation', refs: [delegationId] });
+        return;
+      }
       if (c && ctx.sessionId && delegationId && this.orchestrators.reactionCovers(ctx.sessionId, { verb: 'approve_delegation', refs: [delegationId] })) return;
       throw new Error(`only ${ctx.owner?.displayName ?? 'your person'}, in their own words, approves a delegation: ${c && ctx.sessionId ? this.personTurnNeed(ctx.sessionId, words) : 'ask them'}`);
     };

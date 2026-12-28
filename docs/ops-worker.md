@@ -173,7 +173,9 @@ machine takes the update and grows; the pause gates neither ([worker-install.md]
 - **Any turn of theirs**, a `[dispatch]`, a timer or a check-in included: the gate is the request, not the turn. The
   request must exist, be open or stalled, and list that person among its requesters, so it is their own recorded
   words (the same footing the dispatcher's `add_machine` runs on: "only for a request its person asked for in their own
-  words"). A plain `send` of a new job still needs a turn the person started.
+  words"). A plain `send` of a new job still needs a turn the person started,
+  or their answer to a card that asked for it ([orchestrators.md](orchestrators.md), "An answer to a card is the person's
+  own answer", w11794), which a busy worker does not use up.
 - The server writes the command itself from the machine's record (the `--update` form above, its ssh target and root,
   plus only the settings named, whole numbers 1 to 16). The orchestrator's free text never reaches the worker's
   shell on this path. A machine with no worker root (the portal's own host, or an older install) is refused.

@@ -508,6 +508,28 @@ export function sameCardText(a: Pick<WorkNeedsYou, 'question' | 'asks' | 'about'
   return text(a) === text(b);
 }
 
+type AskedCard = Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after' | 'previews'>;
+/** A sum, a share or a price: what may make the same words another decision. */
+const AMOUNTS = /[$€£]\s?\d[\d.,]*\w*|\b\d[\d.,]*\s?(?:%|percent\b|usd\b|eur\b|dollars?\b|euros?\b|cents?\b)/gi;
+/** Words that point at what stands beside the question: with another text beside it, it may ask something else. */
+const POINTS = /\b(this|that|these|those|it|its|them|above|below|attached|following|proposed|plan|design|version|build|go ahead|proceed|continue)\b/i;
+/**
+ * w11794: whether card `now` asks its person the question(s) of `was` over again, so that a click on `was` answers it too: the
+ * same questions with the same answers, each meaning the same. Its headline and context may be reworded only when each question
+ * says by itself what it asks, and with no new picture to judge and no new amount.
+ */
+export function sameQuestion(now: AskedCard, was: AskedCard): boolean {
+  const asks = (r: AskedCard) => (r.asks?.length ? r.asks : [{ question: r.question, about: '', options: [] }]);
+  const text = (r: AskedCard) => asks(r).map((q) => [q.question, ...q.options.map((o) => `${o.label}: ${o.description ?? ''}`).sort()].map(same).join('\n')).join('\n\n');
+  if (!!now.asks?.length !== !!was.asks?.length || text(now) !== text(was)) return false;
+  if ((now.previews ?? []).some((p) => !was.previews?.includes(p))) return false;
+  if (sameCardText(now, was)) return true;
+  const beside = (r: AskedCard) => [r.question, r.about ?? '', r.after ?? '', ...asks(r).map((q) => q.about ?? '')].join('\n');
+  const had: string[] = beside(was).match(AMOUNTS) ?? [];
+  if ((beside(now).match(AMOUNTS) ?? []).some((x) => !had.includes(x))) return false;
+  return asks(now).every((q) => !POINTS.test(plain(q.question)) && tokens(q.question).size >= 4);
+}
+
 /** What can be wrong with a card, in fixed words: all a card on what only a person decides may be sent back with. */
 export const WRONG = {
   facts: 'A fact or a number in it is wrong or has no source: check each one, and say which are measured, sourced or a guess.',

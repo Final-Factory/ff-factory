@@ -5199,6 +5199,25 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
   - A call a gate refuses in a reaction's turn is **held** like a timer's (w830) and offered back, under HELD_MARK, with the
     person's next typed message: a 👍 on "shall I approve w5?" while w5 is *not* the sentence's request gets "say it and I
     will". The refusal names the click and says what it covers.
+- **An answer to a card is the person's own answer (w11794).** What a person clicks on or types under their orchestrator's
+  own card (`ask_person`) lets it do exactly what that card asked, once, whichever turn it arrives in. On 2026-12-28 "Yes,
+  deploy now" joined a turn a relayed message had started while the ops worker was busy, and the deploy was refused a turn
+  later: three words, where a quote needs `DECISION_WORDS_MIN` (4).
+  - *What counts* (`Orchestrators.cardAnswers`). Read from the transcript each time: a message stored as the chat's own
+    person's (never the harness's, a relayed one's or another person's), whose quote is exactly the one FF Factory makes of
+    that card. A text that claims or quotes an answer is none, and the 4-word minimum for a quote with no card stays.
+  - *Scope* (`shared/cardGrant.ts`, `cardCovers`). Read from the card, never from the call: a yes allows what the card's one
+    question proposes ("May I deploy the portal now?"), an option that says more is held to its own words, and a no, a wait, a
+    condition, a question back or a card with a choice in its question allows nothing.
+  - *Life.* Two hours (`GRANT_MS`), once per action, spent as well when the action went through on the person's own words; a
+    later "wait" or a later answer takes it back. What was used is kept on the session (`cardUsed`), so a restart gives none back.
+  - *Busy ops worker.* A deploy, a restart or a job refused only as busy spends nothing; when the worker's turn ends,
+    `offerCards` tells the orchestrator once that the answer still stands. The gate looks again at the call.
+  - *Workers' cards.* `update_work` records a click on a request's question as the person's own answer in any turn, with no
+    `words` (`clickFor`): the click's answer is what is kept, and only a note that carries it counts. When the worker asked the
+    identical question again (`sameQuestion`: same question, options and descriptions, no new amount or picture), a click on
+    the earlier card answers the new one (`needsYou.earlierSince`), once.
+  - Tests: `server/cardGrant.test.ts`, `server/opsWorker.test.ts`.
 - **Tests:** `server/replies.test.ts` (the orchestrator's input for a reply and a reaction, on its own answer, a relayed
   worker update and the person's own message; the gates after each; the quote is data; w1039: a 👍 approving, a 👎
   declining, a click on a message that proposed nothing, a decision for later and a close on a click, the text rules),
