@@ -151,3 +151,26 @@ test('w11567: a project inside gets no daemon at a start, an assign or a sync, a
   assert.equal(d.tried.length, 1, 'still only the other one was started');
   assert.deepEqual(d.onDisk(), [inside, full, record('outer', { cap: 3 })], 'their records are untouched');
 });
+
+test('w11567: a light project whose mark allows its own daemon is started by a release that cannot run it inside, and keeps the mark', async (t) => {
+  const inside = { ownDaemon: true, since: '2026-12-27T00:00:00.000Z' };
+  const light = record('inner', { inside });
+  const d = daemons(t, light, record('final-factory', { profile: 'full', handedOver: true, inside }), record('odd', { inside: { ownDaemon: 'yes' } }));
+  await d.children.start();
+  assert.equal(d.tried.length, 1);
+  assert.match(d.tried[0], /inner/);
+  assert.ok(d.log.some((l) => /project inner is marked to run inside .* its own program does its work/.test(l)));
+  for (const p of ['final-factory', 'odd']) assert.ok(d.log.some((l) => l.includes(`project ${p}: its work runs inside`)), `${p}: a full project shares the root, and another mark is not known`);
+
+  await d.children.assign('inner', 4, 1, 'token');
+  assert.deepEqual(d.onDisk()[0], { ...light, cap: 4 }, 'a new credential does not take the mark');
+  await d.children.sync([{ project: 'inner', cap: 5, reserve: 1 }]);
+  assert.deepEqual(d.onDisk()[0], { ...light, cap: 5 });
+  assert.ok(!d.sent.some((m) => m.project === 'inner' && /runs inside/.test(m.why ?? '')));
+
+  const dir = tmpDir('ff-inside-own-');
+  list(dir, light);
+  assert.equal(await handoverProblem(dir, 'the code', () => false), undefined, 'any code starts its daemon, which is what the mark allows');
+  list(dir, record('final-factory', { profile: 'full', handedOver: true, inside }));
+  assert.match((await handoverProblem(dir, 'the code', (f) => f === HANDOVER_FILE))!, /runs inside it here/);
+});
