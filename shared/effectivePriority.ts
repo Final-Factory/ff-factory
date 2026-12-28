@@ -18,11 +18,11 @@ export function isRaised(w: Partial<Prioritised> | undefined): boolean {
   return !!w?.raised && priorityRank(w.raised.to) > priorityRank(w.priority ?? 'normal');
 }
 
-/** Why `w` goes at a higher priority than its own, or undefined: "w12 (urgent) waits on it through w34". */
+/** Why `w` goes at a higher priority than its own, or undefined: "w12 (urgent) waits on it through w34", "w12 (urgent, in the portal's ledger) waits on it". */
 export function raisedWhy(w: Partial<Prioritised>): string | undefined {
   if (!isRaised(w)) return undefined;
-  const { to, by, through } = w.raised!;
-  return `${by} (${to}) waits on it${through ? ` through ${through}` : ''}`;
+  const { to, by, through, ledger } = w.raised!;
+  return `${by} (${to}${ledger ? `, in ${ledger}` : ''}) waits on it${through ? ` through ${through}` : ''}`;
 }
 
 /** Its priority as the ledger's lists show it: "high", or "urgent, raised from normal: w12 (urgent) waits on it". */

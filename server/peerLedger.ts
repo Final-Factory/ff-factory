@@ -13,7 +13,8 @@
  */
 import { gatesOf } from '../shared/blockers.ts';
 import { pairDidNotRun } from '../shared/capacity.ts';
-import { WORK_BLOCKER_KINDS, type WorkBlocker, type WorkItem, type WorkStatus } from '../shared/types.ts';
+import { asWorkPriority, WORK_BLOCKER_KINDS, type WorkBlocker, type WorkItem, type WorkRaise, type WorkStatus } from '../shared/types.ts';
+import type { PeerWaiter } from './blockerRaises.ts';
 
 /** An answer older than this is not relied on: the other ledger may have changed since. */
 export const FRESH_MS = 2 * 60_000;
@@ -37,7 +38,10 @@ interface Want {
   /** `<since ms>` and `<since ms>:<waiter id>`. */
   delivered?: string[];
   reported?: string[];
+  /** w11773: the highest of the asking side's own requests that wait on it. Left out: none does, or an older release. */
+  waiter?: Waiter;
 }
+type Waiter = Pick<PeerWaiter, 'priority' | 'by' | 'through'>;
 type Gate = Pick<WorkBlocker, 'kind' | 'ref' | 'holder' | 'what' | 'at'>;
 /** One answer: `none` says the ledger was read and has no such request. */
 interface Answer {
@@ -65,6 +69,8 @@ export interface OwnLedger {
   work: ReadonlyMap<string, WorkItem>;
   delivered: (w: WorkItem, since: number, waiter?: string) => boolean;
   reported: (w: WorkItem, since: number) => boolean;
+  /** w11773: its highest waiter on each request it does not have, by its own stored priorities alone (blockerRaises.ts outsideWaiters). */
+  waiters?: ReadonlyMap<string, WorkRaise>;
 }
 
 interface Entry {
@@ -90,6 +96,8 @@ export class PeerLedger {
   private readonly entries = new Map<string, Entry>();
   private readonly given = new WeakSet<WorkItem>();
   private theirs: Want[] = [];
+  /** w11773: their waiter on each request here, by its id, and when they last said so. One message asks only the ids then due. */
+  private readonly theirWaiters = new Map<string, Waiter & { at: number }>();
   private lastRead?: number;
   private lastFailure?: string;
   /** The other ledger's name, as people read it ("the Final Factory ledger"). */
@@ -154,15 +162,24 @@ export class PeerLedger {
     return this.given.has(w);
   }
 
+  /** w11773: what waits there on requests here, as the other side last said, none of it over FRESH_MS old. */
+  waiters(): PeerWaiter[] {
+    const now = this.now();
+    return [...this.theirWaiters].filter(([, w]) => now - w.at <= FRESH_MS).map(([id, { at: _, ...w }]) => ({ id, ...w, ledger: this.name }));
+  }
+
   /** The next message to the other side: what this side asks, oldest answer first, and the answers to its last questions. */
   message(own: OwnLedger): LedgerMessage {
     const now = this.now();
+    for (const id of own.waiters?.keys() ?? []) this.entry(id); // a wait the blocker watch looks up no more (its request is stalled) still counts
     for (const [id, e] of this.entries) if (now - e.used > FORGET_MS) this.entries.delete(id);
     const want: Want[] = [];
     let size = 0;
     const due = [...this.entries].filter(([, e]) => e.at === undefined || now - e.at >= AGAIN_MS).sort(([, a], [, b]) => (a.at ?? 0) - (b.at ?? 0));
     for (const [id, e] of due) {
-      const w: Want = { id, ...(e.delivered.size ? { delivered: [...e.delivered].slice(-WAITS_MAX) } : {}), ...(e.reported.size ? { reported: [...e.reported].slice(-WAITS_MAX) } : {}) };
+      const raise = own.waiters?.get(id);
+      const waiter: Waiter | undefined = raise && { priority: raise.to, by: raise.by, ...(raise.through ? { through: raise.through } : {}) };
+      const w: Want = { id, ...(waiter ? { waiter } : {}), ...(e.delivered.size ? { delivered: [...e.delivered].slice(-WAITS_MAX) } : {}), ...(e.reported.size ? { reported: [...e.reported].slice(-WAITS_MAX) } : {}) };
       size += JSON.stringify(w).length;
       if (size > WANT_BYTES || want.length >= WANTS_MAX) break;
       want.push(w);
@@ -191,6 +208,14 @@ export class PeerLedger {
       const w = (v ?? {}) as Record<string, unknown>;
       return typeof w.id === 'string' && ID.test(w.id) ? [{ id: w.id, delivered: strings(w.delivered, DELIVERED), reported: strings(w.reported, SINCE) }] : [];
     });
+    for (const v of b.want.slice(0, WANTS_MAX)) {
+      const w = (v ?? {}) as Record<string, unknown>;
+      if (typeof w.id !== 'string' || !ID.test(w.id)) continue;
+      const waiter = waiterOf(w.waiter);
+      if (waiter) this.theirWaiters.set(w.id, { ...waiter, at: now });
+      else this.theirWaiters.delete(w.id);
+    }
+    for (const [id, w] of this.theirWaiters) if (now - w.at > FRESH_MS) this.theirWaiters.delete(id);
     for (const v of b.answers.slice(0, WANTS_MAX)) {
       const a = (v ?? {}) as Record<string, unknown>;
       const e = typeof a.id === 'string' ? this.entries.get(a.id) : undefined;
@@ -239,6 +264,13 @@ export function missingWork(s: SplitLedger, id: string, none: string): string {
   if (unread) return `${id} is not in this ledger, and ${unread}: whether it exists is not known; ask again in a minute${whose ? `. ${whose}` : ''}`;
   const t = s.peer?.get(id);
   return t ? `${t.id} is a request of ${s.peer!.name}, not of this one (${t.status}${t.mergedInto ? ` into ${t.mergedInto}` : ''} there): read or change it there` : whose ? `${none}. ${whose}` : none;
+}
+
+function waiterOf(v: unknown): Waiter | undefined {
+  const w = (v ?? {}) as Record<string, unknown>;
+  const priority = asWorkPriority(w.priority);
+  if (!priority || typeof w.by !== 'string' || !ID.test(w.by)) return undefined;
+  return { priority, by: w.by, ...(typeof w.through === 'string' && ID.test(w.through) ? { through: w.through } : {}) };
 }
 
 function answerOf(q: Want, own: OwnLedger): Answer | undefined {
