@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hostsDir } from '../machine/agentHost.ts';
 import { appDirOfConfig, Daemon, withRootDefaults, type DaemonConfig, type Probes } from '../machine/daemon.ts';
+import { doorRefusal, type DoorLink, type Owners } from '../machine/door.ts';
 import { AGENT_KEPT_MS, OwnerRecord } from '../machine/ownerRecord.ts';
+import type { ToDaemon } from './machineProtocol.ts';
 import type { SessionHandle } from './sessions.ts';
 import { tmpDir } from './testTmp.ts';
 
@@ -73,11 +75,10 @@ interface Inside {
   ownLight(): string[];
 }
 
-function daemon(t: TestContext) {
-  const root = path.join(tmp(t), 'ff');
+function daemon(t: TestContext, project?: string, root = path.join(tmp(t), 'ff')) {
   const work = path.join(root, 'sandboxes', 'agent-work');
   fs.mkdirSync(work, { recursive: true });
-  const cfg = withRootDefaults({ portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 'x', root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes'), max: 1 } } as unknown as DaemonConfig);
+  const cfg = withRootDefaults({ portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 'x', ...(project ? { project } : {}), root, repoPath: path.join(root, 'repo'), sandboxes: { root: path.join(root, 'sandboxes'), max: 1 } } as unknown as DaemonConfig);
   fs.mkdirSync(appDirOfConfig(cfg), { recursive: true });
   const d = new Daemon(cfg, (info) => ({ info, live: false, send() {}, stop() {}, interrupt: async () => {} }) as unknown as SessionHandle, { gh: async () => ({ status: 0, stdout: '', stderr: '' }) } as unknown as Probes);
   const host = (id: string, scope?: string) => {
@@ -86,7 +87,7 @@ function daemon(t: TestContext) {
     fs.writeFileSync(path.join(dir, 'place.json'), JSON.stringify({ cwd: root, ...(scope ? { scope } : {}) }));
     return dir;
   };
-  return { x: d as unknown as Inside, work, host };
+  return { x: d as unknown as Inside, root, work, host };
 }
 
 test('a daemon\'s agents from before the labels are its own, and stay so once their host folder is gone', async (t) => {
@@ -147,5 +148,37 @@ test('the door knows a light folder and the files in it by their owner, from the
   assert.equal(d.labels.file(path.join(at, 'repo', 'a.png')), 'hub');
   assert.equal(d.labels.file(path.join(at, '..odd', 'a.png')), 'hub');
   for (const out of [`${at}0`, path.join(at, '..', 'agent4', 'a.png'), work]) assert.equal(d.labels.file(out), undefined, out);
+  await x.ownerRecord.saved();
+});
+
+test('work from before the labels can be stopped and cleaned up by its own project after a fresh start, by no other', async (t) => {
+  const before = daemon(t, 'demo');
+  for (const id of ['old', 'ended']) before.host(id);
+  const folder = path.join(before.work, 'agent1');
+  fs.mkdirSync(folder);
+  const refresh = (x: Inside) => (x as unknown as { light: { refresh(): Promise<void> } }).light.refresh();
+  await refresh(before.x);
+  before.x.recordAgentsHere();
+  before.x.recordLightHere();
+  await before.x.ownerRecord.saved();
+  fs.rmSync(path.join(hostsDir(appDirOfConfig((before.x as unknown as { cfg: DaemonConfig }).cfg)), 'ended'), { recursive: true });
+
+  const { x } = daemon(t, 'demo', before.root);
+  const { labels } = x as unknown as { labels: Owners };
+  const own: DoorLink = { scope: 'demo', main: false };
+  const ask = (link: DoorLink, m: Record<string, unknown>) => doorRefusal(m as unknown as ToDaemon, link, labels);
+  const asked: Record<string, unknown>[] = [
+    ...['stop', 'interrupt', 'compact', 'mode', 'decide', 'remove'].flatMap((type) => ['old', 'ended'].map((sessionId) => ({ type, sessionId }))),
+    { type: 'sandbox', id: 'q', op: 'delete', sandbox: 'agent1' },
+    { type: 'fs', id: 'q', op: 'read', path: path.join(folder, 'a.png') },
+    { type: 'send', info: { id: 'new' }, spec: { sandbox: 'agent1' } },
+  ];
+  for (const m of asked) {
+    const what = JSON.stringify(m);
+    assert.equal(ask(own, m), undefined, what);
+    assert.equal(ask({ scope: 'other', main: false }, m)?.foreign, true, what);
+    assert.equal(ask({ scope: 'hub', main: true, game: true }, m)?.foreign, true, what);
+  }
+  assert.match(ask(own, { type: 'stop', sessionId: 'stranger' })!.why, /nothing says whose/, 'one nobody wrote down is kept');
   await x.ownerRecord.saved();
 });
