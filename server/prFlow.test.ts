@@ -90,6 +90,7 @@ test('push: leaves a base that merges cleanly out (w7947), pushes, finds the ope
   assert.match(d.said, /merges cleanly, so it is not merged in/);
   assert.ok(d.ran.includes('git push -u origin HEAD:refs/heads/w1478-x'));
   assert.match(d.said, /next: mcp__machine__blocked_on with head "a{40}" and prs \["ci:Final-Factory\/ff-factory#7"\]/);
+  assert.doesNotMatch(d.said, /ff-pr: opened/, 'it only pushed to it (w11746)');
 });
 
 test('push: refuses master, main and develop, which the shell guard cannot see it push to', () => {
@@ -174,6 +175,7 @@ test('push: no PR and no title asks for one; with a title it opens it on the bas
   const d = fake({ ...base, 'gh pr view': [fail('no pull requests found'), ok(pr())], 'gh pr create': ok('https://github.com/Final-Factory/ff-factory/pull/7\n') });
   assert.equal(prMain(['push', '--base', 'master', '--title', 'w1478: x', '--body-file', body], d), 0);
   assert.ok(d.ran.some((l) => l.startsWith('gh pr create --base master --head w1478-x --title w1478: x --body-file')), d.ran.join('\n'));
+  assert.match(d.said, /^ff-pr: opened https:\/\/\S+\/pull\/7$/m, 'the portal knows its PR by this line (w11746)');
 });
 
 test('push: a PR left on an older head, or CONFLICTING, is a push that did not land (w907)', () => {

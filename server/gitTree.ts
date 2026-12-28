@@ -10,6 +10,7 @@
  * FF_ABANDONED_GIT (daemon.json "env"): end ends it; so does no setting, once the daemon has made a day of looks that only log; log only writes to the log what would be ended; off neither
  * looks nor ends. What a cut-off fetch left on the disk (machine/gitLeftFiles.ts) has its own: FF_ABANDONED_GIT_FILES=log only names
  * it; delete, or no setting where abandoned git is ended, deletes the unfinished pack files after a first day of its own that only logs.
+ * None goes before it is 7 days old; FF_ABANDONED_GIT_DAYS can only keep them longer (server/gitRetention.ts, w11739).
  */
 export type AbandonedGitMode = 'off' | 'log' | 'end';
 
@@ -26,7 +27,7 @@ export const daemonJsonEnv = (env: Record<string, unknown> | undefined): [string
   Object.entries(env ?? {}).flatMap(([k, v]): [string, string][] => (typeof v === 'string' ? [[k, v]] : /^FF_ABANDON/i.test(k) ? [[k, String(v) || 'log']] : []));
 
 /** Names that look like these settings and are none: a misspelt off switch leaves the default on. Only Windows ignores a name's case. */
-export const strayAbandonedGitKeys = (env: NodeJS.ProcessEnv, windows = process.platform === 'win32'): string[] => Object.keys(env).filter((k) => /^FF_ABANDON/i.test(k) && !/^FF_ABANDONED_GIT(_FILES)?$/.test(windows ? k.toUpperCase() : k));
+export const strayAbandonedGitKeys = (env: NodeJS.ProcessEnv, windows = process.platform === 'win32'): string[] => Object.keys(env).filter((k) => /^FF_ABANDON/i.test(k) && !/^FF_ABANDONED_GIT(_FILES|_DAYS)?$/.test(windows ? k.toUpperCase() : k));
 
 /**
  * The mark of one daemon: its install folder, or the daemon's own folder where two daemons share an install (fullChildConfig), so that

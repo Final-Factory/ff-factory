@@ -5,7 +5,8 @@
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
 import { openPrLimits, type OpenPrCount } from './openPrLimit.ts';
 import { blamesOf, compileErrorIn, jobEnvironmentIn, joinEnvironment, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type JobEnvironment, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
-import { classifyMachineFailure, REAL_FAILURE } from './rerunGuard.ts';
+import { classifyMachineFailure, REAL_FAILURE, tempLeakOf } from './rerunGuard.ts';
+import { causeLines, tempLeakText, type TempLeak } from '../shared/ciLog.ts';
 import type { Config } from './config.ts';
 import type { Identity } from './identity.ts';
 import type { RunOptions, RunResult } from './proc.ts';
@@ -932,6 +933,7 @@ export class CiMetricsCollector {
       let error: string | null = null;
       let machineKill: string | null = null;
       let stepTimeout: StepTimeoutEvidence | null = null;
+      let leak: TempLeak | undefined;
       let sawRealFailure = false;
       let sawOtherJobRealFailure = false;
       const reruns: RerunVerdicts[] = [];
@@ -941,8 +943,9 @@ export class CiMetricsCollector {
         for (const id of run.jobs) {
           const log = (await jobLog(repo, id)) ?? '';
           if (log.trim()) unread.delete(id);
-          if (!error) error = compileErrorIn(log);
+          if (!error) error = compileErrorIn(causeLines(log).join('\n'));
           if (error) break;
+          leak ??= tempLeakOf(log);
           reruns.push(rerunVerdictsIn(log));
           const env = jobEnvironmentIn(log);
           const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
@@ -982,6 +985,7 @@ export class CiMetricsCollector {
       await h.noteCompileErrorApart(repo, run.runId, run.attempt, error ?? '');
       await h.noteMachineKillApart(repo, run.runId, run.attempt, !error && !sawRealFailure && machineKill ? machineKill : '');
       await h.noteStepTimeoutApart(repo, run.runId, run.attempt, !error && stepTimeout ? JSON.stringify(stepTimeout) : '');
+      await h.noteTempLeakApart(repo, run.runId, run.attempt, !error && leak ? tempLeakText(leak) : '');
       const environment = error ? null : joinEnvironment(envs, [...unread]);
       await h.noteEnvironmentApart(repo, run.runId, run.attempt, environment ? JSON.stringify(environment) : '');
       const joined = joinReruns(reruns);

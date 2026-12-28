@@ -83,11 +83,15 @@ export function mergeOwnerCheck(ref: string, h: PrHealth | undefined, o: MergeOw
   if (game && priorSandbox.includes(head)) return { ok: true, via: 'prior worker sandbox branch' };
   if (o.sourceBranch && !SHARED_BRANCH.test(o.sourceBranch) && o.sourceBranch === head) return { ok: true, via: 'source branch' };
   if ((o.heldSourceBranches ?? []).some((b) => !!b && !SHARED_BRANCH.test(b) && b === head)) return { ok: true, via: 'held request source branch' };
-  if (branchCarriesRequest(head, o.request)) return { ok: true, via: `branch carries ${o.request}` };
-  const otherHeld = (o.heldRequests ?? []).find((id) => id.toLowerCase() !== o.request.toLowerCase() && branchCarriesRequest(head, id));
+  // w11746: a number the other ledger used too does not prove whose branch it is.
+  const carries = (id: string) => !h.others?.includes(id.toLowerCase()) && branchCarriesRequest(head, id);
+  if (carries(o.request)) return { ok: true, via: `branch carries ${o.request}` };
+  const otherHeld = (o.heldRequests ?? []).find((id) => id.toLowerCase() !== o.request.toLowerCase() && carries(id));
   if (otherHeld) return { ok: true, via: `branch carries held request ${otherHeld}` };
   const refLower = ref.toLowerCase();
   if ((o.ownedPrs ?? []).some((p) => p.toLowerCase() === refLower)) return { ok: true, via: 'ledger-owned PR' };
+  if (h.others?.length && branchCarriesRequest(head, o.request))
+    return { ok: false, problem: `its head branch is ${head}, but another ledger used the number ${o.request} too and work on ${repo} is that ledger's, so the name does not prove it is yours` };
   const yours = [game && sandbox.length ? `your sandbox's branch (${sandbox.join(', ')})` : undefined, `a branch named for ${o.request} (${o.request}-<what>)`].filter(Boolean).join(' or ');
   return { ok: false, problem: `its head branch is ${head}, which is not ${yours}: it is not your request's pull request` };
 }

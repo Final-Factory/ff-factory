@@ -35,6 +35,7 @@ import { dryRun } from './dryRun.ts';
 import { ghRunner } from './githubTokens.ts';
 import { autoApproveProblem, capProblem, cleanBlock, cleanLine, intakeSettings } from './intakeRules.ts';
 import { requestIdsIn } from './ledgerRules.ts';
+import { ownLedgerIds, type LedgerFacts } from './otherLedger.ts';
 import { isOpen } from './work.ts';
 import { OPS_PEOPLE } from './opsWorker.ts';
 import type { BatchReverts, RevertOpened } from './batchRevert.ts';
@@ -245,7 +246,8 @@ export interface RunJob {
   startedAt?: string | null;
   completedAt: string | null;
   runAttempt?: number;
-  steps?: { name: string; status?: string; conclusion: string | null }[];
+  /** Their times (w11744) find a step's lines in the job's log. */
+  steps?: { name: string; status?: string; conclusion: string | null; startedAt?: string; completedAt?: string }[];
 }
 
 /** The jobs of a run, each checked; a bad entry is dropped. */
@@ -264,6 +266,8 @@ export function parseJobs(body: unknown): RunJob[] {
             name: s.name as string,
             ...(typeof s.status === 'string' ? { status: s.status } : {}),
             conclusion: typeof s.conclusion === 'string' ? s.conclusion : null,
+            ...(typeof s.started_at === 'string' ? { startedAt: s.started_at } : {}),
+            ...(typeof s.completed_at === 'string' ? { completedAt: s.completed_at } : {}),
           }))
       : undefined;
     out.push({
@@ -595,8 +599,8 @@ interface Persisted {
 }
 
 export interface MasterBatchDeps {
-  cfg: Pick<Config, 'dataDir' | 'masterBatch' | 'intake' | 'providers'>;
-  store: Pick<Store, 'work'>;
+  cfg: Pick<Config, 'dataDir' | 'masterBatch' | 'intake' | 'providers'> & LedgerFacts['cfg'];
+  store: Pick<Store, 'work'> & LedgerFacts['store'];
   identity: Pick<Identity, 'systemPayer' | 'requester'>;
   orchestrators: Pick<Orchestrators, 'fileIntake' | 'tellMasterBatch' | 'toPeople'>;
   /** The GitHub reads; default gh on the system payer's token. */
@@ -880,7 +884,7 @@ export class MasterBatchWatch {
     return { id: res.item.id, repeat: !!res.repeat };
   }
 
-  /** The requests this culprit's PR belongs to: those listing the PR, else those its description names (`Request:`, `Part of:`). */
+  /** The requests this culprit's PR belongs to: those listing the PR, else those its description names (`Request:`, `Part of:`), never the other ledger's of that number (w11746). */
   private async linkedTo(s: MasterBatchSettings, c: BatchCulprit): Promise<WorkItem[]> {
     if (!c.pr) return [];
     const found = requestsForPr(this.d.store.work.values(), s.repo, c.pr);
@@ -888,7 +892,7 @@ export class MasterBatchWatch {
     try {
       const pr = await this.gh.pr(s.repo, c.pr);
       this.readOk(`pr ${c.pr}`);
-      return (pr ? requestIdsIn(pr.body) : []).map((id) => this.d.store.work.get(id)).filter((w): w is WorkItem => !!w && !w.mergedInto);
+      return ownLedgerIds(this.d, s.repo, pr ? requestIdsIn(pr.body) : []).map((id) => this.d.store.work.get(id)).filter((w): w is WorkItem => !!w && !w.mergedInto);
     } catch (e) {
       this.readFailed(`pr ${c.pr}`, `PR #${c.pr} of ${s.repo}`, e);
       return [];

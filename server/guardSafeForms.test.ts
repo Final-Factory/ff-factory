@@ -91,6 +91,42 @@ test('w11653 item 1: the value is judged, so FF Factory and what cannot be read 
   ]);
 });
 
+test('w11666: a gh api read alone in a subshell, also in the background, takes the values set before it', () => {
+  const R = 'R=Final-Factory/ffu; B=w1-x\n';
+  passes([
+    `${R}(gh api "repos/$R/compare/main...$B" --jq '"ahead \\(.ahead_by) behind \\(.behind_by)"') &`,
+    `${R}(gh api "repos/$R/compare/main...$B" --jq .status) & (gh api "repos/$R/pulls/5") &\nwait`,
+    `${R}( gh api "repos/$R/pulls/5" ); gh api "repos/$R/pulls/6"`,
+    `${R}(gh api "repos/$R/pulls/5") && (gh api repos/$R/pulls/6) | head -5`,
+  ]);
+});
+
+test('w11666: any other subshell, and a value the check cannot read, stay refused', () => {
+  const R = 'R=Final-Factory/ffu; ';
+  refuses([
+    // A write, whichever way its flag is written, and FF Factory's own repository.
+    ...['-X PATCH', '-XPATCH', '-iX PATCH', '"-X" PATCH', '--method PATCH', '-f title=x', '-F title=x', '--input x'].map((f) => `${R}(gh api ${f} "repos/$R/pulls/5") &`),
+    'R=Final-Factory/ff-factory; (gh api -X PATCH "repos/$R/pulls/5" -f title=x) &',
+    '(gh api -X PATCH "repos/Final-Factory/ff-factory/pulls/5" -f title=x) &',
+    // The value is not certain.
+    '(gh api "repos/$R/pulls/5") &',
+    'R=$(cat x); (gh api "repos/$R/pulls/5") &',
+    'R=Final-Factory/ffu & (gh api "repos/$R/pulls/5") &',
+    '(R=Final-Factory/ffu; gh api "repos/$R/pulls/5") &',
+    '(R=Final-Factory/ffu); (gh api "repos/$R/pulls/5") &',
+    `${R}(read R < x; gh api "repos/$R/pulls/5") &`,
+    `${R}(gh api "repos/$R/pulls/5"; gh api "repos/$R/pulls/6") &`,
+    `${R}((gh api "repos/$R/pulls/5")) &`,
+    `${R}(gh api "repos/$R/pulls/5") &> x`,
+    `${R}(gh api "repos/$R/pulls/5") &| cat`,
+    `${R}(gh api "repos/$R/pulls/5") > x &`,
+    `${R}(gh api 'repos/$R/pulls/5') &`,
+    // What follows a subshell is judged as before.
+    `${R}(gh api "repos/$R/pulls/5") & R=Final-Factory/ff-factory; gh api -X PATCH "repos/$R/pulls/5" -f title=x`,
+    `${R}(gh api "repos/$R/pulls/5"); eval "$(cat x)"; gh api -X PATCH "repos/$R/pulls/5" -f title=x`,
+  ]);
+});
+
 test('w11653: withLiteralVars leaves every uncertain command as it was', () => {
   const same = [
     'A=x; printf -v A y; gh api "$A"',

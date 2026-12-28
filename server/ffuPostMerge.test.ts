@@ -804,3 +804,41 @@ test('w8162: parseJobs keeps a job with its runner and end, and drops a malforme
     ],
   );
 });
+
+test("w11746: a number both ledgers used, in this app's PR, is not Final Factory's request: its request is not told", async (t) => {
+  for (const cell of [true, false]) {
+    const { work, told, gh, dir } = setup(t);
+    work.set('w11540', item('w11540'));
+    const app = 'Final-Factory/ff-factory';
+    gh.list = [run(10)];
+    gh.logs.set(10, logOf(verdict()));
+    gh.prs.set(921, { body: 'Request: w11540', title: 'T', url: '', author: 'a' });
+    const cfg = { dataDir: dir, ffuPostMerge: { repo: app }, ...(cell ? { cellMode: { project: 'final-factory' } } : {}) } as unknown as Config;
+    const store = { work, numberRule: { own: { from: 100_000, to: 199_999 } }, usedTwice: (id: string) => id === 'w11540' };
+    const orchestrators = { tellPostMergeRevert: (id: string) => (told.push({ id, mark: '', text: '' }), 'reopened'), toPeople: () => {} };
+    const identity = { systemPayer: () => BEN, requester: () => undefined };
+    await new FfuPostMergeWatch({ cfg, store: store as never, identity: identity as never, orchestrators: orchestrators as never, gh, now: () => NOW }).tick();
+    assert.deepEqual(told.map((x) => x.id), cell ? [] : ['w11540'], cell ? "Final Factory's portal" : 'one ledger');
+  }
+});
+
+test('w11744: [ffu main RED] says what each red job\'s log says failed, or that the cause is not known', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.list = [run(180, { status: 'in_progress', conclusion: null })];
+  gh.jobsOf.set(180, [job('test (Windows)', 'failure', { id: 1801 }), job('check-release', 'failure', { id: 1802 })]);
+  const at = '2026-12-27T21:33:21.0Z ';
+  gh.jobLogById = async (_repo, id) =>
+    [
+      '##[group]Run cargo test',
+      ...(id === 1801 ? ['temp leak check: the command left 1 entries in its temp folder /t/ffu-leak-check.Oe3E1Y:', '  ffu-save-unreadable-KPoVyM', 'Make each scratch folder'] : ['plain']),
+      '##[error]Process completed with exit code 1.',
+      '##[group]Run ./golden.sh',
+      'running 1 test',
+      'ffu: the GPU is out of memory (Out of Memory)',
+      'test mesh::tests::an_error ... ok',
+      'test result: ok. 1 passed; 0 failed;',
+    ].map((l) => at + l).join('\n');
+  await make().tick();
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /What its log says: test \(Windows\): temp leak check: 1 entry left behind: ffu-save-unreadable-KPoVyM; check-release: cause not known\. /);
+});

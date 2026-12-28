@@ -1,5 +1,7 @@
 import { ghOffThread } from './guardGh.ts';
 import { simpleCommands } from './waitGuard.ts';
+import { causeLines, tempLeakIn, tempLeakText, type LogStep, type TempLeak } from '../shared/ciLog.ts';
+import { bareLine } from '../shared/ciVerdict.ts';
 
 /**
  * The rerun guard of a worker's shell (w3784, ben). Ben's standing rule: "a flaky test gets its cause fixed. Never rerun it
@@ -56,6 +58,9 @@ import { simpleCommands } from './waitGuard.ts';
  */
 
 export interface RerunStep {
+  /** w11744: when it ran, to find its lines in the job's log. */
+  startedAt?: string | null;
+  completedAt?: string | null;
   name: string;
   /** queued, in_progress, completed, pending (w4136: a step not completed when its job ended died with its runner). */
   status?: string;
@@ -128,11 +133,22 @@ export const REAL_FAILURE = /error\[E\d{4}\]|test result: FAILED|^\s*failures:\s
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
 /** w3836: the out-of-resource line of a job's log, when that and no real failure is why it failed. Exported for tests. */
-export function resourceFault(log: string): string | undefined {
+export function resourceFault(log: string, steps?: readonly LogStep[]): string | undefined {
   const lines = log.replace(ANSI, '').split(/\r?\n/);
   if (!rustcErrorsAreMemory(lines)) return undefined;
   if (segments(lines).some((seg) => seg.some((l) => REAL_FAILURE.test(l)) && !seg.some((l) => ALLOC_FAULT.test(l)))) return undefined;
-  return lines.find((l) => RESOURCE_FAULT.test(l))?.replace(/^\S+Z\s+/, '').trim().slice(0, 240);
+  // w11744: the line must stand in the step that failed, and not be what a passing test printed.
+  const said = causeLines(log.replace(ANSI, ''), steps);
+  if (tempLeakOf(log, steps) && !said.some((l) => COMMAND_FAILED.test(l))) return undefined;
+  return said.find((l) => RESOURCE_FAULT.test(l))?.replace(/^\S+Z\s+/, '').trim().slice(0, 240);
+}
+
+/** w11744: the command under the temp leak check failed too; the check's own exit code 1 hides the command's. */
+const COMMAND_FAILED = /^(?:\S+Z\s+)?(?:##\[error\])?(?:error(?:\[E\d+\])?: |run_tests_parallel: FAILED\b|memory allocation of \d+ bytes failed|LLVM ERROR)|\bexit (?:code )?(?:-9|137|3221226505)\b/;
+
+/** w11744: what the temp leak check of the step that failed found left behind; undefined when it found nothing or did not run. */
+export function tempLeakOf(log: string, steps?: readonly LogStep[]): TempLeak | undefined {
+  return log.includes('temp leak check: the command left') ? tempLeakIn(causeLines(log, steps).map(bareLine)) : undefined;
 }
 
 /** w6409: a rustc error code refuses wherever it is; a failed test only outside a binary that itself ran out of memory. */
@@ -255,10 +271,10 @@ export function oomKill(log: string): string | undefined {
  * w10285: a step killed by SIGKILL (`Process completed with exit code 137.`) with no real failure anywhere in the log.
  * Used as a fallback after oomKill when the kill freed swap before runner_health.sh ran and no gate line logged swap.
  */
-export function exit137NoFailure(log: string): string | undefined {
+export function exit137NoFailure(log: string, steps?: readonly LogStep[]): string | undefined {
   const lines = log.replace(ANSI, '').split(/\r?\n/);
   if (lines.some((l) => REAL_FAILURE.test(l))) return undefined;
-  const line = lines.find((l) => EXIT_137.test(l));
+  const line = causeLines(log.replace(ANSI, ''), steps).find((l) => EXIT_137.test(l));
   if (!line) return undefined;
   return line.replace(/^\S+Z\s+/, '').replace(/\s+/g, ' ').trim().slice(0, 160);
 }
@@ -266,7 +282,7 @@ export function exit137NoFailure(log: string): string | undefined {
 /** w10285: the job shape classifyMachineFailure needs (satisfied by both RerunJob and masterBatch.ts RunJob). */
 export interface MachineFailureJob {
   conclusion?: string | null;
-  steps?: readonly { name?: string; status?: string; conclusion: string | null }[];
+  steps?: readonly { name?: string; status?: string; conclusion: string | null; startedAt?: string | null; completedAt?: string | null }[];
 }
 
 export interface MachineFailure {
@@ -288,16 +304,16 @@ export function classifyMachineFailure(
 ): MachineFailure | undefined {
   if (typeof log === 'string') {
     if (runnerStopped(log)) return { kind: 'runner-stopped', reason: 'runner stopped (exit 143 / shutdown signal)', runnerDied: true };
-    if (LOST.test(log)) return { kind: 'runner-lost', reason: 'self-hosted runner lost communication with the server', runnerDied: true };
+    if (LOST.test(log) && causeLines(log, job.steps).some((l) => LOST.test(l))) return { kind: 'runner-lost', reason: 'self-hosted runner lost communication with the server', runnerDied: true };
     const oom = oomKill(log);
     if (oom) return { kind: 'oom', reason: oom, runnerDied: false };
-    const res = resourceFault(log);
+    const res = resourceFault(log, job.steps);
     if (res) return { kind: 'resource', reason: res, runnerDied: false };
     const lic = unityLicenseFault(log);
     if (lic) return { kind: 'unity-license', reason: lic, runnerDied: false };
     const net = isOnlyCheckoutFailed(job) ? checkoutNetworkFault(log) : undefined;
     if (net) return { kind: 'checkout-network', reason: net, runnerDied: false };
-    const e137 = exit137NoFailure(log);
+    const e137 = exit137NoFailure(log, job.steps);
     if (e137) return { kind: 'exit-137', reason: e137, runnerDied: false };
   }
   const hasFailedStep = (job.steps ?? []).some((s) => s.conclusion === 'failure');
@@ -444,9 +460,9 @@ export const ghRerunReader: RerunReader = {
     try {
       if (t.job) {
         const j = JSON.parse(await gh(['api', `repos/${repo}/actions/jobs/${t.job}`], cwd, env)) as RerunJob;
-        return [{ id: j.id, name: j.name, conclusion: j.conclusion, steps: (j.steps ?? []).map((s) => ({ name: s.name, status: s.status, conclusion: s.conclusion })), run_attempt: j.run_attempt, runner_name: j.runner_name, completed_at: j.completed_at }];
+        return [{ id: j.id, name: j.name, conclusion: j.conclusion, steps: ((j.steps ?? []) as (RerunStep & { started_at?: string; completed_at?: string })[]).map((s) => ({ name: s.name, status: s.status, conclusion: s.conclusion, startedAt: s.started_at, completedAt: s.completed_at })), run_attempt: j.run_attempt, runner_name: j.runner_name, completed_at: j.completed_at }];
       }
-      const out = await gh(['api', '--paginate', `repos/${repo}/actions/runs/${t.run}/jobs?per_page=100`, '--jq', '.jobs[] | {id, name, conclusion, run_attempt, runner_name, completed_at, steps: [(.steps // [])[] | {name, status, conclusion}]}'], cwd, env);
+      const out = await gh(['api', '--paginate', `repos/${repo}/actions/runs/${t.run}/jobs?per_page=100`, '--jq', '.jobs[] | {id, name, conclusion, run_attempt, runner_name, completed_at, steps: [(.steps // [])[] | {name, status, conclusion, startedAt: .started_at, completedAt: .completed_at}]}'], cwd, env);
       return out.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l) as RerunJob);
     } catch (e) {
       return { error: why(e) };
@@ -614,7 +630,8 @@ export async function checkFlakyRerun(cmd: string, ctx: { cwd?: string; env?: Re
         return `Refused (w3836): ${of} failed in its step "${step.name}" on a runner out of resources ("${mf.reason}"), but it is attempt ${j.run_attempt ?? 'unknown'}: an out-of-resource fault is rerun once, at attempt 1. A second one is the machine's to fix (its page file, disk or runner count) or the job's. Ben's rule: ${RULE} ${ROUTE}`;
       if (typeof log !== 'string')
         return `Refused (w3784): ${of} failed in its step "${step.name}", and its log could not be read (${log.error}) to show its runner ran out of resources. Ben's rule: ${RULE} ${ROUTE}`;
-      return `Refused (w3784): ${of} failed in its step "${step.name}": that is a real failure, not a runner that died. Ben's rule: ${RULE} ${ROUTE}`;
+      const leak = tempLeakOf(log, j.steps);
+      return `Refused (w3784): ${of} failed in its step "${step.name}"${leak ? ` (${tempLeakText(leak)})` : ''}: that is a real failure, not a runner that died. Ben's rule: ${RULE} ${ROUTE}`;
     }
     for (const j of failed) {
       // Zero steps: the runner died. A failed step was settled above (w3836: a resource fault at attempt 1 passes).

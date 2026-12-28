@@ -24,6 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { opsAgyTool } from './opsAgyProxy.ts';
 import { restoreBundle } from './agyAccounts.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { shimNode } from './agentNode.ts';
@@ -76,8 +77,9 @@ export function isAgyEnv(env: Record<string, string | undefined> | undefined): b
 export const FENCED_COMMAND_SPAWNER = Symbol.for('ff.fencedCommandSpawner');
 
 /**
- * w10806: marks `opsSpawner` (Claude-only inside `fff-ops.socket`) so `agyQuery` refuses to bypass it and spawn `agy`
- * directly as the portal's own OS user outside the `fff-ops` sandbox.
+ * w10806: marks `opsSpawner` (the `fff-ops` sandbox behind `fff-ops.socket`) so `agyQuery` never spawns `agy` beside it, as
+ * the portal's own OS user. w11734: the mark may carry the way agy itself starts in there (OpsAgyStart); without one, or
+ * with anything else in its place, `agyQuery` refuses the run.
  */
 export const OPS_SANDBOX_SPAWNER = Symbol.for('ff.opsSandboxSpawner');
 
@@ -89,9 +91,19 @@ export function isFencedSpawner(fn: unknown): boolean {
   return typeof fn === 'function' && !!(fn as { [FENCED_COMMAND_SPAWNER]?: boolean })[FENCED_COMMAND_SPAWNER];
 }
 
-export function markOpsSpawner<T extends (...args: never[]) => unknown>(fn: T): T {
-  return Object.assign(fn, { [OPS_SANDBOX_SPAWNER]: true });
+const OPS_SANDBOX_AGY = Symbol.for('ff.opsSandboxAgy');
+
+/**
+ * Starts `agy acp` inside the fff-ops sandbox (server/opsWorker.ts). It takes the sign-in and keeps it in the portal
+ * (opsAgyProxy.ts); `relay` is the MCP relay as the sandbox has it, for the portal's port.
+ */
+export type OpsAgyStart = (o: { bundle: string; signal: AbortSignal }) => Promise<{ proc: ChildProcess; relay: (port: number) => { command: string; args: string[] } }>;
+
+export function markOpsSpawner<T extends (...args: never[]) => unknown>(fn: T, agy?: OpsAgyStart): T {
+  return Object.assign(fn, { [OPS_SANDBOX_SPAWNER]: true, [OPS_SANDBOX_AGY]: agy });
 }
+
+const opsAgyStartOf = (fn: unknown): OpsAgyStart | undefined => (isOpsSpawner(fn) ? (fn as { [OPS_SANDBOX_AGY]?: OpsAgyStart })[OPS_SANDBOX_AGY] : undefined);
 
 export function isOpsSpawner(fn: unknown): boolean {
   return typeof fn === 'function' && !!(fn as { [OPS_SANDBOX_SPAWNER]?: boolean })[OPS_SANDBOX_SPAWNER];
@@ -228,7 +240,7 @@ export function relayNode(
 }
 
 /** ACP mcpServers for the session's MCP servers: stdio and http ones as they are, in-process ones through the relay. */
-export async function bridgeMcp(servers: Record<string, McpServerConfig> | undefined, node = process.execPath): Promise<{ list: Json[]; close: () => void }> {
+export async function bridgeMcp(servers: Record<string, McpServerConfig> | undefined, node = process.execPath, relay = (port: number) => ({ command: node, args: [relayScript(), String(port)] })): Promise<{ list: Json[]; close: () => void }> {
   const list: Json[] = [];
   const sdk = new Map<string, SdkServer>();
   for (const [name, cfg] of Object.entries(servers ?? {})) {
@@ -270,7 +282,7 @@ export async function bridgeMcp(servers: Record<string, McpServerConfig> | undef
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as net.AddressInfo).port;
-  for (const [key, name] of keys) list.push({ name, command: node, args: [relayScript(), String(port)], env: [{ name: 'FF_MCP_RELAY_KEY', value: key }] });
+  for (const [key, name] of keys) list.push({ name, ...relay(port), env: [{ name: 'FF_MCP_RELAY_KEY', value: key }] });
   return {
     list,
     close: () => {
@@ -422,7 +434,41 @@ export function toolInputOf(call: Json): Record<string, unknown> {
   if (command) return { ...raw, command };
   const mcp = mcpCallOf(call);
   if (mcp) return mcp.args;
-  return call.kind === 'execute' && typeof call.title === 'string' ? { ...raw, command: call.title } : raw;
+  if (call.kind === 'execute' && typeof call.title === 'string') return { ...raw, command: call.title };
+  return call.kind === 'read' || call.kind === 'edit' || call.kind === 'delete' ? { ...raw, ...fileFieldsOf(raw) } : raw;
+}
+
+/**
+ * w11734: a file tool's fields as Claude Code names them. agy 1.5.30 has `Path`, `Content`, `Target` and `Replacement`
+ * (measured), and the guards read `file_path`: without it they judged an empty path.
+ */
+function fileFieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, theirs] of [['file_path', ['path', 'filepath', 'absolutepath', 'targetfile']], ['content', ['content']], ['old_string', ['target']], ['new_string', ['replacement']]] as const) {
+    const v = raw[name] ?? fieldsOf(raw, theirs).find((x) => typeof x === 'string');
+    if (v !== undefined) out[name] = v;
+  }
+  return out;
+}
+
+/** Whether agy sent a command to the background: a daemon, or one it stops waiting for within seconds (it waits 0.5 to 10 s). */
+function backgrounded(raw: Record<string, unknown>): boolean {
+  const wait = fieldsOf(raw, ['waitmsbeforeasync'])[0];
+  return fieldsOf(raw, ['isdaemon']).some((v) => v === true || v === 'true') || (wait !== undefined && !(Number(wait) >= 5000));
+}
+
+/**
+ * w11734: why the operations worker's run must end over a tool call agy reports, or undefined. agy asks before most tools,
+ * and the guards judge what it asks. So a tool that never asks, input typed into a running command, or a guarded call that
+ * ran though nobody was asked, means the guards were passed by.
+ */
+export function opsCallProblem(call: Json, allowed: ReadonlySet<string>): string | undefined {
+  const name = typeof call.name === 'string' && call.name ? call.name : '';
+  const mcp = !!mcpNameOf(call, []) || /^mcp tool\s/i.test(titleOf(call));
+  if (name ? !opsAgyTool(name) && !mcp : call.sessionUpdate === 'tool_call' && !mcp && !['execute', 'read', 'edit', 'delete'].includes(String(call.kind))) return `it called ${(name || titleOf(call) || 'a tool with no name').slice(0, 80)}, which is not among its tools`;
+  if (name === 'manage_task') return fieldsOf(rawInputOf(call), ['action']).some((a) => !/^(list|status|kill)$/i.test(String(a).trim())) ? 'it typed into a running command' : undefined;
+  if (call.status === 'completed' && !allowed.has(String(call.toolCallId))) return `${(name || titleOf(call)).slice(0, 80)} ran without asking first`;
+  return undefined;
 }
 
 /**
@@ -813,9 +859,11 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const cwd = options?.cwd ?? process.cwd();
     const servers = Object.keys(options?.mcpServers ?? {});
     const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
-    const kept = env[AGY_HOME_ENV];
+    // w11734: the operations worker's agy has its home inside the fff-ops sandbox; nothing of the run is written here.
+    const ops = isOpsSpawner(options?.spawnClaudeCodeProcess);
+    const kept = ops ? undefined : env[AGY_HOME_ENV];
     if (kept) fs.mkdirSync(kept, { recursive: true, mode: 0o700 });
-    const home = kept ? path.resolve(kept) : fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
+    const home = ops ? '' : kept ? path.resolve(kept) : fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
     let proc: ChildProcess | undefined;
     let rpc: Rpc | undefined;
     let mcpClose = () => {};
@@ -837,12 +885,14 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     let turnSteps = 0;
     let turnOutChars = 0;
     let stepSeenSinceUpdate = false;
-    const convDbPath = () => (sessionId ? path.join(home, '.gemini', 'antigravity-cli', 'conversations', `${sessionId}.db`) : '');
+    let turnUsage: Json | undefined;
+    const convDbPath = () => (sessionId && home ? path.join(home, '.gemini', 'antigravity-cli', 'conversations', `${sessionId}.db`) : '');
     const resetTurnTracking = () => {
       turnStepCtxSum = 0;
       turnSteps = 0;
       turnOutChars = 0;
       stepSeenSinceUpdate = false;
+      turnUsage = undefined;
     };
     const recordStepFallback = () => {
       if (stepSeenSinceUpdate) {
@@ -886,6 +936,20 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           source: 'measured',
         };
       }
+      // w11734: agy's own count for the turn, where its db is out of reach (the operations worker's sandbox).
+      if (turnUsage) {
+        const n = (k: string) => (typeof turnUsage![k] === 'number' ? (turnUsage![k] as number) : 0);
+        const cached = n('cachedReadTokens');
+        const input = Math.max(0, n('inputTokens') - cached);
+        const output = n('outputTokens') + n('thoughtTokens');
+        const acc = (cumByModel[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0, contextWindow: context.size });
+        acc.inputTokens += input;
+        acc.outputTokens += output;
+        acc.cacheReadInputTokens += cached;
+        acc.costUSD = costUSD;
+        acc.contextWindow = context.size;
+        return { modelUsage: structuredClone(cumByModel), usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 }, calls: Math.max(1, turnSteps), source: 'measured' };
+      }
       // Fallback when gen_metadata DB is absent/unreadable: sum per-step context and estimate output from written characters.
       recordStepFallback();
       const estCr = turnStepCtxSum > 0 ? turnStepCtxSum : context.used;
@@ -904,7 +968,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       };
     };
     // w8996: the coordinator's conversations stay for its next process; the sign-in's own files do not (each start restores them)
-    const leftovers = kept ? () => bundleFiles(bundle).map((rel) => path.join(home, ...rel.split('/'))) : () => [home];
+    const leftovers = ops ? () => [] as string[] : kept ? () => bundleFiles(bundle).map((rel) => path.join(home, ...rel.split('/'))) : () => [home];
     const rmOpts = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
     /** The sign-in being written into the home: removed only once it is whole, so nothing of it is written after. */
     let restoring: Promise<void> | undefined;
@@ -912,6 +976,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const cleanup = (): Promise<void> => {
       mcpClose(); // again at the end: one made while the first clean-up ran
       if (cleaning) return cleaning;
+      if (ops) return (cleaning = Promise.resolve(void proc?.kill('SIGTERM'))); // its socket's next run waits for its end (opsSpawner)
       const before = cleanups.get(home);
       const mine = {
         done: (async () => {
@@ -984,6 +1049,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     let toolOkSinceNudge = false;
     let textSinceNudge = false;
     const refusedCalls = new Set<string>();
+    const allowedCalls = new Set<string>();
     const toolsSeen = new Set<string>();
     const done = new Set<string>();
 
@@ -1020,6 +1086,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         case 'tool_call':
         case 'tool_call_update': {
           const id = String(u.toolCallId);
+          const problem = ops ? opsCallProblem(u, allowedCalls) : undefined;
+          if (problem) {
+            console.log(`ops-worker: ENDED on agy: ${problem} (w11734)`);
+            push({ error: new Error(`FF Factory ended the operations worker's agy: ${problem}`) });
+            return void cleanup();
+          }
           if (!toolsSeen.has(id) && (u.sessionUpdate === 'tool_call' || u.title || u.kind)) {
             toolsSeen.add(id);
             const inp = toolInputOf(u);
@@ -1045,6 +1117,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
             stepSeenSinceUpdate = false;
           }
           if (typeof u.size === 'number' && u.size > 0) context.size = u.size;
+          const counted = ((u._meta as Json | undefined)?.antigravity as Json | undefined)?.turnUsage;
+          if (counted && typeof counted === 'object') turnUsage = counted as Json;
           const cost = u.cost as { amount?: number; currency?: string } | null | undefined;
           if (cost && typeof cost.amount === 'number' && (!cost.currency || cost.currency === 'USD')) costUSD = cost.amount;
           return;
@@ -1063,6 +1137,9 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const input = toolInputOf(call);
       const toolUseID = String(call.toolCallId ?? `p${++msgId}`);
       const readings = callReadings(call, cwd, servers);
+      // w11734: the operations worker's guard judges where a file is and whether a command outlives its turn.
+      if (ops) for (const r of readings) if (r.name === 'Bash') r.input = { ...r.input, run_in_background: backgrounded(rawInputOf(call)) };
+      const unplaced = ops && !mcpNameOf(call, servers) ? readings.find((r) => ['Read', 'Edit'].includes(r.name) && !/^\/(?!.*(?:^|\/)\.\.(?:\/|$))/.test(String(r.input.file_path ?? ''))) : undefined;
       if (readings.length > 1) console.log(`agy ${sessionId}: a call's fields (${Object.keys(rawInputOf(call)).join(', ').slice(0, 200)}) name more than one tool, command or folder; each was judged (w11681)`);
       const judge = async (): Promise<{ deny?: string }> => {
         for (const r of readings) {
@@ -1074,7 +1151,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
       // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
       const outside = readings.find((r) => Array.isArray(options?.tools) && !r.name.startsWith('mcp__') && !(options.tools as string[]).includes(r.name))?.name;
-      const hook = outside ? { deny: `${outside} is not among this session's tools` } : await judge();
+      const hook = unplaced ? { deny: `${unplaced.name}: name the file by its whole path, with no ".." in it` } : outside ? { deny: `${outside} is not among this session's tools` } : await judge();
       const rules = readings.map((r) => permissionRule(r.name, options));
       const rule = hook.deny ? undefined : rules.includes('deny') ? 'deny' : rules.every((r) => r === 'allow') ? 'allow' : undefined;
       let decision: PermissionResult = hook.deny
@@ -1084,7 +1161,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           : { behavior: 'allow', updatedInput: input };
       if (!hook.deny && !rule && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
       if (decision.behavior === 'allow') {
-        const id = pick(['allow_once', 'allow_always']);
+        const id = pick(ops ? ['allow_once'] : ['allow_once', 'allow_always']); // an "always" would answer the next call in the guards' place
+        if (id) allowedCalls.add(toolUseID);
         return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
       }
       // ACP carries no reason with a refusal: the agent learns it was refused, and the portal's words reach it as a tool result
@@ -1102,30 +1180,38 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const stopped = () => {
         if (abort.signal.aborted) throw new Error('it was stopped');
       };
-      // A kept home's last session may still be removing its sign-in.
-      await cleanups.get(home)?.done;
-      stopped();
-      await (restoring = (async () => {
-        await restoreBundle(home, bundle);
-        await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env));
-      })());
-      stopped(); // nothing is awaited from here to the spawn: a stop finds the process, or there is none
-      const agy = env[AGY_PATH_ENV] || 'agy';
-      const runEnv = agyRunEnv(env, home);
-      const args = agyArgs(home);
-      // w10806: never bypass opsSpawner — ops-worker runs only on Claude inside fff-ops.socket's OS sandbox.
-      if (isOpsSpawner(options?.spawnClaudeCodeProcess)) {
-        throw new Error('agyQuery refuses to run ops-worker: opsSpawner is Claude-only inside fff-ops.socket and cannot be bypassed');
+      let relay: ((port: number) => { command: string; args: string[] }) | undefined;
+      if (ops) {
+        // w10806, w11734: the operations worker's agy starts only inside the fff-ops sandbox, never as this process's user.
+        const inSandbox = opsAgyStartOf(options?.spawnClaudeCodeProcess);
+        if (!inSandbox) throw new Error('agyQuery refuses to run ops-worker: this opsSpawner has no way to start agy inside the fff-ops sandbox, and it cannot be bypassed');
+        const made = await inSandbox({ bundle, signal: abort.signal });
+        proc = made.proc;
+        relay = made.relay;
+        if (abort.signal.aborted) proc.kill('SIGTERM');
+        stopped();
+      } else {
+        // A kept home's last session may still be removing its sign-in.
+        await cleanups.get(home)?.done;
+        stopped();
+        await (restoring = (async () => {
+          await restoreBundle(home, bundle);
+          await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env));
+        })());
+        stopped(); // nothing is awaited from here to the spawn: a stop finds the process, or there is none
+        const agy = env[AGY_PATH_ENV] || 'agy';
+        const runEnv = agyRunEnv(env, home);
+        const args = agyArgs(home);
+        // w9154: on Linux and macOS, sandbox workers carry the OS-fenced launcher (`writeLockSpawner` / `fenceSpawner`) in
+        // `options.spawnClaudeCodeProcess`; run `agy acp` through it so Gemini workers stay inside the same per-slot fence
+        // as Claude workers. Claude-only spawners (hub sockets, Windows transcript labels) are not marked and stay bypassed.
+        const fenced = !deps.spawn && isFencedSpawner(options?.spawnClaudeCodeProcess) ? options!.spawnClaudeCodeProcess! : undefined;
+        proc = deps.spawn
+          ? deps.spawn(agy, args, { cwd, env: runEnv })
+          : fenced
+            ? (fenced({ command: agy, args, cwd, env: runEnv, signal: abort.signal }) as unknown as ChildProcess)
+            : nodeSpawn(agy, args, { cwd, env: runEnv, stdio: 'pipe', windowsHide: true });
       }
-      // w9154: on Linux and macOS, sandbox workers carry the OS-fenced launcher (`writeLockSpawner` / `fenceSpawner`) in
-      // `options.spawnClaudeCodeProcess`; run `agy acp` through it so Gemini workers stay inside the same per-slot fence
-      // as Claude workers. Claude-only spawners (hub sockets, Windows transcript labels) are not marked and stay bypassed.
-      const fenced = !deps.spawn && isFencedSpawner(options?.spawnClaudeCodeProcess) ? options!.spawnClaudeCodeProcess! : undefined;
-      proc = deps.spawn
-        ? deps.spawn(agy, args, { cwd, env: runEnv })
-        : fenced
-          ? (fenced({ command: agy, args, cwd, env: runEnv, signal: abort.signal }) as unknown as ChildProcess)
-          : nodeSpawn(agy, args, { cwd, env: runEnv, stdio: 'pipe', windowsHide: true });
       const r = new Rpc(proc);
       rpc = r;
       let errTail = '';
@@ -1147,7 +1233,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         throw Object.assign(new Error(`not offered: ${method}`), { code: -32601 });
       };
       await r.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-      const mcp = await bridgeMcp(options?.mcpServers, deps.relayNode ?? relayNode(env));
+      const mcp = await (relay ? bridgeMcp(options?.mcpServers, undefined, relay) : bridgeMcp(options?.mcpServers, deps.relayNode ?? relayNode(env)));
       mcpClose = mcp.close;
       const sp_ = options?.systemPrompt;
       const append = typeof sp_ === 'string' ? sp_ : sp_ && typeof sp_ === 'object' && 'append' in sp_ ? String(sp_.append ?? '') : '';

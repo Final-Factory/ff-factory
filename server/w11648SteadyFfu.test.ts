@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CHILDREN, ChildDaemons } from '../machine/childDaemons.ts';
-import { ADMISSION_TAG, Admission, type MachineHolds } from '../machine/childAdmission.ts';
+import { ADMISSION, ADMISSION_TAG, Admission, slotHoldersOf, type MachineHolds, type SlotHolder } from '../machine/childAdmission.ts';
 import { FFU_COLD_BUILD_GB, FFU_HANDOVER_GB, FFU_WARM_TARGET_MIN_GB, admissionNeedGB, judgeAdmission } from '../machine/ffuSlotAdmission.ts';
-import { ffuSlotMain, readSlotState, releaseSlot, sayTail, slotTarget, slotsReport, takeSlot, waitersAhead, type FfuSlotDeps } from '../machine/ffuSlots.ts';
+import { ffuSlotMain, lostSlotLines, readSlotState, releaseSlot, sayTail, slotTarget, slotsReport, takeSlot, waitersAhead, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { SleeperClock, keepSetAsides, readSetAsides } from '../machine/ffuSlotPlaces.ts';
 import { FFU_WARM_TARGET_GB, cargoFloorGB, cargoShortOf, ffuSlotFreeOf, ffuSlotsFullOf, steadyFloorGB } from '../shared/capacity.ts';
 import { priorityRank, type FfuSlotView, type FfuSlotsReport } from '../shared/types.ts';
@@ -254,6 +254,24 @@ test('w11648: placement\'s floor follows the line of the computer and what its s
   assert.match(cargoShortOf(20 * GB, 10, 21) ?? '', /21/);
 });
 
+test('w11648: with every slot held, a start is judged by the slot it will get, not as a cold build', () => {
+  const held = (n: number, gb?: number): FfuSlotView => ({ ...view(n, 'aaaa'), targetBytes: gb === undefined ? undefined : gb * GB });
+  const floor = (slots: FfuSlotView[], over: Partial<FfuSlotsReport> = {}) => steadyFloorGB(10, report({ warmGB: 9, slots, max: slots.length, ...over }));
+  assert.equal(floor([held(1, 23)]), 19);
+  assert.equal(floor([held(1, 23)], { pendingGB: 5 }), 19, "the holder's own growth is kept apart, by ffuSlotsFullOf");
+  assert.equal(floor([held(1)]), 24, 'size unknown: cold');
+  assert.equal(floor([held(1, 1)]), 24, 'cold');
+  assert.equal(floor([held(1, 23), held(2, 1)]), 24, 'it may get the cold one');
+  assert.equal(floor([held(1, 23)], { max: 2 }), 24, 'one more may be made, and that is cold');
+  assert.equal(floor([held(1, 23), held(2, 23), { ...view(4), free: false, over: true }], { max: 3 }), 24, 'a slot above a lowered count is not one of them');
+  assert.equal(floor([held(1, 1), view(2)]), 19, 'a free warm one: as before');
+  const r = report({ warmGB: 9, slots: [held(1, 23)] });
+  assert.match(ffuSlotsFullOf(r, 0, 20 * GB, 10, false, steadyFloorGB(10, r)) ?? '', /are held/, 'the start still waits for the slot, and says so');
+  // What the take of that slot is then charged is never more than the start was asked for.
+  const v = judgeAdmission({ slot: 'slot1', target: { gb: 23, whole: true }, ownBranch: false, freeGB: 19, others: [], warnGB: 10, measuredGB: 9, steady: true });
+  assert.deepEqual([v.fits, v.needGB], [true, 9]);
+});
+
 test('w11648: a release records the size of what was built, and the report gives it', (t) => {
   for (const steady of [true, false]) {
     const { root, remote } = world(t);
@@ -294,6 +312,34 @@ test('w11648: a full CPU does not bar the first FFU build, and still bars everyt
   assert.deepEqual(roomForWork(room, ffuWork).ids, ['m3']);
   assert.deepEqual(roomForWork(room, other).ids, []);
   assert.deepEqual(roomForWork(roomNow([m3()]), ffuWork).ids, [], 'not flagged');
+});
+
+test('w11648: FFU work fills the empty slot first, before a computer with more room, the preferred one or though it is avoided', () => {
+  const big = m3({ id: 'biscuit', platform: 'linux', midTurn: 0, live: 0, maxAgents: 12, cpuPct: 1, ffuSlotsFree: 4 });
+  const small = m3({ cpuPct: 60 });
+  const empty = m3({ cpuPct: 60, emptyFfuSlot: true });
+  const prefs = { prefer: ['biscuit'], spillAtPercent: 80 };
+  assert.equal(pickComputer([big, small], undefined, forFfu(prefs, true), 'agent')?.pick.id, 'biscuit', 'without the setting');
+  const p = pickComputer([big, empty], undefined, forFfu(prefs, true), 'agent');
+  assert.equal(p?.pick.id, 'm3');
+  assert.match(p!.why, /stands empty/);
+  assert.equal(pickComputer([big, empty], undefined, prefs, 'agent')?.pick.id, 'biscuit', 'other work: as before');
+  const avoided = pickComputer([big, empty], undefined, forFfu({ ...prefs, avoid: { m3: 'small' } }, true), 'agent');
+  assert.deepEqual([avoided?.pick.id, /avoided for other work \(small\)/.test(avoided!.why)], ['m3', true]);
+  assert.deepEqual(roomForWork(roomNow([big, empty]), ffuWork).ids, ['m3', 'biscuit'], 'the dispatcher reads it first too');
+  assert.deepEqual(roomForWork(roomNow([big, empty]), other).ids, ['biscuit', 'm3']);
+});
+
+test('w11648: an empty slot is passed over while held, full, barred or out of agent places', () => {
+  const big = m3({ id: 'biscuit', platform: 'linux', midTurn: 0, live: 0, maxAgents: 12, cpuPct: 1 });
+  const at = (over: Partial<Computer>, prefs = {}) => pickComputer([big, m3({ cpuPct: 60, emptyFfuSlot: true, ...over })], undefined, forFfu(prefs, true), 'agent')?.pick.id;
+  assert.equal(at({}), 'm3');
+  assert.equal(at({}, { hold: { m3: 'a person' } }), 'biscuit');
+  assert.equal(at({ midTurn: 4 }), 'biscuit');
+  assert.equal(at({ noNewHeavyWork: 'its settings' }), 'biscuit');
+  assert.equal(at({ noBuildWork: 'its settings' } as Partial<Computer>), 'biscuit');
+  assert.equal(at({ cargoShort: 'low' }), 'biscuit');
+  assert.equal(at({ online: false }), 'biscuit');
 });
 
 test('w11648: a kept place counts against the agent limit, and is no load', () => {
@@ -364,6 +410,101 @@ test('w11648: the last place of a computer is never kept', () => {
   a.set('ff', { cap: 3, reserve: 3 });
   assert.equal(a.kept('ff', T0, 3), 2);
   assert.equal(a.parentRefusal(0, 3, T0), undefined);
+});
+
+/** m3: 3 places, one ffu slot, held by ff's f1; the main daemon's agents are only counted. */
+const seated = (holder: Partial<SlotHolder> = {}) => {
+  const a = new Admission((p) => p === 'ff', () => [{ session: 'f1', project: 'ff', takenAt: T0, ...holder }]);
+  a.set('ff', { cap: 3, reserve: 1 });
+  a.set('gizmo', { cap: 2, reserve: 0 });
+  return a;
+};
+const HELD = /kept for the worker that holds the ffu build slot/;
+
+test('w11648: the slot\'s holder finds a place at its next turn, though another worker of its project runs', () => {
+  const a = seated();
+  a.report('ff', ['f2'], T0); // meets the reserve of 1: before this, nothing was kept
+  assert.equal(a.kept('ff', T0, 3), 0);
+  assert.equal(a.slotSeats(T0, 3, 'ff'), 1);
+  assert.match(a.parentRefusal(1, 3, T0, 'h1') ?? '', HELD);
+  assert.match(a.admit('gizmo', 'g1', holds(1), T0) ?? '', HELD);
+  const why = a.admit('ff', 'f3', holds(1), T0) ?? '';
+  assert.match(why, HELD);
+  assert.ok(why.includes(ADMISSION_TAG), 'it goes back to the queue');
+  assert.equal(a.admit('ff', 'f1', holds(1), T0), undefined);
+  assert.match(a.parentRefusal(1, 3, T0, 'h1') ?? '', /every project's together \(its total 3\)/, 'never over the limit');
+  assert.match(a.admit('ff', 'f4', holds(0), T0 + 1) ?? 'admitted', /admitted/, 'mid-turn it needs no second place');
+});
+
+test('w11648: the holder is refused at the full limit, and the next free place is its own', () => {
+  const a = seated();
+  const later = T0 + ADMISSION.SLOT_SEAT_MS - 1;
+  assert.match(a.admit('ff', 'f1', holds(3), later) ?? '', /its total 3/);
+  const after = later + ADMISSION.SLOT_SEAT_MS;
+  assert.match(a.parentRefusal(2, 3, after, 'h1') ?? '', HELD);
+  assert.equal(a.admit('ff', 'f1', holds(2), after), undefined);
+});
+
+test('w11648: a holder that waits long keeps no place, and its last turn counts from its end', () => {
+  const a = seated();
+  a.report('ff', ['f1', 'f2'], T0 + 60 * MIN);
+  a.report('ff', ['f2'], T0 + 90 * MIN);
+  assert.match(a.parentRefusal(1, 3, T0 + 99 * MIN, 'h1') ?? '', HELD);
+  assert.equal(a.parentRefusal(1, 3, T0 + 101 * MIN, 'h1'), undefined);
+});
+
+test('w11648: the main daemon\'s own holder has its place too, before a project\'s reserve', () => {
+  const a = seated({ session: 'h9', project: undefined });
+  assert.match(a.admit('ff', 'f1', holds(2), T0) ?? '', HELD);
+  assert.equal(a.parentRefusal(2, 3, T0, 'h9'), undefined);
+  assert.equal(seated({ session: 'h9', project: undefined, midTurn: true }).admit('ff', 'f1', holds(2), T0), undefined);
+});
+
+test('w11648: a project at one under its cap leaves that for its slot\'s holder', () => {
+  const a = seated();
+  a.set('ff', { cap: 2, reserve: 1 });
+  a.report('ff', ['f2'], T0);
+  assert.match(a.admit('ff', 'f3', holds(0), T0) ?? '', /its cap 2\); the last free place is kept/);
+  assert.equal(a.admit('ff', 'f1', holds(0), T0), undefined);
+});
+
+test('w11648: the last place of a computer is never kept for a holder, nor any without the setting', () => {
+  assert.equal(seated().slotSeats(T0, 1), 0);
+  assert.equal(admission(true).slotSeats(T0, 3), 0);
+});
+
+test('w11648: a holder\'s place under memory pressure, without the setting, or with its project gone: none', () => {
+  let pressure: 'warn' | undefined;
+  let steady = true;
+  const child = { rec: { project: 'ff', cap: 2, reserve: 1 } as { project: string; leaving?: unknown }, attempts: 0, endedAt: 0, proc: {} as unknown };
+  const kids = new ChildDaemons({ cfg: {}, appDir: 'nowhere', script: '', nodeArgs: [], version: '', holds: () => holds(0, pressure ? { pressure } : {}), send: () => undefined, log: () => undefined, steady: () => steady, slotHolders: () => [{ session: 'f1', project: 'ff', takenAt: T0 }], now: () => T0 } as unknown as ConstructorParameters<typeof ChildDaemons>[0]);
+  (kids as unknown as { children: Map<string, unknown> }).children.set('ff', child);
+  kids.admission.set('ff', { cap: 2, reserve: 1 });
+  kids.admission.report('ff', ['f2'], T0);
+  assert.equal(kids.occupancy()[0]!.kept, 1, 'the portals are told');
+  pressure = 'warn';
+  assert.equal(kids.admission.slotSeats(T0, 3), 0);
+  pressure = undefined;
+  steady = false;
+  assert.equal(kids.admission.slotSeats(T0, 3), 0);
+  steady = true;
+  child.proc = undefined;
+  assert.equal(kids.admission.slotSeats(T0, 3), 0);
+});
+
+test('w11648: whose worker holds a slot is the label of the take that gave it', () => {
+  const at = new Date(T0).toISOString();
+  assert.deepEqual(slotHoldersOf([{ holder: 'a', takenAt: at, label: { session: 'a', scope: 'ff' } }, { holder: 'b', takenAt: at, label: { session: 'a', scope: 'ff' } }, { holder: 'c', label: { session: 'c', scope: 'hub' } }, {}], new Set(['b'])), [
+    { session: 'a', takenAt: T0, project: 'ff' },
+    { session: 'b', takenAt: T0, midTurn: true },
+    { session: 'c', takenAt: 0 },
+  ]);
+});
+
+test('w11648: a take that got another worker\'s slot says for the log who lost it and why', () => {
+  const why = 'held by 9c1d2384, stopped, unused for 6 min while another worker asks for a slot and none is free';
+  assert.deepEqual(lostSlotLines(`ffu-slot: note\nffu-slot: took slot1 (last on w1-x): ${why}\nffu-slot: slot1 is ready\n`), [`took slot1 (last on w1-x): ${why}`]);
+  assert.deepEqual(lostSlotLines('ffu-slot: took slot1: released\nffu-slot: took slot2 (last on b): yours\n'), []);
 });
 
 test('w11648: a project\'s place outlasts a restart of its daemon by 5 minutes, and a leaving one keeps none', () => {

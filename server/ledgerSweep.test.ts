@@ -19,6 +19,9 @@ import { doneOf } from './work.ts';
 import { mayErase } from './saidDone.ts';
 import { FINDING_CHARS, recordFinding } from './findings.ts';
 import { useFakeVault } from './testVault.ts';
+import { takeCellNumbers } from './portalNumbers.ts';
+import { usedTwice } from './requestNumbers.ts';
+import { setupOnMachine } from './orchestratorsTestKit.ts';
 import { W1829_AT, W1829_MERGES, W1829_PORTAL, W1829_PRS, W1829_REQUEST, W1829_WORKER } from './ledgerSweep.fixtures.ts';
 
 // Every Claude process runs on a vault token (w1078): these tests start orchestrators, workers or standing agents.
@@ -2525,4 +2528,127 @@ test('w11194: a turn that says DONE is kept on the session for its temp folder; 
   w7.status = 'done';
   store.putWork(w7);
   assert.equal(may('s7'), false, 'closed again by hand: the DONE before the reopen no longer counts');
+});
+
+/** w11742: a portal's place among the ledgers, as its config says it, and the numbers both ledgers used (w11590). */
+const FF_NUMBERS = { from: 100_000, to: 199_999, both: { above: 11_499, upTo: 11_548 } };
+const asCell = (cfg: Config, project = 'final-factory') => void ((cfg as { cellMode?: unknown }).cellMode = { project });
+const asHub = (cfg: Config, store: Store) => {
+  (cfg as { hub?: unknown }).hub = { finalFactoryCell: true };
+  store.numberRule = { taken: () => [FF_NUMBERS] };
+  store.usedTwice = (id) => usedTwice(id, FF_NUMBERS.both, false);
+};
+/** Final-Factory/ff-factory#2912 as it was: made for the main portal's w11540. */
+const PR2912 = { repo: APP, url: `https://github.com/${APP}/pull/2912`, title: 'fffctl cell status shows own memory apart from file cache (w11540)', body: 'What it does.\n\nRequest: w11540', head: 'w11540-status-own-memory' };
+
+test("w11742: w11540 as it happened: held, never started, one merged PR of the other ledger's w11540, then released: it stays open and is placed", async (t) => {
+  const k = await setupOnMachine(t);
+  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+  k.store.workSeq = 11_539;
+  await k.call(k.chat(BEN).info, 'request_work', { title: 'Clean up the old asset path', brief: 'Remove the deprecated duplicate asset loader.' });
+  await k.call(k.dispatcher().info, 'decide_work', { id: 'w11540', action: 'block', note: 'Held.', blocker: { kind: 'lock', ref: 'lothsahn-go', what: 'lothsahn says when' } });
+  const w = () => k.store.work.get('w11540')!;
+  assert.deepEqual([w().status, w().blocked?.kind, w().sessionIds.length], ['blocked', 'lock', 0], JSON.stringify(w()));
+
+  // The portal is Final Factory's own, and #2912 merged after the request was filed.
+  const cfg = { ...k.cfg, cellMode: { project: 'final-factory' } } as unknown as Config;
+  takeCellNumbers(k.store, FF_NUMBERS, true);
+  const merged: PrRecord = { ...PR2912, number: 2912, base: 'main', state: 'merged', createdAt: at(1), mergedAt: at(36), sha: '7'.repeat(40) };
+  const sweep = new LedgerSweep({ cfg, store: k.store, orchestrators: k.o, repos: async () => [REPO, APP], prs: async () => [merged], viewPr: async () => undefined, resume: () => undefined, limitsClear: () => true, appRepo: async () => APP, portalSha: () => undefined, daemons: () => [], contains: async () => undefined, now: () => Date.now() + 60 * 60_000 });
+  t.after(() => sweep.close());
+  assert.deepEqual(await sweep.checkPrs(), []);
+  assert.equal(w().status, 'blocked', 'held');
+
+  k.cfg.orchestrator.autoDispatch = 'live';
+  k.o.unblock('w11540', 'lothsahn said go');
+  assert.deepEqual(await sweep.checkPrs(), [], 'released: not closed');
+  await until('a worker on w11540', () => w().status === 'active' && w().sessionIds.length === 1);
+  assert.deepEqual([w().autoClosed, w().prs], [undefined, undefined]);
+});
+
+test("w11742: a number both ledgers used counts only in the PR's own ledger, unless this request's own worker opened the PR", async (t) => {
+  const { store, sweep, world, request, worker, pr, opened, get, cfg } = setup(t);
+  asCell(cfg);
+  takeCellNumbers(store, FF_NUMBERS, true);
+  world.prs = [
+    pr(2912, PR2912),
+    pr(31, { repo: APP, title: 'A page (w11541)' }),
+    pr(12, { body: 'Request: w11542' }),
+    pr(33, { repo: APP, body: 'Request: w11499' }),
+    pr(34, { repo: APP, body: 'Request: w100001' }),
+    pr(35, { body: 'Request: w11543' }),
+  ];
+  const app = { repo: APP, state: 'open' as const, via: 'line' as const };
+  // The other ledger's PRs, one already stored on it: the link goes, and the request's own PR still closes it.
+  request('w11540', { prs: [{ ...app, number: 2912 }] });
+  request('w11541');
+  request('w11542', { prs: [{ ...app, number: 90 }] });
+  request('w11499');
+  request('w100001');
+  worker('s1');
+  request('w11543', { sessionIds: ['s1'] });
+  assert.deepEqual((await sweep.checkPrs()).sort(), ['w100001', 'w11499', 'w11542'], 'its own repo, or a number only one ledger used: a PR that names it closes it, with no worker too');
+  assert.equal(get('w11540').prs, undefined);
+  assert.match(get('w11540').log.join('\n'), /no longer linked: Final-Factory\/ff-factory#2912, which names another ledger's w11540/);
+  assert.equal(get('w11541').prs, undefined, 'nor by its title');
+  assert.deepEqual(get('w11542').prs!.map((p) => p.number), [12], "another ledger's open PR holds nothing open");
+  assert.deepEqual(get('w11543').prs!.map((p) => p.number), [35]);
+});
+
+test("w11742: a worker's own PR in the other ledger's repo still counts", async (t) => {
+  const { store, dir, sweep, world, request, worker, pr, get, cfg } = setup(t);
+  asCell(cfg);
+  takeCellNumbers(store, FF_NUMBERS, true);
+  worker('s1', { lastResult: 'Merged.\n\nDONE: w11540', lastResultAt: ago(39) });
+  request('w11540', { sessionIds: ['s1'] });
+  world.prs = [pr(2912, PR2912)];
+  const lines = [
+    { seq: 1, t: ago(50), kind: 'tool_use', toolUseId: 'a', name: 'Bash', input: { command: 'gh pr create --fill' } },
+    { seq: 2, t: ago(50), kind: 'tool_result', toolUseId: 'a', isError: false, text: PR2912.url },
+  ];
+  fs.mkdirSync(path.join(dir, 'transcripts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcripts', 's1.jsonl'), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+  assert.deepEqual(await sweep.checkPrs(), ['w11540']);
+  assert.deepEqual(get('w11540').prs!.map((p) => p.number), [2912]);
+});
+
+test("w11746: a worker's own PR opened with ff-pr push in the other ledger's repo counts too", async (t) => {
+  const { store, dir, sweep, world, request, worker, pr, get, cfg } = setup(t);
+  asCell(cfg);
+  takeCellNumbers(store, FF_NUMBERS, true);
+  worker('s1', { lastResult: 'Merged.\n\nDONE: w11540', lastResultAt: ago(39) });
+  request('w11540', { sessionIds: ['s1'] });
+  world.prs = [pr(2912, PR2912)];
+  const lines = [
+    { seq: 1, t: ago(50), kind: 'tool_use', toolUseId: 'a', name: 'Bash', input: { command: 'ff-pr push --base main --title x --body-file b.md' } },
+    { seq: 2, t: ago(50), kind: 'tool_result', toolUseId: 'a', isError: false, text: `ff-pr: opened ${PR2912.url}` },
+  ];
+  fs.mkdirSync(path.join(dir, 'transcripts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcripts', 's1.jsonl'), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+  assert.deepEqual(await sweep.checkPrs(), ['w11540']);
+  assert.deepEqual(get('w11540').prs!.map((p) => p.number), [2912]);
+});
+
+test("w11742: the main portal's w11540 is not closed by a game PR that names Final Factory's", async (t) => {
+  const { store, sweep, world, request, pr, get, cfg } = setup(t);
+  asHub(cfg, store);
+  request('w11540');
+  request('w11600');
+  world.prs = [pr(7001, { title: 'Audit fixes (w11540)', body: 'Request: w11540' }), pr(7002, { body: 'Request: w11600' })];
+  assert.deepEqual(await sweep.checkPrs(), ['w11600']);
+  assert.equal(get('w11540').status, 'active');
+  world.prs.push(pr(2912, PR2912));
+  assert.deepEqual(await sweep.checkPrs(), ['w11540'], 'its own PR closes it');
+});
+
+test("w11742: a project's portal decides on this app's PRs only once it knows its numbers", async (t) => {
+  const { store, sweep, world, request, pr, cfg } = setup(t);
+  asCell(cfg, 'lens-scout');
+  request('w10');
+  request('w200001');
+  request('w12');
+  world.prs = [pr(41, { repo: APP, body: 'Request: w10' }), pr(42, { repo: APP, body: 'Request: w200001' }), pr(43, { body: 'Request: w12' })];
+  assert.deepEqual(await sweep.checkPrs(), ['w12'], "its own repo's PR needs no numbers");
+  takeCellNumbers(store, { from: 200_000, to: 299_999 }, false);
+  assert.deepEqual(await sweep.checkPrs(), ['w200001'], 'w10 is the main portal’s number too');
 });

@@ -4,7 +4,7 @@ import { childFenceFile, type ChildFence } from './childFence.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FromDaemon, ProjectOccupancy } from '../server/machineProtocol.ts';
-import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type ChildReportReply, type LeavingRun, type MachineHolds } from './childAdmission.ts';
+import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildReport, type ChildReportReply, type LeavingRun, type MachineHolds, type SlotHolder } from './childAdmission.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
 import { generationPath, writeJsonDurable } from '../server/durable.ts';
@@ -261,7 +261,7 @@ const PATH_KEY = /^path$/i;
 /** The computer's own GitHub login as gh reads it from the environment: never a project's (w11548). */
 const GITHUB_TOKEN_VAR = /^(GH|GITHUB)(_ENTERPRISE)?_TOKEN$/i;
 /** The computer's own switches, which its project daemons follow too: `off` in the parent's daemon.json must hold for all (w11147). */
-const MACHINE_SWITCH = /^FF_ABANDONED_GIT(_FILES)?$/i;
+const MACHINE_SWITCH = /^FF_ABANDONED_GIT(_FILES|_DAYS)?$/i;
 const SHARED_ROOT_STRIP = /^(FF_APP_DIR|FF_DAEMON_RPC|FF_DAEMON_TOKEN|FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_CLEANUP_FACTS|FF_DAEMON_SCOPE|TMP|TEMP|TMPDIR)$/i;
 
 /**
@@ -339,6 +339,8 @@ export interface ChildDaemonsDeps {
   holds(): MachineHolds;
   /** w11648: whether this computer keeps each running child's reserve at all times (the pool's steadyFfu). */
   steady?(): boolean;
+  /** w11648: who holds this computer's ffu build slots. */
+  slotHolders?(): SlotHolder[];
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
@@ -426,7 +428,11 @@ function moveSandboxList(from: string, to: string, fresh: boolean): { moved: boo
 
 /** The parent's children: assign, unassign, keep running, and admission over them. */
 export class ChildDaemons {
-  readonly admission = new Admission((project) => !!this.d.steady?.() && this.keepsPlaces(project));
+  readonly admission = new Admission(
+    (project) => !!this.d.steady?.() && this.keepsPlaces(project),
+    // w11648: a holder whose child is leaving or gone starts nothing, so no place waits for it
+    () => (this.d.steady?.() && !this.d.holds().pressure ? (this.d.slotHolders?.() ?? []).filter((h) => !h.project || this.keepsPlaces(h.project)) : []),
+  );
   private readonly children = new Map<string, Child>();
   private server?: { url: string; close(): Promise<void> };
   private serving?: Promise<void>;
@@ -600,7 +606,8 @@ export class ChildDaemons {
   occupancy(): ProjectOccupancy[] {
     const now = this.now();
     return [...this.children.values()].map((c) => {
-      const kept = this.admission.kept(c.rec.project, now, this.d.holds().total);
+      const total = this.d.holds().total;
+      const kept = Math.max(this.admission.kept(c.rec.project, now, total), this.admission.slotSeats(now, total, c.rec.project)); // w11648
       return {
         project: c.rec.project,
         workers: this.admission.used(c.rec.project, now),

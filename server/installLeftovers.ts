@@ -22,7 +22,7 @@ import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
 import { PLAYER_CACHE_ENTRY } from '../machine/playerCache.ts';
 import { redactTokenShapes } from '../shared/secretShapes.ts';
 import { unsavedFiles } from '../machine/closedTempUnsaved.ts';
-import { cargoParts, savedInBuildWhy } from './savedInBuild.ts';
+import { cargoParts, PLAYER_BUILD_RULES, savedInBuildWhy, savedWithPlayersWhy } from './savedInBuild.ts';
 
 /**
  * Leftovers inside the install folder (w899, docs/self-recovery.md "Install-folder leftovers"): what w876 had to remove
@@ -278,7 +278,7 @@ export interface InstallLeftoverSettings {
    * would take. 'off': those two alone (daemon.json `playerCacheMode`).
    */
   playerCacheMode: 'off' | 'warn' | 'on';
-  /** w11175: the small leavings (smallLeavings.ts). 'warn' (the default): listed, nothing goes; 'on': they go; 'off': not looked at (daemon.json `smallLeavingsMode`). */
+  /** w11175, w11366: the small leavings (smallLeavings.ts). 'on' (the daemon default everywhere except m5): they go; 'warn' (the default for callers that say nothing and on m5 under Ben's hold): listed, nothing goes; 'off': not looked at (daemon.json `smallLeavingsMode`). */
   smallLeavingsMode: 'off' | 'warn' | 'on';
 }
 
@@ -355,8 +355,8 @@ export function runnerFirstSettings(cfg: { id?: string; runnerFirstMode?: unknow
     oldToolsMode: cfg.oldToolsMode === undefined ? 'on' : ['off', 'warn', 'on'].includes(cfg.oldToolsMode as string) ? cfg.oldToolsMode : 'warn',
     // w11176, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
     playerCacheMode: defaultOnExceptM5(cfg.playerCacheMode),
-    // w11175: warn until switched on; a mistyped value warns.
-    smallLeavingsMode: cfg.smallLeavingsMode === 'off' || cfg.smallLeavingsMode === 'warn' || cfg.smallLeavingsMode === 'on' ? cfg.smallLeavingsMode : 'warn',
+    // w11175, w11366: on by default everywhere except m5 (Ben's hold stays warn) after LothDesktop's verified 2026-12-25 passes; a mistyped value warns.
+    smallLeavingsMode: defaultOnExceptM5(cfg.smallLeavingsMode),
   });
 }
 
@@ -380,11 +380,12 @@ export function playerCacheModeLine(cfg: { id?: string; playerCacheMode?: unknow
   return `cached players by the rule ff-leftovers shares: ${mode}${said} (w11176)`;
 }
 
-/** The daemon's start line for smallLeavingsMode (w11175), so a person sees a daemon.json switch took. */
-export function smallLeavingsModeLine(cfg: { smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
+/** The daemon's start line for smallLeavingsMode (w11175, w11366), so a person sees a daemon.json switch took. */
+export function smallLeavingsModeLine(cfg: { id?: string; smallLeavingsMode?: unknown }, platform: NodeJS.Platform = process.platform): string {
   const v = cfg.smallLeavingsMode;
   const mode = runnerFirstSettings(cfg, platform).smallLeavingsMode;
-  const said = v === undefined ? ' (the default)' : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
+  const m5 = typeof cfg.id === 'string' && cfg.id.trim().toLowerCase() === 'm5';
+  const said = v === undefined ? (m5 ? " (the default on m5: Ben's hold)" : ' (the default)') : v === mode ? ' (daemon.json smallLeavingsMode)' : ` (daemon.json smallLeavingsMode ${JSON.stringify(v)} is not "on", "warn" or "off")`;
   return `small leavings of gone sandboxes, tools and runs: ${mode}${said} (w11175)`;
 }
 
@@ -2044,7 +2045,9 @@ export async function planInstallLeftovers(o: {
   };
   const take = async (p: string, base: string, rule: string, why: string, untouchedMs: number | undefined, anyRepo = false) => {
     if (items.has(p)) return;
-    const b = await blocked(p, base, untouchedMs, anyRepo);
+    let b: { why: string; list: boolean } | undefined = await blocked(p, base, untouchedMs, anyRepo);
+    const saved = !b && PLAYER_BUILD_RULES.has(rule) ? await savedWithPlayersWhy(p) : undefined;
+    if (saved) b = { why: saved, list: true };
     if (!b) items.set(p, { path: p, rule, why, base, ...(rule === 'ffu-runner-work' ? { runner: base } : {}) });
     else if (b.list) listed.set(p, b.why);
   };
@@ -3104,6 +3107,11 @@ export async function planInstallLeftovers(o: {
         const newest = await newestTopWrite(p);
         if (!newest || newest > now - s.cicdBuildDays * DAY) continue;
         if (await touchedSince(p, now - s.cicdBuildDays * DAY)) continue;
+        const saved = await savedWithPlayersWhy(p);
+        if (saved) {
+          listed.set(p, saved);
+          continue;
+        }
         const why = `an old git-ignored cicd/builds entry (${e.name}) untouched for ${s.cicdBuildDays} days (w9542/w9544)`;
         if (s.deadLeftoversMode === 'warn') listed.set(p, `warn-only (deadLeftoversMode warn, w9544): would take ${why}`);
         else items.set(p, { path: p, rule: 'sandbox-cicd-builds', why, base: sb });
@@ -3354,7 +3362,7 @@ export async function planInstallLeftovers(o: {
 
   // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
   if (s.smallLeavingsMode !== 'off') {
-    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.timedBusy, timedSent: o.timedSent };
+    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.childSlots ? undefined : o.timedBusy, timedSent: o.timedSent };
     for (const l of await smallLeavings(ask)) {
       if (items.has(l.path)) continue;
       // A link has nothing of its own to judge; what it leads to is not looked at.

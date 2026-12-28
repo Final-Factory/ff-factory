@@ -5175,10 +5175,18 @@ export function ffuSlotRpcHandler(o: FfuSlotRpcDeps): RpcHandler {
       }
       if (line) o.log(`ffu slots: ${a.slot} for ${c.session} in ${c.sandbox}: ${line}`);
     }
+    for (const l of lostSlotLines(a.say)) o.log(`ffu slots: ${c.session} ${l}`);
     o.log(`ffu slots: ${argv.join(' ')} for ${c.session} in ${c.sandbox}: exit ${code}${a.slot ? `, ${a.slot}` : ''}${signal?.aborted ? ' (the caller hung up)' : ''}${code !== 0 && a.say.trim() ? `: ${sayTail(a.say)}` : ''}`);
     return { code, ...(a.slot ? { slot: a.slot } : {}), say: a.say };
   };
 }
+
+/**
+ * w11648: the lines of a take that got a slot another worker held, for the daemon's log: who lost it, and why. Only the sweep's were
+ * logged, so on m3 (2026-12-27 23:03Z) a worker lost the one slot to the next one's take and the log said nothing.
+ */
+export const lostSlotLines = (say: string): string[] =>
+  say.split(/\r?\n/).flatMap((l) => (/^ffu-slot: took slot\d+.*?: held by /.test(l) ? [sayTail(l)] : []));
 
 /** w11648: why a command failed, for the daemon's log: the last line it told the worker, plain, and cut between words (the log redacts whole secrets only). */
 export function sayTail(say: string): string {

@@ -73,7 +73,9 @@ const TAIL_CHUNK = 64 * 1024;
 const LAST_LINES = 4;
 
 /** A transcript's events from its text: the last `limit` lines when given; a line that does not parse (torn by a crash) is skipped. */
-/** What a `gh pr create` call printed, and when (Store.prCreateResults). */
+/** What `ff-pr push` prints for a pull request it opened itself, never for one it only pushed to (machine/prFlow.ts, w11746). */
+const FF_PR_OPENED = /^ff-pr: opened https:\/\/\S+\/pull\/\d+[ \t\r]*$/gm;
+/** What a call that opened a pull request printed, and when (Store.prCreateResults). */
 export interface PrCreateResult {
   at: string;
   text: string;
@@ -1123,7 +1125,7 @@ export class Store {
   }
 
   /**
-   * The results of the `gh pr create` calls a session made (w340's "opened by its own worker"), read from its transcript in pieces and
+   * The results of the `gh pr create` calls a session made, and the PRs its `ff-pr push` calls opened (w11746) (w340's "opened by its own worker"), read from its transcript in pieces and
    * remembered with where the read stopped, so the next ask reads only what was appended since (w2026). The ledger sweep asked this
    * of every open request's workers and of every auto-closed request's, every five minutes and two minutes after each start, by
    * reading the last 2,000 or 100,000 lines of each transcript whole and synchronously: tens of seconds of a held event loop on
@@ -1149,13 +1151,13 @@ export class Store {
     let c = this.prScans.get(sessionId);
     if (c && c.file === file && c.size === st.size && c.mtimeMs === st.mtimeMs) return c.results;
     // a new file, a compressed one (it never grows), one that shrank or was rewritten (amend): read from the start
-    if (!c || c.file !== file || gz || st.size < c.offset) c = { file, size: 0, mtimeMs: 0, offset: 0, created: new Set(), results: [] };
+    if (!c || c.file !== file || gz || st.size < c.offset) c = { file, size: 0, mtimeMs: 0, offset: 0, created: new Map(), results: [] };
     const raw = fs.createReadStream(file, { start: gz ? 0 : c.offset, highWaterMark: 1024 * 1024 });
     const stream = gz ? raw.pipe(zlib.createGunzip()) : raw;
     let offset = c.offset;
     let rest = Buffer.alloc(0);
     const line = (text: string) => {
-      const create = text.includes('"kind":"tool_use"') && text.includes('create') && text.includes('gh');
+      const create = text.includes('"kind":"tool_use"') && ((text.includes('create') && text.includes('gh')) || text.includes('ff-pr'));
       const result = !create && text.includes('"kind":"tool_result"') && text.includes('/pull/');
       if (!create && !result) return;
       let e: TranscriptEvent;
@@ -1164,8 +1166,17 @@ export class Store {
       } catch {
         return; // a torn line after a crash
       }
-      if (e.kind === 'tool_use' && /bash/i.test(e.name) && /\bgh\s+pr\s+create\b/.test(String((e.input as { command?: unknown } | null)?.command ?? ''))) c.created.add(e.toolUseId);
-      else if (e.kind === 'tool_result' && c.created.has(e.toolUseId)) c.results.push({ at: e.t, text: e.text, isError: !!e.isError });
+      if (e.kind === 'tool_use' && /bash|powershell/i.test(e.name)) {
+        const command = String((e.input as { command?: unknown } | null)?.command ?? '');
+        if (/\bgh\s+pr\s+create\b/.test(command)) c.created.set(e.toolUseId, 'gh');
+        else if (/\bff-pr(?:\.cmd)?["']?\s+push\b/.test(command)) c.created.set(e.toolUseId, 'ff-pr');
+      } else if (e.kind === 'tool_result') {
+        const by = c.created.get(e.toolUseId);
+        if (by === 'gh') c.results.push({ at: e.t, text: e.text, isError: !!e.isError });
+        // Its line says it opened the PR, so a later step's failure (exit 1) does not undo that.
+        const opened = by === 'ff-pr' ? e.text.match(FF_PR_OPENED) : null;
+        if (opened) c.results.push({ at: e.t, text: opened.join('\n'), isError: false });
+      }
     };
     try {
       for await (const chunk of stream as AsyncIterable<Buffer>) {
@@ -1329,7 +1340,7 @@ export class Store {
   }
 
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */
-  private readonly prScans = new Map<string, { file: string; size: number; mtimeMs: number; offset: number; created: Set<string>; results: PrCreateResult[] }>();
+  private readonly prScans = new Map<string, { file: string; size: number; mtimeMs: number; offset: number; created: Map<string, 'gh' | 'ff-pr'>; results: PrCreateResult[] }>();
 
   /**
    * Append one event line, off the event loop and in order (w11167: on BEAST one file call held a portal for 90 s). The write lane

@@ -610,6 +610,8 @@ if g 'sudo fffctl apikey list' | matches '^ci-k2 '; then fail "a key was minted 
 # Its Claude credential lives only in claude's memory: Yama keeps the commands it runs from reading their parent's.
 [ "$(g 'cat /proc/sys/kernel/yama/ptrace_scope')" -ge 1 ] || fail "Yama's ptrace_scope is 0: a worker's command could read claude's memory"
 g 'test -x /usr/local/lib/fff/ops/claude && test -s /usr/local/lib/fff/ops/claude.version' || fail "fff-ops-sync did not give the worker its Claude Code"
+# Its Antigravity CLI (w11734): the release's pinned version, owned by root.
+g 'test "$(stat -c %U:%a /usr/local/lib/fff/ops/agy)" = root:755 && test -s /usr/local/lib/fff/ops/agy.version' || fail "fff-ops-agy did not give the worker its Antigravity CLI"
 cat >/tmp/fff-ops-sock.js <<'EOF'
 const net = require('node:net');
 const fs = require('node:fs');

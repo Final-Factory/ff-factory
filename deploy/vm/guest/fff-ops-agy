@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# fff-ops-agy PINS (w11734, docs/ops-worker.md): the orchestration worker's own Antigravity CLI, /usr/local/lib/fff/ops/agy and
+# agy.version, as root owns them. PINS is the release's server/uvGhPin.ts, whose PINNED_AGY names the version, the download
+# and its SHA-256: the one pin the portal and the machines use. install.sh runs it, so each fffctl update brings the
+# release's version. Nothing is downloaded when that version is there. Any failure leaves the old files as they are and
+# exits 1: the portal reads agy.version, and runs the worker on Claude Code while it is not the version it pins.
+set -o errexit -o nounset -o pipefail
+umask 022
+OPS_LIB=${OPS_LIB:-/usr/local/lib/fff/ops}
+die() {
+  echo "fff-ops-agy: $*" >&2
+  exit 1
+}
+[ $# -eq 1 ] && [ -r "$1" ] || die "usage: fff-ops-agy <release>/server/uvGhPin.ts"
+case ${FFF_OPS_AGY_ARCH:-$(uname -m)} in
+  x86_64) arch=linux-x64 ;;
+  aarch64 | arm64) arch=linux-arm64 ;;
+  *) die "no Antigravity CLI for this processor ($(uname -m))" ;;
+esac
+pins=$(sed -n '/^export const PINNED_AGY\b/,/^};/p' "$1")
+version=$(printf '%s\n' "$pins" | sed -n "s/^  version: '\([0-9.]*\)',$/\1/p")
+base=$(printf '%s\n' "$pins" | sed -n "s/^  base: '\(https:[^']*\)',$/\1/p")
+asset=$(printf '%s\n' "$pins" | grep -F "'$arch':" || true)
+file=$(printf '%s\n' "$asset" | sed -n "s/.*file: '\([A-Za-z0-9_.-]*\)'.*/\1/p")
+sha=$(printf '%s\n' "$asset" | sed -n "s/.*sha256: '\([0-9a-f]\{64\}\)'.*/\1/p")
+if [ -z "$version" ] || [ -z "$base" ] || [ -z "$file" ] || [ -z "$sha" ]; then die "cannot read PINNED_AGY for $arch in $1"; fi
+if [ -x "$OPS_LIB/agy" ] && [ "$(cat "$OPS_LIB/agy.version" 2>/dev/null || true)" = "$version" ]; then exit 0; fi
+install -d -m 0755 "$OPS_LIB"
+tmp=$(mktemp -d "$OPS_LIB/.agy.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL --proto '=https' --retry 3 --connect-timeout 20 --max-time 600 -o "$tmp/agy.tar.gz" "$base/$file" || die "the download of $base/$file failed"
+printf '%s  %s\n' "$sha" "$tmp/agy.tar.gz" | sha256sum -c --status || die "$file is not the pinned file (SHA-256 differs)"
+tar -xzf "$tmp/agy.tar.gz" -C "$tmp" --no-same-owner antigravity || die "$file holds no antigravity"
+if [ ! -f "$tmp/antigravity" ] || [ -L "$tmp/antigravity" ]; then die "$file's antigravity is not a plain file"; fi
+chmod 0755 "$tmp/antigravity"
+printf '%s\n' "$version" >"$tmp/agy.version"
+chmod 0644 "$tmp/agy.version"
+# The version last, and gone while the binary changes: a stop in between reads as "not there", never as the wrong version.
+rm -f "$OPS_LIB/agy.version"
+mv -f "$tmp/antigravity" "$OPS_LIB/agy"
+mv -f "$tmp/agy.version" "$OPS_LIB/agy.version"
+echo "fff-ops-agy: Antigravity CLI $version installed for the orchestration worker"

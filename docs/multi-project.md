@@ -322,7 +322,10 @@ attachment is written, always hold. The table is what `on` gives:
   - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
     (`workersReach`) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
     minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:
-    `openSync` and `createWriteStream` are refused there, and said once in the log.
+    `openSync` and `createWriteStream` are refused there, and said once in the log. Where the runs write is remembered and
+    looked at again every ten seconds off the event loop (machine/diskLook.ts, w11743); where the call's own path really
+    leads is asked anew each time, off the loop too for a call that answers later (`fs.promises`, a callback). A `*Sync`
+    call and `createWriteStream` still ask in place, so on a slow disk prefer the others.
   - *What such a program is given:* a node gets a short list of plain variables and nothing else. `git` loses every variable
     whose name looks like a credential's, the daemon's own token first, since a program planted in a clone inherits them. It
     keeps the GitHub login it fetches with, which a run that is lent one has itself.
@@ -985,6 +988,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     `.ff-workers`; `label` (with the session it is for) on an ffu slot in `slots.json`; and `.ff-owner.json` in a worker's temp
     folder. Nothing acts on it yet. No label means "not known", never the hub's: older code writes none and drops the one in a
     note it rewrites, and what is not known is kept. A worker can write the last two, so they are a hint, never a permission.
+  - **Whose what has no label is** (w11567, `machine/ownerRecord.ts`): an agent from before the labels, one whose host folder is
+    gone, and every light folder. Each daemon writes its own down in `owners.json` in its app folder, which no worker can write
+    to: at its start every agent in its hosts folder, then each agent it starts, a light folder when it makes one, and every 15 s
+    all its light folders (on a root it shares, those it made). An agent two scopes claim counts as nobody's. An agent not seen for 60 days leaves it. What is asked
+    of an agent (`machine/door.ts`) goes by its label, else by this record; of a light folder or a file in it, by this record.
 - **The parent:** `machine/childDaemons.ts`. It writes `<parent of root>/ff-<id>/daemon/daemon.json` (`childConfig`) and
   the credential, in a secrets folder locked to the owner (icacls on Windows, 0700 elsewhere). It keeps
   `daemon/children.json` (no tokens), and it starts `node <its app folder>/machine/daemon.ts <that config>`. The child's
@@ -1035,6 +1043,9 @@ the page used to show a login form for it, a second sign-in that could not work.
     question for the whole computer reads all of them and fails closed: not welcomed until every portal said so, owners not known
     until every portal sent them, no worker a stranger or removed while any portal lists it. A daemon has one portal today and
     refuses a second; a step that has not been told which portal it means throws with several.
+    Its workers' priorities, its bar on heavy work and its hold on game players (`bench_priorities`) are in that record too, and are
+    put together as for two daemons on one root (`machine/sharedBench.ts`): a hold either sets holds for the computer. Of
+    `personPlay` only the main portal's counts.
   - **One id is one worker** (w11567, `idTaken`): a worker's id is eight characters its portal draws, and its host folder, temp
     folder, notes and slots go by it alone. So that they need no new names, a start is refused when another portal of the same
     daemon has a worker of that id (about one pair in four billion); that message fails with words to start a new worker. While
@@ -1050,8 +1061,10 @@ the page used to show a login form for it, a second sign-in that could not work.
     session, tool caches, git's settings, FF Factory's own), what the project's daemon.json names in `env`, and what the launch gives.
     `FF_HOST_ENV` (daemon.json `env`) is `warn` when unset: a host still gets everything, and the log says once per name what is on
     neither (`host environment: …`, never a value). `on` leaves those out for hosts started from then on, `off` looks at nothing.
-    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The daemon's own call token and
-    the computer's logins (`SSH_AUTH_SOCK` among them) are not on it.
+    A name the log shows that agents need goes on the list, or in that computer's `env`, before `on`. The computer's logins
+    (`SSH_AUTH_SOCK` among them) are not on it.
+    The daemon's own call token (`FF_DAEMON_TOKEN`, `FF_DAEMON_RPC`) is left out under every setting: each agent has its own, and a
+    worker able to read its host's environment could otherwise call as the daemon.
   - **What is masked, and whose a call is** (w11567): each project keeps its own 2,000 newest secret values, so one project's many never
     push out another's; every text is masked by all of them. The daemon's calls (`machine/daemonRpc.ts`) take one key per project
     (`RpcKeys`): the key a token was signed with says whose the caller is, and the call runs as that project's. A key file that is
@@ -1076,7 +1089,7 @@ the page used to show a login form for it, a second sign-in that could not work.
   - The child asks `/admit` before each worker start and reports its census every 15 s.
   - The parent decides against its pause, an exclusive bench ticket granted, its agent limit as the machine's total,
     each project's cap, and the reserves of projects with a start refused in the last 5 minutes (with `steadyFfu`: of every
-    running child; one takes no start in its kept place while memory pressure is `warn` or `critical`).
+    running child, and a place for the holder of an ffu build slot between its turns; no such project starts anything while memory pressure is `warn` or `critical`).
   - An admitted start holds its slot until the child counts it, or for 1 minute.
   - While it has children, the parent's own starts are counted against the same total.
   - A refusal ends `(the machine's admission)` and matches `AGENT_CAP_REFUSAL`, so the cell requeues it with the

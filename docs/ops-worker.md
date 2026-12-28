@@ -1,6 +1,6 @@
 # The orchestration worker (w597)
 
-**TL;DR:** one Claude Code session with a real shell, living in the portal VM (`fff` on Loth2400) as its own Linux
+**TL;DR:** one agent session (Claude Code or the Antigravity CLI, w11734) with a real shell, living in the portal VM (`fff` on Loth2400) as its own Linux
 account, `fff-ops`. Only Lothsahn's and Ben's own orchestrators can give it work, through their `ops_worker` tool. It
 reaches the machines over ssh with the portal's existing key, copies files to and from them with scp and sftp over that
 same ssh (w612), reads the portal's state, prints the portal's ssh key line and pins a new machine's host key
@@ -521,7 +521,7 @@ a restart. `off` leaves the header's words, as before.
 flowchart LR
   O["Lothsahn's or Ben's orchestrator<br/>ops_worker"] --> S["portal (fff)<br/>OpsWorker, opsSpawner"]
   S -- "header + stream-json<br/>/run/fff-ops/claude.sock (0600 fff)" --> U["fff-ops@.service<br/>one connection at most"]
-  U --> L["fff-ops-launch<br/>as fff-ops"] --> C["Claude Code<br/>cwd /srv/fff-ops/scratch"]
+  U --> L["fff-ops-launch<br/>as fff-ops"] --> C["Claude Code or agy<br/>cwd /srv/fff-ops/scratch"]
   C -- "ssh (sudo -u fff)" --> W1["fff-ops-ssh<br/>fixed options, pinned keys"] --> M["beast, lothdesktop, m3, m5"]
   C -- "scp, sftp (as fff-ops)" --> W3["fff-ops-scp-ssh<br/>scp's own options only"] -- "sudo -u fff, --sftp" --> W1
   C -- "fffctl (sudo)" --> W2["fff-ops-priv<br/>status, units, logs, credential issue"]
@@ -554,6 +554,42 @@ process of the portal: it would get the portal's account and everything that acc
    after the process exits), for up to 60 s (`OPS_SLOT`). Before this, a fresh job connected while the old process was
    still exiting, systemd dropped it, and the job failed with "Claude Code process exited with code 1" (twice on
    2026-10-07). `deploy/vm/test/fff-ops-socket.test.sh` checks it under real systemd in CI.
+
+### On Claude Code or on the Antigravity CLI (w11734)
+
+lothsahn, 2026-12-27: "Please file something so that the ops worker can run on either without bypassing the ops sandbox",
+and "The portal should be able to use either ai harness interchangeably". Both run through the same socket, unit, account,
+scratch disk, network allowlist, sudo rights and `ops-bin` wrappers, and the same `opsGuard` judges every tool call
+(denied commands, `FFFCTL_FORMS`, the read-only gate of `diagnose`), with the same MCP tools. The unit did not change.
+
+**Which one a job gets** (`Agents.opsRun`, `server/agents.ts`), at each process start, from the person whose orchestrator
+gave the job:
+
+1. Their Workers model list's pick, then its other entries, each only if their Account pool can run it. On Auto, a Claude
+   pick means `OPS_LIMITS.model`, and config `agentProvider` (`ops`, or one value for all) puts its runtime first.
+2. Then the other runtime: a pool with only Claude tokens runs Claude, one with only Google sign-ins runs Gemini.
+   `orchestrator.gemini: "off"` leaves out this step for Gemini.
+3. An open job stays on its runtime while that can run. When it cannot, the job goes on in the other one, which is told
+   that the earlier conversation is gone and what the last result was.
+4. After agy fails, jobs go to Claude for a while (`AGY_FALLBACK_MS`), unless Claude cannot run either.
+5. Nothing can run: the start fails and says why for both.
+
+**How agy runs in the sandbox:**
+
+- **Never outside it.** `opsSpawner` is marked (`markOpsSpawner`) and carries the only way to start agy for this worker.
+  `agyQuery` refuses a marked spawner without one, and never starts agy as the portal's account for it.
+- **The binary** is `/usr/local/lib/fff/ops/agy`, root's, at the version and SHA-256 of `PINNED_AGY`
+  (`server/uvGhPin.ts`). `fff-ops-agy` installs it in the guest's `install.sh`, so each `fffctl update` brings it. If the
+  download fails the update goes on, and while `agy.version` is not the pinned one the portal uses Claude only.
+- **The Google sign-in never enters the sandbox.** agy gets a sign-in file of placeholders and a proxy on 127.0.0.1
+  (`server/opsAgyProxy.ts`), which lives in the portal for one process, has a key of its own and puts the real token in
+  on the way out. It serves only the hosts and requests agy needs (the model API, the token refresh, the account's name)
+  and keeps refreshed tokens in the portal. The unit's network allowlist needs no Google address.
+- **Every tool asks.** The launcher writes agy's settings afresh with an ask rule for each kind of tool, and removes any
+  hooks, MCP servers and rules an earlier job left. The proxy takes every tool out of the model's requests except
+  `read_file`, `write_file`, `edit_file`, `run_command`, `manage_task` and the MCP tools. A call to another tool, or one
+  that ran without asking, ends the process.
+- **MCP tools** reach the portal through `fff-ops-mcp-relay`, a small stdio relay with a one-time key.
 
 ## What it may do, and what enforces it
 
@@ -589,7 +625,7 @@ process of the portal: it would get the portal's account and everything that acc
 | restart the portal on its own initiative, or on anyone's word but Lothsahn's or Ben's own (w974) | `fff-ops-priv restart` runs only with the grant the portal writes into its data folder (`ops-restart.grant`, its own file: a deploy grant does not open it, nor it a deploy) on `ops_worker restart`, which the server allows only in the person's own turn. Same rules as the deploy's grant: 15 minutes, once, removed before the restart is asked for, owned by `fff`. It takes no option (`--no-drain` and a drain time are refused) and is refused unless `machines.keepAgentsOnRestart` is on, so it is always the soft restart that leaves the machines' workers running |
 | copy the portal's secrets or keys off the VM | scp and sftp run as `fff-ops`, which cannot read `/srv/fff` (0700 `fff`) or `/etc/fff/vault.key` (root's): CI copies each of them and gets "Permission denied". `fff-ops-ssh` runs as `fff` but never sees a local path: it only carries the stream. The guard refuses those paths in an scp or sftp command (relative ones too) |
 | git, downloads, package installs, builds, interpreters | The network: the unit allows only loopback, the VM's resolvers, Anthropic's API (`160.79.104.0/23`, `2607:6bc0::/48`, [Anthropic's published inbound ranges](https://platform.claude.com/docs/en/api/ip-addresses)) and the tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). The disk: everything it can write is on a 2 GiB `noexec` file system. sudo: no `apt`. The guard refuses `git`, `curl`, `wget`, `rsync`, `apt`, `npm`, `pip`, `python`, `node` and the like, so the worker learns why at once. scp and sftp reach only what ssh reaches: the machines whose host keys are pinned, over the tailnet. They add no address to the allowlist and no nft rule: the copy is the same ssh process, as `fff`, inside the same unit |
-| print a credential | The launcher keeps the Claude credential out of its environment (fd 3). The guard refuses `env`, `printenv`, `export -p` and `/proc/*/environ`. Transcripts and the audit log redact Claude, GitHub, FFBox, machine, Tailscale, API, the portal's own `ffsb_` API keys (w1415) and private keys (`redactSecrets`) |
+| print a credential | The launcher keeps the Claude credential out of its environment (fd 3); on agy the real Google sign-in is not in the sandbox at all (w11734). The guard refuses `env`, `printenv`, `export -p` and `/proc/*/environ`. Transcripts and the audit log redact Claude, GitHub, FFBox, machine, Tailscale, API, the portal's own `ffsb_` API keys (w1415) and private keys (`redactSecrets`) |
 | be reached by anyone else | `SessionManager.send` refuses a session of kind `ops` unless the message comes through `OpsWorker` (Lothsahn's or Ben's own orchestrator) or is its own `wake_me`. That covers the dispatcher, people's chats (HTTP 403), workers, standing agents, the intake, FFBox, `/mcp` and every harness notice. `ops_worker` is in neither the dispatcher's belt nor `/mcp`'s |
 | Steam, spending money, publishing | It has no Steam login, GitHub token or Discord token in the VM, and the network fence blocks those services. On a machine, the prompt and the audit trail are the fence: see the threat notes |
 
@@ -610,7 +646,7 @@ The unit's sandbox (`fff-ops@.service`, written by `deploy/vm/guest/install.sh`)
 
 Everything `fff-ops` can write is one ext4 file system in `/var/lib/fff-ops/scratch.img`, `OPS_DISK_MB=2048` by
 default. It is mounted at `/srv/fff-ops` with `nosuid,nodev,noexec` by `fff-ops-scratch.service`. Its home, Claude
-Code's own files (`/srv/fff-ops/home/.claude`, the conversation) and its `TMPDIR` are all on it. When it is full,
+Code's and agy's own files (`/srv/fff-ops/home/.claude` and `.gemini`, the conversations) and its `TMPDIR` are all on it. When it is full,
 the worker's writes fail and the VM's own disk is untouched. CI writes 3 GB into it and checks for "No space left on
 device".
 
@@ -628,14 +664,14 @@ Fixed in `OPS_LIMITS` (`server/opsWorker.ts`), like the worker itself:
 
 | Setting | Value | Basis |
 |---|---|---|
-| model, effort | `opus`, `medium` | sourced: the game repo's CLAUDE.md drops the driver to medium "for purely operational sessions" |
-| account | **the Claude token pool of the person whose orchestrator gave it the job** (a vault token and nothing else since w1078; before, the VM's subscription token file, or with `claudeAccounts.orchestrator "vault"` (w738) that pool), picked at the start of every job by the pool rules in docs/vault.md section 4. **The pool's caps never hold it** (w1112, lothsahn 2026-10-12: "The ops worker should not hold based on tokens, just like the dispatcher"): not the 5-hour hold (`vault.pool.sessionHoldPercent`), not one at a time, not retired. With a token that passes them it takes the best one, like a worker; with none it runs on the person's token with the most room, the dispatcher's own token (its reserve) last. Only a pool whose every token is used up (at 100%, which Claude refuses) stops it, with "<person>'s Claude token pool is used up, so the orchestration worker cannot start until a token resets ..." and the reset. Before w1112 the caps held it like a worker: on 2026-10-12 at 07:30Z an `ops_worker deploy` was refused with "lothsahn's Claude token pool is held: every token is at a limit (vault-lothsahn-1: 5-hour 92% (>= 80) ...)". A caller with no vault token does not get a worker: it does not start and says why ("<person> has no Claude token in the vault … add one with sudo fffctl vault add-claude <person>"). A new job from the other person's orchestrator starts a fresh process on that person's token. | sourced: the worker works only for the two people's orchestrators. The account must be a token: the VM's claude.ai login belongs to `fff`, which `fff-ops` cannot read, so the launcher refuses with "no Claude credential" |
-| spend cap | $25 per process (the SDK's `maxBudgetUsd`, which the CLI enforces) | a guess: a runaway guard. On a vault (subscription) token, the cost is plan usage, and the dollar figure is the SDK's estimate |
+| model, effort | `opus`, `medium`; the person's Workers list picks another, Gemini too (w11734, "On Claude Code or on the Antigravity CLI") | sourced: the game repo's CLAUDE.md drops the driver to medium "for purely operational sessions" |
+| account | on agy, a Google sign-in of that person's pool; on Claude, **the Claude token pool of the person whose orchestrator gave it the job** (a vault token and nothing else since w1078; before, the VM's subscription token file, or with `claudeAccounts.orchestrator "vault"` (w738) that pool), picked at the start of every job by the pool rules in docs/vault.md section 4. **The pool's caps never hold it** (w1112, lothsahn 2026-10-12: "The ops worker should not hold based on tokens, just like the dispatcher"): not the 5-hour hold (`vault.pool.sessionHoldPercent`), not one at a time, not retired. With a token that passes them it takes the best one, like a worker; with none it runs on the person's token with the most room, the dispatcher's own token (its reserve) last. Only a pool whose every token is used up (at 100%, which Claude refuses) stops it, with "<person>'s Claude token pool is used up, so the orchestration worker cannot start until a token resets ..." and the reset. Before w1112 the caps held it like a worker: on 2026-10-12 at 07:30Z an `ops_worker deploy` was refused with "lothsahn's Claude token pool is held: every token is at a limit (vault-lothsahn-1: 5-hour 92% (>= 80) ...)". A caller with no vault token does not get a worker: it does not start and says why ("<person> has no Claude token in the vault … add one with sudo fffctl vault add-claude <person>"). A new job from the other person's orchestrator starts a fresh process on that person's token. | sourced: the worker works only for the two people's orchestrators. The account must be a token: the VM's claude.ai login belongs to `fff`, which `fff-ops` cannot read, so the launcher refuses with "no Claude credential" |
+| spend cap | $25 per process (the SDK's `maxBudgetUsd`, which the CLI enforces) | a guess: a runaway guard. On a vault (subscription) token, the cost is plan usage, and the dollar figure is the SDK's estimate. **No real cap on agy:** a Google plan's turns show US$0, so the turn, idle and process limits are what stops a runaway there |
 | idle stop | 1 hour, then the process stops and the conversation stays | sourced: the same hour idle workers get (`IDLE_REAP_MS`), the prompt cache's lifetime |
 | turn limit | 2 hours, then FF Factory interrupts the turn | a guess: an install with its waits fits, and longer waits use `wake_me` or a timer |
 | process limit | 8 hours (`RuntimeMaxSec`), enforced by systemd | a guess: a backstop if the portal's checks fail |
 | a job | 1 hour of follow-ups from the orchestrator's harness turns after a person's own turn opened it (`harnessFollowUpMs`, w5508: lothsahn, "Shorten ops workers follow up to 1 hour only"; audit w5452 finding 8: injected text in a report could steer the worker, which has ssh everywhere, for the whole window), as many as the job needs within it. The person's own `follow_up: true` and timers still work for 12 hours (`jobMs`) | a guess: one evening's reinstall. Follow-ups were never counted, and w627 (lothsahn, 2026-10-07: "an infinite number of messages to each other and the portal worker") keeps it so |
-| memory | 1536 MB (`MemoryMax`) | measured basis: an idle claude process used 100-300 MB resident and 450-650 MB committed (BEAST, 2026-10-04, orchestrators.md). The VM has 4 GiB |
+| memory | 1536 MB (`MemoryMax`) | measured basis: an idle claude process used 100-300 MB resident and 450-650 MB committed (BEAST, 2026-10-04, orchestrators.md); agy 1.5.30 peaked at 240-270 MB (2026-12-27). The VM has 4 GiB |
 
 The session record stays for good, with its conversation. Every new job starts a new conversation: the transcript
 goes on, with a line marking the new job and whose it is (w738). A follow-up within the job keeps the conversation and the process, and with them the token it started on.
@@ -1207,6 +1243,9 @@ What living in the VM gives it, by design:
 - **The Claude credential** of its process: Claude Code holds it in memory. It is not in any environment, and the
   Bash tool's children cannot read their parent's memory (Ubuntu's Yama `ptrace_scope` 1 lets a process trace only
   its descendants).
+- **On agy, its run's proxy address** (w11734). Every bash agy starts drops it (`fff-ops-shell-env`), and the guard refuses
+  `env` and `/proc/*/environ`, but another process of `fff-ops` could read it from agy's environment. It holds no
+  sign-in. It lets a caller on this VM send the listed requests on the person's Google plan until the process ends.
 - **The tailnet.** It sits on the portal's node, so it reaches what the tailnet policy lets the portal reach: the four
   machines on port 22.
 - **Files both ways (w612).** scp and sftp can put any file the worker can read onto a machine, and write any file the
@@ -1359,8 +1398,8 @@ sudo fff-vm ssh 'sudo fffctl update'
 ```
 
 The update runs the new release's guest `install.sh`, which creates `fff-ops`, the scratch image and its mount, the
-sudoers file, the wrappers and the units, starts `fff-ops.socket`, and copies the worker's Claude Code. The portal then
-restarts with a drain. Check it:
+sudoers file, the wrappers and the units, starts `fff-ops.socket`, copies the worker's Claude Code and installs its
+Antigravity CLI (`fff-ops-agy`). The portal then restarts with a drain. Check it:
 
 1. `sudo fff-vm ssh 'systemctl is-active fff-ops.socket fff-ops-scratch.service; findmnt /srv/fff-ops'`:
    `active active` and an ext4 mount with `noexec`.
@@ -1369,6 +1408,9 @@ restarts with a drain. Check it:
 3. After the w612 deploy (scp), the same way: "ops_worker send: write `hello` into `t.txt` in your scratch, `scp t.txt
    m5:/tmp/w612.txt`, `scp m5:/tmp/w612.txt back.txt`, show `back.txt`, then `ssh m5 'rm /tmp/w612.txt'`". The report
    should show `hello`.
+4. After the w11734 deploy (agy): `sudo fff-vm ssh 'cat /usr/local/lib/fff/ops/agy.version'` shows the pinned version, and
+   a `diagnose` of `fffctl status` and `whoami` succeeds (`fff-ops`) from a person on a Gemini model and from one on
+   Claude, while `git status` is refused on both.
 
 If it does not start, the transcript says why, in the launcher's words: a version mismatch (restart the portal once:
 `fff-ops-sync` runs at its start), no credential (the orchestrators' account is a login, not a token), or the socket
@@ -1424,7 +1466,7 @@ VM shows its side, and `journalctl -u fff-ops.socket` any dropped connection.
   - the account, the scratch and its cap, and the socket's owner;
   - `fff-ops` cannot read the portal's secrets, and its two sudo rights are all it has;
   - a credential is not issued for an unreachable machine, nor for one with no record (w676);
-  - Claude Code starts through the socket, and another SDK version is refused;
+  - Claude Code starts through the socket, and another SDK version is refused; the pinned agy is installed (w11734);
   - the unit's own fences on a probe: sudo works inside them, Anthropic's API is reachable, example.com is not, and
     only the scratch is writable;
   - scp and sftp inside those fences (w612), to an sshd of CI's own on the guest's loopback with the portal's key and a
@@ -1435,4 +1477,6 @@ VM shows its side, and `journalctl -u fff-ops.socket` any dropped connection.
     machine) with its real one, once, logged in the journal, and `--fix` and `--data` are refused;
   - and, in the update step: the worker's socket and launcher survive the portal's restart, and its `fffctl update` is
     refused with no grant or a grant that ran out, while a fresh grant works once.
-- Not tested in CI: a real Claude turn (CI has no token) and ssh to a real machine. Lothsahn's check above covers both.
+- `server/opsAgy.test.ts` (w11734): the sandbox's agy with a fake agy behind the socket: fail closed, the same guard, the
+  sign-in's placeholders, the proxy, the tool list, the relay. `server/opsRun.test.ts`: which runtime each pool gets.
+- Not tested in CI: a real Claude or Gemini turn (CI has no token) and ssh to a real machine. Lothsahn's check above covers both.

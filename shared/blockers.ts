@@ -139,6 +139,11 @@ export interface PrHealth {
   requests?: string[];
   /** w5845: the requests its description names with a `Part of:` line only (lower case): the planner a row's PR is a step of. */
   partOf?: string[];
+  /**
+   * w11746: the numbers in its description or its branch's name that are another ledger's requests, not this one's (lower case;
+   * server/otherLedger.ts). The request here with such a number does not own it by that number; a ledger link still counts.
+   */
+  others?: string[];
   /** w4498: GitHub marks it a draft, which `gh pr merge` refuses ("Pull Request is still a draft"). */
   draft?: true;
 }
@@ -155,16 +160,20 @@ export interface PrHealth {
  * planner, is its parent (partOfPr). On 2026-11-25 at 21:51Z ffu#1140 (w5476's) and ffu#1097 (w5472's) conflicted with main
  * and w2895's worker 00d724a6 was told each "is w2895's", while w5476's own worker and another w2895 worker worked on them.
  */
-export function ownsPr(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined): boolean {
+export function ownsPr(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef' | 'others'> | undefined): boolean {
   if (!w || !ref) return false;
   const [repo, num] = [ref.slice(0, ref.lastIndexOf('#')).toLowerCase(), Number(ref.slice(ref.lastIndexOf('#') + 1))];
   const claimed = !!h?.requests?.length;
   if (w.prs?.some((p) => p.repo.toLowerCase() === repo && p.number === num && !(p.partOf && claimed))) return true;
-  const ids = [w.id, ...(w.mergedInto ? [w.mergedInto] : [])].map((x) => x.toLowerCase());
+  const ids = idsIn(w, h);
   if (h?.requests?.some((r) => ids.includes(r.toLowerCase()))) return true;
   if (!claimed && h?.partOf?.some((r) => ids.includes(r.toLowerCase()))) return true;
   return !!(h?.headRef && w.source?.branch && h.headRef === w.source.branch);
 }
+
+/** The ids (lower case) a pull request may name `w` by: its own and the one it is merged into, less another ledger's of that number (w11746). */
+const idsIn = (w: Pick<WorkItem, 'id' | 'mergedInto'>, h: Pick<PrHealth, 'others'> | undefined): string[] =>
+  [w.id, ...(w.mergedInto ? [w.mergedInto] : [])].map((x) => x.toLowerCase()).filter((x) => !h?.others?.includes(x));
 
 /** Whether a branch is named for the request: the id as a whole word (`w5549-merge-owner`, `design/w5549`, not `w55490`; w5549). */
 export function branchCarriesRequest(branch: string, request: string): boolean {
@@ -179,9 +188,9 @@ export function branchCarriesRequest(branch: string, request: string): boolean {
  * 8476ec6e blocked on "w7742 finishing and PR Final-Factory/ffu#1519 merging" at 16:43Z on 2026-12-02, #1519 being its own
  * (`Request: w7682`); w7742 cleared at 00:04Z on 12-04 and w7682 sat Blocked on that merge for 35 h with its worker stopped.
  */
-export function ownPrMerge(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined): boolean {
+export function ownPrMerge(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef' | 'others'> | undefined): boolean {
   if (!w || !ref) return false;
-  return ownsPr(w, ref, h) || (!!h?.headRef && !h.requests?.length && branchCarriesRequest(h.headRef, w.id));
+  return ownsPr(w, ref, h) || (!!h?.headRef && !h.requests?.length && !h.others?.includes(w.id.toLowerCase()) && branchCarriesRequest(h.headRef, w.id));
 }
 
 /**
@@ -198,7 +207,7 @@ export type PrLeg = 'mine' | 'other' | undefined;
  * open (PrLeg `other`). Being on the waiter's sandbox branch alone never makes it the waiter's: a reviewer whose sandbox sits
  * on another request's branch may wait on that PR merging.
  */
-export function ownPrMergeBy(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined, leg: PrLeg): boolean {
+export function ownPrMergeBy(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef' | 'others'> | undefined, leg: PrLeg): boolean {
   return leg !== 'other' && ownPrMerge(w, ref, h);
 }
 
@@ -212,10 +221,10 @@ export function ownPrMergeRefusal(ref: string, w: string): string {
 }
 
 /** w5845: pull request `ref` names `w` only as the request it is one step of (`Part of:`), and it is not `w`'s own (ownsPr). */
-export function partOfPr(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef'> | undefined): boolean {
+export function partOfPr(w: Pick<WorkItem, 'id' | 'prs' | 'source' | 'mergedInto'> | undefined, ref: string | undefined, h: Pick<PrHealth, 'requests' | 'partOf' | 'headRef' | 'others'> | undefined): boolean {
   if (!w || !ref || ownsPr(w, ref, h)) return false;
   const [repo, num] = [ref.slice(0, ref.lastIndexOf('#')).toLowerCase(), Number(ref.slice(ref.lastIndexOf('#') + 1))];
-  const ids = [w.id, ...(w.mergedInto ? [w.mergedInto] : [])].map((x) => x.toLowerCase());
+  const ids = idsIn(w, h);
   return !!h?.partOf?.some((r) => ids.includes(r.toLowerCase())) || !!w.prs?.some((p) => p.partOf && p.repo.toLowerCase() === repo && p.number === num);
 }
 

@@ -169,7 +169,7 @@ import { ReportError, audienceOf, type ReportStore } from './reports.ts';
 import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
 import { REPORT_KINDS, questionFor, type HandUpItem, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
-import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
+import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, opsAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, FOLLOW_UP_FILINGS_PER_MESSAGE, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
@@ -178,7 +178,7 @@ import { TurnModels } from './turnModel.ts';
 import { deferredToolsLine, sdkExtras, toolsOf } from './toolManifest.ts';
 import { DEFAULT_WAIT_SECONDS, MAX_SEND_CHARS, MAX_TOOL_FILE_BYTES, MAX_WAIT_SECONDS, RemoteChat, type Progress, type RemoteCaller } from './remoteChat.ts';
 import { agentProcessOptions } from './agentAccount.ts';
-import { OPS_ID, OPS_LIMITS, OPS_PATHS, OPS_PEOPLE, OPS_REFUSED, OpsWorker, opsAllowedOrchestrator, opsBrief, opsGuard, opsSpawner } from './opsWorker.ts';
+import { OPS_ID, OPS_LIMITS, OPS_PATHS, OPS_PEOPLE, OPS_REFUSED, OpsWorker, opsAgyReady, opsAllowedOrchestrator, opsBrief, opsGuard, opsMovedNote, opsSpawner } from './opsWorker.ts';
 import { deleteMemoryFile, MEMORY_TRASH_DAYS, memoryDirFor, memoryGuard, memoryKey, memoryRootOf, memoryTrashDir, restoreMemoryFile } from './orchestratorMemory.ts';
 import { failClosed } from './failClosed.ts';
 import { ownerDataReads, portalSecretRules, secretFilesOf, secretReadGuard, type SecretRules } from './secretGuard.ts';
@@ -1284,7 +1284,11 @@ export class Agents {
     const turnModels = new TurnModels(() => this.cfg, Date.now, (info) => this.chatForcedModel(info));
     sessions.turnModel = (info, from, text, opens) => turnModels.pick(info, from, text, opens);
     // w8996: a coordinator on Gemini whose agy failed answers on Claude for a while, and its chat says so.
-    sessions.agyFailed = (info, why) => (info.kind === 'orchestrator' ? this.agyFellBack(info.id, why) : undefined);
+    // w11734: the ops worker's next process tries Claude first too, but its failed turn is not sent again: it may have acted already.
+    sessions.agyFailed = (info, why) => {
+      if (info.kind === 'ops') this.agyFallback.set(info.id, { until: Date.now() + AGY_FALLBACK_MS, why });
+      return info.kind === 'orchestrator' ? this.agyFellBack(info.id, why) : undefined;
+    };
     // What each agent waits on between turns (w475): its wake_me and a queued message, on its session for the page.
     this.waker.onChange = () => this.syncWaiting();
     // w6768: a due check-in nothing can deliver (its worker gone, its computer away past the grace) is said on its requests.
@@ -11656,13 +11660,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const free = !pressed && ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, dr?.floorGB);
           // w11648: only with pressure read as normal: unknown waives nothing. And only for the project its places are kept for: a
           // portal with other projects there does not see a build one of them started just now, so two would start on a full CPU.
-          const first = !!m.steadyFfu && !this.machines.othersCounted(m.id) && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          const empty = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          const first = empty && !this.machines.othersCounted(m.id);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {
             ...(cs ? { cargoShort: cs } : {}),
             ...(full ? { ffuSlotsFull: full } : {}),
             ...(free ? { ffuSlotFree: true } : {}),
             ...(first ? { firstFfuBuild: true as const } : {}),
+            ...(empty ? { emptyFfuSlot: true as const } : {}),
             ...(ffuPlaced ? { ffuPlaced } : {}),
             ...(st?.ffuSlots ? { ffuSlotsFree: slotsFree, ffuSlotsMax: st.ffuSlots.max } : awaitingFfu ? { ffuSlotsFree: 0 } : {}),
           };
@@ -12428,7 +12434,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ),
         tool(
           'ops_worker',
-          `The orchestration worker (w597, docs/ops-worker.md): one Claude Code session with a real shell in the portal's VM, for Lothsahn's and Ben's own orchestrators only (anyone else's call is refused). It reaches the machines over ssh with the portal's key (beast, lothdesktop, m3, m5: run the worker installer there, stop a daemon, check a reinstall), reads the portal's state (fffctl status, logs; list_machines), and issues a machine credential straight into a file on that machine, so a token never passes through chat. Running the installer or update is its job, and its hand work on a machine only fixes one that broke: a standard upgrade or a feature's rollout step is built into the installer and updater, never sent to it as a hand step on each machine (w7777). It has no git: its GitHub jobs (w1869, w11641: reads, and deleting a feature branch) go through its tool ops_github, on your person's vault token, never on a computer's own gh login; a merge, a push or a clone is a sandbox worker's. It does no downloads, no builds and no Unity: heavy work runs on the machine over ssh. It does not change the portal's settings, delete on the portal, touch Steam (but action steam_start below), or spend or publish: those stay a person's. A machine's installer rerun is its job, never a person's (w855, lothsahn: "don't ask ben to run installers ... When we say update the machines, do the update, including installers if necessary"): action machine_update (machine, work_ids: exactly one of your person's own open requests, which is their approval of the change; optional max_sandboxes, max_agents_per_sandbox, max_unity, worker_fence on or off) updates that machine's worker install with only the settings you name changed, in ANY turn of yours (a [dispatch], a timer, a check-in), because the request is the gate; the server writes the command. Use it whenever a machine needs its daemon updated or its sandbox count, agent or editor limit or worker write fence (w5377: worker_fence off is the emergency switch when a fence breaks work) changed on a worker-root install; for several machines call it once per machine. After a verified portal deploy FF Factory runs this update on every worker-root machine by itself (w887) and reports it to the orchestrator of whoever asked for the deploy: do not call machine_update for that. An update never drains or waits for agents (w605): it stops only the daemon, and agents mid-turn run on and are adopted by the new one. action steam_start (w6727; machine: a Windows PC, work_ids: exactly one of your person's own open requests, which is their approval): that machine's daemon starts its installed Steam client (found from Steam's own install record; no path or arguments are taken) in the logged-in desktop user's session at Medium, and answers what it saw within about 2 minutes: already running (nothing done), started (signed in as whom, connected or not, any Steam dialog that is up, never clicked), or refused (no desktop user logged in, not Medium). ffu_runner_adopt (w7650; machine: a Windows PC with a runner profile, runner: the registered runner's name, work_ids: exactly one of your person's own open requests): that machine's daemon finishes the install of an ffu CI runner a worker registered but could not install at Low (docs/ops-worker.md): it copies only the registration from <root>/sandboxes/**/ffu-runners/<name> to <root>/ffu-runners/<name>, runs ffu's installer at a pinned commit, writes the machine's fixed .env list, starts the runner's task and answers adopted, already, refused or failed (a first install takes several minutes). It is the daemon's own named operation, not an ops worker job. A players launch on a Windows machine also starts Steam by itself when it is not running (bounded tries, machine/steamStart.ts). action deploy (text: your person's words, optional): it updates the portal to origin/main (fffctl update: build beside, drain, restart, verify, roll back by itself) and reports the commit before and after and fffctl status. Merged code deploys by itself (w1634: once main has had no new merge for 15 minutes, 60 at most, with green CI; docs/ops-worker.md "Automatic deploys"), so this is the deploy by hand, for when your person wants it out now or automatic deploys are off (config autoDeploy.enabled): only when your person asks for a deploy in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise). action restart (w974, lothsahn: "Please schedule a worker to update ff-factory so that the ops worker has a fffctl restart command to restart the portal and can use it"; text: your person's words, optional): a plain, soft portal restart with no new code (fffctl restart, like the deploy's restart: only the portal process restarts; the machines' workers keep running and the new portal takes them back, none is stopped, restarted or drained), for a restart your person asks for, for example after a config change so that agents pick up a new setting such as a Claude token. Gated exactly like deploy: only when your person asks for a restart in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise); it leaves a restart grant good once for 15 minutes. Use deploy, not restart, when there is new code (restart builds nothing). The worker records the live worker sessions (turn counts, PIDs) before and reports fffctl status, the sha /api/health answers, which Claude account each kind of agent runs on (never a token, at most its last 4 characters) and proof that no worker session ended, restarted or lost its turn, as an [ops worker] message once the portal is back; check that report against what your person wanted before you say it is done. action cell_start (w11544; cell: the project's id; memory_max optional; text: your person's words): starts the stopped portal of one project this server runs, for example after "Project ... is down ... it has stopped trying". Only on their own words in this turn (a quote of an earlier message does not pass, unlike deploy and restart), or their 👍 on a message of yours that asks exactly that ("Shall I start the legal project's portal?", with the project's id); the grant is good once for 15 minutes, for that project alone. It only starts what is there: the project's data, settings, port and key are not touched, nothing is made, moved or rolled back, and a running portal is refused, never restarted. The worker then watches it for 12 minutes and reports its memory cap, memory now and peak, restarts and whether it answers. action send (text: the job, in full: it knows nothing else; diagnose: true for a read-only diagnosis, which opens in ANY turn of yours, a check-in, a [dispatch] or a relayed report included, with no card and no person's words: the ops worker reads anything on any machine, C: on Windows included, to diagnose a problem, and changes nothing (w7289, lothsahn: "The ops workers should be able to read the c: to diagnose problems without approval"); never ask your person "may the ops worker read ..."): EVERY send in a turn your person started is a NEW JOB in a fresh conversation, with no context from any earlier job (w1133, lothsahn: "Every time you call the ops worker with a new request, you should clear its context or use a new session. Same thing with Ben's operator"), so write the text to stand alone: the machine, the exact step, what to report; never "as before" or "continue with the other one". Pass follow_up: true only to carry on the SAME job (an answer to its question, the next step of what it just did, a correction): it keeps the conversation, and works only within your open job (${OPS_LIMITS.jobMs / 3_600_000} h, yours, not the other person's). Your own check-ins, timers and relayed [ops worker] reports cannot open a job, so within the open job each of them is a follow-up with no flag, as many times as the job needs (no count, w627). A new job is refused while the worker is still in a turn of your open job (its [ops worker] report is coming): wait, follow up, ops_worker interrupt it, or pass fresh: true to cut that turn off and start over. A deploy, a restart and a machine_update are new jobs too, and refused the same way while the worker is mid-turn. Its turn's end comes back to you as an [ops worker] message. work_ids (send, deploy and restart): the ledger requests whose remaining step this job is (a portal deploy, a machine update or re-run after their PRs merged); its report's \`DONE: <id>\` lines then close them, with their people told, as a worker's would. status: its state, job and last steps. interrupt: end its turn. stop: end its process (the conversation stays).`,
+          `The orchestration worker (w597, docs/ops-worker.md): one agent session (Claude Code or Gemini, by the person's Account pool and Workers models) with a real shell in the portal's VM, for Lothsahn's and Ben's own orchestrators only (anyone else's call is refused). It reaches the machines over ssh with the portal's key (beast, lothdesktop, m3, m5: run the worker installer there, stop a daemon, check a reinstall), reads the portal's state (fffctl status, logs; list_machines), and issues a machine credential straight into a file on that machine, so a token never passes through chat. Running the installer or update is its job, and its hand work on a machine only fixes one that broke: a standard upgrade or a feature's rollout step is built into the installer and updater, never sent to it as a hand step on each machine (w7777). It has no git: its GitHub jobs (w1869, w11641: reads, and deleting a feature branch) go through its tool ops_github, on your person's vault token, never on a computer's own gh login; a merge, a push or a clone is a sandbox worker's. It does no downloads, no builds and no Unity: heavy work runs on the machine over ssh. It does not change the portal's settings, delete on the portal, touch Steam (but action steam_start below), or spend or publish: those stay a person's. A machine's installer rerun is its job, never a person's (w855, lothsahn: "don't ask ben to run installers ... When we say update the machines, do the update, including installers if necessary"): action machine_update (machine, work_ids: exactly one of your person's own open requests, which is their approval of the change; optional max_sandboxes, max_agents_per_sandbox, max_unity, worker_fence on or off) updates that machine's worker install with only the settings you name changed, in ANY turn of yours (a [dispatch], a timer, a check-in), because the request is the gate; the server writes the command. Use it whenever a machine needs its daemon updated or its sandbox count, agent or editor limit or worker write fence (w5377: worker_fence off is the emergency switch when a fence breaks work) changed on a worker-root install; for several machines call it once per machine. After a verified portal deploy FF Factory runs this update on every worker-root machine by itself (w887) and reports it to the orchestrator of whoever asked for the deploy: do not call machine_update for that. An update never drains or waits for agents (w605): it stops only the daemon, and agents mid-turn run on and are adopted by the new one. action steam_start (w6727; machine: a Windows PC, work_ids: exactly one of your person's own open requests, which is their approval): that machine's daemon starts its installed Steam client (found from Steam's own install record; no path or arguments are taken) in the logged-in desktop user's session at Medium, and answers what it saw within about 2 minutes: already running (nothing done), started (signed in as whom, connected or not, any Steam dialog that is up, never clicked), or refused (no desktop user logged in, not Medium). ffu_runner_adopt (w7650; machine: a Windows PC with a runner profile, runner: the registered runner's name, work_ids: exactly one of your person's own open requests): that machine's daemon finishes the install of an ffu CI runner a worker registered but could not install at Low (docs/ops-worker.md): it copies only the registration from <root>/sandboxes/**/ffu-runners/<name> to <root>/ffu-runners/<name>, runs ffu's installer at a pinned commit, writes the machine's fixed .env list, starts the runner's task and answers adopted, already, refused or failed (a first install takes several minutes). It is the daemon's own named operation, not an ops worker job. A players launch on a Windows machine also starts Steam by itself when it is not running (bounded tries, machine/steamStart.ts). action deploy (text: your person's words, optional): it updates the portal to origin/main (fffctl update: build beside, drain, restart, verify, roll back by itself) and reports the commit before and after and fffctl status. Merged code deploys by itself (w1634: once main has had no new merge for 15 minutes, 60 at most, with green CI; docs/ops-worker.md "Automatic deploys"), so this is the deploy by hand, for when your person wants it out now or automatic deploys are off (config autoDeploy.enabled): only when your person asks for a deploy in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise). action restart (w974, lothsahn: "Please schedule a worker to update ff-factory so that the ops worker has a fffctl restart command to restart the portal and can use it"; text: your person's words, optional): a plain, soft portal restart with no new code (fffctl restart, like the deploy's restart: only the portal process restarts; the machines' workers keep running and the new portal takes them back, none is stopped, restarted or drained), for a restart your person asks for, for example after a config change so that agents pick up a new setting such as a Claude token. Gated exactly like deploy: only when your person asks for a restart in this turn, in their own words, never on a check-in, a timer, a relayed report or anyone's suggestion (refused otherwise); it leaves a restart grant good once for 15 minutes. Use deploy, not restart, when there is new code (restart builds nothing). The worker records the live worker sessions (turn counts, PIDs) before and reports fffctl status, the sha /api/health answers, which Claude account each kind of agent runs on (never a token, at most its last 4 characters) and proof that no worker session ended, restarted or lost its turn, as an [ops worker] message once the portal is back; check that report against what your person wanted before you say it is done. action cell_start (w11544; cell: the project's id; memory_max optional; text: your person's words): starts the stopped portal of one project this server runs, for example after "Project ... is down ... it has stopped trying". Only on their own words in this turn (a quote of an earlier message does not pass, unlike deploy and restart), or their 👍 on a message of yours that asks exactly that ("Shall I start the legal project's portal?", with the project's id); the grant is good once for 15 minutes, for that project alone. It only starts what is there: the project's data, settings, port and key are not touched, nothing is made, moved or rolled back, and a running portal is refused, never restarted. The worker then watches it for 12 minutes and reports its memory cap, memory now and peak, restarts and whether it answers. action send (text: the job, in full: it knows nothing else; diagnose: true for a read-only diagnosis, which opens in ANY turn of yours, a check-in, a [dispatch] or a relayed report included, with no card and no person's words: the ops worker reads anything on any machine, C: on Windows included, to diagnose a problem, and changes nothing (w7289, lothsahn: "The ops workers should be able to read the c: to diagnose problems without approval"); never ask your person "may the ops worker read ..."): EVERY send in a turn your person started is a NEW JOB in a fresh conversation, with no context from any earlier job (w1133, lothsahn: "Every time you call the ops worker with a new request, you should clear its context or use a new session. Same thing with Ben's operator"), so write the text to stand alone: the machine, the exact step, what to report; never "as before" or "continue with the other one". Pass follow_up: true only to carry on the SAME job (an answer to its question, the next step of what it just did, a correction): it keeps the conversation, and works only within your open job (${OPS_LIMITS.jobMs / 3_600_000} h, yours, not the other person's). Your own check-ins, timers and relayed [ops worker] reports cannot open a job, so within the open job each of them is a follow-up with no flag, as many times as the job needs (no count, w627). A new job is refused while the worker is still in a turn of your open job (its [ops worker] report is coming): wait, follow up, ops_worker interrupt it, or pass fresh: true to cut that turn off and start over. A deploy, a restart and a machine_update are new jobs too, and refused the same way while the worker is mid-turn. Its turn's end comes back to you as an [ops worker] message. work_ids (send, deploy and restart): the ledger requests whose remaining step this job is (a portal deploy, a machine update or re-run after their PRs merged); its report's \`DONE: <id>\` lines then close them, with their people told, as a worker's would. status: its state, job and last steps. interrupt: end its turn. stop: end its process (the conversation stays).`,
           {
             action: z.enum(['send', 'deploy', 'restart', 'cell_start', 'machine_update', 'steam_start', 'ffu_runner_adopt', 'status', 'interrupt', 'stop']),
             text: z.string().optional().describe('action send: what it should do, in full. Action deploy, restart or cell_start: your person\'s own words, as they said them.'),
@@ -12481,7 +12487,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             dead_slot_cache: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8623: daemon.json deadSlotCacheMode (w8594, the slot caches' removal of a dead slot cache, every OS): off, warn or on; the default is warn, on deletes. Takes effect at the daemon's next start. Restarts the daemon."),
             ffu_take_admission: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8726: daemon.json ffuTakeAdmissionMode (ffu-slot take's admission by projected disk need, every OS): off, warn or on; the default is on (w10363); warn only logs \"would wait\"; on makes a take wait (exit 4) when the disk cannot hold the slot's cold build. Takes effect at the daemon's next start. Restarts the daemon."),
             runner_target_cap: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w8741: daemon.json runnerTargetMode (w6291, the FFU CI runners' cargo-target cap between jobs: stale units at 48 h, then the 24 GB cap; a runner running a job is never touched; every OS): off (the default), warn (logs what on would take) or on, which deletes. w8825: a low pass's prune (w8507) of a runner target that has no CACHEDIR.TAG goes by it too: warn lists, on prunes its stale units. Takes effect at the daemon's next start. Restarts the daemon."),
-            small_leavings: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json smallLeavingsMode (w11175, server/smallLeavings.ts: lock files, replaced tool copies, old timed-run entries, homes of removed sandboxes, light-folder player slots; every OS): warn (the default: lists what on would take, and the way back), on (deletes) or off. Takes effect at the daemon's next start. Restarts the daemon."),
+            small_leavings: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json smallLeavingsMode (w11175, server/smallLeavings.ts: lock files, replaced tool copies, old timed-run entries, homes of removed sandboxes, light-folder player slots; every OS): on (the default everywhere except m5), warn (the default on m5 under Ben's hold; lists what on would take, and the way back) or off. Takes effect at the daemon's next start. Restarts the daemon."),
             player_cache: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w11366: daemon.json playerCacheMode (w11176, server/playerCacheRule.ts: shared player cache entries by the rule ff-leftovers shares; every OS): on (the default everywhere except m5), warn (the default on m5 under Ben's hold; lists what on would take, and the way back) or off. Takes effect at the daemon's next start. Restarts the daemon."),
             helper_heal: z.enum(['off', 'warn', 'on']).optional().describe("action machine_update: w6913, Windows: whether every update and tools run reports where the PC is off what the installer gives every Windows worker (its firewall rules with the agent node tailnet only, the player-slot config, the portal's ssh key where an sshd runs), read from the machine unelevated; on (the default, lothsahn: \"One admin prompt that fixes everything; if declined, don\'t ask again until something new is missing\") makes an update that finds it off make them again in one administrator prompt, on the PC's desktop over the daemon's link, asked again only when something new is missing; warn reports and changes nothing; off says nothing; warn and off are the way back; daemon.json helperHeal (docs/worker-install.md, \"The helper baseline\")."),
             machine_config: z.enum(['warn', 'enforce']).optional().describe("action machine_update: w6949, any OS: whether every update takes this machine's config file (docs/machine-config.md, outside the worker root) over daemon.json; warn (the default) only reports where daemon.json is off the file; enforce has the update take the file's chosen keys (a flag in the same update still wins) and write the file back, only with the worker fence on and the file owned by an administrator, SYSTEM or the task's user, else it is held and daemon.json stays as it was; send enforce only with a person's go; left out, the machine keeps what it has"),
@@ -15463,26 +15469,87 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
     return { ...portalSecretRules({ configFile: configPath(), appRoot: ROOT, dataDir: this.cfg.dataDir, secretFiles: secretFilesOf(this.cfg), allow: [memory, ...trash, path.join(this.cfg.dataDir, 'attachments'), ...reads.allow, ...config] }), list: reads.list };
   }
 
-  /** w8628: an ops process lives one job: the job's person's default model when they picked one, else the ops worker's own. */
-  opsModelFor(info: Pick<SessionInfo, 'requestedBy'>): string {
-    // w9100: the ops worker runs on Claude only: its person's Workers list's Claude pick, when the list is theirs (not Auto).
+  /** w11734: whether the guest's own agy is installed for the fff-ops sandbox (opsAgyReady); replaced in tests. */
+  opsAgyReady: () => boolean = () => opsAgyReady();
+
+  /**
+   * w11734: the runtime and model of an ops process, from its job's person's Workers list and Account pool (one process lives one
+   * job, w8628). The list's pick first, then its other entries, then the other runtime for a pool that serves only that one. An
+   * open job stays on the runtime its conversation is in while that can run. Claude counts as out only when used up or
+   * absent (w1112: the pool's caps never hold the ops worker). Nothing can run: Claude, whose start says why.
+   */
+  opsRun(info: Pick<SessionInfo, 'requestedBy'> & Partial<Pick<SessionInfo, 'id' | 'runtime' | 'sdkSessionId'>>): { engine: 'claude' | 'agy'; model: string; geminiOut?: string } {
     const person = info.requestedBy?.userId;
-    const r = person ? this.resolveModels('worker', person) : undefined;
-    const claude = r && !r.auto ? (r.engine === 'claude' ? r.model : tierModels(r.tiers).find((m) => engineOf(m) === 'claude')) : undefined;
-    return claude ?? OPS_LIMITS.model;
+    if (!person) return { engine: 'claude', model: OPS_LIMITS.model };
+    const r = this.resolveModels('worker', person);
+    let models = [r.model, ...tierModels(r.tiers).filter((m) => m !== r.model)];
+    if (r.auto) {
+      models = models.map((m) => (engineOf(m) === 'claude' ? OPS_LIMITS.model : m));
+      if (this.cfg.agentProvider) models = byEngine(models, agentProviderFor(this.cfg, 'ops'));
+    }
+    if (!models.some((m) => engineOf(m) === 'claude')) models.push(OPS_LIMITS.model);
+    if (!models.some((m) => engineOf(m) === 'agy') && (this.cfg.orchestrator.gemini ?? '').trim() !== 'off') models.push(coordinatorGeminiModel(this.cfg.orchestrator.gemini) ?? 'gemini-4-neon');
+    if (info.sdkSessionId) models = byEngine(models, info.runtime === 'agy' ? 'agy' : 'claude');
+    const geminiOut = this.opsAgyReady() ? this.gemini({ person }).out : 'this VM has no Antigravity CLI for the fff-ops sandbox (docs/ops-worker.md)';
+    const failed = this.agyFallback.get(info.id ?? OPS_ID);
+    const claudeOut = this.opsClaudeOut(person);
+    const can = (m: string, retry: boolean) => (engineOf(m) === 'agy' ? !geminiOut && (retry || !failed || failed.until <= Date.now()) : !claudeOut);
+    // An agy that failed lately is tried again only when Claude cannot run either.
+    const model = models.find((m) => can(m, false)) ?? models.find((m) => can(m, true)) ?? models.find((m) => engineOf(m) === 'claude')!;
+    return { engine: engineOf(model) === 'agy' ? 'agy' : 'claude', model, ...(geminiOut ? { geminiOut } : {}) };
+  }
+
+  /** w11734: why no Claude token can serve an ops job of `person`, by the pick its start makes (poolRunEnv), or undefined. */
+  private opsClaudeOut(person: string): string | undefined {
+    try {
+      poolRunEnv({ role: 'ops', personId: person, claudeOnly: true });
+      return undefined;
+    } catch (e) {
+      return (e as Error).message;
+    }
+  }
+
+  opsModelFor(info: Parameters<Agents['opsRun']>[0]): string {
+    return this.opsRun(info).model;
+  }
+
+  /** w11734: an ops process's environment and model; a Google sign-in lost since the pick falls back to Claude. */
+  private opsEnv(info: SessionInfo): { env: Record<string, string | undefined>; model: string } {
+    const run = this.opsRun(info);
+    const person = info.requestedBy?.userId;
+    let geminiOut = run.geminiOut;
+    if (run.engine === 'agy' && person) {
+      try {
+        return { env: opsAgyEnv(person, run.model).env, model: run.model };
+      } catch (e) {
+        geminiOut = (e as Error).message;
+      }
+    }
+    try {
+      return { env: poolRunEnv({ role: 'ops', personId: person, sessionId: info.id, claudeOnly: true }).env, model: run.engine === 'claude' ? run.model : OPS_LIMITS.model };
+    } catch (e) {
+      if (e instanceof PoolHeldError && geminiOut) throw new PoolHeldError(`${e.message}. Gemini cannot take it either: ${geminiOut}`, e.next, e.waits, e.hold);
+      throw e;
+    }
   }
 
   /**
-   * The orchestration worker's process (w597, docs/ops-worker.md): Claude Code as the VM's fff-ops account, reached through
+   * The orchestration worker's process (w597, docs/ops-worker.md): Claude Code or agy (w11734, opsRun) as the VM's fff-ops account, reached through
    * fff-ops.socket (opsSpawner), never as a child of the portal. A shell and file tools that its guard keeps to its scratch
    * folder, the portal's state read-only (list_machines, list_sandboxes, system_status, portal_logs), GitHub through ops_github (w11641) and its own wake_me, no plugins,
    * skills, web tools or connectors, on the orchestrators' account, with a spend cap per process.
    */
   readonly opsOptions: OptionsFactory = (info: SessionInfo): Options => {
     const belt = beltFor('ops', this.toolSpecs('orchestrator', this.dispatcherActor, { role: 'ops', sessionId: info.id }));
+    const { env, model } = this.opsEnv(info);
+    const agy = isAgyEnv(env);
+    // An open job whose runtime can run no more goes on in the other one, which remembers nothing of it: it is told so.
+    const moved = info.sdkSessionId && !!info.runtime !== agy ? opsMovedNote(agy, info.lastResult) : '';
+    this.settleRuntime(info, agy);
+    if (moved) this.store.append(info.id, { kind: 'system', text: `This job goes on with ${agy ? 'Gemini (the Antigravity CLI)' : 'Claude Code'} (${model}), in another conversation: its first runtime cannot run now (w11734).` });
     return {
       cwd: OPS_PATHS.scratch,
-      model: this.opsModelFor(info),
+      model,
       effort: info.effort ?? OPS_LIMITS.effort,
       settingSources: [],
       tools: ['Bash', 'Read', 'Glob', 'Grep', 'Write', 'Edit'],
@@ -15495,8 +15562,8 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       maxBudgetUsd: OPS_LIMITS.budgetUsd,
       // The worker runs on the pool of the person whose orchestrator gave it this job (w738, w1078: nothing else), picked at each
       // process start; OpsWorker.send starts a fresh process for every new job and every change of caller.
-      env: poolRunEnv({ role: 'ops', personId: info.requestedBy?.userId, sessionId: info.id, claudeOnly: true }).env,
-      systemPrompt: { type: 'preset', preset: 'claude_code', append: branded(opsBrief(this.cfg.ownerName), this.cfg) },
+      env,
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: branded(opsBrief(this.cfg.ownerName, agy), this.cfg) + moved },
       spawnClaudeCodeProcess: opsSpawner(),
     };
   };
@@ -16333,3 +16400,6 @@ export function retiredText(r: NonNullable<SessionInfo['placeReleased']>): strin
   if (r.retired === 'asked') return `its light agent folder ${r.sandbox} was being checked for a clean-up while it waited: it is deleted only when all its work is on its remotes, else it is still there`;
   return r.held ? `its light agent folder ${r.sandbox} is gone (${r.why}); it held, each on its remote or where this says (a path is on the computer you left): ${r.held}` : `its light agent folder ${r.sandbox} is gone (${r.why})`;
 }
+
+/** The models of one engine first, each engine's in the order given. */
+const byEngine = (models: string[], first: 'claude' | 'agy') => [...models.filter((m) => engineOf(m) === first), ...models.filter((m) => engineOf(m) !== first)];

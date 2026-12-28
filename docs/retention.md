@@ -39,7 +39,7 @@ also serves the page, and an hour is time to read what went and stop the next on
 
 Only large files by their extension (`LARGE_EXT`): pictures, videos, sound, archives, PDFs, saves, dumps. A file someone attached goes by the attachments
 row whatever its kind, so a `.txt` or `.md` attached to a message goes too; what the message says stays. A symlink is never followed. Not covered, on purpose: transcripts and every other record, packed game players (2 days, docs/attachments.md), uploads
-left half done (a day), backups and snapshots, FFBox's player reports, git repositories.
+left half done (a day), backups and snapshots, FFBox's player reports, git repositories (but see the next section).
 
 Three older clean-ups still remove attachments while the switch is off, and with the keep-everything values, as before: packed game
 players after 2 days, an upload left half done after a day, and a stored file no record names at once. If the
@@ -148,6 +148,24 @@ Limits:
 - While text is unconfirmed, a daemon that starts tells the portal again that the session ended.
 - A last line cut short by a crash keeps its folder until the session's next message clears it (it is no whole line, so the portal cannot
   take it). Text the portal never takes stays for good, in its folder or in `unsent-text`.
+
+## Unfinished git downloads (w11739)
+
+A git download that was cut off leaves `tmp_pack_*`, `tmp_idx_*` or `tmp_rev_*` in the clone's pack folder. lothsahn, 2026-12-27: "Keep them for 7d
+at a minimum from when they were made. Bake the retention policy into the harness". The minimum is `MIN_GIT_DAYS` in `server/gitRetention.ts`; no
+setting makes it shorter.
+
+| What deletes them by itself | Earliest |
+|---|---|
+| the daemon's look through the light folders' clones (`machine/gitLeftFiles.ts`, [docs/machines.md](machines.md), "Abandoned git") | 7 days after the file was made, and untouched for a day, and that look's other checks |
+| git's own prune, in a gc that a git command of the portal's or a daemon's starts | 2 weeks after its last change (git's default). A git config (`gc.pruneExpire`) that says less than 7 days counts as 7 for these commands (`run()`, `server/proc.ts`) |
+
+`FF_ABANDONED_GIT_DAYS` (daemon.json `env`) keeps them longer in the first row; less than 7, or no number, counts as 7. When a file was made is the
+creation time the file system keeps (Windows, macOS, Linux). Where there is none, the last change of the file's record counts, which is never earlier
+than its making; a time that cannot be right (1970) keeps the file. A file whose dates were set back, as a copy does, counts from when it came there.
+
+Not held to it: a git that a person or a worker runs follows its own config, and a finished worker's folder still goes as a whole, clones in it
+included, by its own rules (docs/machines.md), as does the delete check's own temporary fetch folder.
 
 ## Large files on the computers
 

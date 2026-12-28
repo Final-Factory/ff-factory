@@ -1027,3 +1027,21 @@ test('w7754: a revert FF Factory could not open leaves the request reverting by 
   assert.ok(d.brief.includes('1. Revert first (FF Factory could not open the revert itself: GitHub: cannot be reverted automatically)'), d.brief);
   assert.ok(revertBody({ repo: REPO, run: run(101, 'failure'), v: parseVerdict(logOf(verdict()))!, c }).startsWith('Reverts #1234.\n\nMaster batch run 101'));
 });
+
+test("w11746: a number both ledgers used, in this app's PR, is not Final Factory's request: its request is not told", async (t) => {
+  for (const cell of [true, false]) {
+    const s = setup(t, { repo: 'Final-Factory/ff-factory' } as Config['masterBatch']);
+    if (cell) Object.assign(s.cfg, { cellMode: { project: 'final-factory' } });
+    s.linked('w11540', { prs: [] });
+    s.gh.list = [run(100, 'success')];
+    const store = { work: s.work, numberRule: { own: { from: 100_000, to: 199_999 } }, usedTwice: (id: string) => id === 'w11540' };
+    const orchestrators = { fileIntake: () => ({ item: { id: 'w901', title: 'x', status: 'new' } as WorkItem }), tellMasterBatch: (id: string, a: { mark: string; line: string; text: string }) => !!s.told.push({ id, ...a }), toPeople: () => {} };
+    const w = new MasterBatchWatch({ cfg: s.cfg, store: store as never, identity: { systemPayer: () => BEN, requester: () => undefined }, orchestrators: orchestrators as never, gh: s.gh, now: () => NOW });
+    await quiet(() => w.tick());
+    s.gh.list = [run(101, 'failure'), run(100, 'success')];
+    s.gh.logs.set(101, logOf(verdict()));
+    s.gh.prs.set(1234, { title: 'T', url: '', author: 'x', body: 'Request: w11540' });
+    await quiet(() => w.tick());
+    assert.deepEqual(s.told.map((x) => x.id), cell ? [] : ['w11540'], cell ? "Final Factory's portal" : 'one ledger');
+  }
+});

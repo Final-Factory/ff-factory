@@ -36,6 +36,7 @@ test('w11648: 26 GB free with a line of 10 takes a new FFU build with steadyFfu,
   assert.equal(on.row().cargoShort, undefined);
   assert.equal(on.row().ffuSlotFree, true);
   assert.equal(on.row().firstFfuBuild, true);
+  assert.equal(on.row().emptyFfuSlot, true);
   on.now.freeGB = 12;
   assert.ok(on.row().cargoShort, 'too little for a build is refused still');
   assert.equal(on.row().firstFfuBuild, undefined);
@@ -45,12 +46,14 @@ test('w11648: 26 GB free with a line of 10 takes a new FFU build with steadyFfu,
   off.now.freeGB = 200;
   assert.equal(off.row().ffuSlotFree, true);
   assert.equal(off.row().firstFfuBuild, undefined, 'never without the setting');
+  assert.equal(off.row().emptyFfuSlot, undefined);
 });
 
 test('w11648: only the first build, and only with memory pressure read as normal', async (t) => {
   const e = await small(t, true);
   e.now.ffuSlots = slots('a-worker');
   assert.equal(e.row().firstFfuBuild, undefined, 'a build is under way there');
+  assert.equal(e.row().emptyFfuSlot, undefined);
   e.now.ffuSlots = slots();
   e.now.memPressure = undefined;
   assert.equal(e.row().firstFfuBuild, undefined, 'unknown waives nothing');
@@ -97,4 +100,5 @@ test('w11648: with pressure unknown the usual 30 GB floor holds, and a portal wi
   assert.equal(e.row().firstFfuBuild, true);
   e.machines.othersCounted = () => 1;
   assert.equal(e.row().firstFfuBuild, undefined);
+  assert.equal(e.row().emptyFfuSlot, true, 'its empty slot still comes first, within the CPU rule');
 });
