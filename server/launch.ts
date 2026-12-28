@@ -80,7 +80,7 @@ import { EXPORT_GROUPS, EXPORT_ROLES, EXPORT_VIEWS } from './spendExport.ts';
 import { fenceSpawner, type WorkerFence } from './workerFence.ts';
 import type { GitLaunch } from './safeGit.ts';
 import { lowTranscriptSpawner } from './transcriptLabels.ts';
-import { mcpAllowlist } from './sessionTools.ts';
+import { mcpAllowlist, mcpListSettings } from './sessionTools.ts';
 
 /** w5222: agent_transcript's time window and turn timing (server/turnTiming.ts, Store.readTranscriptBetween), for every role that has it. */
 export const TRANSCRIPT_WINDOW_SCHEMA = {
@@ -184,10 +184,11 @@ export interface LaunchSpec {
   /** Only the MCP servers named here (plus `mcp`); false loads the user's own too. */
   strictMcp: boolean;
   /**
-   * w11747: with strictMcp false, only this spec's MCP servers and those the repository ships (`<cwd>/.mcp.json`) load, by Claude
-   * Code's own allowedMcpServers; any other this home names is left out with one log line. An older daemon ignores it.
+   * w11747: only this spec's MCP servers and those the repository ships (`<cwd>/.mcp.json`) load, by Claude
+   * Code's own allowedMcpServers; any other this home names is left out with one log line. `connectors`: and the claude.ai
+   * connectors, for work that needs them. An older daemon ignores it.
    */
-  mcpAllow?: boolean;
+  mcpAllow?: true | 'connectors';
   /**
    * Give the agent the machine's Unity MCP server as "UnityMCP", confined to its place's editor (the sandbox's, else
    * the main clone's): the daemon fills in `stdioMcp` from it (machine/unityMcp.ts). An older daemon ignores it.
@@ -870,11 +871,13 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       ),
     });
   }
-  let allowedMcp: { allowedMcpServers?: { serverName: string }[] } = {};
+  let allowedMcp: Partial<ReturnType<typeof mcpListSettings>> = {};
   if (spec.mcpAllow) {
-    const { allow, leftOut } = mcpAllowlist(Object.keys(mcpServers), spec.cwd, agentEnv);
-    allowedMcp = { allowedMcpServers: allow.map((serverName) => ({ serverName })) };
-    if (leftOut.length) console.warn(`launch: ${g.id}: MCP servers this computer names that FF Factory did not start with this session: ${leftOut.join(', ')} (config sessionTools "all" loads them, w11747)`);
+    const list = mcpAllowlist(Object.keys(mcpServers), spec.cwd, agentEnv);
+    allowedMcp = mcpListSettings(list, spec.cwd, spec.mcpAllow === 'connectors');
+    const { leftOut } = list;
+    // A strict session never loaded the home's own servers, so there is nothing to tell.
+    if (leftOut.length && !spec.strictMcp) console.warn(`launch: ${g.id}: MCP servers this computer names that FF Factory did not start with this session: ${leftOut.join(', ')} (config sessionTools "all" loads them, w11747)`);
   }
   return {
     cwd: spec.cwd,

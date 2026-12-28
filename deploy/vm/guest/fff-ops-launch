@@ -65,7 +65,8 @@ launch_agy() {
   for v in $(compgen -e); do unset "$v" 2>/dev/null || export -n "${v?}"; done
   export HOME=$root/home USER=fff-ops LOGNAME=fff-ops SHELL=/bin/bash LANG=C.UTF-8 TMPDIR=$root/tmp
   export PATH=/usr/local/lib/fff/ops-bin:/usr/bin:/bin
-  export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_CLI_HIDE_LOGO=1 AGY_CA_CERT=$dir/ca.pem
+  # Both name the run's certificate: agy's look-up of the account (userinfo) reads only the second (measured on 1.5.30).
+  export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 AGY_CLI_HIDE_LOGO=1 AGY_CA_CERT=$dir/ca.pem SSL_CERT_FILE=$dir/ca.pem
   export HTTPS_PROXY=$proxy NO_PROXY=127.0.0.1,localhost
   # Every bash the worker starts drops the proxy again (fff-ops-shell-env).
   export BASH_ENV=$lib/fff-ops-shell-env

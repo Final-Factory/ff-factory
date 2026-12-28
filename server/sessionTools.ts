@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isGameRepo } from '../shared/capacity.ts';
-import { connectorEnv, type Config } from './config.ts';
+import { claudeAiConnectorsFor, type Config } from './config.ts';
 
 /** config sessionTools: "task" (unset) loads by the work; "all" is the way back, everything the home has enabled, as before w11747. */
 export type SessionToolsMode = 'task' | 'all';
@@ -49,16 +49,25 @@ export function pluginsOff(texts: readonly (string | undefined)[], mode: Session
 }
 
 /**
- * Whether this session gets the claude.ai connectors its role may have (config claudeAiConnectors): when its work names one, when
- * the config turns them on for the role in so many words, and always under "all" (then the role's setting alone decides, as before).
+ * Whether this session gets the claude.ai connectors: when its work names one and its role may have them (config claudeAiConnectors,
+ * unset or `true`; `false` keeps them out of every session). `true` never loads them for other work. Under "all" the role's setting
+ * alone decides, as before w11747.
  */
 export function wantsConnectors(cfg: Partial<Pick<Config, 'claudeAiConnectors' | 'sessionTools'>>, role: 'workers' | 'standing', texts: readonly (string | undefined)[]): boolean {
-  return cfg.sessionTools === 'all' || cfg.claudeAiConnectors?.[role] === true || CONNECTOR_WORK.test(texts.filter(Boolean).join('\n'));
+  return claudeAiConnectorsFor(cfg, role) && (cfg.sessionTools === 'all' || CONNECTOR_WORK.test(texts.filter(Boolean).join('\n')));
 }
 
-/** The environment that keeps the connectors out of a session that does not want them, else what the role's setting says. */
-export const taskConnectorEnv = (cfg: Pick<Config, 'claudeAiConnectors'>, role: 'workers' | 'standing', wanted: boolean): Record<string, string> =>
-  wanted ? connectorEnv(cfg, role) : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' };
+/** What this work starts without, as a restart's reason names it: the plugins, and the connectors. */
+export function leftOffFor(cfg: Partial<Pick<Config, 'claudeAiConnectors' | 'sessionTools'>>, texts: readonly (string | undefined)[]): string[] {
+  return [...pluginsOff(texts, cfg.sessionTools), ...(wantsConnectors(cfg, 'workers', texts) ? [] : ['the claude.ai connectors'])];
+}
+
+/** The environment that keeps the claude.ai connectors out of a process that does not want them (any machine). */
+export const connectorEnv = (wanted: boolean): Record<string, string> => (wanted ? {} : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+
+/** The launch spec's MCP allowlist (LaunchSpec.mcpAllow): always, whatever claudeAiConnectors says; none only under "all". */
+export const mcpAllowOf = (cfg: Pick<Config, 'sessionTools'>, connectors: boolean): { mcpAllow?: true | 'connectors' } =>
+  cfg.sessionTools === 'all' ? {} : { mcpAllow: connectors ? 'connectors' : true };
 
 const EDITOR_WORK = /\b(unity|editor|play ?mode|editmode|final factory|FF1)\b/i;
 /** ff-agents roles that do nothing without the Unity bridge. */
@@ -73,16 +82,24 @@ export function needsUnityBridge(works: readonly { repo?: string; title?: string
   return works.some((w) => !w.repo?.trim() || isGameRepo(w.repo, gameRepo) || EDITOR_WORK.test(`${w.title ?? ''}\n${w.brief ?? ''}`));
 }
 
-/** The names in an `mcpServers` object of a JSON file; [] when there is none to read. */
-function serverNames(file: string, at: (j: Record<string, unknown>) => unknown): string[] {
+/** An `mcpServers` object of a JSON file; {} when there is none to read. */
+function serversIn(file: string, at: (j: Record<string, unknown>) => unknown): Record<string, unknown> {
   try {
     // sync-ok: small files, once as a session starts, in the synchronous buildOptions (agent host; the daemon for its in-process sessions)
     const s = at(JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>);
-    return s && typeof s === 'object' && !Array.isArray(s) ? Object.keys(s) : [];
+    return s && typeof s === 'object' && !Array.isArray(s) ? (s as Record<string, unknown>) : {};
   } catch {
-    return [];
+    return {};
   }
 }
+const serverNames = (file: string, at: (j: Record<string, unknown>) => unknown): string[] => Object.keys(serversIn(file, at));
+
+/** The addresses of the remote MCP servers a repository ships. */
+const repoServerUrls = (cwd: string): string[] =>
+  Object.values(serversIn(path.join(cwd, '.mcp.json'), (j) => j.mcpServers)).flatMap((s) => {
+    const url = (s as { url?: unknown } | null)?.url;
+    return typeof url === 'string' && url ? [url] : [];
+  });
 
 /**
  * The MCP servers a session may load: FF Factory's own (`own`) and those its repository ships (`<cwd>/.mcp.json`). `leftOut` is
@@ -104,6 +121,21 @@ export function mcpAllowlist(own: readonly string[], cwd: string, env: Record<st
         }),
       ];
   return { allow, leftOut: [...new Set(named)].filter((n) => !allow.includes(n)) };
+}
+
+/**
+ * The Claude Code settings of that list. `connectors`: a claude.ai connector is no `serverName` (letters, digits, - and _ only) and
+ * its address is claude.ai's to choose, so every https address passes and the home's own servers are denied by name instead. Once a
+ * list has an address, remote servers match by address alone, so the repository's own are given by theirs. Sourced from Claude
+ * Code's docs (managed-mcp) and measured with `claude mcp list` on 0.3.358, but for a real connector (docs/worker-base.md).
+ */
+export function mcpListSettings(list: { allow: readonly string[]; leftOut: readonly string[] }, cwd: string, connectors: boolean): { allowedMcpServers: { serverName?: string; serverUrl?: string }[]; deniedMcpServers?: { serverName: string }[] } {
+  const names = list.allow.map((serverName) => ({ serverName }));
+  if (!connectors) return { allowedMcpServers: names };
+  return {
+    allowedMcpServers: [...names, ...repoServerUrls(cwd).map((serverUrl) => ({ serverUrl })), { serverUrl: 'https://*' }],
+    ...(list.leftOut.length ? { deniedMcpServers: list.leftOut.map((serverName) => ({ serverName })) } : {}),
+  };
 }
 
 /** The servers of `servers` that a session's settings allow (allowedMcpServers); all of them when the settings name no list. */

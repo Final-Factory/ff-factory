@@ -260,9 +260,9 @@ requests' titles, briefs and constraints, or a standing agent's name and charter
 | ff-discord | the work names Discord, Max, a release, a build for testers or patch notes (`DISCORD_WORK`; the ci-release skill posts with it) |
 | ff-speckit | the work names a spec or speckit (`SPEC_WORK`); lothsahn's "no ff-speckit for workers" (w1469) with a way in |
 | ff-marketing | marketing work (`MARKETING_WORK`), as before |
-| claude.ai connectors | the work names Gmail, Drive, Calendar, e-mail or outreach (`CONNECTOR_WORK`), or config `claudeAiConnectors` says `true` for the role |
+| claude.ai connectors | the work names Gmail, Drive, Calendar, e-mail or outreach (`CONNECTOR_WORK`) and config `claudeAiConnectors` does not say `false` for the role; `true` adds nothing. Never on a vault token (docs/accounts.md, "claude.ai connectors") |
 | Unity bridge | game sandboxes, but when every request held is on another repository and none names Unity, the editor or the game; without it `ff-agents:build-verifier` and `ff-agents:game-driver` leave the agent listing |
-| other MCP servers | only those of the repository's own `.mcp.json`: the launch spec's `mcpAllow` becomes Claude Code's `allowedMcpServers`, and one log line names each server of the home left out. Work that has the connectors runs without this list: connector names in it are not tested |
+| other MCP servers | only those of the repository's own `.mcp.json`: the launch spec's `mcpAllow` becomes Claude Code's `allowedMcpServers`, and one log line names each server of the home left out. Work that has the connectors keeps the list: it lets https addresses through (a connector cannot be listed by name) and denies the home's own servers by name (`mcpListSettings`; measured with `claude mcp list`, not with a real connector). A plugin's own https server would pass too |
 
 On agy the MCP list holds in `agyQuery`, and a plugin off here is an `exclude` in its `plugins.json` (docs/agy-runtime.md). The guards
 are hooks of FF Factory's own launch, in no plugin, so this rule cannot drop one. Orchestrators, the dispatcher and the operations worker
