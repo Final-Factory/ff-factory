@@ -118,7 +118,7 @@ import {
 import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import type { CardCritic } from './cardCritic.ts';
 import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, parseReaction, REPLY_MARK, replyText, SENT_MARK, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
-import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
+import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, mentions, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
 import { MD_IMAGE } from '../shared/imagePaths.ts';
 import { PermissionAnswers } from './forMePoll.ts';
@@ -1556,7 +1556,7 @@ export class Orchestrators {
    * makes of it. Typed words go to the one question they had by then; of several, to the one their words, else the note, are
    * about, and a bare "yes" to the one shown. Undefined `on`: none, or it is not clear which, and `why` says what to do.
    */
-  private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean, usedBy: (asked: string, at: string) => boolean): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean; spent?: () => void; click?: { asked: string; at: string } } {
+  private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean, usedBy: (asked: string, at: string) => boolean, replyTo: (raw: string) => { text: string; labels?: string[] } | undefined): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean; spent?: () => void; click?: { asked: string; at: string } } {
     const open = this.openFor(w);
     const had = (o: OpenFor, at: string) => (earlier ? o.since < Date.parse(at) : o.since <= Date.parse(at));
     const said = heard.map((m) => ({ ...m, raw: m.text, text: personPart(m.text).trim(), click: clicked(personPart(m.text)) }));
@@ -1588,8 +1588,16 @@ export class Orchestrators {
     if (!typed.length) return { why: `${who} clicked an answer to another question than the one open here, so it does not answer this one` };
     const quoted = words ? typed.filter((m) => inPersonWords(words, [m.text])) : [];
     const msgs = quoted.length ? quoted : typed;
-    const seen = open.filter((o) => msgs.some((m) => had(o, m.at)));
-    if (!seen.length) return { stale: true };
+    const asked = open.filter((o) => msgs.some((m) => had(o, m.at)));
+    if (!asked.length) return { stale: true };
+    // w11805: a click or a bare yes under another card or message answers that one, never a question here only they decide.
+    const about = (o: OpenFor, m: (typeof msgs)[number]) => {
+      const to = gatedOn(o.r ? { ...w, needsYou: o.r } : w) ? replyTo(m.raw) : undefined;
+      if (!to || !(plainReply(m.text) || to.labels?.some((l) => l.toLowerCase() === m.text.toLowerCase()))) return true;
+      return (!to.labels && mentions(to.text, w.id)) || o.asks.some((a) => sharesSubject({ question: to.text }, { question: [a.question, ...(a.options ?? []).map((x) => x.label)].join('\n') }));
+    };
+    const seen = asked.filter((o) => msgs.some((m) => had(o, m.at) && about(o, m)));
+    if (!seen.length) return { why: `${who} typed that under another card or message, about something else, so it does not answer the question open here, which only a person decides: ask them that one` };
     // One message answers one question, unless a sentence of it is given for each: a second note on "Yes, cover the map too" is no
     // answer to the question left over.
     const keyOf = (o: OpenFor) => o.r?.key ?? '';
@@ -5066,7 +5074,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       what.push(why);
     };
     if (note && mine.own && this.openFor(w).length) {
-      const to = heard.length ? this.answersWhich(w, owner.displayName, note, heard, input.words, !!mine.earlier, (asked, at) => this.clickUsed(chat, w, asked, at)) : { stale: askedSince(w) === Infinity };
+      const to = heard.length ? this.answersWhich(w, owner.displayName, note, heard, input.words, !!mine.earlier, (asked, at) => this.clickUsed(chat, w, asked, at), (raw) => this.quotedText(chat.info.id, raw)) : { stale: askedSince(w) === Infinity };
       // Read before the card moves to the front: an escalated error is held by the card there.
       flagWaits = !!to.on?.r && flagHeld(w);
       this.bring(w, to.on?.r);
@@ -5901,6 +5909,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       later.unshift({ said, about: `${splitMedia(card.ask.question).text}\n${card.ask.about ?? ''}`, ...(chose ? {} : { typed: true }), gives: allowed(chose), could: card.ask.options.flatMap((o) => allowed(o) ?? []) });
     }
     return out;
+  }
+
+  /** The text of the card or message a person's reply quotes, or undefined when it quotes none that is still there. */
+  private quotedText(id: string, raw: string): { text: string; labels?: string[] } | undefined {
+    const seq = splitReply(raw, NOTE_MARKS).quote?.seq;
+    const ev = seq === undefined ? undefined : this.store.eventAt(id, seq);
+    if (ev?.kind === 'tool_use' && isAskTool(ev.name)) {
+      const c = checkAsk(ev.input);
+      if (!('ask' in c)) return undefined;
+      const labels = c.ask.options.map((o) => o.label);
+      return { text: [splitMedia(c.ask.question).text, c.ask.about ?? '', ...labels].join('\n'), labels };
+    }
+    return ev && 'text' in ev && typeof ev.text === 'string' ? { text: ev.text } : undefined;
   }
 
   /** What a person's message answers: the message it quotes, else all the orchestrator wrote since their last one. */
