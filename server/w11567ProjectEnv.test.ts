@@ -11,7 +11,7 @@ test('each project reads its own environment, and gives it to its programs, thre
   const got = JSON.parse(stdout) as Record<string, unknown>;
   const of = (name: string) => {
     const vars = [`token-${name}`, `/${name}`, name === 'main' ? 'main' : null];
-    return { read: vars, copy: vars, program: vars, programSync: vars, onThread: vars, worker: vars, host: vars, git: name, claude: `/${name}/claude`, path: [true, process.platform === 'win32'] };
+    return { read: vars, copy: vars, program: vars, programSync: vars, others: [vars, vars, vars, vars, vars], given: ['given', ...vars.slice(1)], onThread: vars, worker: vars, host: vars, git: name, claude: `/${name}/claude`, path: [true, process.platform === 'win32'] };
   };
   for (const name of ['a', 'b', 'main']) assert.deepEqual(got[name], of(name), name);
   assert.deepEqual(got.after, ['token-main', '/main', 'main'], 'neither project wrote in the main one');

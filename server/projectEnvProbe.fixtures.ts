@@ -1,5 +1,6 @@
 /** Run by w11567ProjectEnv.test.ts in a process of its own, for it changes what process.env is: what each project's programs get. */
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, execSync, fork, spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { hostEnv } from '../machine/agentHost.ts';
@@ -24,12 +25,27 @@ const worker = (env?: NodeJS.ProcessEnv) =>
     w.on('error', reject);
   });
 
+const execFileKept = promisify(execFile);
+const said = (p: ChildProcess) => new Promise((resolve, reject) => {
+  let out = '';
+  p.stdout!.on('data', (d) => (out += d));
+  p.on('error', reject).on('close', () => resolve(JSON.parse(out)));
+});
+
 async function look() {
   await new Promise((r) => setTimeout(r, 1));
   return {
     read: own(process.env),
     copy: own({ ...process.env }),
     program: JSON.parse((await promisify(execFile)(process.execPath, PRINT)).stdout) as unknown,
+    others: await Promise.all([
+      execFileKept(process.execPath, PRINT).then((r) => JSON.parse(r.stdout) as unknown),
+      said(spawn(process.execPath, PRINT)),
+      said(fork('-e', [PRINT[1]], { execArgv: [], stdio: ['ignore', 'pipe', 'inherit', 'ipc'] })),
+      JSON.parse(execFileSync(process.execPath, PRINT, { encoding: 'utf8' })) as unknown,
+      JSON.parse(execSync(`"${process.execPath}" -p "${ASK}"`, { encoding: 'utf8' })) as unknown,
+    ]),
+    given: JSON.parse(spawnSync(process.execPath, PRINT, { encoding: 'utf8', env: { ...process.env, GH_TOKEN: 'given' } }).stdout) as unknown,
     programSync: JSON.parse(spawnSync(process.execPath, PRINT, { encoding: 'utf8' }).stdout) as unknown,
     onThread: JSON.parse((await execFileOffThreadP(process.execPath, PRINT)).stdout) as unknown,
     worker: await worker(process.env),
