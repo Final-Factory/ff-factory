@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ASK_TOOL, checkAsk } from '../shared/ask.ts';
-import { allowsRefusal, cardCovers, parseAllows, revokes } from '../shared/cardGrant.ts';
+import { allowsRefusal, cardCovers, cardRevokes, holdsBack, parseAllows, revokes, unsays } from '../shared/cardGrant.ts';
 import { answerMessage } from '../shared/questionCard.ts';
 import { GRANT_MS, type GateNeed } from '../shared/reactionGrant.ts';
 import { replyText } from '../shared/replies.ts';
@@ -757,4 +757,74 @@ test('w11805: a yes under another card or message never answers a question only 
       assert.equal(r.yes, true, `${why}: ${r.text}`);
     }
   }
+});
+
+// ---- w11806: every way to say "hold it" takes the answer back ----------------------------------------------------------------
+
+const HOLD_ASKED = [
+  'Should I hold it?', 'Should I park it?', 'Should I shelve it?', 'Should I put it off until Monday?', 'Should I defer it?', 'Should I suspend the deploy?', 'Should I freeze it?', 'Should I drop it?',
+  'Should I scrap it?', 'Should I withdraw it?', 'Should I call it off?', 'Should I push it to Monday?', 'Should I move it to next week?', 'Should I reschedule it?', 'Should I let it sit?', 'Should I leave it?',
+  'Should I do it on Monday?', 'Should I do it next week?', 'Should it be held?', 'Should the deploy stay parked?', 'How about parking it?', 'Do you want it shelved?', 'Park it?', 'Park it until Monday. OK?',
+  'I will park it for now.', 'I suggest we hold it.', "Let's shelve it.", "I won't deploy today.", 'I will do it on Monday.', 'Should I give it another day?', 'Should I kill it?', 'Should I roll it back?',
+  'Should I reconsider it?', 'Should I decline w5?', 'w5 is in the deploy and it is broken. **Should I park it?**', 'Did you want it on Monday?',
+  'Should the deploy be called off?', 'Should it be frozen?', 'Should w5 be declined?', 'Should w5 be scrapped?', "I'm holding the deploy for now. OK?", "I'm parking it.", 'Parking it. OK?', 'Should I leave the portal as it is?',
+  'I recommend against deploying.', 'Should I ask Ben first?', 'Should I test it first?', 'Should I revoke your approval?', 'Have you changed your mind?', 'Shall I not deploy?', 'It should stay parked.', 'Should I leave w5?', 'I will drop it.',
+  "w5 is broken, so let's park it.", "The build is red, so let's do it on Monday.", 'The tests are red, so the deploy should be held.', "The build is red so let's not deploy.", 'w5 is broken, so better to park it.',
+  "I won't deploy it or anything else today.", "I won't put it live or do anything else.", "I'll deploy it in 90 minutes.", "I'll deploy it in 600 minutes.", 'w5 is broken, so I will park it.', 'Drop it?', 'Should I back out?', 'Should I ask Ben first and then deploy?',
+  'I will deploy it in 3 hours.', `Should I deploy ${'x '.repeat(6000)}?`,
+];
+const NOT_HOLD_ASKED = [
+  'Should the map be blue?', 'Should I go ahead?', 'Should I deploy it now?', 'Should I start w9 now?', 'Shall I make w9 urgent?', 'Should I leave a note on w9?', 'Should I keep you posted?', 'Should I keep an eye on it?',
+  'Should I keep it up to date?', 'Should I keep the old colour?', 'Should I remove the old map button?', 'Should I drop the old column in the table?', 'Should I pull the newest map from Ben?', 'Should I send Ben the clip?',
+  'Did Ben test it on Monday?', 'Did Ben park w9?', 'Is w9 still paused?', 'Is Ben still waiting for the map?', 'Has the freeze in the map been fixed?', 'Want a picture of the car park map?', 'Was the deploy held on Monday?',
+  'I will deploy it now. If it fails, I can roll it back.', 'I will leave a note on w9.', 'I will keep you posted.', 'w5 is waiting for your approval.', 'I will tell you once it is live.', 'The portal went live on Monday.',
+  'I will show you the new map on Monday.', 'I will look at the crash that Ben reported on Friday.', 'I will wait until the ops worker is free, then deploy.', 'I found the freeze in the map and fixed it.',
+  'The ops worker is busy with another job. I will deploy it in 10 minutes.', "Sent to the ops worker. I'll check the deploy in 10 minutes.", "Deploying now. I won't restart anything else.", "I'll deploy it now, so Ben can test it on Monday.",
+  'Should I keep it in the changelog?', 'Should I say it is waiting for your approval?', 'I will check the first build.', "I'll look at the first map, then deploy it.", 'I will test it first thing after the deploy.', 'I am waiting for the clip from Ben.', 'It is waiting for your approval, is that ok?', 'The playtest is on Monday and it is long.',
+];
+
+test('w11806: a yes to any wording of "should I hold it?" is a no to the action; a yes to an ordinary message is not', () => {
+  for (const q of HOLD_ASKED) for (const a of ['yes', 'Yes please', '👍', 'ok do that', 'great']) assert.equal(holdsBack(q, a), true, `${q} ${a}`);
+  for (const q of NOT_HOLD_ASKED) for (const a of ['yes', '👍', 'great']) assert.equal(holdsBack(q, a), false, `${q} ${a}`);
+  for (const s of ['I withdraw my approval', 'My yes is withdrawn']) assert.equal(holdsBack('Should I deploy it?', s), true, s);
+  for (const s of ['Why did you cancel the approval?', 'Cancel the approval of w9']) assert.equal(cardRevokes('', s, DEPLOY), false, s);
+  for (const q of HOLD_ASKED) assert.equal(holdsBack(q, 'what is w5 about?'), false, q);
+});
+
+test('w11806: on a real transcript, a thumbs up or a typed yes takes the card answer back only when it was asked to hold', (t) => {
+  for (const q of ['Should I park it?', 'Should I shelve it?', 'Should I put it off until Monday?', 'Should I do it on Monday?', 'I will park it for now.']) {
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.o.react(x.id, said(x, q), '👍', true, LOTH)), false, `thumbs up: ${q}`);
+    assert.equal(standsAfter(t, 'deploy', (x) => void (said(x, q), x.says('Yes'))), false, `typed: ${q}`);
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.answers(x.card(plainCard(q)), 'Yes')), false, `card: ${q}`);
+  }
+  for (const q of ['Should I leave a note on w9?', 'Did Ben test it on Monday?', 'I will keep you posted.', 'Should I remove the old map button?']) {
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.o.react(x.id, said(x, q), '👍', true, LOTH)), true, `thumbs up: ${q}`);
+    assert.equal(standsAfter(t, 'deploy', (x) => void (said(x, q), x.says('Yes'))), true, `typed: ${q}`);
+  }
+});
+
+test('w11806: "park it" in their own words does what "hold it" does; ordinary words do not', (t) => {
+  const click = (s: string) => unsays(s, 'w7', 'Which project is it?');
+  for (const s of ['Hold it', 'Park it', 'Shelve it', 'Put it off', 'Put it off until Monday', 'Defer it', 'Suspend it', 'Call it off', 'Push it to Monday', 'Let it sit', 'Postpone it', "I'm parking it", 'Put it on ice', 'I revoke my yes', 'I withdraw my approval', 'Disregard my last answer', "I'm withdrawing my approval", 'I am revoking my yes', 'My yes is withdrawn', 'I want my approval back', 'Ignore my last answer']) {
+    // In the same chat any unclear words did so before; this keeps it.
+    assert.equal(standsAfter(t, 'deploy', (x) => void x.says(s)), false, `typed: ${s}`);
+    assert.equal(cardRevokes('', s, DEPLOY), true, `other chat: ${s}`);
+    assert.equal(cardRevokes('Go on anyway?', s, DEPLOY), true, `card: ${s}`);
+    assert.equal(click(s), true, `after a click: ${s}`);
+  }
+  // "It" is what the other chat or card is about, as with "cancel it".
+  for (const s of ['Drop it', 'Scrap it', 'Leave it', 'Do it on Monday', 'Next week', 'Cancel it']) {
+    assert.equal(cardRevokes('Go on anyway?', s, DEPLOY), true, `card: ${s}`);
+    assert.equal(click(s), true, `after a click: ${s}`);
+    assert.equal(cardRevokes('What about the map colours of w9?', s, DEPLOY), false, `another card: ${s}`);
+  }
+  for (const s of ['The map is slow', 'Make w9 urgent', 'Park w9', 'Shelve w9 for the moment', 'Put w9 off', 'Move w9 to the top', 'Drop the old column', 'Leave a note on w9', 'Ben tested the map on Monday', 'What is w9 waiting for?', 'I am waiting for Ben', 'Keep me posted', 'The car park map is nice', 'Nice work', 'Yes', 'Keep it short', 'Send me the list next week', 'Monday is a holiday']) {
+    assert.equal(cardRevokes('', s, DEPLOY), false, `other chat: ${s}`);
+    assert.equal(click(s), false, `after a click: ${s}`);
+  }
+  for (const s of ['Park w9', 'Shelve w9 for the moment', 'Make w9 urgent']) assert.equal(standsAfter(t, 'deploy', (x) => void x.says(s)), true, `typed: ${s}`);
+  // The one change to `revokes`: a hold of something else that also names another request.
+  assert.equal(revokes('Put the map off, w9 is more urgent', DEPLOY), true);
+  assert.equal(revokes('Park w5', need('approve', 'w5')), true);
+  assert.equal(cardRevokes('', 'Shelve w5', need('approve', 'w5')), true);
 });
