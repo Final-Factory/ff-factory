@@ -88,7 +88,11 @@ test('w11769: only a started request that is being worked on holds a place', () 
   assert.equal(atWork(w, live('blocked'), false), true, "in a computer's queue, or its resume on its way");
   assert.equal(atWork(w, live('stalled'), true), true, 'its computer dropped off a moment ago: its worker still runs');
   assert.equal(atWork(on(gate('request', 'w2')), live('blocked'), true), false, 'blocked stays blocked whatever its computer does');
-  assert.equal(atWork(on(gate('ffuslot', 'm3')), live('blocked'), false), true);
+  assert.equal(atWork(on(gate('ffuslot', 'm3')), live('blocked', { waitsOn: ['an ffu build slot on m3'] }), false), true);
+  assert.equal(atWork(w, live('blocked', { waitsOn: ['m3'] }), false), true, "named by its computer's queue");
+  assert.equal(atWork(on(gate('machine', 'm3')), live('blocked'), true), true, 'gated on its computer, which dropped off a moment ago');
+  assert.equal(atWork(on(gate('machine', 'm3'), gate('request', 'w2')), live('blocked'), true), false, 'that computer and a request');
+  assert.equal(atWork(w, live('blocked', { waitsOn: ['w2 finishing'] }), false), false, 'its worker waits on another request, recorded on a third');
   for (const kind of ['request', 'time', 'machine', 'deploy', 'usage'] as const) assert.equal(atWork(on(gate(kind, 'x')), live('blocked'), false), false, kind);
   assert.equal(atWork(on(gate('ffuslot', 'm3'), gate('request', 'w2')), live('blocked'), false), false, 'a slot and a request');
 

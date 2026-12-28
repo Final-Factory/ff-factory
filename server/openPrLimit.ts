@@ -196,9 +196,9 @@ export function mayOpenPr(w: WorkItem, key: string, now: number): boolean {
  * Whether a started request is being worked on, so its pull request is on its way (w11769). One Blocked on another request, a
  * date or the like, waiting on a person, paused, or asleep until a check-in opens none until it works again, and counts
  * again then: about 16 of 23 places were held by such requests while new work waited (an orchestrator's list, 2026-12-28).
- * Blocked with no gate (a computer's queue, a resume or a message on its way) or on an ffu build slot alone is short and ends
+ * Blocked with no gate and on no other request (a computer's queue, a resume or a message on its way) or on an ffu build slot alone is short and ends
  * in more work, so it keeps its place. `linkDown`: its worker's computer has just dropped off (a daemon update, a portal
- * restart), which reads as a stopped worker while it still runs.
+ * restart), which reads as a stopped worker, or gates it on that computer, while it still runs.
  */
 export function atWork(w: WorkItem, live: WorkLive | undefined, linkDown: boolean): boolean {
   switch (live?.state) {
@@ -208,7 +208,8 @@ export function atWork(w: WorkItem, live: WorkLive | undefined, linkDown: boolea
     case 'working':
       return !live!.inReview && !live!.backlog;
     case 'blocked':
-      return gatesOf(w).every((g) => g.kind === 'ffuslot');
+      if (!gatesOf(w).length) return !live!.waitsOn?.some((on) => /^w\d+\b/.test(on));
+      return gatesOf(w).every((g) => g.kind === 'ffuslot' || (g.kind === 'machine' && linkDown));
     case 'stalled':
       return linkDown && w.status !== 'stalled';
     default:
