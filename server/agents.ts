@@ -10340,11 +10340,13 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   /**
    * A worker's machine tools: the manifest's worker tools in its order (server/toolManifest.ts), each with its text, its
-   * group as ToolSearch hint and whether it loads in every call (w1163). An older daemon ignores the last two.
+   * group as ToolSearch hint and whether it loads in every call (w1163). An older daemon ignores the last two. A null text
+   * leaves a tool out for this worker.
    */
-  private workerTools(texts: Record<string, string>): NonNullable<LaunchSpec['mcp']>['tools'] {
-    return toolsOf('worker').map((name) => {
+  private workerTools(texts: Record<string, string | null>): NonNullable<LaunchSpec['mcp']>['tools'] {
+    return toolsOf('worker').flatMap((name) => {
       const description = texts[name];
+      if (description === null) return [];
       if (description === undefined) throw new Error(`no description for the worker tool ${name}`);
       return { name: name as CatalogTool, description: branded(description, this.cfg), ...sdkExtras('worker', name) };
     });
@@ -10546,7 +10548,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           machine_cleanup: WORKER_CLEANUP_TOOL,
           firewall_remove_gone: WORKER_REMOVE_GONE_TOOL,
           message_pair: MESSAGE_PAIR_TOOL,
-          steam_test: STEAM_TEST_TOOL,
+          // Only the test's two workers get it, so it costs no other worker's context (w8978).
+          steam_test: this.workIdsOf(info).some((id) => this.store.work.get(id)?.pair?.portalRun) ? STEAM_TEST_TOOL : null,
           cancel_wake: "Cancel your own pending wake_me check-in (you have at most one). Use it when you no longer need it: when you go Blocked on other requests (blocked_on cancels it for you), or when what it was for is done. A check-in you leave behind wakes you later for nothing.",
           unity: `This sandbox's own Unity editor (${sb.path}) on this ${platformNoun(m.platform)}. action: status | start | stop | restart | clear_batch. clear_batch: when a start is refused because a \`-batchmode\` build (yours, another worker's, a nightly's) has held a slot for a long time, ask for this check: it ends the sandboxes' batch builds whose owner is gone, or that have made no log or CPU progress for 30 minutes after running an hour, and your own (started by your unity-slot run, or of your sandbox when its run recorded no session) once its log has been silent for 20 minutes, or log and CPU for 10, whatever its age; it removes the stale Temp/UnityLockfile, leaves every other build alone and says why, so do not wait hours for a stuck one. A unity-slot run ends with the shell or task that started it. Restart it whenever it is hung, crashed or misbehaving: stop asks it to quit and kills it (and what it started) after 30 s; force: true kills at once. Starting returns once the process is up; the MCP bridge follows once the project has loaded (poll status until "running"). A start takes one of the machine's Unity slots: it is refused while every Unity process there fills max_unity or other launches wait ahead (the reason says which); a restart keeps its slot. status lists every Unity editor on the machine, who holds a slot and who waits.`,
           build_plan: BUILD_PLAN_DOC,

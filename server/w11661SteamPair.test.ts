@@ -24,7 +24,7 @@ import {
   type SteamPairMode,
   type SteamPairRoom,
 } from './steamPair.ts';
-import type { Machine, NightlyNight, PairPlayer } from '../shared/types.ts';
+import type { Machine, NightlyNight, PairPlayer, SessionInfo } from '../shared/types.ts';
 
 const SHA = 'ab12'.repeat(10);
 const PLAYER: PairPlayer = { id: 'att_player1', key: `${SHA}-win`, os: 'win', size: 10 };
@@ -370,6 +370,11 @@ test('w11661: over two real computers, FF Factory alone starts, feeds and closes
   const m = store.machines.get('pc')!;
   assert.equal(specFor(store.sessions.get(sessions!.host)!, m).env?.[STEAM_PAIR_PASSWORD_ENV], value);
   for (const s of Object.values(sessions!)) if (envs.has(s)) assert.equal(envs.get(s)?.[STEAM_PAIR_PASSWORD_ENV], value, 'in its first process already');
+
+  const toolsFor = (info: SessionInfo) => (specFor(info, m).mcp?.tools ?? []).map((x) => x.name as string);
+  assert.ok(toolsFor(store.sessions.get(sessions!.host)!).includes('steam_test'));
+  const plain = toolsFor({ ...store.sessions.get(sessions!.host)!, id: 'other', title: 'other work' });
+  assert.ok(plain.includes('message_pair') && !plain.includes('steam_test'), 'no other worker carries the tool');
 
   const said = (id: string) => JSON.stringify(store.readTranscript(id));
   for (const [side, other] of [['host', 'client'], ['client', 'host']] as const) {
