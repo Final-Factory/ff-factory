@@ -14697,7 +14697,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           timed: z.boolean().optional().describe('w3720: false: times nothing (a determinism pair); true: measures timing. Beats its words.'),
           window: z.boolean().optional().describe('true: draws a window (never on a locked screen); false: headless'),
           ffu_build: z.boolean().optional().describe('w10337: false: builds no FFU checkout (no ffu slot, no 30 GB disk floor)'),
-          pin: z.string().max(60).optional().describe('The one computer it can run on; why in note; "none" lifts'),
+          pin: z.string().max(60).optional().describe('Only computer for it/its group; why in note; "none" lifts'),
           seat: z.enum(['game', 'agent']).optional().describe('w6931: game (editor, player) or agent (light folder)'),
           blockers: z.array(BLOCKER_SHAPE).max(6).optional().describe(`block: SEVERAL things it waits on (a request waiting for w727's PR and w752's fix has two). It starts only when ALL have cleared. Replaces what it waited on. Same shape as blocker.`),
           add_blocker: z.boolean().optional().describe('block with a single blocker on a request that is already blocked: add it to the gates it has, instead of replacing them.'),
