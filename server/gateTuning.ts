@@ -304,6 +304,7 @@ export class GateTuningJob {
       const now = (this.d.now ?? Date.now)();
       const day = new Date(now).toISOString().slice(0, 10);
       const maxId = Number(h.all('SELECT coalesce(max(id), 0) AS n FROM failures')[0]?.n ?? 0);
+      await h.idle();
       if (!h.meta('gate_tuning_baseline')) h.setMeta('gate_tuning_baseline', String(maxId));
       const baselineId = Number(h.meta('gate_tuning_baseline'));
       const handled = Number(h.meta('gate_tuning_handled') ?? baselineId);
@@ -315,6 +316,7 @@ export class GateTuningJob {
         filed = this.file(day, toFile);
         filePending = !filed;
       }
+      await h.idle();
       if (!filePending) h.setMeta('gate_tuning_handled', String(Math.max(handled, ...misses.map((m) => m.failureId))));
       const out = await findProposals(h, now);
       const moved = out.proposals.filter((p) => !p.crownJewel);
@@ -336,6 +338,7 @@ export class GateTuningJob {
       const tuning = { ...result, summary: summaryText(result) };
       const prev = latestGateTuning(h);
       if (prev?.day === day && prev.filed && !tuning.filed) tuning.filed = prev.filed;
+      await h.idle();
       saveGateTuning(h, tuning);
       this.d.log?.(`gate tuning ${day}: ${misses.filter((m) => !m.baseline).length} new misses${filed ? `, filed ${filed}` : ''}, ${out.proposals.length} proposed out`);
       return tuning;
