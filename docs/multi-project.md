@@ -1031,9 +1031,12 @@ the page used to show a login form for it, a second sign-in that could not work.
   - **A project inside the main daemon** (w11567, `machine/childInside.ts`). `inside` in a project's record in children.json means its
     work runs in the main daemon. **Nothing writes it yet**; this release only obeys it: no daemon is started for the project, an
     assign or unassign of it is refused, its files and sandboxes are left alone, and its portal is told. Code without that file would
-    start a second daemon, so no update, install or put-back goes to such code while the mark is there (`machine/handoverCode.ts`).
+    start a second daemon beside the main one's work in the same folders, so no update, install or put-back goes to such code while the mark is there (`machine/handoverCode.ts`).
     A failed update then keeps the new code, waits for its daemon and says `NOT put back: ...` with the reason. The same check now
     also stops a put-back to code from before #2827 once a project holds the game sandboxes.
+    A light project's mark can be `{ "ownDaemon": true }`: inside or not, its work is in its own root and files, so a release that
+    cannot run it inside starts its own daemon as before, the project keeps working after a put-back, and no code is refused for it.
+    The mark stays through an assign, for the next release that can. On a full project (it shares the root) that form counts as any other.
   - **What a portal may ask** (w11567, `machine/door.ts`). Every message type is in one of five classes: `computer` (acts on the
     whole computer: the main portal's), `game` (the main portal's and a full project's), `owned` (names a worker, a sandbox, a file
     or a call: its project's portal's, by the labels above), `project` (the sender's own facts and settings) and `harmless`. A
@@ -1082,6 +1085,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     there and cannot be read is no longer replaced by a new one, which shut every running agent out for good: that project's agents
     get no token until the daemon starts again and can read it, and the others' go on. A project that moves inside brings its key file
     and its `rpc.json` with it, so its running agents' tokens stay good.
+  - **What a module remembers for a project** (w11567, `perProject` in `server/projectRun.ts`): the pinned `gh` of the evidence gate, the
+    rule for a portal's redirects, the files that keep GitHub's and a comparison's answers, the mark on the daemon's git and the
+    install flags its hello carries are kept per project. A project that has set none has none: it never gets another's. The threads
+    that check folders and write files are shared, so each ask brings its project's fence, or takes the last one's away; a write that
+    waited in the queue goes out as the project that asked for it.
   - **Whose message is being handled** (w11567, `machine/handling.ts`): a daemon keeps the last 8 messages and workers' calls, each with
     its project, type and time, in `<app dir>/handling/<pid>.json`. The main loop writes them to shared memory and a thread to disk,
     so a slow disk holds nothing. An exit in order removes the file. The next daemon says what a dead one left: `handling: the daemon

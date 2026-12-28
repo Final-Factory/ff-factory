@@ -308,6 +308,8 @@ export interface LinkUpdateReport {
 /** What the daemon reports of a sandbox; the portal adds purpose and sessionIds (MachineSandbox). */
 /** w11735: a daemon's answer to a message that may only go to a running process (LaunchSpec.liveOnly), when none runs. */
 export const NOT_RUNNING = 'does not run here now, and this message may not start it (w11735)';
+/** w11745: the daemon's answer (`failed`) for a message its session's stop caught before the process took it: nothing ran. */
+export const STOPPED_BEFORE_START = 'stopped before it started (w11745)';
 
 export type DaemonSandbox = Omit<MachineSandbox, 'purpose' | 'sessionIds'>;
 
@@ -401,7 +403,8 @@ export type ToDaemon =
   /** sessionId: whose image, so its own temp folder counts too (older daemons ignore it). */
   | { type: 'fs'; id: string; op: 'read'; path: string; sessionId?: string }
   | { type: 'fs'; id: string; op: 'list'; dirs?: string[] }
-  | { type: 'stop'; sessionId: string }
+  /** `pending` (w11745, no bump): stopped on purpose, so a message still on its way to starting it (its admission, its files) starts nothing either. */
+  | { type: 'stop'; sessionId: string; pending?: boolean }
   /** `split` (w11563, no bump): some of its requests are in another portal, so what it left there is not ended. */
   | { type: 'remove'; sessionId: string; split?: boolean; /** Who asked, in words, for the daemon's log (w11600, no bump). */ by?: string }
   /** Interrupt an agent's turn; with an id, answered by interrupt_result (w3673: a daemon before it answers nothing). */

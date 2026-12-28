@@ -8,7 +8,7 @@ import { Admission, newChildToken, sameToken, startAdmissionServer, type ChildRe
 import type { DaemonConfig } from './daemon.ts';
 import { readFenceMode, secretsDirs, writeReadFenceMode } from './readFence.ts';
 import { generationPath, writeJsonDurable } from '../server/durable.ts';
-import { INSIDE_SAID, runsInside } from './childInside.ts';
+import { INSIDE_SAID, ownDaemonToo, runsInside } from './childInside.ts';
 import { CHILD_PROJECT, childrenCopy, childrenFile, HUB_PROJECT, readChildren, type ChildRecord } from './childrenList.ts';
 import { readSandboxList } from './sandboxList.ts';
 import { addSecretValues } from '../server/secrets.ts';
@@ -707,6 +707,7 @@ export class ChildDaemons {
         void this.clearLeftover(c.rec.project);
         continue;
       }
+      if (ownDaemonToo(c.rec)) this.d.log(`child daemons: project ${c.rec.project} is marked to run inside this computer's main program, which this release cannot do: its own program does its work, in the same folders`);
       c.unwritten = true;
       if (c.rec.profile === 'full' && !c.rec.handedOver) this.takeSandboxes(c);
       else if (!(c.rec.leaving && c.rec.forced)) this.launchOrAgain(c);
@@ -754,6 +755,7 @@ export class ChildDaemons {
         ...(was?.handedOver ? { handedOver: true as const } : {}),
         ...(was?.holders && !was.handedOver ? { holders: was.holders } : {}),
         assignedAt: was?.assignedAt ?? new Date(this.now()).toISOString(),
+        ...(was && ownDaemonToo(was) ? { inside: was.inside } : {}),
       };
       let c = this.children.get(project);
       if (c) {

@@ -651,6 +651,10 @@ export interface OrchestratorsDeps {
    * not only for the seconds a daemon update or a reconnect takes. Undefined: offline counts at once (machineOnline).
    */
   machineOfflineLong?: (id: string) => boolean;
+  /** w11745: whether a worker's start is on its way to its computer (its status says "stopped" until its daemon reports it). */
+  startOnWay?: (sessionId: string) => boolean;
+  /** w11745 (Agents.takeBack): a worker's own tool call on request `w`, moved off it: 'back' when it is its worker again, else why not; undefined: no such move. */
+  takeBack?: (sessionId: string, w: WorkItem) => 'back' | { no: string } | undefined;
   /** w2045: whether a request is in the merge-on-green pilot's arm (server/mergeOnGreen.ts); absent: no request is. */
   mergeOnGreenPilot?: (requestId: string) => boolean;
   /** The commit the portal runs (no id), or a machine's daemon (w643: a deploy blocker clears when it changes). */
@@ -9332,7 +9336,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const h = holdsOf(sessionId, items);
     const holds = [...new Set([...h.held, ...h.paused.keys()])].sort().map(byId).filter((x): x is WorkItem => !!x);
     const named = request?.trim().toLowerCase();
-    const w = named ? holds.find((x) => x.id === named) : serves.length === 1 ? serves[0] : undefined;
+    let w = named ? holds.find((x) => x.id === named) : serves.length === 1 ? serves[0] : undefined;
+    // w11745: a worker whose request moved off it as it started, and which does the work, finishes it unless the new one began.
+    if (!w && (named || !serves.length)) {
+      const off = items.filter((x) => isOpen(x) && offSince(x, sessionId) && (!named || x.id === named));
+      const r = off.length === 1 ? this.d.takeBack?.(sessionId, off[0]!) : undefined;
+      if (r === 'back') w = off[0];
+      else if (r) throw new Error(`you are not on ${off[0]!.id}: ${r.no}`);
+    }
     if (!w) throw new Error(named ? `you are not on ${named}${holds.length ? ` (you hold ${holds.map((x) => x.id).join(', ')})` : ''}` : serves.length ? `you serve ${serves.map((x) => x.id).join(', ')}: pass request, the one that waits` : 'you are on no request in the ledger, so there is nothing to block');
     if (w.status !== 'active' && w.status !== 'blocked') throw new Error(`${w.id} is ${w.status}; ${tool} is for a request you are working on`);
     return w;
@@ -12534,6 +12545,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   retireWhenFree(sessionId: string): string {
     const s = this.store.sessions.get(sessionId);
+    // w11745: a start on its way is no stopped worker: it is stopped too, before it begins, once nothing is in its hands.
+    if (s && this.d.startOnWay?.(sessionId) && !this.handsOf(sessionId).length) return this.stopRetired(sessionId);
     if (!s || s.status === 'stopped' || s.status === 'error') return `${sessionId} is already stopped`;
     this.retiring.add(sessionId);
     const hands = this.handsOf(sessionId);

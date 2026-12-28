@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RunnerEnv, type RunnerEnvDeps, keepOriginal, migrateOldState, oldRunnerEnvStateFile, readRegular, runnerEnvMarkerFile, runnerEnvOps, runnerEnvStateFile } from './runnerEnv.ts';
 import { execFileSync } from 'node:child_process';
+import { writeOwnFile } from './daemonState.ts';
 import { runnerUnitsStateFile, writeUnitHeals } from './runnerUnits.ts';
 import { loadGateFile, writeLoadGateFile, type LoadGateState } from './loadRunners.ts';
 import { loweredFile, writeLowered } from './ciFirstWin.ts';
@@ -96,7 +97,7 @@ function tempsLeft(dir: string, base: string): string[] {
 const T = 1_700_000_000_000;
 
 for (const [kind, gate] of kinds) {
-  test(`runnerEnv writeState: a ${kind} to a missing X at the old fixed temp name and after every remove makes no X`, gate, (t: TestContext) => {
+  test(`runnerEnv's state write: a ${kind} to a missing X at the old fixed temp name and after every remove makes no X`, gate, (t: TestContext) => {
     const s = scratch();
     try {
       const root = path.join(s.dir, 'root');
@@ -105,7 +106,7 @@ for (const [kind, gate] of kinds) {
       const ops = runnerEnvOps({ platform: process.platform === 'win32' ? 'win32' : 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
       const r = raced(kind, s.x, (plant) => {
         plant(`${file}.tmp`); // the name before w8340
-        ops.writeState({ restarting: [], done: { a: 'b' } });
+        writeOwnFile(root, file, JSON.stringify({ restarting: [], done: { a: 'b' } })); // what ops.writeState has the file-check thread run (w11748)
       });
       t.diagnostic(`${process.platform} ${kind}: threw ${r.threw}, planted ${r.planted}, X made: ${fs.existsSync(s.x)}`);
       assert.ok(r.planted > 0, 'the old name was planted');
@@ -237,7 +238,7 @@ for (const [kind, gate] of kinds) {
   });
 
   test(`state writers: a ${kind} to a missing X at the state file's own name is replaced, never followed`, gate, (t: TestContext) => {
-    for (const [what, fileOf, write] of [...stateWriters, ['runnerEnv writeState', runnerEnvStateFile, (root: string) => runnerEnvOps({ platform: 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' }).writeState({ restarting: [], done: {} })] as const]) {
+    for (const [what, fileOf, write] of [...stateWriters, ['runnerEnv writeState', runnerEnvStateFile, (root: string) => writeOwnFile(root, runnerEnvStateFile(root), '{}')] as const]) {
       const s = scratch();
       try {
         const root = path.join(s.dir, 'root');
@@ -260,7 +261,7 @@ for (const [kind, gate] of kinds) {
 }
 
 test('state writers: a junction at <root>/tmp (or tmp-daemon) is refused, nothing written where it leads', (t: TestContext) => {
-  for (const [what, fileOf, write] of [...stateWriters, ['runnerEnv writeState', runnerEnvStateFile, (root: string) => runnerEnvOps({ platform: 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' }).writeState({ restarting: [], done: {} })] as const]) {
+  for (const [what, fileOf, write] of [...stateWriters, ['runnerEnv writeState', runnerEnvStateFile, (root: string) => writeOwnFile(root, runnerEnvStateFile(root), '{}')] as const]) {
     const s = scratch();
     try {
       const root = path.join(s.dir, 'root');
@@ -368,7 +369,7 @@ test('runnerEnv state: the old file in <root>/tmp is read once, moved to tmp-dae
 });
 
 for (const [kind, gate] of kinds) {
-  test(`runnerEnv at main's places: a ${kind} to a missing X at <root>/tmp/runner-env.json.tmp, the old state file and <root>/tmp/runner-env/<name>.orig makes no X`, gate, (t: TestContext) => {
+  test(`runnerEnv at main's places: a ${kind} to a missing X at <root>/tmp/runner-env.json.tmp, the old state file and <root>/tmp/runner-env/<name>.orig makes no X`, gate, async (t: TestContext) => {
     // main wrote the state through `<root>/tmp/runner-env.json.tmp` with 'w' and kept originals in <root>/tmp/runner-env:
     // a worker's links there are where main followed them
     const s = scratch();
@@ -382,7 +383,7 @@ for (const [kind, gate] of kinds) {
       fs.writeFileSync(plist, 'plist');
       const ops = runnerEnvOps({ platform: process.platform === 'win32' ? 'win32' : 'darwin', workerRoot: root, home: root, uid: 0, exec: async () => '' });
       assert.equal(ops.readState(), undefined, 'a link at the old state file is not read');
-      ops.writeState({ restarting: [], done: { a: 'b' } });
+      await ops.writeState({ restarting: [], done: { a: 'b' } });
       keepOriginal(root, 'runner', plist, '.plist');
       t.diagnostic(`${process.platform} ${kind}: X made: ${fs.existsSync(s.x)}`);
       assert.equal(fs.existsSync(s.x), false, `X made through a ${kind} at main's places`);
@@ -393,7 +394,7 @@ for (const [kind, gate] of kinds) {
   });
 }
 
-test('runnerEnv state: the old place is looked at once per machine, also when nothing was there and after the new file is gone', () => {
+test('runnerEnv state: the old place is looked at once per machine, also when nothing was there and after the new file is gone', async () => {
   const s = scratch();
   try {
     const root = path.join(s.dir, 'root');
@@ -403,7 +404,7 @@ test('runnerEnv state: the old place is looked at once per machine, also when no
     assert.ok(fs.existsSync(runnerEnvMarkerFile(root)), 'the marker written at the first look');
     fs.writeFileSync(oldRunnerEnvStateFile(root), JSON.stringify({ restarting: [], done: { planted: 'z' } }));
     assert.equal(ops.readState(), undefined, 'a file planted at the old place later is never read');
-    ops.writeState({ restarting: [], done: { a: 'b' } });
+    await ops.writeState({ restarting: [], done: { a: 'b' } });
     fs.rmSync(runnerEnvStateFile(root)); // aged out or removed by hand
     assert.equal(ops.readState(), undefined, 'still never read');
   } finally {

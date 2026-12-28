@@ -2157,6 +2157,12 @@ export class SessionManager {
    */
   roomMove?: (s: SessionHandle, q: QueuedSend, hold: string, now: number) => true | string | undefined;
   /**
+   * w11745: a message about to go to a worker whose requests are moving away, or (`queued`) to one that never ran and has none
+   * left: what sends it with the move, or to the workers that have them now, so nothing starts here; undefined when it goes on. The
+   * question changes nothing, so the drain asks it inside its memo of places. Set by Agents.
+   */
+  takenOff?: (s: SessionHandle, q: QueuedSend, queued: boolean) => (() => void) | undefined;
+  /**
    * w5328 (server/deployResume.ts): a gate resume whose request waited for another computer's daemon update goes to that
    * computer: `true` when its work moved there (dropped here), a string while it waits for room or the machine there (the
    * Queued line), undefined when nothing of it applies (it is delivered or held as any message). Set by Agents.
@@ -2465,6 +2471,15 @@ export class SessionManager {
     this.saveQueue();
     this.notDelivered(id, `${n > 1 ? `${n} waiting messages were` : 'its waiting message was'} dropped: ${why}`);
     return n;
+  }
+
+  /** w11745: takes the messages waiting for session `id` out of the queue, oldest first, for the worker that has its request now. */
+  takeQueued(id: string): QueuedSend[] {
+    const mine = this.queue.filter((q) => q.id === id);
+    if (!mine.length) return [];
+    this.queue = this.queue.filter((q) => q.id !== id);
+    this.saveQueue();
+    return mine;
   }
 
   /** Whether the message with this uuid is waiting for a slot. */
@@ -2851,6 +2866,12 @@ export class SessionManager {
         continue;
       }
       // w1749: an orchestrator's automatic compaction goes first; its messages go once it is done.
+      const elsewhere = this.takenOff?.(s, q, true);
+      if (elsewhere) {
+        free(elsewhere);
+        drop();
+        continue;
+      }
       const compacting = this.compactHold?.(s);
       if (compacting) {
         held.add(q.id);
@@ -3014,6 +3035,12 @@ export class SessionManager {
     const stale = opts.resumeOf ? this.staleResume?.(opts.resumeOf.work, id, opts.resumeOf.note) : undefined;
     if (stale) {
       this.notDelivered(id, stale);
+      return '';
+    }
+    // w11745: its requests are moving to another computer now: the message goes with them.
+    const elsewhere = this.takenOff?.(s, { uuid: randomUUID(), id, text, from, at: new Date().toISOString(), why: 'its request is moving', ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}) }, false);
+    if (elsewhere) {
+      elsewhere();
       return '';
     }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>

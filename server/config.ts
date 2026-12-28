@@ -512,6 +512,12 @@ export interface Config {
    */
   guardErrors?: 'warn' | 'on';
   /**
+   * w11747 (server/sessionTools.ts): what a worker or a standing agent loads beside FF Factory's own tools. "task" (unset):
+   * ff-discord, ff-speckit and the claude.ai connectors only for work that names them, no MCP server FF Factory or the
+   * repository did not name. "all" is the way back: everything its home has enabled. Read when a process starts.
+   */
+  sessionTools?: 'task' | 'all';
+  /**
    * w8067 (server/junctionRmWarn.ts): a Windows worker's Bash `rm -r` of a folder that holds a junction or other link (Git Bash's
    * rm deletes through a junction into its target). "on" (unset) refuses it in the PreToolUse guard and names
    * `cmd //c rd //s //q "..."`; "warn" only warns and lets it run (the w6266 stage: the recovery switch). Read when a worker's

@@ -212,8 +212,8 @@ function timedCalls() {
   };
 }
 
-/** The thread's side: answers each ask from `checks`. `into` (fenceGuard.ts fenceThread) puts the thread in the worker fence an ask came with; without it such an ask is refused. */
-export function serveChecks(checks: Table, into?: (fence: GitLaunch | GitRefusal) => void): void {
+/** The thread's side: answers each ask from `checks`. `into` (fenceGuard.ts fenceThread) puts the thread in the worker fence an ask came with, or out of the last one's when it came with none (another project's, w11567); without it an ask with a fence is refused. */
+export function serveChecks(checks: Table, into?: (fence: GitLaunch | GitRefusal | undefined) => void): void {
   const lane = (workerData as { lane?: { port: MessagePort; state: Int32Array } } | null)?.lane;
   if (!parentPort || !lane) return;
   const { port, state } = lane;
@@ -231,10 +231,8 @@ export function serveChecks(checks: Table, into?: (fence: GitLaunch | GitRefusal
     const t0 = performance.now();
     let answer: Answer;
     try {
-      if (m.fence) {
-        if (!into) throw Object.assign(new Error('this thread cannot work inside the worker fence (w11555)'), { code: 'EPERM' });
-        into(m.fence);
-      }
+      if (m.fence && !into) throw Object.assign(new Error('this thread cannot work inside the worker fence (w11555)'), { code: 'EPERM' });
+      into?.(m.fence);
       answer = { id: m.id, value: checks[m.op](...m.args) };
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;

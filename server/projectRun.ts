@@ -34,6 +34,23 @@ const store = new AsyncLocalStorage<ProjectRun>();
 export const projectNow = (): ProjectRun => store.getStore() ?? own;
 export const inProject = <T>(p: ProjectRun, work: () => T): T => store.run(p, work);
 
+/**
+ * A value of a module that each project's work has its own of, where a `let` would be the last project's to set it. There is no
+ * falling back to another's: a project that set none has none.
+ */
+export function perProject<T>(): { get now(): T | undefined; set now(v: T | undefined) } {
+  const of = new WeakMap<ProjectRun, T>();
+  return {
+    get now() {
+      return of.get(projectNow());
+    },
+    set now(v) {
+      if (v === undefined) of.delete(projectNow());
+      else of.set(projectNow(), v);
+    },
+  };
+}
+
 export function setProjectToken(token: string): void {
   projectNow().token = token;
 }

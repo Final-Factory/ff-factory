@@ -4374,6 +4374,25 @@ LothDesktop and Beast, not just when BEAST is full").
     takes it first (w3507, w4620: strict priority holds; the wait is capped, so it never holds work back past 15 min). A
     worker released idle or with a far check-in, a hold on its computer (w4238) and an away computer (w2544) move as before.
     An urgent or frantic resume does not wait (w5260, above): it frees a sandbox from idle lower work there, else moves.
+  - **A request that moves has one worker** (w11745, lothsahn, 2026-12-27). An urgent request moved between three computers in
+    two minutes; a worker taken off it while its start was on its way started all the same and did the job, the one the ledger
+    named never began, and the first was refused its CI wait. A start on its way (`MachineManager.starting`) reads "stopped"
+    on the portal until its daemon reports it, up to seconds later (admission, the fence, an ffu slot, attachments). Now:
+    - `Agents.roomMove` moves nothing off a worker whose start is on its way (`isStarting`): it begins, or is refused and moves.
+    - A stop on purpose reaches such a start: the `stop` message says `pending`, the daemon drops every message to that session
+      it has not handed over yet and answers `failed` with `STOPPED_BEFORE_START`, which the portal neither queues again nor
+      shows as an error. A move (`stopStarting`) waits up to 10 s for that answer and takes the undelivered messages with it.
+      A stop that is not on purpose (an account move) drops nothing. `stop_agent when_free` stops a start on its way too.
+    - A message sent to a worker while its requests move goes with the move, and one queued for a worker that never ran and has
+      no request left goes to the workers that have them (`Agents.takenOff`), so a slot coming free starts no second worker.
+    - One that begins all the same (an older daemon, a race) is settled 10 s later (`Agents.settleStray`): while the new worker
+      has not begun, the request goes back to the one that runs and the new one is stopped with its queued messages forwarded
+      (`takeBack`); once it has begun, the old one is stopped and its work saved to a side branch (`retireMovedAway`). While the
+      new one's own start is on its way it is looked at again.
+    - `blocked_on`, `request_pair` and `hand_up_requests` from a worker its request moved off do the same: it has the request back
+      if the new worker has not begun, else the refusal names that worker and says to push to a branch and end. A worker
+      taken off by a person's or an orchestrator's choice (no `movedAway` mark) is refused as before.
+    - Journal lines: `stray start (w11745): …`, `machine <id>: <sid> was stopped before it started (w11745)`.
   - **A request moves at most once per wait, and a warm worker waits for its seat** (w5942, lothsahn, 2026-11-25). That
     morning beast's daemon was stuck mid-update (job 977d56f7 answered 13 min late and failed; it went offline at 06:04:45Z,
     06:20:37Z, 06:23:31Z and 06:37:50Z). Biscuit sat at its agent limit of 4, and the portal counted beast at 2 of 6 mid-turn
@@ -4382,7 +4401,8 @@ LothDesktop and Beast, not just when BEAST is full").
     → lothdesktop (19889673) within 20 min, w5892 went c89b46d1 → c1e9dd0c → c89b46d1, and w5932's fresh workers 60a433cb
     and d4f2c3ca never ran a turn (measured, the portal journal). The fixes (`server/resumeMove.ts`, `Agents.roomMove`):
     - A request moved within `HOME_WAIT_MS` (15 min) waits where it went (`MoveGuard.movedLately`, noted in `moveForRoom` once
-      the fresh session started, for room and away moves; a failed start goes back unheld), Queued "… moves at most once per wait (w5942)". Urgent work and away moves (w2544) are not held.
+      the fresh session started, for room and away moves; a failed start goes back unheld), Queued "… moves at most once per wait (w5942)". Urgent and
+      frantic work waits `URGENT_MOVE_AGAIN_MS` (5 min) instead (w11745, above); away moves (w2544) are not held.
     - A worker that ran a turn (`SessionInfo.turns > 0`) and waits only for an agent seat on its own computer (`SEAT_WAIT`:
       "no agent seat is free on", "N agents mid-turn", by the portal's count) waits there up to `HOME_WAIT_MS` from when it
       first waited at its turn count (`warmWait`, `MoveGuard.waitingSince`: a message queued again does not start it afresh), as the

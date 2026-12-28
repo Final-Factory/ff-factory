@@ -217,13 +217,17 @@ test('machine unity mcp: the portal asks for it for sandbox agents on a machine;
   const hidden = Object.fromEntries(WORKER_HIDDEN_SKILLS.map((k) => [k, 'user-invocable-only']));
   // w2008: and Claude Code's auto memory off (CLAUDE.md forbids its files); w2002: every worker compacts within a turn from 150,000
   // w11647: and it never deletes its own transcripts by age.
-  const plain = { cleanupPeriodDays: 3650, autoMemoryEnabled: false, enabledPlugins: { 'csharp-lsp@claude-plugins-official': false, 'ff-marketing@ff-marketing': false }, skillOverrides: hidden, bashOutputMaxChars: 10_000, autoCompactWindow: 183_000 };
+  // w11747: and the Discord and Spec Kit plugins, unless its work names them.
+  const plain = { cleanupPeriodDays: 3650, autoMemoryEnabled: false, enabledPlugins: { 'csharp-lsp@claude-plugins-official': false, 'ff-marketing@ff-marketing': false, 'ff-discord@final-factory-agents': false, 'ff-speckit@final-factory-agents': false }, skillOverrides: hidden, bashOutputMaxChars: 10_000, autoCompactWindow: 183_000 };
   assert.deepEqual(inSb.settings, plain);
-  assert.deepEqual(buildOptions(inSb, {}).settings, plain);
+  // w11747: and the MCP servers it may load, the bridge the daemon fills in among them.
+  assert.deepEqual(buildOptions(inSb, {}).settings, { ...plain, allowedMcpServers: [{ serverName: 'machine' }] });
+  const bridged = buildOptions({ ...inSb, stdioMcp: { UnityMCP: { command: 'uvx', args: [] } } }, {}).settings as { allowedMcpServers: { serverName: string }[] };
+  assert.deepEqual(bridged.allowedMcpServers.map((s) => s.serverName).sort(), ['UnityMCP', 'machine']);
   assert.ok(['dataviz', 'claude-api', 'therapy'].every((k) => hidden[k] === 'user-invocable-only'), 'hidden from the model, a person\'s /name still works');
   assert.ok(!WORKER_HIDDEN_SKILLS.some((k) => k.includes(':')), 'skillOverrides never reach a plugin skill: ff-agents, ff-speckit and ff-discord stay listed');
   const ads = machines.hooks!.specFor(info({ machineSandbox: 'sb1', title: 'w9: cut a 30 s trailer for the Steam page' }), machine);
-  assert.deepEqual((ads.settings as { enabledPlugins: object }).enabledPlugins, { 'csharp-lsp@claude-plugins-official': false }, 'marketing work keeps the marketing plugin');
+  assert.deepEqual((ads.settings as { enabledPlugins: object }).enabledPlugins, { 'csharp-lsp@claude-plugins-official': false, 'ff-discord@final-factory-agents': false, 'ff-speckit@final-factory-agents': false }, 'marketing work keeps the marketing plugin');
   // w2002: no <total_tokens> countdown after every tool result; the process gets the switch
   assert.equal(inSb.env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');
   assert.equal(buildOptions(inSb, {}).env?.CLAUDE_CODE_TOTAL_TOKENS_REMINDER, 'off');

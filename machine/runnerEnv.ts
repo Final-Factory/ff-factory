@@ -33,6 +33,7 @@
 // restarted: it takes it at its next start. Every failure is said once and changes nothing else: no agent waits on this.
 import { twinRuns } from './runnerPlace.ts';
 import { offLoop } from '../server/fsChecks.ts';
+import { writeOwnFileLater } from './daemonState.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -261,7 +262,7 @@ export interface RunnerEnvDeps {
   diag(root: string): string | undefined;
   paused(): Set<number>;
   readState(): RunnerEnvState | undefined;
-  writeState(s: RunnerEnvState): void;
+  writeState(s: RunnerEnvState): unknown;
   log(text: string): void;
   now(): number;
 }
@@ -320,9 +321,9 @@ export class RunnerEnv {
     };
   }
 
-  private save(s: RunnerEnvState) {
+  private async save(s: RunnerEnvState) {
     try {
-      this.d.writeState(s);
+      await this.d.writeState(s);
     } catch (e) {
       this.sayOnce('state', `could not write its state (${(e as Error).message})`);
     }
@@ -572,7 +573,7 @@ export class RunnerEnv {
     if (!again || again.pid !== pid) return false;
     (s.healed ??= {})[r.name] = addMark(s.healed[r.name], key, this.d.now());
     s.restarting.push({ name: r.name, root: r.root, ...(r.plist ? { plist: r.plist } : {}), at: this.d.now(), pid });
-    this.save(s); // before the restart: a daemon that dies in it still starts the runner again
+    await this.save(s); // before the restart: a daemon that dies in it still starts the runner again
     this.last.set(r.name, this.d.now());
     try {
       await this.d.restart(r, pid);
@@ -596,7 +597,7 @@ export class RunnerEnv {
     let changed = await this.recover(s, census);
     const runners = (await this.d.runners(census)).filter((r) => this.d.owns?.(r.root) ?? true);
     if (await this.revive(s, census, runners)) {
-      this.save(s);
+      await this.save(s);
       changed = false;
     }
     for (const r of runners) {
@@ -676,7 +677,7 @@ export class RunnerEnv {
       (s.healed ??= {})[r.name] = addMark(s.healed[r.name], heal ? heal.key : healKey(want, 'first restart'), this.d.now());
       if (!heal) s.done[r.name] = tmp;
       s.restarting.push({ name: r.name, root: r.root, ...(r.plist ? { plist: r.plist } : {}), at: this.d.now(), pid: l.pid });
-      this.save(s); // before the restart: a daemon that dies in it still starts the runner again
+      await this.save(s); // before the restart: a daemon that dies in it still starts the runner again
       changed = false;
       this.last.set(r.name, this.d.now());
       try {
@@ -687,7 +688,7 @@ export class RunnerEnv {
         this.d.log(`runner ${heal ? 'units' : 'env'}: ${r.name} (${r.root}): restarting idle listener pid ${l.pid} for its ${heal ? 'environment' : 'temp folder'} failed: ${(e as Error).message}; started again if it is gone (${heal ? 'w7013' : 'w5999'})`);
       }
     }
-    if (changed) this.save(s);
+    if (changed) await this.save(s);
   }
 }
 
@@ -934,14 +935,14 @@ export function runnerEnvOps(o: RunnerEnvOpsInput): RunnerEnvOps {
       }
       return s;
     },
-    writeState: (s: RunnerEnvState) => {
+    writeState: async (s: RunnerEnvState) => {
       if (!workerRoot) return;
       const file = runnerEnvStateFile(workerRoot);
       // w8340: its fixed `${file}.tmp` was written with a plain 'w' in <root>/tmp, which a worker can write, and followed a
       // link planted there. Now in tmp-daemon, and still written as if a link could be there: the folder checked as a real
-      // folder of its own under the root, the file made under a random name ('wx') and renamed in (writeFresh).
-      ownFolderUnder(workerRoot, path.dirname(file), { make: true });
-      writeFresh(file, JSON.stringify(s), true);
+      // folder of its own under the root, the file made under a random name ('wx') and renamed in (writeOwnFile). w11748: off
+      // the event loop.
+      await writeOwnFileLater(workerRoot, file, JSON.stringify(s));
     },
   };
   const listens = (r: EnvRunner, c: RunnerCensus) => c.listeners.some((l) => sameRoot(l.root, r.root, platform));
