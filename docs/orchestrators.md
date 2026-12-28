@@ -2379,6 +2379,14 @@ from the other pilots, server/mergeOnGreen.ts) is in the arm:
   checkout's branch; it runs in the worker's shell on its own token, so that check is advisory. A raw `gh pr merge` in a
   worker's shell is not checked for ownership: a person may ask a worker to merge another's pull request, which the shell
   guard (server/guard.ts) cannot tell apart.
+- w11750: a pull request on a grouped branch (`w11297-power-links`) is also the worker's when an earlier worker's report line on
+  the request it holds waited on its CI (`worker <other>: <request>: still open: blocked on CI on <PR>`, the only form a grouped
+  worker leaves on the sibling requests), or when the worker opened it itself while on a request it still holds, by the record
+  the sweep's `via: 'worker'` links are made from (`Store.prCreateResults`, w11746). Arming reads that record itself
+  (`openedAt`): the sweep runs minutes later, and a worker waits on CI seconds after `ff-pr push`.
+  A dispatcher's CI wait and a `Request:` line prove nothing here, though the line does pick who is woken for a conflict
+  (`ownsPr`). A pull request whose CI another live worker waits on is refused on these links and on the ledger's (`othersPrs`).
+  The journal says which proof passed: `merge_on_green armed on <PR> ... (ledger-owned PR)` or `(opened by this worker)`.
 - With the report left, the gate keeps it (`WorkBlocker.mergeOnGreen`: head, report, session) and the worker ends its turn with
   only its still-open line. A DONE in that turn is held: it is the report's (doneMarkers).
 - When the checks finish all green (`CiState.green`: every check or workflow run passed or skipped, or GitHub's merge state

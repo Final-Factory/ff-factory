@@ -5,6 +5,7 @@
 // crossRepo, server/blockerWatch.ts ghPrHealth), never the worker's word, when the worker arms it (Agents.declareBlocked,
 // Orchestrators.mergeOnGreenAsk) and again at the merge (BlockerWatch.ownedAtMerge).
 import { branchCarriesRequest, type PrHealth } from '../shared/blockers.ts';
+import { prUrlsIn } from './ledgerRules.ts';
 
 export { branchCarriesRequest };
 
@@ -39,6 +40,25 @@ export interface MergeOwner {
    * or the ledger linked it by `via: 'worker' | 'branch'` — never by a PR title or body the worker can edit).
    */
   ownedPrs?: readonly string[];
+  /**
+   * w11750: pull requests (`owner/repo#N`, lower case) this worker itself opened while on a request it still holds, by the
+   * record of its own `gh pr create` and `ff-pr push` calls (openedAt).
+   */
+  openedPrs?: readonly string[];
+  /** w11750: pull requests whose CI another live worker waits on now (its own open gate): never merged on ledger links. */
+  othersPrs?: readonly string[];
+}
+
+/** A log line made from a report's own status line: "03:00 worker a4fb23aa: w10702: still open: blocked on CI on o/r#1". */
+const REPORTED_CI_WAIT = /^(?:\d{2}-\d{2} )?\d{2}:\d{2} worker ([0-9a-z-]+): (w\d+): still open: blocked on CI on ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)/i;
+
+/**
+ * w11750: when one of a session's own calls opened `ref` (its latest), from Store.prCreateResults: the record the ledger's
+ * `via: 'worker'` links are made from. Asked when merge on green is armed because the sweep that writes those links runs
+ * minutes later, and a worker waits on CI seconds after `ff-pr push`.
+ */
+export function openedAt(ref: string, results: readonly { at: string; text: string; isError: boolean }[]): string | undefined {
+  return results.filter((e) => !e.isError && prUrlsIn(e.text).some((u) => `${u.repo}#${u.number}`.toLowerCase() === ref.toLowerCase())).at(-1)?.at;
 }
 
 export type MergeOwnerResult = { ok: true; via: string } | { ok: false; problem: string };
@@ -48,13 +68,25 @@ export type MergeOwnerResult = { ok: true; via: string } | { ok: false; problem:
  * (`HH:MM worker <other>: blocked on CI on <owner/repo#N> (...)`). Only the gate-name section before `(` is read
  * (never the worker-supplied `what`), and the calling worker's own entries are excluded so a worker cannot bootstrap
  * ownership by calling blocked_on without merge_on_green first.
+ *
+ * w11750: also the status line of an earlier worker's report, as the ledger stamps it on each request the worker held
+ * (`HH:MM worker <other>: <request>: still open: blocked on CI on <owner/repo#N>`), for `request` alone and only the
+ * reference right after "CI on". A grouped worker calls blocked_on for one request, so its siblings carry only this
+ * form: w10702 (2026-12-25) had a4fb23aa's 03:00 report line and no blocked_on line, and 40112b53, which took it over,
+ * was refused on Final-Factory/ffu#3546. A worker still live on the request (`live`) is no earlier worker: its pull
+ * request is its own. A dispatcher's CI wait names no worker, so it proves nothing.
  */
-export function priorWorkerCiPrsFromLog(log: readonly string[], sessionId: string): string[] {
+export function priorWorkerCiPrsFromLog(log: readonly string[], sessionId: string, request?: string, live: (sid: string) => boolean = () => false): string[] {
   const out = new Set<string>();
   const self = sessionId.toLowerCase();
   for (const line of log) {
+    const said = request ? REPORTED_CI_WAIT.exec(line) : null;
+    if (said && said[2].toLowerCase() === request!.toLowerCase()) {
+      if (said[1].toLowerCase() !== self && !live(said[1])) out.add(said[3].toLowerCase());
+      continue;
+    }
     const m = /^(?:\d{2}-\d{2} )?\d{2}:\d{2} worker ([0-9a-z-]+): blocked on ([^()]+)/i.exec(line);
-    if (!m || m[1].toLowerCase() === self) continue;
+    if (!m || m[1].toLowerCase() === self || live(m[1])) continue;
     for (const hit of m[2].matchAll(/\bCI on ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)/g)) {
       out.add(hit[1].toLowerCase());
     }
@@ -89,7 +121,13 @@ export function mergeOwnerCheck(ref: string, h: PrHealth | undefined, o: MergeOw
   const otherHeld = (o.heldRequests ?? []).find((id) => id.toLowerCase() !== o.request.toLowerCase() && carries(id));
   if (otherHeld) return { ok: true, via: `branch carries held request ${otherHeld}` };
   const refLower = ref.toLowerCase();
-  if ((o.ownedPrs ?? []).some((p) => p.toLowerCase() === refLower)) return { ok: true, via: 'ledger-owned PR' };
+  // w11750: a ledger link says an earlier worker had it; one that a live worker waits on now is that worker's to merge.
+  const others = (o.othersPrs ?? []).some((p) => p.toLowerCase() === refLower);
+  if (!others && (o.ownedPrs ?? []).some((p) => p.toLowerCase() === refLower)) return { ok: true, via: 'ledger-owned PR' };
+  // One whose description says it is for a request the worker does not hold is not its own to merge, whoever opened it.
+  const mine = new Set([o.request, ...(o.heldRequests ?? [])].map((id) => id.toLowerCase()));
+  const elsewhere = !!h.requests?.length && !h.requests.some((id) => mine.has(id.toLowerCase()));
+  if (!others && !elsewhere && (o.openedPrs ?? []).some((p) => p.toLowerCase() === refLower)) return { ok: true, via: 'opened by this worker' };
   if (h.others?.length && branchCarriesRequest(head, o.request))
     return { ok: false, problem: `its head branch is ${head}, but another ledger used the number ${o.request} too and work on ${repo} is that ledger's, so the name does not prove it is yours` };
   const yours = [game && sandbox.length ? `your sandbox's branch (${sandbox.join(', ')})` : undefined, `a branch named for ${o.request} (${o.request}-<what>)`].filter(Boolean).join(' or ');

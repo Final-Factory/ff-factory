@@ -44,8 +44,10 @@ portal_logs {source: "journal", grep: "fff-ops", offset: 200}     # the next pag
 `grep` is a substring, any case. `regex` is any case too and refuses a quantified group, a backreference, a lookaround and
 more than 100 characters (the pattern runs on the portal). `limit` is 200 by default, 2000 at most, and a page stops at 48,000
 characters; the answer says `more: offset N for the next page`, how many lines the window held, whether it held more than
-one call reads (the journal read stops at 20,000 lines: narrow it with `since`, `until` or `grep`), and how many lines were
-left out. Lines are cut at 1,000 characters. The journal and the clean-up passes come newest first.
+one call reads (the journal read stops at 20,000 lines: narrow it with `since` and `until`), and how many lines were
+left out. The 20,000 lines are the newest of the window, read before `grep` and `regex` run, so a filter does not reach further
+back: "0 matching" beside "the window holds more" does not mean it never happened. Search a long period as several short
+windows, each without "the window holds more" (w11750). Lines are cut at 1,000 characters. The journal and the clean-up passes come newest first.
 
 ### cell and cell_agents: one project cell's log and accounts (w11695)
 
