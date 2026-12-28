@@ -2,7 +2,7 @@
 //
 // Free swap alone says nothing about memory now: Linux leaves pages in swap long after memory is free again. On biscuit
 // (26.5 GB RAM, 8 GB swap) the old rule (closed under 1 GB of free swap, open only from 1.5 GB) could hold the runners with
-// 17 to 21 GB available and 0.4 GB of swap free (2026-12-28 09:13Z to 10:33Z), and with 16.1 and 0.9 GB (2026-12-25 15:22Z).
+// 17 to 22 GB available and 0.4 GB of swap free (2026-12-28 09:13Z to 10:33Z), and with 16.1 and 0.9 GB (2026-12-25 15:22Z).
 // So free swap counts only while available memory is under `plentyAvailGB`, and swap FILLING counts at any amount of memory.
 //
 // Why the fill is read as the fall of free swap, and not from pswpin, pswpout or /proc/pressure/memory: pswpin also runs
@@ -10,7 +10,7 @@
 // neither has a recorded history to set a limit from. The gate's lines log pswpout and the pressure so that one exists.
 import fs from 'node:fs';
 import { readLinuxPsi } from '../server/loopWatch.ts';
-import { UNITY_MEM_SHARE } from '../shared/unityMemory.ts';
+import { unityMemNeed } from '../shared/unityMemory.ts';
 
 /** The numbers of a gate, in GB of available RAM and free swap. */
 export interface MemGateNumbers {
@@ -92,21 +92,26 @@ export function memGateNumbers(cfg: unknown, totalGB = Infinity): { numbers: Mem
   return { numbers };
 }
 
-/** This computer's gate: MEM_GATES' computers, and any whose daemon.json names a `memGate` (a bad one gates by the defaults). */
+/**
+ * This computer's gate: MEM_GATES' computers, and any whose daemon.json names a `memGate`. A bad one gates by the defaults,
+ * except on another computer too small for them: there they could stay shut for good, so it has no gate.
+ */
 export function memGateOf(id: string, cfg: unknown, totalGB?: number): MemGateSettings | undefined {
   const base = MEM_GATES[id.toLowerCase()];
   if (!base && cfg === undefined) return undefined;
-  return { runners: (base ?? BISCUIT_MEM_GATE).runners, ...memGateNumbers(cfg, totalGB).numbers };
+  const { numbers, bad } = memGateNumbers(cfg, totalGB);
+  if (!base && bad && totalGB !== undefined && numbers.plentyAvailGB >= totalGB) return undefined;
+  return { runners: (base ?? BISCUIT_MEM_GATE).runners, ...numbers };
 }
 
 /**
- * Available RAM from which a Unity start ignores free swap: the setting's, else the default, and on a larger computer no less than the
- * share of its RAM one editor is given (shared/unityMemory.ts), since the default was measured on 26.5 GB.
+ * Available RAM from which a Unity start ignores free swap: the setting's, else the default, and no less than one editor
+ * and the reserve need on this computer (shared/unityMemory.ts), since the default was measured on 26.5 GB.
  */
 export function unityPlentyGB(cfg: unknown, totalGB: number): number {
   const { numbers, bad } = memGateNumbers(cfg, totalGB);
   const set = !bad && (cfg as Partial<MemGateNumbers> | undefined)?.plentyAvailGB;
-  return set || Math.max(numbers.plentyAvailGB, UNITY_MEM_SHARE * totalGB);
+  return set || Math.max(numbers.plentyAvailGB, unityMemNeed({ totalGB }).needGB);
 }
 
 interface Look extends MemTraffic {

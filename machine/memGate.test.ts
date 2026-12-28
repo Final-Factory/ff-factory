@@ -61,7 +61,7 @@ test('w11788: 2026-12-25 15:22Z on biscuit: 16.1 GB available and 0.9 GB of swap
   assert.equal(await rig(SHUT).settle(t, 16.1, 0.9), 60);
 });
 
-test('w11788: the memory kill of 2026-12-23 03:46Z: the gate shuts before it and stays shut through it', async () => {
+test('w11788: the memory kill of 2026-12-23 03:46Z: the gate shuts before it, on available memory, and stays shut through it', async () => {
   const r = rig();
   const d = '2026-12-23';
   assert.equal(await r.look(at('03:37:24', d), 16.4, 1.7), false);
@@ -79,7 +79,7 @@ test('w11788: swap running low shuts the gate at 15.6 GB available (15.7 GB was 
   assert.equal(await r.settle(t0 + 600_000, 15.7, 1.6), 60);
 });
 
-test('w11788: with old pages in swap and memory moving about 16 GB, the gate opens only after a whole minute over it', async () => {
+test('w11788: with old pages in swap and memory moving about 16 GB, the gate stays shut without a whole minute over it', async () => {
   const r = rig();
   const t0 = at('12:00:00');
   assert.equal(await r.look(t0, 12, 0.4), true);
@@ -108,7 +108,7 @@ test('w11788: swap filling at 1.5 GB a minute shuts the gate with plenty of memo
   assert.deepEqual(r.calls, ['suspend', 'resume']);
 });
 
-test('w11788: a fill is not forgotten over late looks, a restart or a clock set back', async () => {
+test('w11788: a fill is seen over late looks, and a shut gate stays shut over a restart or a clock set back while swap fills', async () => {
   const t0 = at('12:00:00');
   // Looks 62 s apart, each 1.6 GB down.
   const late = rig();
@@ -169,6 +169,11 @@ test('w11788: daemon.json memGate changes the numbers on any computer; a bad one
   }
 });
 
+test('w11788: a computer too small for the defaults is gated by numbers that fit it, and by none when they are bad', () => {
+  assert.equal(memGateOf('small', { pauseBelowAvailGB: 6 }, 15.5), undefined);
+  assert.equal(memGateOf('small', { pauseBelowAvailGB: 6, resumeAtAvailGB: 8, plentyAvailGB: 10 }, 15.5)!.pauseBelowAvailGB, 6);
+});
+
 test('w11788: a Unity start ignores low free swap only with plenty of memory and swap known not to be filling', () => {
   const m = { ramPct: 35, memTotalGB: 26.5, swapFreeGB: 0.4, swapTotalGB: 8, ciJobs: 0, plentyAvailGB: 16, swapFilling: false };
   const swap = /swap 0\.4 of 8\.0 GB free/;
@@ -180,7 +185,7 @@ test('w11788: a Unity start ignores low free swap only with plenty of memory and
   assert.match(unityMemBlockReason({ ...m, memFreeGB: 17.1, ciJobs: 1 })!, /GB needed/);
 
   assert.equal(unityPlentyGB(undefined, 26.5), 16);
-  assert.equal(unityPlentyGB(undefined, 64), 0.6 * 64);
+  assert.equal(unityPlentyGB(undefined, 64), 22);
   assert.equal(unityPlentyGB({ plentyAvailGB: 20 }, 64), 20);
   assert.equal(unityPlentyGB({ plentyAvailGB: 'x' }, 26.5), 16);
 

@@ -713,13 +713,14 @@ idle `ffu-*` runners while memory is short (`machine/memGate.ts`; a runner with 
   that went in 2 minutes before the kill of 2026-12-23. The 60 s is a guess.
 - **Swap traffic and memory pressure are logged, not used.** `pswpin` is also high while memory recovers, `pswpout`
   also counts a capped job turning over its own pages, and no history of either (or of `/proc/pressure/memory`) exists to set a
-  limit from. Each `ci mem gate:` line in daemon.log carries both for the last minute, and the opening line says how long it was shut.
+  limit from. Each `ci mem gate:` line in daemon.log carries both for about the last minute (not the first look after a start), and the opening line says how long it was shut.
 - **Unity starts** had the same fault (`SWAP_MIN_FREE_GB`, `machine/unitySlots.ts`): under 1 GB of free swap no editor started,
-  whatever memory was available. Now low swap is ignored when plenty is available (16 GB, and on a larger computer 60% of its RAM) and
+  whatever memory was available. Now low swap is ignored when plenty is available (16 GB, or what one editor and the reserve need when that is more: 22 GB on 64 GB) and
   the daemon has seen for a minute that swap is not filling. The room for the editor and the CI jobs is asked for as before.
 - **The numbers are a setting**, daemon.json `memGate`, any of `pauseBelowAvailGB`, `resumeAtAvailGB`, `pauseBelowSwapGB`,
   `resumeAtSwapGB`, `plentyAvailGB`, `swapFillGB` and `windowSeconds`; a key left out keeps its default. Set on a computer
-  other than biscuit it gates that one too. It is read at the daemon's start. One wrong value and all the defaults are used; daemon.log says so.
+  other than biscuit it gates that one too. It is read at the daemon's start. One wrong value and all the defaults are used
+  (no gate at all on another computer with too little RAM for them); daemon.log says so.
   Where the machine config is enforced, set it in the config file's `daemon` section (docs/machine-config.md).
 
 ## CI runners on a loaded machine (w3305, off since w7010)
