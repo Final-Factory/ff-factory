@@ -9,7 +9,6 @@
 // daemon, and must not (sessionScope). It uses `fencedPs`: a `ps` of our own, for the test's own children only.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { procsMailbox, orDaemon, askDaemon, execRefused } from '../machine/procsBroker.ts';
@@ -17,6 +16,7 @@ import { localReaders, workerReaders, type ProcReaders } from '../machine/leftov
 import { slotsDir } from '../machine/unitySlots.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
 import { testOwner } from '../shared/testOwner.ts';
+import { tmpDir } from './testTmp.ts';
 
 /** The worker whose test run this is, with or without scripts/testEnv.ts loaded; undefined in CI and in a person's shell. */
 export const testWorker = ((): { session: string; mailbox: string } | undefined => {
@@ -54,7 +54,7 @@ export function fencedPs(t: TestContext): void {
   } catch (e) {
     if (!execRefused(e)) throw e;
   }
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fenced-ps-'));
+  const dir = tmpDir('fenced-ps-', t);
   const quoted = `'${path.join(import.meta.dirname, 'fencedPs.py').replaceAll("'", "'\\''")}'`;
   fs.writeFileSync(path.join(dir, 'ps'), `#!/bin/sh\nexec python3 -I ${quoted} ${process.pid} "$@"\n`, { mode: 0o755 });
   const was = process.env.PATH;
@@ -62,6 +62,5 @@ export function fencedPs(t: TestContext): void {
   t.after(() => {
     if (was === undefined) delete process.env.PATH;
     else process.env.PATH = was;
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 }
