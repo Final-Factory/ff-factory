@@ -444,8 +444,26 @@ CREATE INDEX IF NOT EXISTS ci_metric_history_metric ON ci_metric_history(repo, m
 
 export type Row = Record<string, string | number | null>;
 
-const PENDING_SQL = `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes, r.ci_run AS ciRun, r.mode
-  FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id WHERE f.label IS NULL ORDER BY r.finished LIMIT ?`;
+const PENDING_FROM = `SELECT f.id, f.run_id AS runId, t.name AS test, t.id AS testId, r.source, r.repo, r.sha, r.base, r.branch, r.machine, r.sandbox, r.finished, r.changes, r.ci_run AS ciRun, r.mode
+  FROM failures f JOIN runs r ON r.id = f.run_id JOIN tests t ON t.id = f.test_id WHERE f.label IS NULL`;
+const PENDING_SQL = `${PENDING_FROM} ORDER BY r.finished LIMIT ?`;
+const PENDING_BY_ID_SQL = `${PENDING_FROM} AND f.id IN (SELECT value FROM json_each(?))`;
+
+/** A later pass of the failed test on its line, as nextOnLine finds it. The join order is fixed: a line's later runs are few, a test's results are many. */
+const passedLater = (line: string) => `EXISTS (SELECT 1 FROM runs n INDEXED BY runs_line CROSS JOIN results x ON x.run_id = n.id AND x.test_id = p.test_id
+    WHERE ${line} AND n.branch IS p.branch AND n.finished > p.finished AND x.outcome = 'pass')`;
+/**
+ * w11790: the ids of the pending failures a pass may be able to label, oldest first: the test passed later on the line, the
+ * wait is over (finished before ?1), or a main batch's verdict decides it. The rest only wait for a run.
+ */
+const DECIDABLE_SQL = `WITH p AS MATERIALIZED (
+    SELECT f.id, f.test_id, r.source, r.branch, r.machine, r.sandbox, r.finished,
+      CASE WHEN r.mode LIKE '%-Linux' THEN '%-Linux' WHEN r.mode LIKE '%-Windows' THEN '%-Windows' WHEN r.mode LIKE '%-macOS' THEN '%-macOS' END AS os
+    FROM failures f JOIN runs r ON r.id = f.run_id WHERE f.label IS NULL)
+  SELECT p.id FROM p WHERE p.finished < ?1 OR p.source = 'master-batch' OR CASE WHEN p.source = 'local'
+    THEN ${passedLater("n.source = 'local' AND n.machine IS p.machine AND n.sandbox IS p.sandbox")}
+    ELSE ${passedLater("n.source IN ('pr-gate', 'release', 'ci-other') AND (p.os IS NULL OR n.mode LIKE p.os)")} END
+  ORDER BY p.finished, p.id`;
 
 /** The longest the labeller works on the loop before it lets the loop run (w6415: 0.6 to 0.8 s blocks on 2026-11-27). */
 const SLICE_MS = 40;
@@ -609,6 +627,9 @@ export class TestHistory {
   private nextAsk = 1;
   private readonly asked = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private quiet: (() => void)[] = [];
+  /** The labeller's passes since the start, and the last one that took each failure still pending. */
+  private labelPass = 0;
+  private readonly tried = new Map<number, number>();
 
   /** busyMs: how long a statement waits for another connection's write lock (the writer thread waits longer than the loop). */
   constructor(o: { dataDir: string; now?: () => number; file?: string; busyMs?: number }) {
@@ -1293,9 +1314,21 @@ export class TestHistory {
     return this.db.prepare(PENDING_SQL).all(limit) as unknown as PendingFailure[];
   }
 
-  /** pending, read apart (allApart): the labeller's read, off the loop. */
-  async pendingApart(limit = 500): Promise<PendingFailure[]> {
-    return (await this.allApart(PENDING_SQL, limit)) as unknown as PendingFailure[];
+  /**
+   * The labeller's next `limit` failures (DECIDABLE_SQL), read apart. Those an earlier pass took and could not label (GitHub
+   * did not answer, main's commits are not stored that far) come last, the longest untried first, so they hold up no other.
+   */
+  async decidableApart(now: number, limit = 500): Promise<PendingFailure[]> {
+    const ids = (await this.allApart(DECIDABLE_SQL, new Date(now - DECIDE_WITHIN_DAYS * DAY).toISOString())).map((r) => Number(r.id));
+    const tried = (id: number) => this.tried.get(id) ?? 0;
+    const take = [...ids].sort((a, b) => tried(a) - tried(b)).slice(0, limit);
+    const waiting = new Set(ids);
+    for (const id of this.tried.keys()) if (!waiting.has(id)) this.tried.delete(id);
+    this.labelPass++;
+    for (const id of take) this.tried.set(id, this.labelPass);
+    const rows = new Map(((await this.allApart(PENDING_BY_ID_SQL, JSON.stringify(take))) as unknown as PendingFailure[]).map((f) => [f.id, f]));
+    // In that order: once GitHub does not answer, the pass asks it no more, so an untried one must come first.
+    return take.flatMap((id) => rows.get(id) ?? []);
   }
 
   /**
@@ -1711,7 +1744,7 @@ async function labelPending(h: TestHistory, prDiff: PrDiff, now: number, limit: 
   let n = 0;
   const breathe = breather(h);
   const ask = asker(prDiff);
-  for (const f of await h.pendingApart(limit)) {
+  for (const f of await h.decidableApart(now, limit)) {
     await breathe();
     const old = ageDays(f.finished, now) > DECIDE_WITHIN_DAYS;
     if (f.source === 'master-batch' && f.repo === FFU_REPO) {
