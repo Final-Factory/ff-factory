@@ -16,6 +16,7 @@ import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
+import { runLinks } from '../machine/runLinks.ts';
 import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
 import { hasSlotMarker, lastTouched, madeSlotCacheDir, plainFolderLook, seedEntriesLook, slotCacheNames, slotFoldersLook } from '../machine/slotCaches.ts';
 import { readMachineConfigReport } from '../machine/machineConfig.ts';
@@ -83,6 +84,7 @@ const CHECKS = {
   lastTouched: (dir: string) => lastTouched(dir),
   lastUsed,
   withoutGit,
+  runLinks: (input: Parameters<typeof runLinks>[0]) => runLinks(input),
   readActiveHook,
   runnerFolders,
   runnerAgentName,

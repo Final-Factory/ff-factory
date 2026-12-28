@@ -319,6 +319,9 @@ attachment is written, always hold. The table is what `on` gives:
   launcher, and machine/childGit.ts makes it: `sandbox-exec` on macOS, `ff-landlock.py` on Linux, a Low copy of node on
   Windows. An agent's host gets the launcher of its own run's fence, so on macOS and Linux its `git` reaches no
   other run's folder. With no fence set up, the call is refused, never run outside it.
+  - *Links in the install* (w11777): ten minutes after its start (later on a paused computer) each daemon looks once, for at most 100 seconds and off its main
+    loop, for links in its root and its own folder that lead to where runs write. Its log has the counts and the first 20
+    found, on lines that begin with `run links:`. It changes nothing.
   - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
     (`wayReached`, server/fenceWay.ts) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
     minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:

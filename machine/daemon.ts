@@ -110,6 +110,7 @@ import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { Remembered } from './diskLook.ts';
+import { FIRST_LOOK_MS, runLinksLines } from './runLinks.ts';
 import { childGitHomeDir, childGitLaunch, type PlacesInput, runPlaces, socketFenceProblem } from './childGit.ts';
 import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
@@ -6668,6 +6669,8 @@ export class Daemon {
     this.timers.push(setTimeout(this.timerFn('runnerStart.first', () => void this.runnerStart.tick()), 150_000).unref());
     this.timers.push(setInterval(this.timerFn('runnerStart.tick', () => void this.runnerStart.tick()), 10 * 60_000));
     this.timers.push(setInterval(this.timerFn('hookRefresh.tick', () => void this.hookRefresh.tick()), 60_000));
+    // w11777: one look a start; asked again each time so that a pause only puts it off
+    if (this.cfg.root) this.timers.push(setInterval(this.timerFn('runLinks', () => void this.lookForRunLinks()), FIRST_LOOK_MS).unref());
     // w6902: a first look a minute after the start (Windows says once it has nothing to look at), then every 10 minutes
     this.timers.push(setTimeout(this.timerFn('licenseHeal.first', () => void this.licenseHeal.tick()), 60_000).unref()); // never what keeps a process alive
     if (process.platform !== 'win32') this.timers.push(setInterval(this.timerFn('licenseHeal.tick', () => void this.licenseHeal.tick()), LICENSE_LOOK_EVERY_MS));
@@ -11721,13 +11724,27 @@ export class Daemon {
     // w11732: how to start in the fence is worked out outside it: a look made through the fence (readFenced) asks for this answer again.
     return readPlain(() => this.childGitNow(run));
   }
-  private childGitNow(run?: LaunchSpec): GitLaunch | GitRefusal {
-    const input: PlacesInput = {
+  private placesInput(): PlacesInput {
+    return {
       root: this.cfg.root!,
       appDir: appDirOfConfig(this.cfg),
       work: [this.cfg.tempDir, this.sandboxRoot(), this.slotMailbox, ...(this.cfg.extraRoots ?? []), ...(this.cfg.writeLockExtra ?? [])],
       platform: process.platform,
     };
+  }
+  /** w11777: once a start, for the log alone (runLinks.ts). */
+  private runLinksLooked = false;
+  private async lookForRunLinks(): Promise<void> {
+    if (this.runLinksLooked) return;
+    this.runLinksLooked = true;
+    try {
+      for (const line of runLinksLines(await startCheck('sweep', 'runLinks', this.placesInput()))) log(line);
+    } catch (e) {
+      log(`run links: not looked at: ${(e as Error).message} (w11777)`);
+    }
+  }
+  private childGitNow(run?: LaunchSpec): GitLaunch | GitRefusal {
+    const input = this.placesInput();
     const places = runPlacesKept.of(input);
     // The fence's rules are being made, by calls that ask for it: they get where the runs write, and nothing is started.
     if (this.fenceInTheMaking) return { ...places, refuse: "this project's daemon starts git only inside the worker fence, which is being set up (w11555)" };
