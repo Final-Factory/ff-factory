@@ -5133,7 +5133,10 @@ export class Daemon {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
     const dir = there !== false || !text.startsWith('Made ') ? undefined : this.light.list().find((l) => l.id === id)?.path;
-    if (dir) this.workersOf.made(dir);
+    if (dir) {
+      this.workersOf.made(dir);
+      this.ownerRecord.madeLight(dir, scopeOf(this.cfg));
+    }
     return text;
   }
 
@@ -12727,8 +12730,11 @@ export class Daemon {
 
   private readonly labels: Owners = {
     session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope ?? this.ownerRecord.agentOf(id),
-    sandbox: (id) => this.pool.scopeOf(id),
-    file: (file) => this.pool.scopeAt(file),
+    sandbox: (id) => {
+      const light = this.light.pathOf(id);
+      return light ? this.ownerRecord.lightOf(light) : this.pool.scopeOf(id);
+    },
+    file: (file) => this.pool.scopeAt(file) ?? this.ownerRecord.lightAt(file),
     call: (id) => {
       const session = this.calls.sessionOf(id);
       return session && this.labels.session(session);
