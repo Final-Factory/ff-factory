@@ -4,13 +4,15 @@ import fs, { writeFileSync as named } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { stopLanesForTests } from '../server/checkLane.ts';
-import { guardFiles } from '../server/fenceGuard.ts';
+import { fenceCold, guardFiles, warmFence } from '../server/fenceGuard.ts';
 import { offLoop, quickLook } from '../server/fsChecks.ts';
 import { pinnedOps } from '../server/fsLink.ts';
 import { setGitLauncher } from '../server/safeGit.ts';
 import { inPlaceMask, scrubInPlace } from '../server/scrubInPlace.ts';
+import type { SessionHandle } from '../server/sessions.ts';
 import { trimTranscript } from '../server/transcriptTrim.ts';
 import { tmpDir } from '../server/testTmp.ts';
+import { Daemon, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
 import { base, fenced, launchOf } from './fencedTestKit.ts';
 import { leftFiles, removeLeft } from './gitLeftFiles.ts';
 
@@ -74,6 +76,65 @@ test('the plain fs calls work on in a folder the runs write, each with its own a
   await fs.promises.copyFile(own, at('copy2'));
   assert.deepEqual([fs.readFileSync(at('copy'), 'utf8'), fs.readFileSync(at('copy2'), 'utf8')], ['own', 'own']);
   assert.equal(code(() => fs.copyFileSync(own, at('copy'), fs.constants.COPYFILE_EXCL)), 'EEXIST');
+});
+
+test('w11567: the helper is started off the loop, and the *Sync calls after it find it running', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  assert.equal(fenceCold(f.inside), false, 'an unguarded process has no helper to wait for');
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => f.launch);
+  assert.equal(fenceCold(f.inside), true);
+  assert.equal(fenceCold(f.outside), false, 'its own folder needs none');
+  let turns = 0;
+  const loop = setInterval(() => turns++, 1);
+  await warmFence(f.inside);
+  clearInterval(loop);
+  assert.ok(turns > 0, 'the loop went on meanwhile');
+  assert.equal(fenceCold(f.inside), false);
+  const at = path.join(f.inside, 'note');
+  fs.writeFileSync(at, 'x');
+  assert.equal(fs.readFileSync(at, 'utf8'), 'x');
+
+  // A fence that cannot start is said by the call itself.
+  setGitLauncher(undefined);
+  undo();
+  guardFiles();
+  setGitLauncher(() => ({ ...f.launch, cmd: path.join(f.outside, 'no-such-program') }) as typeof f.launch);
+  await warmFence(f.inside);
+  assert.equal(fenceCold(f.inside), true);
+  assert.notEqual(code(() => fs.writeFileSync(at, 'y')), 'done');
+});
+
+test('w11567: a daemon delivers a message once the fence runs, in the order they came, and at once when it runs already', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const root = path.dirname(f.inside);
+  const started: string[] = [];
+  const cwd = path.join(f.inside, 'agent1');
+  const d = new Daemon(
+    withRootDefaults({ portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 'x', root, repoPath: path.join(root, 'repo'), claude: 'definitely-not-a-claude-binary', maxEventsFile: null } as DaemonConfig),
+    (info) => ({ info, live: false, send: (text: string) => void started.push(`${text} ${fenceCold(cwd) ? 'cold' : 'warm'}`), stop() {}, interrupt: async () => {} }) as unknown as SessionHandle,
+    { gh: async () => ({ status: 0, stdout: '', stderr: '' }) } as unknown as Probes,
+  );
+  const x = d as unknown as { send(m: unknown): void; out(m: unknown): void; onMessage(m: unknown): void; sending: Map<string, Promise<void>>; runPlace(): undefined };
+  const sent: { type: string }[] = [];
+  x.send = x.out = (m) => void sent.push(m as never);
+  // Which folder a run may have is portalValues.test.ts's to say.
+  x.runPlace = () => undefined;
+  t.after(() => d.shutdown());
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => f.launch);
+  const say = (text: string) => x.onMessage({ type: 'send', info: { id: '90169263', kind: 'standing', title: 'a', status: 'idle', pendingPermissions: [] }, lastSeq: 0, spec: { cwd, append: '', mcp: {} }, text, from: 'human' });
+  say('one');
+  say('two');
+  assert.deepEqual(started, [], 'the fence starts first');
+  while (x.sending.size) await Promise.all(x.sending.values());
+  assert.deepEqual(started, ['one warm', 'two warm'], JSON.stringify(sent));
+  say('three');
+  assert.equal(started.at(-1), 'three warm', 'no wait while it runs');
 });
 
 test("a link a run put in the way leads no fs call out of the fence, and no plain open for writing there", async (t) => {

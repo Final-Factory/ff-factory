@@ -202,6 +202,9 @@ export interface Drift {
   values: { value: string; machines: string[] }[];
 }
 
+/** What a tool reads as when its version check had no answer in time: nothing is known of it, least of all that it is broken (w11567). */
+export const TOOL_UNREAD = 'not read (no answer in 15 s)';
+
 /**
  * Where machines of one OS disagree, key by key (tools as tool.<name>, flags as flag.<name>, the portal's as
  * portal.<name>). Machines without a report are left out; a key only one machine reports is no drift.
@@ -221,7 +224,7 @@ export function baselineDrift(machines: BaselineMachine[]): Map<MachinePlatform,
       keys.set(key, vals);
     };
     for (const m of ms) {
-      for (const [k, v] of Object.entries(m.baseline?.tools ?? {})) add(`tool.${k}`, v, m.id);
+      for (const [k, v] of Object.entries(m.baseline?.tools ?? {})) if (v !== TOOL_UNREAD) add(`tool.${k}`, v, m.id);
       // A heal's declined date (w6913) is a machine's own history, not a setting: never compared across machines.
       // w7745: a key is compared by the value the daemon runs by (unset counts as its default), never on an OS it does
       // not act on or where it follows the machine's role, and a helper not read yet is no value.
@@ -326,7 +329,7 @@ export function pinnedToolsLine(platform: MachinePlatform | undefined, baseline:
   const names = [...new Set([...Object.keys(pins), ...ROOT_TOOLS[platform]])];
   const parts = names.flatMap((k) => {
     const v = tools[k];
-    if (!v) return [];
+    if (!v || v === TOOL_UNREAD) return [];
     const off = pins[k] && v !== pins[k] ? `, not the pinned ${pins[k]}` : '';
     const from = tools[`${k}.from`];
     const away = from && from !== 'ffw' && ROOT_TOOLS[platform].includes(k) ? ` from ${from}` : '';

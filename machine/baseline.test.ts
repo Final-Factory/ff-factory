@@ -14,7 +14,7 @@ import { PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV } 
 import { DAEMON_RUST_FOLDER, PINNED_RUST, rustToolchainFolder } from '../server/rustPin.ts';
 import { pinnedRust } from './sharedCaches.ts';
 import { DAEMON_PYTHON } from '../server/daemonPythonPin.ts';
-import { BASELINE_TOOLS, FEATURE_KEYS, MIN_TOOLS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, belowMin, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
+import { BASELINE_TOOLS, FEATURE_KEYS, MIN_TOOLS, NON_FEATURE_KEYS, PINNED_DAEMON_NODE, belowMin, PINNED_TOOLS, ROOT_TOOLS, baselineDrift, daemonNodePinLine, driftLine, pinnedToolsLine, TOOL_UNREAD, featureFlags, flagValue, portalSettings, sanitizeBaseline, versionOf } from '../shared/machineBaseline.ts';
 import { tmpDir } from '../server/testTmp.ts';
 
 test('w6603: versionOf reads the version from each tool line, past node warnings', () => {
@@ -54,12 +54,14 @@ test('w6603: probeBaseline reports versions, a missing tool and a failed one', a
   const run = async (cmd: string) => {
     if (cmd === 'uv') throw new Error('spawn uv ENOENT');
     if (cmd === 'gh') return { code: 2, stdout: '', stderr: 'boom' };
+    if (cmd === 'agy') return { code: -1, stdout: '', stderr: 'Command failed: agy --version', timedOut: true };
     return { code: 0, stdout: cmd === 'python' ? 'Python 3.12.10' : 'tool 1.2.3', stderr: '' };
   };
   const b = await probeBaseline({ run, cfg: { storeLock: true }, root: 'R', claude: 'claude', platform: 'win32', env: {}, exists: () => false });
   assert.equal(b.tools.python, '3.12.10');
   assert.equal(b.tools.uv, 'missing');
   assert.equal(b.tools.gh, 'failed (exit 2)');
+  assert.equal(b.tools.agy, TOOL_UNREAD, 'no answer in time says nothing of the tool');
   assert.equal(b.flags.storeLock, 'true');
   assert.equal(b.flags.workerFence, 'unset');
 });
@@ -248,6 +250,9 @@ test('w7004: pinnedToolsLine names each tool off its pin or not run from the roo
   // A daemon before w7004 reports no .from: versions only.
   assert.equal(pinnedToolsLine('win32', b({ uv: '0.12.3', python: '3.10.11' })), 'off the pins: python 3.10.11, not the pinned 3.13.17; uv 0.12.3, not the pinned 0.13.10');
   assert.equal(pinnedToolsLine('linux', b({ gh: '2.106.0', 'gh.from': 'ffw', uv: '0.13.10', 'uv.from': 'ffw' })), undefined, 'gh and uv on their pins, from the root');
+  // w11567: no answer in time says nothing of the tool, here or beside another computer.
+  assert.equal(pinnedToolsLine('win32', b({ python: TOOL_UNREAD })), undefined);
+  assert.equal(baselineDrift([{ id: 'a', platform: 'win32', baseline: b({ uv: '1' }) }, { id: 'b', platform: 'win32', baseline: b({ uv: TOOL_UNREAD }) }]).size, 0);
   assert.equal(pinnedToolsLine('win32', b({ python: 'missing' })), 'off the pins: python missing, not the pinned 3.13.17');
   assert.equal(pinnedToolsLine(undefined, b({ python: '1' })), undefined);
   // lothsahn's pick: the system git on a Mac or Linux, named below its minimum.
