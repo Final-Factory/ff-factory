@@ -1,3 +1,4 @@
+import { isAgyEnv } from './agyQuery.ts';
 import { mayErase, TEMP_ERASED_RULE } from './saidDone.ts';
 import { type LeavingRun, leavingRuns } from '../machine/childAdmission.ts';
 import { withOutsideText } from '../shared/outsideText.ts';
@@ -2421,7 +2422,7 @@ export class MachineManager {
   // ---------------------------------------------------------------- daemon versions
 
   /** What each connected daemon said in its hello. */
-  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; liveOnly?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; projectForce?: boolean; cellSecrets?: boolean }>();
+  private readonly hellos = new Map<string, { protocol: number; oldestPortal?: number; daemon?: string; catalog?: string[]; guard?: boolean; ownGithub?: boolean; liveOnly?: boolean; standingAgy?: boolean; agentHosts?: boolean; saveWork?: boolean; moveRescue?: boolean; moveRescueSave?: boolean; liveView?: boolean; liveIdleClose?: boolean; liveRestage?: boolean; liveKeep?: boolean; compact?: boolean; ghApp?: boolean; selfUpdate?: number; timedRuns?: boolean; labFixtures?: boolean; steamUpload?: boolean; steamInstall?: boolean; steamStart?: boolean; runnerAdopt?: boolean; claudeSmoke?: boolean; portalPin?: PortalPinStatus; readFenceSwitch?: boolean; lightFolders?: boolean; renameSandbox?: boolean; lightRetire?: boolean; childDaemons?: boolean; childManaged?: boolean; fullProfileChild?: boolean; fullProfileShared?: boolean; projectForce?: boolean; cellSecrets?: boolean }>();
   /** w11573: what each project being disconnected still runs on a computer, by computer and project, as its daemon said last. Not kept: it says it again when asked again. */
   private readonly projectLeavings = new Map<string, Map<string, ProjectLeaving>>();
 
@@ -2879,6 +2880,33 @@ export class MachineManager {
   /** w11735: whether its daemon starts no process from a spec marked `liveOnly`. */
   knowsLiveOnly(id: string): boolean {
     return !!this.hellos.get(id)?.liveOnly;
+  }
+
+  /** w11751: whether its daemon holds a standing agent on the Antigravity CLI to the standing agents' rules. */
+  standingAgy(id: string): boolean {
+    return !!this.hellos.get(id)?.standingAgy;
+  }
+
+  /**
+   * w11751: a standing agent's conversation for a new process on `spec`'s runtime. Claude's waits in otherRuntimeSession while it
+   * runs on agy, whose own ends with each run (its folder is the run's). True: the daemon's own id is not to be resumed.
+   */
+  private settleStanding(s: RemoteSession, spec: LaunchSpec): boolean {
+    const i = s.info;
+    const agy = isAgyEnv(spec.env);
+    const was = i.runtime === 'agy';
+    if (spec.model) i.model = spec.model;
+    if (agy !== was) {
+      if (agy) {
+        i.otherRuntimeSession = i.sdkSessionId;
+        i.runtime = 'agy';
+      } else delete i.runtime;
+      i.sdkSessionId = agy ? undefined : i.otherRuntimeSession;
+      if (!agy) delete i.otherRuntimeSession;
+      delete i.activeModel;
+    } else if (agy) delete i.sdkSessionId;
+    this.touch(s);
+    return agy || was;
   }
 
   isStarting(s: SessionHandle) {
@@ -3773,6 +3801,7 @@ export class MachineManager {
       if (handOff) s.info.sdkSessionId = hadConversation;
       throw e;
     }
+    const otherEngine = !s.live && s.info.kind === 'standing' && !isMidTurn(s.info) && !this.starting.has(s.info.id) && this.settleStanding(s, spec);
     if (remodel) {
       // Back on Auto: nothing forces it any more. Forced: the model Auto gave it is kept for the way back.
       if (remodel.auto) delete s.info.modelAuto;
@@ -3831,7 +3860,7 @@ export class MachineManager {
     const handed = this.handedAccounts.get(s.info.id) ?? new Set<string>();
     handed.add(sessionAccount(spec.env, m.id, !!m.local));
     this.handedAccounts.set(s.info.id, handed);
-    this.post(m.id, { type: 'send', info: s.info, lastSeq: this.store.lastSeq(s.info.id), spec, text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(files.length ? { attachments: files } : {}), ...(handOff ? { fresh: true as const } : {}) });
+    this.post(m.id, { type: 'send', info: s.info, lastSeq: this.store.lastSeq(s.info.id), spec, text: said, from, uuid, images: withIds, ...(requestedBy ? { requestedBy } : {}), ...(files.length ? { attachments: files } : {}), ...(handOff || otherEngine ? { fresh: true as const } : {}) });
     // A fresh start (w9491) still moved a conversation along: logged as a switch, as one that kept it is.
     if (remodel) this.hooks.modelMoved?.(handOff ? { ...s.info, sdkSessionId: hadConversation } : s.info, hadModel, remodel.why);
     // w3597: it takes a slot from now, and its message is kept in case the daemon refuses it at an agent cap.
@@ -4610,7 +4639,7 @@ export class MachineManager {
     if (!m) return;
     switch (msg.type) {
       case 'hello': {
-        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.liveOnly ? { liveOnly: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.liveOnly ? { liveOnly: true } : {}), ...(msg.standingAgy ? { standingAgy: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // And one that runs its own git and gh on the vault its token (w11633).

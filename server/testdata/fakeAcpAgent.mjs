@@ -3,6 +3,8 @@
 //   "tool"       → a tool call that asks permission; on allow it completes, on reject it fails
 //   "shell {…}" → the same with that raw input (w11681)
 //   "unasked {…}" → that tool call, reported without asking, then waits as "slow" does (w11734)
+//   "always {…}" → "shell {…}" whose only allow answer is "allow always" (w11751)
+//   "cost <n>"   → a usage update of n US dollars, then waits as "slow" does (w11751)
 //   "slow"       → a chunk, then waits for session/cancel and answers stopReason cancelled
 //   "mcp"        → starts the session's first stdio MCP server, lists its tools, and says their names
 //   compaction (w8996): the portal's summary ask → a summary (none when its focus is "nothing"); the seed of the new
@@ -51,15 +53,21 @@ async function prompt(id, p) {
     update(sid, { sessionUpdate: 'usage_update', used: 1234, size: 1000000, cost: { amount: 0, currency: 'USD' } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
-  if (text === 'tool' || text === 'mcptool' || text.startsWith('shell ')) {
+  if (text.startsWith('cost ')) {
+    update(sid, { sessionUpdate: 'usage_update', used: 10, size: 1000000, cost: { amount: Number(text.slice(5)), currency: 'USD' } });
+    await new Promise((r) => (cancel = r));
+    return send({ id, result: { stopReason: 'cancelled' } });
+  }
+  const always = text.startsWith('always ');
+  if (text === 'tool' || text === 'mcptool' || text.startsWith('shell ') || always) {
     // agy 1.5.23 titles an MCP tool call "Run mcp_<server>_<tool>" and adds a toolSummary to its input (w8946).
-    const call = text.startsWith('shell ')
-      ? { toolCallId: 't1', title: 'Run it', kind: 'execute', status: 'pending', rawInput: JSON.parse(text.slice(6)) }
+    const call = text.startsWith('shell ') || always
+      ? { toolCallId: 't1', title: 'Run it', kind: 'execute', status: 'pending', rawInput: JSON.parse(text.slice(text.indexOf(' '))) }
       : text === 'tool'
       ? { toolCallId: 't1', title: 'git status', kind: 'execute', status: 'pending', rawInput: { command: 'git status' } }
       : { toolCallId: 't1', title: 'Run mcp_machine_read_work', kind: 'other', status: 'pending', rawInput: { id: 'w8946', toolSummary: 'Read w8946 request details' } };
     update(sid, { sessionUpdate: 'tool_call', ...call });
-    const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
+    const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: [{ optionId: 'a', name: 'Allow', kind: always ? 'allow_always' : 'allow_once' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }] });
     const ok = r.outcome?.optionId === 'a';
     update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? 'clean' : 'rejected' } }] });
     update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ok ? 'ran it' : 'not allowed' } });
