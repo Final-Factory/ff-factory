@@ -18,7 +18,7 @@ fi
 path=$PATH # lib.sh sets its own, without node
 guest=deploy/vm/guest
 # shellcheck source=deploy/vm/guest/lib.sh
-DRY_RUN=0 . "$guest/lib.sh"
+. "$guest/lib.sh"
 # shellcheck source=deploy/vm/guest/fff.conf.example
 . "$guest/fff.conf.example"
 
