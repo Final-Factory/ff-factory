@@ -817,9 +817,9 @@ test("w936: main_clone grants a machine's main clone to a request's workers: its
   assert.match(specNow().append, /Protected: the machine's main clone/);
   // w4499: the prompt states what the daemon-read guard (server/daemonReads.ts) allows, so a worker's first command passes it.
   const promptNow = specNow().append;
-  assert.match(promptNow, /each daemon read is its own command with a full path/);
+  assert.match(promptNow, /each daemon read names the file by its full path/);
   assert.match(promptNow, /no cd into the folder, no `VAR=value` prefix/);
-  assert.match(promptNow, /pipe it only into head, tail, grep, sort, wc, uniq, cut or jq/);
+  assert.match(promptNow, /pipe it only into head, tail, grep, sort, wc, uniq, cut, jq, `sed -n '1,5p'` or `awk '\{print \$1\}'`/);
   assert.match(promptNow, /copy first .* and work on the copy in \$TMPDIR/);
 
   // Another person, an unknown machine: refused, nothing set.
