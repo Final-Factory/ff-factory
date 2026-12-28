@@ -29,14 +29,14 @@ const TOLD = 20;
 
 const realOf = (p: string): string | undefined => {
   try {
-    return fs.realpathSync.native(p);
+    return fs.realpathSync.native(p); // sync-ok: on the background-check thread (startChecks.ts), never the event loop
   } catch {
     return undefined;
   }
 };
 const linkOf = (p: string): string | undefined => {
   try {
-    return path.resolve(path.dirname(p), fs.readlinkSync(p));
+    return path.resolve(path.dirname(p), fs.readlinkSync(p)); // sync-ok: on that thread too
   } catch {
     return undefined;
   }
@@ -56,7 +56,7 @@ export function runLinks(input: PlacesInput, ms = LOOK_MS): RunLinks {
     seen.add(dir);
     let list: fs.Dirent[];
     try {
-      list = fs.readdirSync(dir, { withFileTypes: true });
+      list = fs.readdirSync(dir, { withFileTypes: true }); // sync-ok: on that thread too
     } catch {
       n.unread++;
       continue;
