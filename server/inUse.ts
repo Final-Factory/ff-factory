@@ -194,7 +194,7 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
     for (const s of src.sessions()) {
       kinds.set(s.id, s.kind);
       const waits = !!s.waitingOn || !!s.openAsks?.length;
-      if (known.has(s.id) && !LIVE.has(s.status) && !waits && Number.isFinite(splitAt) && [s.lastActivityAt, s.requestsClosedAt, s.turnOpenSince, s.cutOffSince].every(before)) left.add(s.id);
+      if (known.has(s.id) && !LIVE.has(s.status) && !waits && Number.isFinite(splitAt) && !!s.lastActivityAt && [s.lastActivityAt, s.requestsClosedAt, s.turnOpenSince, s.cutOffSince].every(before)) left.add(s.id);
       if (waits) hold(JSON.stringify([s.waitingOn, s.openAsks]));
       // A chat that never ends (an orchestrator, the ops worker, a standing agent) does not hold its old pictures: they count from
       // their own time.
@@ -281,8 +281,12 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
   const reading = new Set([...unfinished, ...elsewhere]);
   for (const id of reading) {
     await part(`the transcript of ${id}`, async () => {
-      const say = here.get(`s:${id}`) === IN_USE ? used : later.bind(null, uses);
-      for (const t of await scans.tokens(id, src.transcript(id))) say(t, IN_USE);
+      // This portal's own use of the worker may have ended while the other's goes on.
+      const own = here.get(`s:${id}`);
+      for (const t of await scans.tokens(id, src.transcript(id))) {
+        later(uses, t, IN_USE);
+        if (own) later(here, t, own);
+      }
     });
   }
   const finished = new Map<string, { end: number; active: string }>();

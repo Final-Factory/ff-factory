@@ -406,7 +406,7 @@ export class LargeFiles {
 
   /** Whether a list can say now what it could not at the last one: both portals have read their files since. */
   get owesCopies(): boolean {
-    return !this.listedCopies && this.canList(this.now()) && !this.said!.said.unread.length;
+    return !this.listedCopies && this.canList(this.now()) && !this.said!.said.unread.length && !this.mine?.unread.length;
   }
 
   /** Both have read their files, and the other said lately what it keeps. */
@@ -710,7 +710,7 @@ export class LargeFiles {
       const split = this.d.splitAt?.();
       const from = m.hereAt ?? (Number.isFinite(split) ? split! : -Infinity);
       if (!m.here) Object.assign(m, { here: {}, read: {} });
-      for (const [t, at] of seenBefore) if (at > from && at > (m.here![t] ?? 0) && !(uses.get(t) === IN_USE && here.get(t) !== IN_USE)) m.here![t] = at;
+      for (const [t, at] of seenBefore) if (at > from && at > (m.here![t] ?? 0) && !(t.startsWith('s:') && uses.get(t) === IN_USE && here.get(t) !== IN_USE)) m.here![t] = at;
       m.hereAt = now;
       for (const [t, end] of here) if (end === IN_USE) m.here![t] = now;
     }
@@ -739,11 +739,13 @@ export class LargeFiles {
     for (const id of Object.keys(read)) if (!((finished.get(id)?.end ?? 0) > since)) delete read[id];
     let unsaved = 0;
     for (const [id, { end, active }] of finished) {
-      if (end <= since || read[id] === active) continue;
+      // Read as the other portal's alone, it is read again once it is this one's too.
+      const as = here.has(`s:${id}`) ? active : `${active} theirs`;
+      if (end <= since || read[id] === as) continue;
       try {
         const into = m.here && here.has(`s:${id}`) ? [m.seen, m.here] : [m.seen];
         for (const t of await this.scans.tokens(id, this.d.uses.transcript(id))) for (const kept of into) if ((kept[t] ?? 0) < end) kept[t] = end;
-        read[id] = active;
+        read[id] = as;
         this.scans.forget(id);
       } catch (e) {
         unread.push(`the transcript of ${id}: ${(e as Error).message}`);
@@ -826,7 +828,7 @@ export class LargeFiles {
    * content, that one's date counts instead; any other keeps the move's, the later one. So does a file changed after the move, and an
    * attachment one of whose records was sent on, or made, since, was copied more than once, or is not in the other portal.
    */
-  private dateMoved(items: Item[]): void {
+  private async dateMoved(items: Item[]): Promise<void> {
     const moved = this.d.moved;
     if (!moved) return;
     const split = moved.splitAt();
@@ -844,7 +846,8 @@ export class LargeFiles {
       this.d.log(`large files: the record of what the move copied cannot be read, its attachments count from the move: ${(e as Error).message}`);
     }
     const records = new Map(this.d.attachments.all().map((r) => [r.id, r]));
-    for (const i of items) {
+    for (const [n, i] of items.entries()) {
+      if (n % 500 === 499) await breathe();
       const ofIt = i.ids?.map((id) => records.get(id));
       if (ofIt ? !ofIt.every((r) => r && Date.parse(r.lastUsedAt) && runs.get(r.id)?.has(r.lastUsedAt)) : !(split !== undefined && Number.isFinite(split) && i.mtimeMs <= split)) continue;
       i.moved = true;
@@ -973,7 +976,7 @@ export class LargeFiles {
 
     const voice = path.join(this.d.dataDir, 'voice-debug');
     for (const name of await files(voice)) await see('voice recordings', voice, name, []);
-    this.dateMoved(out);
+    await this.dateMoved(out);
     return out;
   }
 }

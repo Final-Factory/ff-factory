@@ -1069,3 +1069,56 @@ test('w11647: copies: an attachment needs every record there, and bytes that are
   assert.deepEqual(l.copies!.files.map((f) => f.sha256), [one.sha256]);
   assert.equal(l.copies!.noCopy.files, 2);
 });
+
+/** A transcript of a worker both portals know, and main's own record of it from before the split. */
+const oldTranscript = (p: ReturnType<typeof portal>, text: string) => {
+  fs.mkdirSync(path.join(p.data, 'transcripts'), { recursive: true });
+  fs.writeFileSync(path.join(p.data, 'transcripts', 'shared.jsonl'), `${JSON.stringify({ text })}\n`);
+};
+
+for (const [name, over] of [['first start', {}], ['after an older version ran', { here: {}, hereAt: NOW - 2 * DAY }]] as const) {
+  test(`w11647: copies: what main showed until yesterday stays though a worker of Final Factory’s names it too: ${name}`, async (t) => {
+    const { hub, cell, talk, read, both, went } = halves(t);
+    cell.use.sessions = [cell.worker('shared', 0, { status: 'running' })];
+    hub.use.sessions = [hub.worker('shared', 25, { status: 'stopped', saidDone: 'x' })];
+    oldTranscript(hub, 'uploads/shared/card.png');
+    for (const n of ['card', 'free']) both(`data/uploads/shared/${n}.png`, 45);
+    await talk();
+    fs.writeFileSync(path.join(hub.data, 'large-files', 'in-use.json'), JSON.stringify({ seen: { 'f:shared/card.png': NOW - DAY }, gone: {}, read: {}, ...over }));
+    hub.files = hub.make();
+    await read();
+    assert.deepEqual(went(await hub.files.list()), ['free.png']);
+  });
+}
+
+for (const [name, open] of [['its turn left open before the split', true], ['read as Final Factory’s alone before', false]] as const) {
+  test(`w11647: copies: what a shared worker of a closed request of main’s names stays: ${name}`, async (t) => {
+    const { hub, cell, talk, read, both, went } = halves(t);
+    cell.use.sessions = [cell.worker('shared', 25, { status: 'stopped', saidDone: 'x' }), cell.worker('ff', 0, { status: 'running' })];
+    hub.use.sessions = [hub.worker('shared', 25, open ? { status: 'stopped', turnOpenSince: new Date(NOW - 25 * DAY).toISOString() } : { status: 'stopped', saidDone: 'x' })];
+    oldTranscript(hub, 'uploads/ff/named.png');
+    for (const n of ['named', 'free']) both(`data/uploads/ff/${n}.png`, 45);
+    if (!open) {
+      await read();
+      assert.deepEqual(went(await hub.files.list()), ['free.png', 'named.png']);
+      for (const p of [hub, cell]) p.clock.now += 3_600_000;
+    }
+    hub.use.work = [hub.request('w5', 'done', open ? 3 : 0, { sessionIds: ['shared'] })];
+    await (open ? read : talk)();
+    assert.deepEqual(went(await hub.files.list()), ['free.png']);
+  });
+}
+
+test('w11647: copies: a shared worker without a date is main’s too, and a source main cannot read asks for no list every hour', async (t) => {
+  const { hub, cell, read, both, went } = halves(t);
+  cell.use.sessions = [cell.worker('shared', 25, { status: 'stopped', saidDone: 'x' }), cell.worker('ff', 0, { status: 'running' })];
+  hub.use.sessions = [{ ...hub.worker('shared', 25, { status: 'stopped', saidDone: 'x' }), lastActivityAt: undefined as unknown as string }];
+  both('data/uploads/shared/pic.png', 45);
+  await read();
+  assert.deepEqual(went(await hub.files.list()), []);
+  hub.files = hub.make();
+  fs.writeFileSync(path.join(hub.data, 'timers.json'), '{');
+  await read();
+  assert.equal((await hub.files.list()).copies, undefined);
+  assert.equal(hub.files.owesCopies, false);
+});
