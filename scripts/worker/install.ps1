@@ -112,7 +112,7 @@
   warn); off (the default) stops the watch. Takes effect at the daemon's next start. Left out: the install keeps what it has.
 .PARAMETER ProjectRules
   With -Update (w11556): one connected project's own rules on this computer, as ops_worker machine_update project_rules does:
-  <project>:fence=<off|warn|on>+github=<off|warn|on>, either or both, merged into daemon.json's childRuleModes
+  <project>:fence=<off|warn|on>+github=<off|warn|on>+program=<own|main>, one or more, merged into daemon.json's childRuleModes
   (docs/multi-project.md 3.2). Left out: the install keeps what it has.
 .PARAMETER OwnTemp
   With -Update (w11505): set daemon.json's ownTemp, as ops_worker machine_update own_temp does, every OS: each worker writes

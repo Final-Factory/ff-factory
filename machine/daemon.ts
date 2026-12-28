@@ -50,7 +50,7 @@ import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeA
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
 import { guardFiles, readFencedLater, readPlain, readsPlain } from '../server/fenceGuard.ts';
-import { gitExecFile, type GitLaunch, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
+import { gitExecFile, type GitLaunch, gitOffThread, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { gitDays } from '../server/gitRetention.ts';
 import { abandonedGitFilesMode, abandonedGitMode, daemonJsonEnv, gitMark, markDaemonGit, strayAbandonedGitKeys } from '../server/gitTree.ts';
@@ -315,7 +315,8 @@ import { trayView } from './pauseRules.ts';
 import { TrayHost, trayInstance } from './tray.ts';
 import { FirefoxCloser, closeFirefox, firefoxFile, winFirefoxDeps } from './firefox.ts';
 import { ownGithub, useVaultGithub } from './vaultGithub.ts';
-import { claudeDirNow, inProject, projectNow, setProjectToken } from '../server/projectRun.ts';
+import { claudeDirNow, inProject, projectNow, setProjectToken, type ProjectRun } from '../server/projectRun.ts';
+import { ownProcessEnv, splitProcessEnv } from '../server/projectProcessEnv.ts';
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
@@ -344,6 +345,7 @@ import { MainRunners } from './mainRunners.ts';
 import type { CiRunnersReport } from '../shared/ciRunnerCounts.ts';
 import { ADMISSION_TAG, LEAVING_RUNS_MAX, askAdmission, reportToParentFull, slotHoldersOf, type LeavingRun, type MachineHolds, type SlotHolder } from './childAdmission.ts';
 import { ChildDaemons, type HostRun } from './childDaemons.ts';
+import type { StartInside } from './insideProject.ts';
 import { ChildFenceFile } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
@@ -847,8 +849,10 @@ export interface DaemonConfig {
    */
   childFenceMode?: 'off' | 'warn' | 'on';
   childGithubMode?: 'off' | 'warn' | 'on';
-  /** w11556: the same two rules for one project of this computer, over the two above: `{ "<project>": { "childGithubMode": "warn" } }`. */
-  childRuleModes?: Record<string, { childFenceMode?: 'warn' | 'on'; childGithubMode?: 'warn' | 'on' }>;
+  /** w11567: "main": the light projects of this computer run in the main daemon's program (machine/insideProject.ts). Unset or "own": each in one of its own. */
+  childProgram?: 'own' | 'main';
+  /** w11556: the same rules for one project of this computer, over the three above: `{ "<project>": { "childGithubMode": "warn" } }`. */
+  childRuleModes?: Record<string, { childFenceMode?: 'warn' | 'on'; childGithubMode?: 'warn' | 'on'; childProgram?: 'own' | 'main' }>;
   /**
    * w10337: daemon.json `unusedSeedMode`, every OS: what a clean-up pass does with `<root>/seed/Library` when the pool names no
    * seed there and has not for a day, an hour while the disk is low (machine/unusedSeed.ts). warn: log it with its size; on (the
@@ -2467,7 +2471,7 @@ export class Daemon {
 
   /** After shutdown(): at least 500 ms as before, and until the hosts' commands and the daemon's own state files (w11748) are written (capped). */
   exitWhenWritten(): Promise<void> {
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => stateWritesDone());
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed(), this.children?.insideEnded()]).then(() => stateWritesDone());
   }
 
   /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
@@ -2487,7 +2491,8 @@ export class Daemon {
     this.send({ type: 'sandbox_event', text });
     this.shutdown();
     // w8112 finding D: it exits once what the bench turn paused is resumed too (capped), not after a bare 500 ms
-    void exitAfterQuiet(this.quietReleased, () => this.end(DAEMON_YIELD_EXIT), 500, 60_000, () => this.benchQuiet.suspendsSettled());
+    // w11567: and what it, and a project's daemon in this program, still had to write is written
+    void exitAfterQuiet(this.quietReleased, () => void this.exitWhenWritten().then(() => this.end(DAEMON_YIELD_EXIT)), 0, 60_000, () => this.benchQuiet.suspendsSettled());
   }
   /** The activity pause as the tray last set it, until the portal's machines.activityPause says the same (w1574). */
   private trayActivity?: { enabled: boolean; idleMinutes: number };
@@ -2554,6 +2559,13 @@ export class Daemon {
         script: import.meta.filename,
         nodeArgs: hostNodeArgs(),
         version: readVersion(),
+        inside: {
+          start: startInside,
+          restartMain: (why) => {
+            log(`restarting this daemon: ${why} (w11567)`);
+            this.exitForRestart();
+          },
+        },
         holds: () => this.machineHolds(),
         steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         slotHolders: () => this.ffuSlotHolders(),
@@ -2650,7 +2662,7 @@ export class Daemon {
             paused: () => new Set(this.benchQuiet?.pausedNow().map((p) => p.pid)),
             files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
         : undefined;
-    if (unityMemory) setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref();
+    if (unityMemory) this.timers.push(setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref());
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
     this.slots = new UnitySlots({
       dir: cfg.slotQueueDir ?? path.join(appDirOfConfig(cfg), 'slot-queue'),
@@ -7423,7 +7435,7 @@ export class Daemon {
     this.baselineRereading = true;
     try {
       await this.lookAtPinnedTools();
-      const baseline = await probeBaseline({ run, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, agentGitStart: await this.agentGitStart(), env: process.env, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       await this.addProjectTools(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
@@ -7539,7 +7551,7 @@ export class Daemon {
   }
 
   private mcAsk() {
-    return { configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust };
+    return { configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, env: { ...process.env }, trust: this.mcTrust };
   }
 
   private machineConfigRead({ unchecked, ...r }: ReturnType<typeof readMachineConfigReport>, recheck: boolean) {
@@ -7690,7 +7702,7 @@ export class Daemon {
       // not wait for that, and the baseline follows it.
       let probedBaseline = false;
       const probing = this.lookAtPinnedTools()
-        .then(async () => probeBaseline({ run, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
+        .then(async () => probeBaseline({ run, agentGitStart: await this.agentGitStart(), env: process.env, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
         .then((b) => this.addProjectTools(b))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
@@ -11263,6 +11275,7 @@ export class Daemon {
     if (this.loginRelabel || !this.loginFiles.closed.length) return;
     this.loginRelabel = setInterval(this.timerFn('loginRelabel', () => void this.relabelLoginsInTurn(exec, say)), 60_000);
     this.loginRelabel.unref();
+    this.timers.push(this.loginRelabel);
   }
 
   /** w11582: the given-back files already found labelled (lowIntegrity.ts labelMadeLater). */
@@ -12826,7 +12839,7 @@ export class Daemon {
   private throughDoor(msg: ToDaemon): boolean {
     const mode = doorMode(process.env.FF_LINK_DOOR);
     if (mode === 'off') return true;
-    const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: true };
+    const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: !projectNow().inside };
     const no = doorRefusal(msg, link, this.labels, this.gone);
     if (!no) {
       if (this.doorRecord?.wants(msg) && namesOwn(msg, link.scope, this.labels)) this.doorRecord.own(msg);
@@ -13871,14 +13884,14 @@ export function githubNetEnv(token: string | undefined): NodeJS.ProcessEnv | und
   return { GH_TOKEN: token, ...githubCredentialEnv(process.env) };
 }
 
-/** At a child daemon's start, before anything of it runs git or gh: this process's own find none of the user's logins (w11548). */
-export function useChildLogins(cfg: DaemonConfig): void {
+const THEIR_GIT_CONFIG = ['config', '--global', '--includes', '-z', '--list'];
+/** At a child daemon's start, before anything of it runs git or gh: its own find none of the user's logins (w11548). `theirs`: the user's git settings, read already. */
+export function useChildLogins(cfg: DaemonConfig, theirs?: string): void {
   if (!cfg.root) return;
   if (lendsNoLogin(cfg)) {
     // w11555: a fenced git may not read the daemon's folder.
     const home = fencesAll(cfg) ? childGitHomeDir(cfg.root) : path.join(appDirOfConfig(cfg), 'git-home');
-    const theirs = gitSpawnSync(['config', '--global', '--includes', '-z', '--list'], { encoding: 'utf8', timeout: 20_000 });
-    setOwnGitEnv(childGitHome(home, theirs.stdout ?? ''));
+    setOwnGitEnv(childGitHome(home, theirs ?? gitSpawnSync(THEIR_GIT_CONFIG, { encoding: 'utf8', timeout: 20_000 }).stdout ?? ''));
     Object.assign(process.env, childOwnEnv(process.env, workerGhConfigDir(cfg.root)));
   }
   // w11555: no git from here on until the daemon stands and can say how it starts inside the fence (childGit).
@@ -13919,15 +13932,74 @@ function carryWhenFenced(env: NodeJS.ProcessEnv, say: (line: string) => void, le
   setTimeout(() => carryWhenFenced(env, say, left - 1), 30_000).unref();
 }
 
-// Run when started directly (not when imported by the tests).
-if (isMainModule(import.meta.filename)) {
-  const file = process.argv[2] ?? path.join(HOME, '.ff-factory', 'daemon.json');
-  const text = fs.readFileSync(file, 'utf8');
+/** The config in a daemon.json's text, with its token, and its "env" set for the project whose work this is. */
+function configAt(file: string, text: string): DaemonConfig {
   // configFile: where a relocate keeps the portal's new URL (w466). A BOM (an editor's) is not JSON.
   const cfg: DaemonConfig = withRootDefaults({ ...JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), configFile: file });
   cfg.token = readToken(cfg);
   for (const [k, v] of daemonJsonEnv(cfg.env)) process.env[k] = v;
   projectNow().envNames = daemonJsonEnv(cfg.env).map(([k]) => k);
+  return cfg;
+}
+
+/**
+ * w11567 step 4: the start of a light project's daemon in this process (machine/insideProject.ts), as the start below is of one in
+ * a process of its own: its settings, its logins, its folder's lock, then `begin`. What that start sets for the whole process, the main one's did.
+ */
+export const insideStart = (begin: (cfg: DaemonConfig) => Daemon): StartInside => (file, env, end, gone) => {
+  splitProcessEnv();
+  let lock: FolderLock | undefined;
+  const p: ProjectRun = {
+    env: ownProcessEnv(env),
+    inside: {
+      end: (code) => {
+        void lock?.stop();
+        end(code);
+      },
+    },
+  };
+  return inProject(p, async () => {
+    const cfg = configAt(file, await fs.promises.readFile(file, 'utf8'));
+    p.name = scopeOf(cfg);
+    // Off the loop: the main daemon's work goes on meanwhile.
+    useChildLogins(cfg, lendsNoLogin(cfg) ? (await gitOffThread(THEIR_GIT_CONFIG, { timeoutMs: 20_000 })).stdout : undefined);
+    useVaultGithub((line) => log(line));
+    const mode = folderLockMode(process.env.FF_FOLDER_LOCK);
+    if (mode !== 'off') {
+      const mine = (lock = new FolderLock({ appDir: appDirOfConfig(cfg), log: (line) => log(line), waitMs: Infinity }));
+      const unwanted = () => void mine.stop();
+      gone.addEventListener('abort', unwanted, { once: true });
+      if (mode === 'log') void mine.start();
+      else await mine.wait();
+      gone.removeEventListener('abort', unwanted);
+    }
+    if (gone.aborted) return undefined;
+    let d: Daemon;
+    try {
+      d = begin(cfg);
+    } catch (e) {
+      await lock?.stop();
+      throw e;
+    }
+    return {
+      stop: () =>
+        inProject(p, async () => {
+          log('shutting down in the main program: agents in agent hosts run on for the next daemon; any others stop');
+          d.shutdown();
+          await d.exitWhenWritten();
+          await d.written();
+          await lock?.stop();
+        }),
+    };
+  });
+};
+
+export const startInside = insideStart((cfg) => startDaemon(cfg));
+
+// Run when started directly (not when imported by the tests).
+if (isMainModule(import.meta.filename)) {
+  const file = process.argv[2] ?? path.join(HOME, '.ff-factory', 'daemon.json');
+  const cfg = configAt(file, fs.readFileSync(file, 'utf8'));
   // w11548: a project's child reads and lends no GitHub login of this computer, in its own git and gh either.
   useChildLogins(cfg);
   // w11127: FF_LOG_THREAD=off (daemon.json "env") writes the log on the loop again.

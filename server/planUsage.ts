@@ -9,7 +9,7 @@ type Answer = Awaited<ReturnType<typeof fetchPlanUsage>>;
  */
 export function planUsageOffLoop(env: Record<string, string | undefined>, opts: Parameters<typeof fetchPlanUsage>[1], file = new URL('./planUsageThread.ts', import.meta.url)): Promise<Answer> {
   return new Promise((resolve, reject) => {
-    const w = new Worker(file, { workerData: { env: { ...env }, opts } });
+    const w = new Worker(file, { env: { ...process.env }, workerData: { env: { ...env }, opts } });
     w.once('message', (m: { value: Answer } | { error: string }) => {
       w.unref();
       if ('error' in m) reject(new Error(m.error));

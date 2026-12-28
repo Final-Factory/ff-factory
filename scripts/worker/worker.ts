@@ -5881,8 +5881,8 @@ const USAGE = `node scripts/worker/worker.ts <install|update|reinstall|uninstall
              takes no new file or folder from a worker, on macOS its per-user /var/folders temp folder is closed, on every OS a shell write
              to another folder in the temp root is refused with the right folder named; off, the default, is the way back; applies to
              workers started after it; daemon.json ownTemp; default: as daemon.json has it, off if it has none)
-            [--project-rules <project>:fence=<off|warn|on>+github=<off|warn|on>] (w11556, every OS: one connected project's own rules on
-             this computer, either or both: fence, every run of it inside the worker fence or refused; github, never lend it this
+            [--project-rules <project>:fence=<off|warn|on>+github=<off|warn|on>+program=<own|main>] (w11556, every OS: one connected project's own rules on
+             this computer, one or more: fence, every run of it inside the worker fence or refused; github, never lend it this
              computer's GitHub login; on enforces, warn only logs, off does neither; merged into daemon.json childRuleModes, the other
              projects and childFenceMode and childGithubMode untouched; default: as daemon.json has it)
             [--sandbox-root-lock off|warn|on] (w11589, acts on Windows: whether a worker may make files and folders right in <root>/sandboxes

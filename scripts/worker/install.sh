@@ -123,7 +123,7 @@ while [ $# -gt 0 ]; do
     --machine-config-writers) case "${2:-}" in warn|enforce) MCWRITERS=$2 ;; *) echo "--machine-config-writers is warn or enforce, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --machine-config-file) [ -n "${2:-}" ] || { echo "--machine-config-file needs a path" >&2; exit 2; }; MCFILE=$2; shift 2 ;;
     --slot-fence) case "${2:-}" in off|warn|on) SLOTFENCE=$2 ;; *) echo "--slot-fence is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
-    --project-rules) case "${2:-}" in *[!a-z0-9:=+-]*|"") echo "--project-rules is <project>:fence=<off|warn|on>+github=<off|warn|on>, either or both, not \"${2:-}\"" >&2; exit 2 ;; *) PROJRULES=$2 ;; esac; shift 2 ;;
+    --project-rules) case "${2:-}" in *[!a-z0-9:=+-]*|"") echo "--project-rules is <project>:fence=<off|warn|on>+github=<off|warn|on>+program=<own|main>, one or more, not \"${2:-}\"" >&2; exit 2 ;; *) PROJRULES=$2 ;; esac; shift 2 ;;
     --own-temp) case "${2:-}" in off|warn|on) OWNTEMP=$2 ;; *) echo "--own-temp is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --sandbox-root-lock) case "${2:-}" in off|warn|on) SANDBOXROOTLOCK=$2 ;; *) echo "--sandbox-root-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;
     --ffu-slots-lock) case "${2:-}" in off|warn|on) FFUSLOTSLOCK=$2 ;; *) echo "--ffu-slots-lock is off, warn or on, not \"${2:-}\"" >&2; exit 2 ;; esac; shift 2 ;;

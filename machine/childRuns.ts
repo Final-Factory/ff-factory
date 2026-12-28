@@ -67,13 +67,23 @@ export function childRulesFor(cfg: ChildRuleCfg & { childRuleModes?: unknown }, 
   const odd: string[] = [];
   for (const [k, v] of Object.entries(mine)) {
     const rule = RULE_KEYS.find((r) => r === k);
-    if (!rule) odd.push(`childRuleModes.${project}.${k} is no rule`);
+    if (k === 'childProgram') own.push(`childProgram ${childProgram(cfg, project)}`);
+    else if (!rule) odd.push(`childRuleModes.${project}.${k} is no rule`);
     else {
       rules[rule] = v;
       own.push(`${rule} ${childRuleMode(v)}`);
     }
   }
   return { rules, own, odd };
+}
+/**
+ * w11567: whose program runs a light project's daemon: a process of its own, or the main daemon's (insideProject.ts). The project's in
+ * `childRuleModes` goes before the computer's `childProgram`. Anything but "main": its own.
+ */
+export function childProgram(cfg: { childProgram?: unknown; childRuleModes?: unknown }, project: string): 'own' | 'main' {
+  const all = cfg.childRuleModes;
+  const mine = isObject(all) && Object.hasOwn(all, project) ? all[project] : undefined;
+  return ((isObject(mine) ? mine.childProgram : undefined) ?? cfg.childProgram) === 'main' ? 'main' : 'own';
 }
 /** A light child whose every run is fenced or refused. */
 export const fencesAll = (cfg: ChildCfg & ChildRuleCfg): boolean => isLightChild(cfg) && childRuleMode(cfg.childFenceMode) === 'on';

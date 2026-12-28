@@ -388,6 +388,7 @@ test('w11167: a process that exits, or is told to, first writes what it was aske
     const script = path.join(dir, 'run.mjs');
     fs.writeFileSync(script, `
 const { fileWrites } = await import(${here('writeLane.ts')});
+const { existsSync } = await import('node:fs');
 fileWrites.offLoop();
 const d = ${JSON.stringify(dir)} + '/';
 for (let i = 1; i <= 200; i++) {
@@ -409,7 +410,7 @@ for (let i = 1; i <= 200; i++) {
     assert.deepEqual(lines(r.dir), [...Array.from({ length: 200 }, (_, k) => JSON.stringify({ i: k + 1 })), ''], name);
     assert.equal(state(r.dir), 200, name);
   }));
-  const k = run('kill', "if (i > 20) await new Promise((r) => setTimeout(r, 5)); if (i === 60) console.log('now'); if (i === 200) i = 100;");
+  const k = run('kill', "if (i > 20) await new Promise((r) => setTimeout(r, 5)); if (i === 60) { while (!existsSync(d + 'state.json')) await new Promise((r) => setTimeout(r, 5)); console.log('now'); } if (i === 200) i = 100;");
   await new Promise((r) => k.child.stdout!.once('data', r));
   k.child.kill('SIGKILL');
   await k.exited;

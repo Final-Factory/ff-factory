@@ -8,6 +8,7 @@
 // the ones never walked first and then the oldest, until the time budget runs out. A unit not reached this time keeps its
 // numbers from the scan that last walked it, with their age (measured on LothDesktop, 2026-12-04: one depth-first walk of
 // V:\ffw cut by its budget under load walked 26k entries, all in one folder, and every other folder read 0).
+import { perProject } from '../server/projectRun.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -128,23 +129,23 @@ export function walkCommand(o: { platform: NodeJS.Platform; helper?: string; nod
 }
 
 /** The walkers running now, ended by stopWalks when the daemon shuts down (a walk never outlives its daemon). */
-const liveWalks = new Set<{ kill(signal?: NodeJS.Signals | number): boolean }>();
+const liveWalks = perProject<Set<{ kill(signal?: NodeJS.Signals | number): boolean }>>();
 
 /** Set by stopWalks: no walker starts after it (a scan still running cannot spawn its next one, review w8131). */
-let walksStopped = false;
+const walksStopped = perProject<boolean>();
 
 /** Lets walkers start again after stopWalks: a new DiskUsage (a new daemon in the same process, as tests make) calls it. */
 export function resumeWalks(): void {
-  walksStopped = false;
+  walksStopped.now = false;
 }
 
 /** Ends every walk still running and lets no new one start (the daemon's shutdown). */
 export function stopWalks(): number {
-  walksStopped = true;
-  const n = liveWalks.size;
-  for (const c of liveWalks) c.kill('SIGKILL');
-  liveWalks.clear();
-  return n;
+  walksStopped.now = true;
+  const mine = [...(liveWalks.now ?? [])];
+  liveWalks.now = undefined;
+  for (const c of mine) c.kill('SIGKILL');
+  return mine.length;
 }
 
 /** What one walker run gave: its results (one per line it finished), and why it gave none or fewer. */
@@ -159,7 +160,7 @@ export interface WalkRun {
  */
 export function runWalk(c: WalkCommand, spec: WalkSpec, exec: typeof execFileOffThread = execFileOffThread): Promise<WalkRun> {
   return new Promise((resolve) => {
-    if (walksStopped) {
+    if (walksStopped.now) {
       resolve({ results: [], error: 'not started: the daemon is shutting down' });
       return;
     }
@@ -178,7 +179,7 @@ export function runWalk(c: WalkCommand, spec: WalkSpec, exec: typeof execFileOff
       },
     };
     const finish = (stdout: string, stderr: string, why?: string) => {
-      liveWalks.delete(live);
+      liveWalks.now?.delete(live);
       const err = stderr.trim() ? `: ${stderr.trim().slice(0, 300)}` : '';
       const results: WalkResult[] = [];
       // Every whole line: a walker cut off mid-line loses only that line.
@@ -192,7 +193,7 @@ export function runWalk(c: WalkCommand, spec: WalkSpec, exec: typeof execFileOff
       }
       resolve({ results, ...(why || !results.length ? { error: why ? `${why}${err}` : `the walker gave no result${err}` } : {}) });
     };
-    liveWalks.add(live);
+    (liveWalks.now ??= new Set()).add(live);
     try {
       exec(
         c.cmd,
@@ -205,7 +206,7 @@ export function runWalk(c: WalkCommand, spec: WalkSpec, exec: typeof execFileOff
           ...(spec.units ? { input: `${spec.units.join('\n')}\n` } : {}),
           onPid: (p) => {
             pid = p;
-            if (walksStopped) live.kill();
+            if (walksStopped.now) live.kill();
             else c.lower?.(p);
           },
         },

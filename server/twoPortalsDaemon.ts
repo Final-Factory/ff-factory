@@ -14,8 +14,9 @@ import type { SessionHandle, SessionSink } from './sessions.ts';
 import type { FromDaemon, ToDaemon } from './machineProtocol.ts';
 import type { HelperResult } from './privileged.ts';
 import type { MachineGuardEffects } from '../machine/hostGuard.ts';
-import { cleanupFactsFile, Daemon, readToken, RECONNECT_MS, withRootDefaults, type DaemonConfig } from '../machine/daemon.ts';
+import { cleanupFactsFile, Daemon, insideStart, readToken, RECONNECT_MS, withRootDefaults, type DaemonConfig } from '../machine/daemon.ts';
 import { CHILDREN } from '../machine/childDaemons.ts';
+import type { StartInside } from '../machine/insideProject.ts';
 import { LEFTOVER } from '../machine/childRunning.ts';
 import { liveFfuSlotMax, NoFreeSlot, readSlotState, slotFree, takeSlot, type FfuSlotDeps } from '../machine/ffuSlots.ts';
 import { readCleanupFacts } from '../machine/leftovers.ts';
@@ -114,16 +115,34 @@ interface Inside {
   ffuReporting: boolean;
   refreshFfuReport(): void;
   reportStats(): Promise<void>;
-  children?: { d: { script: string; nodeArgs: string[] }; projects?(): unknown };
+  children?: { d: { script: string; nodeArgs: string[]; inside?: { start: StartInside } }; projects?(): unknown };
 }
+
+const say = { line: (_: string) => {} };
+
+/** The project's daemon in the main one's process (w11567): the live start of one, on the rig's daemon. */
+const rigInside: StartInside = async (file, env, end, gone) => {
+  let rig: Rigged | undefined;
+  // Its agent hosts get the scripted agent too: a light project's environment has no FF_ name of the main daemon's.
+  const own = { ...env, ...(process.env.FF_AGENT_HOST_FAKE ? { FF_AGENT_HOST_FAKE: '1' } : {}) };
+  const d = await insideStart((cfg) => (rig = rigDaemon(cfg)).d)(file, own, end, gone);
+  if (!d || !rig) return d;
+  await rig.open(() => end(0));
+  const { close } = rig;
+  return {
+    stop: async () => {
+      close();
+      await d.stop();
+    },
+  };
+};
 
 async function main() {
   const file = process.argv[2];
   const cfg: DaemonConfig = withRootDefaults({ ...(JSON.parse(fs.readFileSync(file, 'utf8')) as DaemonConfig), configFile: file });
   cfg.token = readToken(cfg);
-  const appDir = cfg.appDir!;
-  const say = (line: string) => fs.appendFileSync(path.join(appDir, 'rig.log'), `${line}\n`);
-  for (const k of ['log', 'warn', 'error'] as const) console[k] = (...a: unknown[]) => say(a.map(String).join(' '));
+  say.line = (line) => fs.appendFileSync(path.join(cfg.appDir!, 'rig.log'), `${line}\n`);
+  for (const k of ['log', 'warn', 'error'] as const) console[k] = (...a: unknown[]) => say.line(a.map(String).join(' '));
 
   // The waits between two daemons, shortened: what they decide does not depend on their length.
   RECONNECT_MS.value = 100;
@@ -132,6 +151,33 @@ async function main() {
   const shared = (await import(new URL('../machine/sharedRoot.ts', import.meta.url).href).catch(() => undefined)) as { SHARED_ROOT?: Record<string, number> } | undefined;
   if (shared?.SHARED_ROOT) Object.assign(shared.SHARED_ROOT, { WRITE_MS: 250, READ_MS: 50 });
 
+  const rig = rigDaemon(cfg);
+  const quit = () => {
+    rig.close();
+    rig.d.shutdown();
+    void rig.d.exitWhenWritten().then(() => process.exit(0));
+  };
+  process.on('SIGTERM', quit);
+  process.on('uncaughtException', (e) => say.line(`UNCAUGHT ${e.stack}`));
+  process.on('unhandledRejection', (e) => say.line(`UNHANDLED ${(e as Error)?.stack ?? String(e)}`));
+  // Both daemons go when what started them goes: the child with its parent, as in machine/daemon.ts, and the parent with the test.
+  process.stdin.on('end', quit);
+  process.stdin.on('close', quit);
+  process.stdin.resume();
+  await rig.open(quit);
+}
+
+interface Rigged {
+  d: Daemon;
+  /** Answer the test, once it can be asked. `quit`: what its `quit` does. */
+  open(quit: () => void): Promise<void>;
+  close(): void;
+}
+
+/** The daemon of `cfg`, started, with the made-up parts and what the test asks of it. */
+function rigDaemon(cfg: DaemonConfig): Rigged {
+  const appDir = cfg.appDir!;
+  let quit = () => {};
   let programs: FakeProgram[] = [];
   let ahead = 0;
   const ended: number[] = [];
@@ -185,6 +231,7 @@ async function main() {
   let waited = 0;
   for (const c of [me.closedSince, me.doneSince]) if (c) Object.assign(c, { now: () => Date.now() + waited });
   if (me.children) Object.assign(me.children.d, { script: import.meta.filename, nodeArgs: ['--no-warnings'] });
+  if (me.children?.d.inside) me.children.d.inside.start = rigInside;
 
   // A message's answer goes to whoever asked: the test when it handed the message in here, else the portal.
   const asked = new Map<string, (m: FromDaemon) => void>();
@@ -294,7 +341,7 @@ async function main() {
       return null;
     },
     quit: () => {
-      setImmediate(quit);
+      setImmediate(() => quit());
       return null;
     },
   };
@@ -311,24 +358,21 @@ async function main() {
       );
     });
   });
-  const quit = () => {
-    server.close();
-    server.closeAllConnections();
-    d.shutdown();
-    void d.exitWhenWritten().then(() => process.exit(0));
-  };
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  process.on('SIGTERM', quit);
-  process.on('uncaughtException', (e) => say(`UNCAUGHT ${e.stack}`));
-  process.on('unhandledRejection', (e) => say(`UNHANDLED ${(e as Error)?.stack ?? String(e)}`));
-  // Both daemons go when what started them goes: the child with its parent, as in machine/daemon.ts, and the parent with the test.
-  process.stdin.on('end', quit);
-  process.stdin.on('close', quit);
-  process.stdin.resume();
   d.start();
-  const at = path.join(appDir, 'rig.json');
-  fs.writeFileSync(`${at}.tmp`, JSON.stringify({ pid: process.pid, port: (server.address() as AddressInfo).port }));
-  fs.renameSync(`${at}.tmp`, at);
+  return {
+    d,
+    open: async (q) => {
+      quit = q;
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      const at = path.join(appDir, 'rig.json');
+      fs.writeFileSync(`${at}.tmp`, JSON.stringify({ pid: process.pid, port: (server.address() as AddressInfo).port }));
+      fs.renameSync(`${at}.tmp`, at);
+    },
+    close: () => {
+      server.close();
+      server.closeAllConnections();
+    },
+  };
 }
 
 await main();
