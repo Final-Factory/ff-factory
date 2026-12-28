@@ -18,6 +18,8 @@ export interface ProjectRun {
   gitEnv?: Env;
   netGitEnv?: NetGitEnv;
   ghEnv?: (what: string) => Record<string, string>;
+  /** Settles once `ghEnv` knows its token, or after `maxMs` (server/ownGh.ts ownGhReady). */
+  ghReady?: (maxMs: number) => Promise<void>;
   /** The project's GitHub token for the daemon's own git and gh, in a child daemon that lends no login (projectEnv). */
   token?: string;
   /** Its workers' Claude Code folder, where that is not the process's own CLAUDE_CONFIG_DIR. */

@@ -918,7 +918,8 @@ Then trial E on one machine as the stricter variant, if the holes or Low's quirk
     Git Credential Manager's `helper-selector` cannot answer at Low: "could not read Username" (measured, w5427).
   - gh reads that folder and the Windows keyring at Low (measured: "Logged in to github.com account Lothsahn (keyring)").
     No token is copied into the environment.
-  - At start the daemon runs a Low copy of gh with `auth status`. It logs `worker integrity: gh authenticates for Low
+  - At start, once the portal has sent its vault token (w11633), the daemon runs a Low copy of gh with `auth status` on that
+    token, never on the computer's own login. It logs `worker integrity: gh authenticates for Low
     workers`, or a loud `WARNING gh cannot authenticate`.
   - `ff-pr` checks `gh auth status` before it pushes or merges, and refuses with where gh looked.
 - **A Low batch Unity's licence** (w5427). The machine's licensing client, started by a Medium editor, owns

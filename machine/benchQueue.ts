@@ -20,7 +20,7 @@ import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
 import { appTokenFor } from '../shared/githubAppRoute.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
-import { ownGhEnv } from '../server/ownGh.ts';
+import { ownGhEnv, ownGhReady } from '../server/ownGh.ts';
 
 export type BenchMode = 'shared' | 'exclusive';
 
@@ -652,8 +652,12 @@ function ghFetchBench(root: string | undefined, appDir: string, cwd: string): { 
   return { text: r.stdout };
 }
 
+/** How long the background fetch waits for a starting daemon's vault token (w11633); its callers go on with the copy they have. */
+const BENCH_TOKEN_WAIT_MS = 5 * 60_000;
+
 /** ghFetchBench off the event loop (w5973): the same two tries, as child processes the loop does not wait on. */
 async function ghFetchBenchAsync(root: string | undefined, appDir: string, cwd: string): Promise<{ text?: string; error?: string }> {
+  await ownGhReady(BENCH_TOKEN_WAIT_MS);
   const once = (extra: NodeJS.ProcessEnv) => runAsync(trustedGh(root, appDir), GH_BENCH_ARGS, { cwd, timeoutMs: 30_000, env: ghBenchEnv(extra) });
   let r = await once({});
   if (r.code !== 0) {

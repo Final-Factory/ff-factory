@@ -111,7 +111,7 @@ import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, ch
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { Remembered } from './diskLook.ts';
 import { childGitHomeDir, childGitLaunch, type PlacesInput, runPlaces, socketFenceProblem } from './childGit.ts';
-import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB, NO_VAULT_GITHUB } from '../shared/ghLogin.ts';
+import { NO_GITHUB_TOKEN, NO_PROJECT_GITHUB } from '../shared/ghLogin.ts';
 import { SlotLeavings, type Leaving } from './slotLeavings.ts';
 import { limitOfWelcome } from '../shared/agentBudget.ts';
 import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClosedClones } from './closedCloneRescue.ts';
@@ -3019,7 +3019,7 @@ export class Daemon {
     log(closedTempPackModeLine(cfg.closedTempPackMode));
     const rules = childRulesLine(cfg);
     if (rules) log(rules);
-    if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('childGithubMode', 'own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins; childGithubMode \"on\" would leave them the project's token or none");
+    if (isChild(cfg) && !lendsNoLogin(cfg)) this.wouldOnce('childGithubMode', 'own git', "this daemon's own git and gh, and its agents' guards, use this computer's logins where they have no vault token; childGithubMode \"on\" would leave them the project's token or none");
     log(unusedSeedModeLine(cfg.unusedSeedMode));
     // ...and the file every take reads first, so a flip (to off) reaches agents whose hosts outlived this restart.
     // w11583: both files are the root's, so its own daemon's: a full-profile child's "off" would switch them for every worker here.
@@ -11045,7 +11045,8 @@ export class Daemon {
       const transcripts = await this.lowTranscripts(root, exec, say);
       this.low = { claude, ...(agy ? { agy } : {}), ...(git ? { git } : {}), ...(versions.length ? { unity: lowUnityDir(root) } : {}), ...(gh ? { gh } : {}), ...editor, ...(transcripts ? { transcripts } : {}) };
       log(`worker integrity: Low is on for sandbox agents (claude ${claude}; agy ${agy ?? 'none'}; git ${git ?? 'none'}; Unity junctions ${versions.join(', ') || 'none'}; gh login ${gh ?? 'none'}); sandbox editors ${editor.editor ? `start at Low too (launcher ${editor.editor.launcher}), from their next start` : editor.editorHeld ? `are held (${editor.editorHeld})` : this.cfg.editorFence === false ? 'stay Medium (editorFence false)' : 'stay Medium (editorFence is false)'}`);
-      await this.lowGhSelfTest(root, gh, exec, say);
+      // w11633: once the portal has said which vault token, however late its link comes up, and with nothing here waiting on it.
+      void ownGithub().answered().then(() => this.lowGhSelfTest(root, exec));
       // w5717: the agent Git sits in a folder Low workers write, so its bash runs here with nothing of the daemon's
       // environment (it starts at Low anyway, by its label).
       await this.checkMaxEventsAtLow(git);
@@ -11208,13 +11209,16 @@ export class Daemon {
    * w5430: the worker environment's gh self-test. Runs `gh auth status` at Low (a Low copy of the machine's gh, as the
    * claude probe does) with a Low worker's APPDATA and GH_CONFIG_DIR, and logs a loud WARNING when gh cannot authenticate
    * there: then ff-pr push and gh pr create fail in every sandbox (w5430, "You are not logged into any GitHub hosts").
-   * Prints only the result, never gh's token lines. Never throws; agents stay fenced either way.
+   * Prints only the result, never gh's token lines. Never throws; agents stay fenced either way. w11633: it tests the daemon's
+   * vault token, never the computer's own login.
    */
-  private async lowGhSelfTest(root: string, gh: string | undefined, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>, say: (l: string) => void): Promise<void> {
+  private async lowGhSelfTest(root: string, exec: (cmd: string, args: string[], o?: { timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>): Promise<void> {
     if (lendsNoLogin(this.cfg)) return; // w11548: its runs never get the login this tests
     const loud = (why: string) => log(`worker integrity: WARNING gh cannot authenticate for Low workers (${why}): ff-pr push, gh pr create and git push fail in every sandbox until it does (w5430). Runs use the vault's GitHub tokens (docs/vault.md section 13): look at their health on the vault page.`);
     try {
-      if (!gh) return loud(`no gh login here: no GH_CONFIG_DIR and no hosts.yml under ${process.env.APPDATA ?? '%APPDATA%'}\\GitHub CLI`);
+      // w11633: only a vault token is tested; whether the computer's own login works is its owner's business.
+      const { token } = ownGithub();
+      if (!token) return log('worker integrity: gh for Low workers not tested: the portal has no vault GitHub token for this daemon (w11633)');
       // w7004 step 4: the pinned gh agents run, once it is placed; else the first gh.exe on the daemon's PATH.
       const pinned = this.pinnedGhDecision();
       const where = pinned ? undefined : await exec('where.exe', ['gh'], { timeoutMs: 30_000 });
@@ -11223,15 +11227,11 @@ export class Daemon {
       const copy = await this.lowMakeAsync(exe);
       if (!copy) return loud('no Low copy of gh to test with');
       // w5838: nothing of the daemon's environment but the system's folders and the Low worker's gh login (bareEnv).
-      // w5749: test the route a run with no vault token takes (ownerRunWiring): the machine login's token as GH_TOKEN when
-      // the daemon read one, which is the only route left once the owner's gh folder carries No-Read-Up; else the folder.
-      const token = (await this.machineGhRead('the Low gh self-test')).GH_TOKEN;
-      if (!token && ownGithub().vaultOnly) return loud(NO_VAULT_GITHUB);
-      const env = { ...bareEnv(), ...pickEnv(['USERPROFILE']), ...lowEnv(root, undefined, 'PATH', process.env.PATH, token ? undefined : gh), GH_TOKEN: token ?? '', GITHUB_TOKEN: '', GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' };
+      const env = { ...bareEnv(), ...pickEnv(['USERPROFILE']), ...lowEnv(root, undefined, 'PATH', process.env.PATH, undefined), GH_TOKEN: token, GITHUB_TOKEN: '', GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' };
       const r = await run(copy, ['auth', 'status', '--hostname', 'github.com'], { timeoutMs: 60_000, env });
       const said = `${r.stdout}\n${r.stderr}`.split(/\r?\n/).filter((l) => l.trim() && !/token:/i.test(l));
       if (r.code !== 0) return loud(`gh auth status at Low exited ${r.code}: ${said.slice(0, 3).join(' / ').trim().slice(0, 300)}`);
-      log(`worker integrity: gh authenticates for Low workers (${token ? 'a token as GH_TOKEN' : 'the login folder'}: ${said.find((l) => /Logged in/i.test(l))?.trim() ?? 'gh auth status ok'})`);
+      log(`worker integrity: gh authenticates for Low workers (a vault token as GH_TOKEN: ${said.find((l) => /Logged in/i.test(l))?.trim() ?? 'gh auth status ok'})`);
     } catch (e) {
       loud((e as Error).message);
     }
