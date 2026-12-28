@@ -3,7 +3,7 @@
 // Final-Factory/FinalFactory into the existing test-history.db (tables ci_runs, ci_jobs, ci_steps, ci_prs).
 // Plain code, no model turns, off-loop writes through testHistoryWriter.ts, conditional ETag reads via ghGet,
 // and day-sliced backfill (avoiding GitHub's 1,000-result pagination cap on actions/runs).
-import { openPrLimits, type OpenPrCount } from './openPrLimit.ts';
+import { openPrLimits, openPrNames, type OpenPrCount } from './openPrLimit.ts';
 import { blamesOf, compileErrorIn, jobEnvironmentIn, joinEnvironment, joinReruns, joinStepTimeouts, rerunVerdictsIn, stepTimeoutIn, type JobEnvironment, type RerunVerdicts, type StepTimeoutEvidence } from './breakEvidence.ts';
 import { classifyMachineFailure, REAL_FAILURE, tempLeakOf } from './rerunGuard.ts';
 import { causeLines, tempLeakText, type TempLeak } from '../shared/ciLog.ts';
@@ -318,8 +318,8 @@ export interface CiMetricsGh {
   jobs(repo: string, runId: number, attempt: number): Promise<RawGhJob[]>;
   /** Pull requests sorted by updated_at desc. */
   prs(repo: string, page: number): Promise<CiPrRecord[]>;
-  /** The numbers of the open pull requests, drafts included, 100 a page (w11690). */
-  openPrs?(repo: string, page: number): Promise<number[]>;
+  /** The open pull requests, drafts included, 100 a page (w11690), each with the requests it names (w11769). */
+  openPrs?(repo: string, page: number): Promise<{ number: number; names: string[] }[]>;
   /** Fetch a single pull request by number (for on-demand merge-time refresh). */
   pr?(repo: string, pr: number): Promise<CiPrRecord | undefined>;
   /** Commits reachable from `head`, newest first, 100 a page. */
@@ -475,7 +475,7 @@ export function ghCiMetrics(runnerFor: (what: string) => Runner, who?: () => str
     openPrs: async (repo, page) => {
       const got = await get(`open PRs of ${repo}`, `repos/${repo}/pulls?state=open&per_page=100&page=${page}`);
       if (!Array.isArray(got)) throw new Error(`open PRs of ${repo}: not a list`);
-      return got.map((p: { number?: unknown }) => Number(p.number));
+      return got.map((p: { number?: unknown; title?: unknown; body?: unknown; head?: { ref?: unknown } }) => ({ number: Number(p.number), names: openPrNames({ title: p.title, body: p.body, branch: p.head?.ref }) }));
     },
     pr: async (repo, pr) => {
       const q = `repos/${repo}/pulls/${pr}`;
@@ -585,13 +585,15 @@ export class CiMetricsCollector {
     if (!this.gh.openPrs) return;
     for (const { repo } of openPrLimits(this.d.cfg.placement?.openPrLimit).values()) {
       try {
-        const numbers: number[] = [];
+        const prs: { number: number; names: string[] }[] = [];
         for (let page = 1; page <= OPEN_PR_PAGES; page++) {
           const got = await this.gh.openPrs(repo, page);
-          numbers.push(...got);
+          prs.push(...got);
           if (got.length < 100) break;
         }
-        const count: OpenPrCount = { at: new Date((this.d.now ?? Date.now)()).toISOString(), open: new Set(numbers).size, newest: Math.max(0, ...numbers) };
+        const numbers = prs.map((p) => p.number);
+        const names = [...new Set(prs.flatMap((p) => p.names))].sort();
+        const count: OpenPrCount = { at: new Date((this.d.now ?? Date.now)()).toISOString(), open: new Set(numbers).size, newest: Math.max(0, ...numbers), names };
         this.d.history.setMeta(openPrMeta(repo), JSON.stringify(count));
       } catch (e) {
         this.d.log?.(`open pull request limit: could not count ${repo}'s: ${(e as Error).message}`);
@@ -604,7 +606,7 @@ export class CiMetricsCollector {
     if (!testHistorySettings(this.d.cfg).enabled) return 'off';
     try {
       const c = JSON.parse(this.d.history.meta(openPrMeta(repo)) ?? 'null') as OpenPrCount | null;
-      return c && Number.isFinite(Date.parse(c.at)) && Number.isInteger(c.open) && Number.isInteger(c.newest) ? c : undefined;
+      return c && Number.isFinite(Date.parse(c.at)) && Number.isInteger(c.open) && Number.isInteger(c.newest) && (c.names === undefined || Array.isArray(c.names)) ? c : undefined;
     } catch {
       return undefined;
     }
