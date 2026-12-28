@@ -16,6 +16,8 @@
 // It also flags requests queued for capacity while a computer that could take them has room (flagQueuedWithRoom).
 // A deploy blocker the ledger cleanup set itself (a merged request whose only step left is a deploy) is the cleanup's:
 // it closes the request when the deploy runs the merge (server/ledgerSweep.ts), so this watch leaves it alone.
+import { gameMergeSaid } from './gameReviewMerge.ts';
+import { heldForGame } from '../shared/gameHold.ts';
 import fs from 'node:fs';
 import type { Store } from './store.ts';
 import type { Orchestrators } from './orchestrators.ts';
@@ -114,7 +116,7 @@ const ownMerge = (g: { kind: string; mergeOnGreen?: { head: string; merging?: { 
 export interface BlockerWatchDeps {
   store: Store;
   orchestrators: Pick<Orchestrators, 'unblock' | 'blockerStuck' | 'blockerMoving' | 'blockerDecide' | 'gatesCleared' | 'flagQueuedWithRoom' | 'carryOutConditional' | 'dropConditional'> &
-    Partial<Pick<Orchestrators, 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'raiseBlockers' | 'outsideWaiters' | 'groupPass' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
+    Partial<Pick<Orchestrators, 'gameMergeCheck' | 'mergeBegun' | 'sweepKeptCheckIns' | 'noteSlotPause' | 'prLeg' | 'cutDefaultPairs' | 'tellPrConflict' | 'prWorker' | 'handPrGate' | 'recordReportedWait' | 'resumeClosedWait' | 'retellReportWaits' | 'noticeLongOffline' | 'openPrPass' | 'raiseBlockers' | 'outsideWaiters' | 'groupPass' | 'noteCiRead' | 'noteReadPaused' | 'sweepResumes' | 'requeueCapacityBlocks' | 'requeueBrokenPairs' | 'pairDidNotCompile' | 'replaceNoTimedWaits' | 'timedLegBoundSliced' | 'mergedOnGreen' | 'keepMergeReport' | 'undecidedBound' | 'holdSteamPairs' | 'flagDeadWait' | 'auditExclusions' | 'ledgerEdit' | 'ciHoldPrs' | 'ciHoldsPass' | 'ciHoldCatch' | 'ciHoldRelease' | 'brokeOnTrunk' | 'isMassMergeHold' | 'moveCiHead' | 'ciQueuePaused' | 'isTrunkFixWork' | 'recordCiCancel' | 'noteOnWork' | 'branchInUse'>>;
   /** w1841: tell the workers waiting on a bench lock that is free now (Agents.resumeBenchWaits): request id to what it did. */
   benchResume?: () => [string, string][];
   /** w2544: work waiting on a computer away (offline or paused) past the grace moves elsewhere (Agents.moveAwayWork). */
@@ -835,6 +837,7 @@ export class BlockerWatch {
       };
       const isMergedCi = (r: CiState | undefined, hl: PrHealth | undefined) => hl?.state === 'merged' || !!r?.merged || / is merged$/i.test(r?.text ?? '');
       const wouldWake = (w: WorkItem, g: WorkBlocker) => {
+        if (this.gameWaits(w, g)) return false; // w11793: green, but its merge waits for a reviewer
         const r = g.ref ? ci.get(ciKey(g.ref, g.head)) : undefined;
         const hl = g.ref ? health.get(g.ref) : undefined;
         // w11362: a PR merged during a mass-merge hold waits on the hold's full trunk check instead of waking at merge time.
@@ -989,7 +992,7 @@ export class BlockerWatch {
         const w = this.d.store.work.get(id);
         if (w?.status !== 'blocked') continue;
         // w7945: a CI wait given back after a hold, whose runs are only cancelled, waits CI_RERUN_WAIT_MS for their re-run first.
-        const g = gatesOf(w).find((x) => x.kind === 'ci' && x.ref && ci.get(ciKey(x.ref, x.head))?.done && now - (this.ciDoneAt.get(ciKey(x.ref, x.head)) ?? now) >= RESUME_SWEEP_MS && !(x.afterHold && ci.get(ciKey(x.ref, x.head))?.cancelled && now - (Date.parse(x.afterHold.at) || now) < CI_RERUN_WAIT_MS));
+        const g = gatesOf(w).find((x) => x.kind === 'ci' && x.ref && !this.gameWaits(w, x) && ci.get(ciKey(x.ref, x.head))?.done && now - (this.ciDoneAt.get(ciKey(x.ref, x.head)) ?? now) >= RESUME_SWEEP_MS && !(x.afterHold && ci.get(ciKey(x.ref, x.head))?.cancelled && now - (Date.parse(x.afterHold.at) || now) < CI_RERUN_WAIT_MS));
         if (!g) continue;
         const doneAt = this.ciDoneAt.get(ciKey(g.ref!, g.head))!;
         const text = ci.get(ciKey(g.ref!, g.head))?.text ?? `CI on ${g.ref} finished`;
@@ -1135,8 +1138,10 @@ export class BlockerWatch {
     if (ownMerge(g, ci.get(ciKey(g.ref!, g.head)))) return this.finishMerge(w, g.ref!, why);
     if (!ci.get(ciKey(g.ref!, g.head))?.green) return this.d.orchestrators.unblock(w.id, `${why}; FF Factory did not merge it (the checks are not all green), and the report you left with merge_on_green was not filed`);
     let unchecked: string | undefined;
+    if (this.gameWaits(w, g)) return;
     try {
       await this.ownedAtMerge(w, g);
+      if (await this.gameHeld(w, g)) return;
       const fresh = await this.checkFreshBeforeMerge(w, g);
       if (fresh.defer) return;
       unchecked = fresh.why;
@@ -1255,6 +1260,20 @@ export class BlockerWatch {
     if (why) throw new Error(`not merged: ${why}`);
   }
 
+  /** w11793: a reviewer has yet to approve the game change of the very commit this gate merges: nothing to ask again. */
+  private gameWaits(w: WorkItem, g: { ref?: string; mergeOnGreen?: { head: string } }): boolean {
+    const held = this.d.store.work.get(w.id)?.gameReview?.merge;
+    return !!held && heldForGame(this.d.store.work.get(w.id)!) && held.ref === g.ref && !!g.mergeOnGreen && sameCommit(held.head, g.mergeOnGreen.head);
+  }
+
+  /** w11793: whether the game review holds this merge for a reviewer. The gate stays: approved, the next tick merges. A declined one throws. */
+  private async gameHeld(w: WorkItem, g: { ref?: string; mergeOnGreen?: { head: string } }): Promise<boolean> {
+    const a = await this.d.orchestrators.gameMergeCheck?.(g.ref!, { works: [w], userId: this.d.githubPerson?.(w), head: g.mergeOnGreen!.head });
+    if (!a?.hold) return false;
+    if (a.wait) return true;
+    throw new Error(`not merged: ${gameMergeSaid(g.ref!, a)}`);
+  }
+
   /**
    * w4531: GitHub failed the merge on green with a transient error (a 502, "GraphQL: Something went wrong", a timeout):
    * the gate stays and the next tick tries again, up to MERGE_TRIES tries, before the worker is resumed to merge it by
@@ -1308,8 +1327,10 @@ export class BlockerWatch {
     for (const x of merge) {
       const g = x.g;
       let unchecked: string | undefined;
+      if (this.gameWaits(w, g)) continue;
       try {
         await this.ownedAtMerge(w, g);
+        if (await this.gameHeld(w, g)) continue;
         const fresh = await this.checkFreshBeforeMerge(w, g);
         if (fresh.defer) continue;
         unchecked = fresh.why;

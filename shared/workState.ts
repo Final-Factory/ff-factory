@@ -51,6 +51,7 @@ import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCar
 import type { QueueWait } from './queueWaits.ts';
 import { lostLine, lostStands } from './lostCheckIn.ts';
 import { CARD_PENDING_MS, cardHeld } from './cardReview.ts';
+import { heldForGame } from './gameHold.ts';
 
 export type WorkLiveState = 'working' | 'sleeping' | 'waiting' | 'queued' | 'blocked' | 'paused' | 'followup' | 'stalled';
 export const WORK_LIVE_STATES: readonly WorkLiveState[] = ['working', 'sleeping', 'waiting', 'queued', 'blocked', 'paused', 'followup', 'stalled'];
@@ -1308,7 +1309,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   if (leg?.roomOn) return leg;
 
   // Waiting on input: a person must approve, answer, decide or allow something.
-  if (w.approval?.state === 'pending') return { state: 'waiting', why: 'an intake request waiting for a reviewer to approve or decline it', waitsOn: ['a reviewer'] };
+  if (w.approval?.state === 'pending') return { state: 'waiting', why: heldForGame(w) ? `a change to the game waiting for a reviewer to approve or decline it (${w.approval.why})` : 'an intake request waiting for a reviewer to approve or decline it', waitsOn: ['a reviewer'] };
   if (w.question) return { state: 'waiting', why: `${w.question.by ? `the question ${w.question.by} handed to ${names(questionFor(w)).join(', ')}` : "the dispatcher's question"}: ${w.question.text}`, waitsOn: names(questionFor(w)) };
   if (w.flag) return { state: 'waiting', why: `${w.flag.kind === 'error' ? 'an error the ledger cleanup escalated' : 'a design question'}: ${w.flag.text}`, waitsOn: names(w.flag.for) };
   const asking = mine.find((s) => s.status === 'waiting_permission');

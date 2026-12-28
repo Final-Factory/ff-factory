@@ -270,6 +270,8 @@ work is a desync, a crash or a hang is filed **urgent** by itself (`server/failu
 
 ## Approval, caps and auto-approve
 
+- **A change to the game** is held here too, from any source and from a person's own orchestrator (w11793), and a second
+  check stands at the merge: [game-review.md](game-review.md).
 - A request that **needs a human** is filed with `approval: pending`. The dispatcher does not hear of it, `start_agent`
   and `decide_work` refuse it (`startProblem`, `Orchestrators.decide`), and the dispatcher's reminders skip it. Only a
   **reviewer** (`intake.reviewers`, default the owner) can approve or decline it: the Intake tab's buttons, `POST

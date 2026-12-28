@@ -58,6 +58,11 @@ export interface RepoCi {
    * green gate run started; if so, update the branch and wait for the fast incremental recheck instead of merging stale.
    */
   freshBeforeMerge?: boolean;
+  /**
+   * w11793: functional changes to this repository's game wait for a reviewer (server/gameReview.ts). `mode` and `exempt` are
+   * the defaults under live config `gameReview`; `notGame`: the paths that are tests, tooling or docs. Any other is the game.
+   */
+  gameReview?: { mode: 'off' | 'warn' | 'on'; exempt?: Record<string, boolean>; notGame: readonly RegExp[] };
 }
 
 export const REPO_CI: readonly RepoCi[] = [
@@ -98,6 +103,20 @@ export const REPO_CI: readonly RepoCi[] = [
     // w9702: a PR's main.yml starts 4 jobs at once; 2 end within a minute, Nightly e2e ledger in 3-5 min, Test in editmode in
     // 11-16 min (measured on 5 PR runs, 2026-12-18): about 18 runner-minutes over a 13-minute run, so 2 runners a run.
     queue: { mode: 'on', labels: ['ffgithubrunners'], jobs: 2 },
+    // Desync fixes are exempt by the orchestrators' reading of the earlier intake rule: `desync: false` here, or in live
+    // config gameReview, holds them too.
+    gameReview: {
+      mode: 'warn',
+      exempt: { desync: true },
+      notGame: [
+        /^Assets\/Tests(?:Slow)?(?:\/|$)/,
+        /\/(?:Tests|PlayModeTests|EditModeTests|Editor)(?:\/|$)/,
+        /^(?:docs|Documentation|specs|scripts|Tools|cicd|deploy|ValidationScenarios|\.github|\.claude|\.codex|\.specify|\.vscode)(?:\/|$)/,
+        // Files at the root: notes, scripts and git's own settings.
+        /^[^/]+\.(?:md|txt|sh|py|ps1|yml|yaml|toml)$/,
+        /^\.(?:git\w*|editorconfig|dockerignore)$/,
+      ],
+    },
   },
 ];
 

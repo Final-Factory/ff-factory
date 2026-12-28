@@ -669,8 +669,12 @@ export class Store {
     return Math.max(this.usedBefore, usedBelow(own, this.work.keys()));
   }
 
+  /** w11793: called for a request saved for the first time, before it is saved: no way of filing one passes the game review by. */
+  onNewWork?: (w: WorkItem) => void;
+
   putWork(w: WorkItem) {
     if (this.portalOnly) w.ledger = 'portal';
+    if (!this.work.has(w.id)) this.onNewWork?.(w);
     // w3706: every close, whatever made it, writes the request's final outcome before it is saved (server/findings.ts).
     settleOutcome(w);
     if (w.raised && !WORK_OPEN.includes(w.status) && w.status !== 'stalled') delete w.raised;
