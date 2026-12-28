@@ -1150,6 +1150,12 @@ export interface RequestSpend {
   phaseDays?: Record<string, PhaseDay>;
   /** Tokens and dollars by UTC day, for a report over a window. Workers and coordinators together. */
   days: Record<string, Tok>;
+  /**
+   * w11792: `days` by the model, and by the account, each turn ran on. A day (or a part of one) recorded before this, which the turn
+   * log could not give back (SpendStore.rebuildPerDay), is missing here: a report estimates it and says so.
+   */
+  modelDays?: Record<string, ModelTok>;
+  accountDays?: Record<string, Record<string, Tok>>;
   /** w2653: when it was filed (the ledger's createdAt), while the ledger held it. */
   filedAt?: string;
   /**
@@ -1277,13 +1283,30 @@ export interface ReportOptions {
   } | undefined;
 }
 
+/** w11792: the part of a report's line by model (or by account) that no per-day record covers: split by each request's other spend. */
+export interface PerDayEstimate {
+  usd: number;
+  /** The UTC days it falls on, oldest first. */
+  days: string[];
+}
+
+/** How that part is said, on the page and in `spend_report`; undefined when every day is recorded. */
+export function perDayEstimateNote(e: PerDayEstimate | undefined, by: 'model' | 'account'): string | undefined {
+  if (!e?.days.length) return undefined;
+  const days = e.days.length === 1 ? e.days[0] : `${e.days.length} days, ${e.days[0]} to ${e.days.at(-1)}`;
+  return `${fmtUsd(e.usd)} of the split by ${by} is estimated (${days}): no ${by} was recorded per day for it, so it is split as the rest of each request's spend was.`;
+}
+
 export interface SpendReport {
   sinceDay: string;
   untilDay: string;
   total: Tok;
   estimated: Tok;
-  /** Share of the window's dollars by model. */
+  /** The window's dollars by model, from the turns in the window (w11792). */
   models: ModelTok;
+  /** What of `models`, and of `accounts`, is an estimate (absent: nothing). */
+  modelsEstimated?: PerDayEstimate;
+  accountsEstimated?: PerDayEstimate;
   /** The window's dollars by the Claude account the turns ran on (w1031). */
   accounts: { account: string; usd: number; tokens: Tok }[];
   /** Requests ranked by the workers' own cost (`usd`, `tokens`); the coordinators' cost on them is billed apart (w1160). */

@@ -4,7 +4,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AppState } from '../../../shared/types';
 import { modelName } from '../../../shared/models';
-import { CATEGORY_LABEL, COORDINATION_NOTE, gemBasis, isCoordinatorRole, type GemUse, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
+import { CATEGORY_LABEL, COORDINATION_NOTE, gemBasis, isCoordinatorRole, perDayEstimateNote, type GemUse, type SpendReportReply, type SpendRequestReply, type SpendSummaryReply } from '../../../shared/spend';
 import { api } from '../api';
 import { onBaseChange } from '../base';
 import { sessionRoute } from '../attention';
@@ -246,6 +246,11 @@ export function SpendTab() {
       )}
       <h3 className="small">By model</h3>
       <Bars rows={Object.entries(p.models).sort((a, b) => b[1].usd - a[1].usd || (b[1].in + b[1].cr + b[1].out) - (a[1].in + a[1].cr + a[1].out)).map(([m, t]) => ({ key: m, label: modelName(m) ?? m, title: m, pct: t.usd > 0 ? t.usd / total : 0, note: `${t.usd > 0 ? `${money(t.usd)} · ` : ''}in ${fmtTokens(t.in)} · out ${fmtTokens(t.out)} · read ${fmtTokens(t.cr)} · write ${fmtTokens(t.cw)}` }))} empty="No spend in this window yet." />
+      {p.modelsEstimated ? (
+        <p className="small tone-amber" data-testid="spend-models-estimated">
+          {perDayEstimateNote(p.modelsEstimated, 'model')}
+        </p>
+      ) : null}
       {p.byRole && p.byRole.length > 0 && (
         <>
           <h3 className="small">By role (all models)</h3>
@@ -278,6 +283,7 @@ export function SpendTab() {
       {p.plans && p.plans.length > 0 && (
         <>
           <h3 className="small">By plan / account</h3>
+          {p.accountsEstimated ? <p className="small tone-amber">{perDayEstimateNote(p.accountsEstimated, 'account')}</p> : null}
           <table className="spend-table small" data-testid="spend-plans">
             <thead>
               <tr>
