@@ -4,8 +4,15 @@
 //
 // The daemon answers a worker only about its own session's processes. A test's child has lost FF_SESSION_ID
 // (scripts/testEnv.ts), so one the test must find again, also once its parent is gone, is given `testWorker.session`.
+//
+// w11764: a test that plants processes of another session, or ones that name only FF_TEST_OWNER, can get neither from the
+// daemon, and must not (sessionScope). It uses `fencedPs`: a `ps` of our own, for the test's own children only.
 import { execFileSync } from 'node:child_process';
-import { procsMailbox, orDaemon, askDaemon } from '../machine/procsBroker.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { TestContext } from 'node:test';
+import { procsMailbox, orDaemon, askDaemon, execRefused } from '../machine/procsBroker.ts';
 import { localReaders, workerReaders, type ProcReaders } from '../machine/leftovers.ts';
 import { slotsDir } from '../machine/unitySlots.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
@@ -33,4 +40,28 @@ export function psTable(): Promise<Proc[]> {
       .filter((m): m is RegExpExecArray => !!m)
       .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[3]! }));
   return testWorker ? orDaemon(local, () => askDaemon<Proc[]>(testWorker.mailbox, { op: 'procs', who })) : local();
+}
+
+/**
+ * Where the fence refuses `ps`, puts server/fencedPs.py on this process's PATH under that name until `t` ends, so the
+ * product's own readers run as they are on the processes `t` planted. Anywhere else the real `ps` stays.
+ */
+export function fencedPs(t: TestContext): void {
+  if (process.platform !== 'darwin') return;
+  try {
+    execFileSync('ps', ['-p', String(process.pid), '-o', 'pid='], { stdio: 'ignore' });
+    return;
+  } catch (e) {
+    if (!execRefused(e)) throw e;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fenced-ps-'));
+  const quoted = `'${path.join(import.meta.dirname, 'fencedPs.py').replaceAll("'", "'\\''")}'`;
+  fs.writeFileSync(path.join(dir, 'ps'), `#!/bin/sh\nexec python3 -I ${quoted} ${process.pid} "$@"\n`, { mode: 0o755 });
+  const was = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${was ?? ''}`;
+  t.after(() => {
+    if (was === undefined) delete process.env.PATH;
+    else process.env.PATH = was;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 }
