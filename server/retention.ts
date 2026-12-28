@@ -9,6 +9,8 @@
 export interface RetentionConfig {
   days?: number;
   delete?: boolean;
+  /** The main portal of a split one: remove files the project's portal has and keeps too (largeFiles.ts, `batchCopies`). */
+  deleteCopies?: boolean;
   /** w11680: the same for the two places on the computers (server/computerFiles.ts). */
   deleteOnComputers?: boolean;
   batchMB?: number;
@@ -20,11 +22,12 @@ export interface RetentionConfig {
  * the rule keeps up, while one pass is a few seconds of work on a disk that also serves the page; and an hour is long enough to read a
  * batch's log and stop the next one. A single file larger than the cap goes in a batch of its own.
  */
-export const RETENTION_DEFAULTS = { days: 30, delete: false, deleteOnComputers: false, batchMB: 250, batchFiles: 200 } as const;
+export const RETENTION_DEFAULTS = { days: 30, delete: false, deleteCopies: false, deleteOnComputers: false, batchMB: 250, batchFiles: 200 } as const;
 
 export interface RetentionSettings {
   days: number;
   delete: boolean;
+  deleteCopies: boolean;
   deleteOnComputers: boolean;
   batchBytes: number;
   batchFiles: number;
@@ -61,6 +64,7 @@ export function retentionSettings(cfg: Cfg | undefined): RetentionSettings {
     days: days ?? RETENTION_DEFAULTS.days,
     // only a real `true` deletes, and never on days or a cap that cannot be read
     delete: r?.delete === true && sure,
+    deleteCopies: r?.deleteCopies === true && sure,
     deleteOnComputers: r?.deleteOnComputers === true && sure,
     batchBytes: (batchMB ?? RETENTION_DEFAULTS.batchMB) * 1024 * 1024,
     batchFiles: batchFiles ?? RETENTION_DEFAULTS.batchFiles,

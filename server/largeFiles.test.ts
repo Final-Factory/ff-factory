@@ -11,12 +11,16 @@ import { AttachmentStore } from './attachments.ts';
 import { Auth, HUB_PROJECT } from './auth.ts';
 import { cellInternal, type CellInternalDeps } from './cellIdentity.ts';
 import { CellProxy } from './cellProxy.ts';
-import { copyH4Files, readRuns } from './h4Files.ts';
-import { describeList, LARGE_FILES_CALL, LargeFiles, swapWords, type MovedFiles } from './largeFiles.ts';
+import { copyH4Files, readRuns, undoH4Files } from './h4Files.ts';
+import { H4Forward, hubMedia } from './h4Forward.ts';
+import { originalsRemoved } from './h4FreeOriginals.ts';
+import { askCopy, type CopyQuestion, describeList, LARGE_FILES_CALL, LargeFiles, swapWords, type MovedFiles } from './largeFiles.ts';
 import { takeMediaLock } from './mediaLock.ts';
 import { readTombstone } from './mediaRetention.ts';
 import { Projects } from './projects.ts';
 import { retentionSettings } from './retention.ts';
+import { REVIEW_DEFAULTS, ReviewStore } from './review.ts';
+import { turnOf } from './whileCleaning.ts';
 
 const DAY = 86_400_000;
 const NOW = Date.parse('2027-01-27T12:00:00Z');
@@ -1121,4 +1125,423 @@ test('w11647: copies: a shared worker without a date is main’s too, and a sour
   await read();
   assert.equal((await hub.files.list()).copies, undefined);
   assert.equal(hub.files.owesCopies, false);
+});
+
+/** Both halves with the switch on in main, and main's question to the other as the portal asks it. */
+function dropping(t: { after(fn: () => void): void }) {
+  const h = halves(t);
+  h.hub.cfg.retention = { deleteCopies: true };
+  h.cell.cfg.retention = { deleteCopies: true };
+  const asked: CopyQuestion[] = [];
+  const hook: { before?: () => void; after?: () => void } = {};
+  const ask = (q: CopyQuestion) => {
+    asked.push(q);
+    return askCopy(q, async (body) => {
+      hook.before?.();
+      const copy = await h.cell.files.confirmCopy((JSON.parse(JSON.stringify(body)) as { copy: unknown }).copy);
+      hook.after?.();
+      return { status: 200, body: JSON.stringify({ copy }) };
+    });
+  };
+  const drop = (leads = true) => h.hub.files.batchCopies(ask, () => leads);
+  h.cell.use.sessions = [h.cell.worker('ff', 0, { status: 'running' })];
+  const at = (n: string) => path.join(h.hub.data, 'uploads/ff', n);
+  return { ...h, asked, hook, ask, drop, at };
+}
+
+test('w11647: copies: main removes only what the list names, with its own switch and settings, and every old link opens Final Factory’s copy', async (t) => {
+  const { hub, cell, read, both, drop, ask } = dropping(t);
+  cell.use.work = [cell.request('w5', 'active', 0, { text: 'review/w5-x/a.png review/w5-y/b.mp4' })];
+  hub.use.work = [hub.request('w7', 'active', 0, { text: 'look at review/w5-x/a.png' })];
+  const upload = both('data/uploads/ff/go.png', 25);
+  both('review/w5-x/a.png', 25);
+  const video = both('review/w5-y/b.mp4', 25);
+  hub.put('review/w5-y/.preview/b.mp4.mp4', 25, 10);
+  both('review/w6-gone/whose.png', 25);
+  both('data/reports/r5/media/r.png', 25);
+  cell.use.reports = [{ id: 'r5', workId: 'w5', updatedAt: new Date(NOW).toISOString() }];
+  const body = randomBytes(300);
+  hub.clock.now = NOW - 25 * DAY;
+  const a = await hub.upload('save.zip', body);
+  hub.clock.now = NOW;
+  fs.utimesSync(hub.attachments.blobPath(a.sha256), new Date(NOW - 25 * DAY), new Date(NOW - 25 * DAY));
+  const bring = (p: typeof hub, name: string, records: unknown, blob: string) => {
+    const dir = path.join(p.data, 'attachments/import', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(blob, path.join(dir, a.sha256));
+    fs.writeFileSync(path.join(dir, 'records.json'), JSON.stringify({ records }));
+    return p.attachments.takeImports();
+  };
+  await bring(cell, 'split', hub.attachments.all(), hub.attachments.blobPath(a.sha256));
+  cell.use.kept = [a.id];
+
+  await read();
+  const l = await hub.files.list();
+  assert.deepEqual(l.copies!.files.map((f) => path.basename(f.file)).sort(), ['b.mp4', 'go.png', a.sha256].sort());
+  assert.deepEqual(l.copies!.stays['no old link leads to the copy'], { files: 1, bytes: 100 });
+  assert.match(describeList(l, retentionSettings(hub.cfg)).join('\n'), /keeps too \(to remove, within the hourly batch\): 3 file/);
+
+  const before = [every(hub.root), every(cell.root)];
+  const same = () => assert.deepEqual([every(hub.root), every(cell.root)], before);
+  hub.cfg.retention = { delete: true };
+  assert.equal(await drop(), undefined);
+  same();
+  hub.cfg.retention = { deleteCopies: true };
+  assert.equal(await drop(false), undefined, 'no link would lead there');
+  same();
+  Object.assign(hub.cfg, { hostGuard: { cleanup: { mediaDays: 0 } }, attachments: { retentionDays: 3650 } });
+  assert.deepEqual((await hub.files.list()).copies!.heldBySetting, { files: 3, bytes: 500 });
+  assert.equal((await drop())!.files, 0);
+  same();
+  Object.assign(hub.cfg, { hostGuard: undefined, attachments: undefined });
+  await cell.files.list();
+  assert.equal(await cell.files.batchCopies(ask, () => true), undefined, 'the other portal never does this');
+  assert.deepEqual(await hub.files.confirmCopy({ place: 'uploads', places: ['uploads/ff/go.png'], bytes: 100, sha256: 'a'.repeat(64) }), { ok: false, why: 'this portal keeps no copies for another' });
+  same();
+  assert.equal(originalsRemoved(hub.root), false);
+
+  // Old links, as both portals serve them.
+  const serve = async (p: typeof hub, first?: (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => Promise<boolean>) => {
+    const server = http.createServer((req, res) => {
+      void (async () => {
+        const url = new URL(req.url!, 'http://x');
+        if (await first?.(req, res, url)) return;
+        const [, , kind, x, y] = url.pathname.split('/');
+        const f = kind === 'uploads' ? path.join(p.data, 'uploads', x, `${y}.png`) : kind === 'image' ? path.join(p.root, 'review', url.searchParams.get('path')!.split('/review/')[1]) : p.attachments.get(x) && p.attachments.pathOf(p.attachments.get(x)!);
+        res.writeHead(f && fs.existsSync(f) ? 200 : 404, { 'x-from': p === hub ? 'main' : 'cell' });
+        res.end(f && fs.existsSync(f) ? fs.readFileSync(f) : '{}');
+      })();
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => void (server.closeAllConnections(), server.close()));
+    return (server.address() as { port: number }).port;
+  };
+  const port = await serve(cell);
+  fs.writeFileSync(path.join(hub.data, 'projects.json'), JSON.stringify({ projects: [{ id: HUB_PROJECT, name: 'Final Factory', cell: { port } }] }));
+  const projects = new Projects(hub.data, () => 'Final Factory', { finalFactoryCell: true });
+  const auth = { user: () => 'ben', roleIn: () => 'admin', ownsPortal: () => true, sessionKey: () => 'k' } as never;
+  const send = (res: http.ServerResponse, status: number, b: unknown) => void (res.writeHead(status), res.end(JSON.stringify(b)));
+  const cellProxy = new CellProxy({ auth, projects, secretsDir: path.join(hub.root, 'secrets'), send, machineLinkMode: () => 'off', publicUrl: () => 'http://127.0.0.1' });
+  const review = new ReviewStore(() => ({ ...REVIEW_DEFAULTS, root: path.join(hub.root, 'review') }));
+  const store = { imagePath: (s: string, id: string) => [path.join(hub.data, 'uploads', s, `${id}.png`)].find((f) => fs.existsSync(f)) };
+  const forward = new H4Forward({ cfg: () => ({ cellMode: false, hub: { portalOnly: true, finalFactoryCell: true } }) as never, auth, projects, cellProxy, send, hasHubLiveView: () => false, hasHubReport: () => false, hubMedia: (url) => hubMedia(url, { store, attachments: hub.attachments, review }), ownerUserId: () => 'ben', log: () => {} });
+  assert.equal(forward.active(), true);
+  const base = `http://127.0.0.1:${await serve(hub, (q, s, u) => forward.handle(q, s, u))}`;
+  const links: [string, Buffer][] = [
+    ['/api/uploads/ff/go', fs.readFileSync(upload)],
+    [`/api/image?path=${encodeURIComponent(path.join(hub.root, 'review/w5-y/b.mp4'))}`, fs.readFileSync(video)],
+    [`/api/attachments/${a.id}/download`, body],
+  ];
+  const open = async (from: string | null) => {
+    for (const [link, bytes] of links) {
+      const r = await fetch(`${base}${link}`);
+      assert.deepEqual([r.status, r.headers.get('x-from')], [200, from], link);
+      assert.ok(Buffer.from(await r.arrayBuffer()).equals(bytes), link);
+    }
+  };
+  await open('main');
+
+  const done = await hub.files.batchCopies(ask, () => forward.active());
+  assert.deepEqual({ ...done }, { files: 3, bytes: 510, skipped: 0, failed: 0 });
+  assert.deepEqual(before[0].filter((f) => !every(hub.root).includes(f)).map((f) => path.basename(f)).sort(), ['b.mp4', 'b.mp4.mp4', 'go.png', a.sha256].sort());
+  assert.deepEqual(every(cell.root), before[1], 'the other portal loses nothing');
+  await open(null); // the proxy passes no header of the cell's on
+
+  // No "removed" words: it is not gone. On record, with what brings it back.
+  assert.equal(hub.attachments.removedByRule(a.id), undefined);
+  assert.deepEqual([readTombstone(path.join(hub.data, 'uploads/ff')), readTombstone(path.join(hub.root, 'review/w5-y'))], [{}, {}]);
+  assert.equal(originalsRemoved(hub.root), true, 'a rollback knows that only the other portal has them');
+  const lines = hub.deleted();
+  assert.deepEqual(lines.map((x: { copy: { places: string[] } }) => x.copy.places[0]).sort(), [`attachments/${a.id}`, 'review/w5-y/b.mp4', 'uploads/ff/go.png']);
+  const line = lines.find((x: { records?: unknown }) => x.records) as { records: unknown };
+  await bring(hub, 'back', line.records, cell.attachments.blobPath(a.sha256));
+  assert.deepEqual(hub.attachments.get(a.id), cell.attachments.get(a.id));
+  assert.ok(fs.readFileSync(hub.attachments.blobPath(a.sha256)).equals(body));
+
+  // The other's own rule goes on as before: what it uses stays.
+  cell.cfg.retention = { delete: true };
+  await cell.files.list();
+  await cell.files.batch();
+  assert.deepEqual(every(cell.root).filter((f) => before[1].includes(f)), before[1]);
+});
+
+test('w11647: copies: both are read again right before, and what changed on either side stays', async (t) => {
+  const { hub, cell, read, both, drop, at, hook } = dropping(t);
+  const names = ['changed-here.png', 'changed-there.png', 'gone-there.png', 'free.png'];
+  for (const n of names) both(`data/uploads/ff/${n}`, 25);
+  await read();
+  assert.equal((await hub.files.list()).copies!.files.length, 4);
+  // Other bytes under the same size and date: only a full read sees it.
+  hub.put('data/uploads/ff/changed-here.png', 25, randomBytes(100));
+  cell.put('data/uploads/ff/changed-there.png', 20, randomBytes(100));
+  fs.rmSync(path.join(cell.data, 'uploads/ff/gone-there.png'));
+  const done = await drop();
+  assert.deepEqual([done!.files, done!.skipped], [1, 3]);
+  assert.deepEqual(names.map((n) => fs.existsSync(at(n))), [true, true, true, false]);
+  assert.match(hub.lines.at(-1)!, /its bytes here changed.*the copy (is not there|has other bytes).*the copy (is not there|has other bytes)/);
+
+  // Changed here while the other reads its own.
+  both('data/uploads/ff/meanwhile.png', 25);
+  await read();
+  await hub.files.list();
+  hook.after = () => void hub.put('data/uploads/ff/meanwhile.png', 25, randomBytes(100));
+  hub.clock.now += 3_600_000;
+  assert.equal((await drop())!.files, 0);
+  assert.ok(fs.existsSync(at('meanwhile.png')));
+});
+
+test('w11647: copies: a use, a switch or a silence that comes up during the batch keeps the file', async (t) => {
+  const { hub, cell, read, both, drop, at, hook, ask, asked } = dropping(t);
+  both('data/uploads/ff/a.png', 29.5);
+  await read();
+  await hub.files.list();
+  const kept = async (why: RegExp | undefined, run = drop) => {
+    const r = await run();
+    assert.equal(r!.files, 0);
+    if (why) assert.match(r!.stopped ?? '', why);
+    assert.ok(fs.existsSync(at('a.png')));
+    Object.assign(hook, { before: undefined, after: undefined });
+  };
+  hook.after = () => void (hub.cfg.retention = { deleteCopies: false });
+  await kept(/setting changed/);
+  hub.cfg.retention = { deleteCopies: true };
+  let leads = true;
+  hook.after = () => void (leads = false);
+  await kept(/setting changed/, () => hub.files.batchCopies(ask, () => leads));
+  await kept(/did not answer: down/, () => hub.files.batchCopies(async () => { throw new Error('down'); }, () => true));
+  await kept(/one and the same file/, () => hub.files.batchCopies(async () => ({ ok: true, inode: `9:${fs.statSync(at('a.png')).ino}` }), () => true));
+  // The other cannot read what it uses, or its clean-up is at work: it does not vouch.
+  const timers = path.join(cell.data, 'timers.json');
+  hook.before = () => fs.writeFileSync(timers, '{');
+  await kept(undefined);
+  assert.match(hub.lines.at(-1)!, /1: whether the copy stays is not known: timers.json/);
+  fs.rmSync(timers);
+  const release = takeMediaLock(cell.data, 'a test', cell.clock.now)!;
+  await kept(undefined);
+  assert.match(hub.lines.at(-1)!, /1: .*a test.* is deleting files there/);
+  release();
+  // The hub begins to use it while both are read.
+  hub.use.work = [];
+  hook.after = () => void (hub.use.work = [hub.request('w9', 'active', 0, { text: 'see uploads/ff/a.png' })]);
+  await kept(undefined);
+  assert.ok(asked.length >= 3);
+});
+
+test('w11647: copies: the hour’s cap is one for both ways, the dates stay, and a file goes from both only when neither used it for 30 days', async (t) => {
+  const { hub, cell, talk, read, both, drop } = dropping(t);
+  cell.use.sessions = [cell.worker('ff', 26, { status: 'stopped', saidDone: { at: '', on: [] } })];
+  for (const n of ['a', 'b', 'c']) both(`data/uploads/ff/${n}.png`, 25);
+  hub.cfg.retention = { deleteCopies: true, batchFiles: 2 };
+  await read();
+  await hub.files.list();
+  assert.equal((await drop())!.files, 2);
+  assert.equal((await drop())!.files, 0, 'the cap is the hour’s');
+  for (const p of [hub, cell]) p.clock.now += 3_600_000;
+  await talk();
+  assert.equal((await drop())!.files, 1);
+
+  // The other goes on from the date main's copy had, after a restart and without main's file too.
+  await read();
+  cell.files = cell.make();
+  for (const p of [hub, cell]) p.clock.now += 6 * DAY;
+  await read();
+  await talk();
+  cell.cfg.retention = { delete: true };
+  assert.deepEqual(names(await cell.files.list()), ['a.png', 'b.png', 'c.png']);
+  await cell.files.batch();
+  await cell.files.compare();
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cell.data, 'large-files/kept-dates.json'), 'utf8')), {});
+});
+
+const noted = (data: string) => {
+  const f = path.join(data, 'h4-duplicates/removed.jsonl');
+  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { state: string; bytes?: number; records?: unknown[] }) : [];
+};
+/** An attachment both halves have, listed as a copy. */
+async function shared(h: ReturnType<typeof dropping>, name = 'save.zip', body = randomBytes(300)) {
+  const { hub, cell } = h;
+  const then = new Date(NOW - 25 * DAY);
+  hub.clock.now = then.getTime();
+  const a = await hub.upload(name, body);
+  hub.clock.now = NOW;
+  const blob = hub.attachments.blobPath(a.sha256);
+  fs.utimesSync(blob, then, then);
+  const dir = path.join(cell.data, 'attachments/import/split');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(blob, path.join(dir, a.sha256));
+  fs.writeFileSync(path.join(dir, 'records.json'), JSON.stringify({ records: hub.attachments.all().filter((r) => r.sha256 === a.sha256) }));
+  await cell.attachments.takeImports();
+  cell.use.kept.push(a.id);
+  return { a, blob };
+}
+
+test('w11647: copies: nothing goes while an undo of the copying waits, and every record must be in the other portal', async (t) => {
+  const h = dropping(t);
+  const { hub, cell, read, drop, ask } = h;
+  const { a, blob } = await shared(h);
+  fs.writeFileSync(path.join(cell.data, 'h4-files-copied.json'), JSON.stringify({ runs: [{ at: new Date(NOW - 20 * DAY).toISOString(), pictures: {}, attachments: [a.id] }] }));
+  await read();
+  assert.equal((await hub.files.list()).copies!.files.length, 1);
+  const q = { place: 'attachments' as const, places: [`attachments/${a.id}`], bytes: 300, sha256: a.sha256, lasts: null };
+  assert.equal((await ask(q)).ok, true);
+  assert.deepEqual(await cell.files.confirmCopy({ ...q, lasts: undefined }), { ok: false, why: 'not a question this portal can read' });
+  // As copy-files sets it: 3650 days is never.
+  Object.assign(cell.cfg, { retention: { delete: true }, attachments: { retentionDays: 3650 } });
+  assert.equal((await ask(q)).ok, true);
+  // Switched off while the removal is put on record: the last look keeps it.
+  const files = hub.files as unknown as { noteCopy(state: string, line: object): Promise<void> };
+  const real = files.noteCopy.bind(files);
+  files.noteCopy = async (state, line) => (await real(state, line), void (state === 'removing' && (hub.cfg.retention = { deleteCopies: false })));
+  assert.equal((await drop())!.files, 0);
+  assert.ok(hub.attachments.get(a.id) && fs.existsSync(blob));
+  Object.assign(files, { noteCopy: real });
+  hub.cfg.retention = { deleteCopies: true };
+  assert.deepEqual(await ask({ ...q, places: [...q.places, 'attachments/another'] }), { ok: false, why: 'the copy is not there' });
+  undoH4Files(hub.root, cell.root);
+  assert.equal((await drop())!.files, 0);
+  assert.match(hub.lines.at(-1)!, /1: attachments wait there to be dropped/);
+  await cell.attachments.takeImports();
+  assert.equal(cell.attachments.get(a.id), undefined);
+  assert.ok(fs.existsSync(blob), 'the main portal has the only one');
+});
+
+for (const [name, hubCfg, cellCfg, goes] of [
+  ['main never removes it, the other after 30 days', {}, { retention: { delete: true } }, false],
+  ['the other removes it sooner', { retention: { delete: true } }, { retention: { delete: true }, hostGuard: { cleanup: { mediaDays: 14 } } }, false],
+  ['both after the same days', { retention: { delete: true } }, { retention: { delete: true } }, true],
+  ['the other later', { retention: { delete: true } }, { retention: { delete: true }, hostGuard: { cleanup: { mediaDays: 90 } } }, true],
+  ['the other’s own setting keeps every one', {}, { retention: { delete: true }, hostGuard: { cleanup: { mediaDays: 0 } } }, true],
+  ['the other may delete chats', {}, {}, false],
+] as [string, Cfg, Cfg, boolean][]) {
+  test(`w11647: copies: never a file main would have kept longer: ${name}`, async (t) => {
+    const { hub, cell, read, both, drop, at } = dropping(t);
+    cell.use.sessions = [cell.worker('ff', 5, { status: 'stopped', saidDone: { at: '', on: [] } })];
+    both('data/uploads/ff/a.png', 25);
+    await read();
+    assert.equal((await hub.files.list()).copies!.files.length, 1);
+    Object.assign(hub.cfg, hubCfg, { retention: { ...hubCfg.retention, deleteCopies: true } });
+    Object.assign(cell.cfg, cellCfg);
+    if (name.includes('chats')) (cell.files as unknown as { d: { losesChats(): boolean } }).d.losesChats = () => true;
+    assert.equal((await drop())!.files, goes ? 1 : 0, hub.lines.at(-1) ?? '');
+    assert.equal(fs.existsSync(at('a.png')), !goes);
+    assert.ok(fs.existsSync(path.join(cell.data, 'uploads/ff/a.png')));
+    if (!goes) assert.match(hub.lines.at(-1) ?? '', /that portal (removes its copy after (30|14) days without use, this one (never|after 30)|may delete chats)/);
+  });
+}
+
+test('w11647: copies: the other judges for itself, whatever the last list says', async (t) => {
+  const { hub, cell, read, both, drop, at } = dropping(t);
+  both('data/uploads/ff/a.png', 25);
+  both('data/uploads/ff/b.png', 25);
+  await read();
+  assert.equal((await hub.files.list()).copies!.files.length, 2);
+  // Its use ended long ago, and main has not heard it.
+  cell.use.sessions = [cell.worker('ff', 40, { status: 'stopped', saidDone: { at: '', on: [] } })];
+  cell.files = cell.make();
+  fs.rmSync(path.join(cell.data, 'large-files'), { recursive: true });
+  await cell.files.refresh();
+  await cell.files.take({ ...(await hub.files.word())!, uses: [] });
+  for (const n of ['a.png', 'b.png']) fs.utimesSync(path.join(cell.data, 'uploads/ff', n), new Date(NOW - 40 * DAY), new Date(NOW - 40 * DAY));
+  assert.equal((await drop())!.files, 0);
+  assert.match(hub.lines.at(-1)!, /2: (the copy goes soon or its use is not known|whether the copy stays is not known)/);
+  assert.ok(fs.existsSync(at('a.png')));
+});
+
+test('w11647: copies: main waits for its own lock, for uses it cannot read, and looks once more right before the removal', async (t) => {
+  const { hub, cell, read, both, drop, at, hook } = dropping(t);
+  both('data/uploads/ff/a.png', 25);
+  await read();
+  await hub.files.list();
+  const release = takeMediaLock(hub.data, 'a test', hub.clock.now)!;
+  assert.equal(await drop(), undefined);
+  assert.match(hub.lines.at(-1)!, /no copies removed this hour, .*a test.* is deleting files/);
+  release();
+  const timers = path.join(hub.data, 'timers.json');
+  fs.writeFileSync(timers, '{');
+  assert.match((await drop())!.stopped!, /timers\.json/);
+  fs.rmSync(timers);
+  hook.after = () => fs.writeFileSync(timers, '{');
+  assert.match((await drop())!.stopped!, /timers\.json/);
+  fs.rmSync(timers);
+  hook.after = undefined;
+  assert.deepEqual(noted(hub.data), []);
+
+  // Switched off, or changed, after the last look at the uses: when the removal is put on record.
+  const files = hub.files as unknown as { noteCopy(state: string, line: object): Promise<void> };
+  const real = files.noteCopy.bind(files);
+  const onRecord = (fn: () => void) => void (files.noteCopy = async (state, line) => (await real(state, line), void (state === 'removing' && fn())));
+  onRecord(() => void (hub.cfg.retention = { deleteCopies: false }));
+  assert.equal((await drop())!.files, 0);
+  hub.cfg.retention = { deleteCopies: true };
+  onRecord(() => void hub.put('data/uploads/ff/a.png', 25, fs.readFileSync(at('a.png'))));
+  assert.equal((await drop())!.files, 0);
+  await read();
+  await hub.files.list();
+  hub.cfg.retention = { delete: true, deleteCopies: true };
+  onRecord(() => void (hub.cfg.retention = { deleteCopies: true }));
+  assert.equal((await drop())!.files, 0, 'main keeps it for ever now: the answer was for 30 days');
+  assert.ok(noted(hub.data).length, 'on record');
+  assert.ok(fs.existsSync(at('a.png')));
+  assert.deepEqual(noted(hub.data).map((l) => l.state), ['removing', 'stays', 'removing', 'stays', 'removing', 'stays']);
+  assert.ok(fs.existsSync(path.join(cell.data, 'uploads/ff/a.png')));
+});
+
+test('w11647: copies: the cap counts bytes, and a removal whose line was never written', async (t) => {
+  const h = dropping(t);
+  const { hub, read, both, drop, at } = h;
+  const { a } = await shared(h);
+  for (const n of ['a', 'b', 'c']) both(`data/uploads/ff/${n}.png`, 25, randomBytes(700_000));
+  hub.cfg.retention = { deleteCopies: true, batchMB: 1 };
+  await read();
+  await hub.files.list();
+  const left = () => ['a', 'b', 'c'].filter((n) => fs.existsSync(at(`${n}.png`))).length;
+  const first = await drop();
+  assert.deepEqual([left(), first!.files], [2, 2], 'one of 0.7 MB, and the small attachment');
+  const begun = noted(hub.data).find((l) => l.records);
+  assert.deepEqual(begun!.records!.map((r) => (r as { id: string }).id), [a.id]);
+  // The process ended between the removal and the line.
+  fs.rmSync(path.join(hub.data, 'large-files/deleted.jsonl'));
+  hub.files = hub.make();
+  await read();
+  assert.equal((await drop())!.files, 0);
+  assert.equal(left(), 2);
+  for (const p of [hub, h.cell]) p.clock.now += 3_600_000;
+  await read();
+  assert.equal((await drop())!.files, 1, 'in the next hour');
+});
+
+test('w11647: copies: a preview that cannot be removed leaves the removal of its video on record', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { hub, cell, read, both, drop } = dropping(t);
+  cell.use.work = [cell.request('w5', 'active', 0, { text: 'review/w5-y/b.mp4' })];
+  const video = path.join(hub.root, 'review/w5-y/b.mp4');
+  both('review/w5-y/b.mp4', 25);
+  const preview = path.dirname(hub.put('review/w5-y/.preview/b.mp4.mp4', 25, 10));
+  await read();
+  await hub.files.list();
+  fs.chmodSync(preview, 0o555);
+  const done = await drop();
+  fs.chmodSync(preview, 0o755);
+  assert.deepEqual([done!.files, done!.failed, fs.existsSync(video), hub.deleted().length], [1, 0, false, 1]);
+  assert.deepEqual(noted(hub.data).map((l) => l.state), ['removing', 'removed']);
+});
+
+test('w11647: copies: on a full disk a clean-up goes on without a lock, but not the removal of copies', () => {
+  assert.deepEqual(turnOf({ lock: '' }), { lock: '' });
+  assert.ok('held' in turnOf({ lock: '' }, { onlyLocked: true }));
+  assert.deepEqual(turnOf({ lock: 'x' }, { onlyLocked: true }), { lock: 'x' });
+});
+
+test('w11647: copies: a copy the other counts from an earlier day than main stays', async (t) => {
+  const { hub, cell, read, both, drop, at } = dropping(t);
+  cell.use.sessions = [cell.worker('ff', 28, { status: 'stopped', saidDone: { at: '', on: [] } })];
+  both('data/uploads/ff/a.png', 22);
+  const there = path.join(cell.data, 'uploads/ff/a.png');
+  fs.utimesSync(there, new Date(NOW - 28 * DAY), new Date(NOW - 28 * DAY));
+  hub.cfg.retention = { delete: true, deleteCopies: true };
+  cell.cfg.retention = { delete: true };
+  await read();
+  assert.equal((await hub.files.list()).copies!.files.length, 1);
+  await drop();
+  assert.match(hub.lines.at(-1)!, /1: that portal counts its copy from an earlier day/);
+  assert.ok(fs.existsSync(at('a.png')) && fs.existsSync(there));
 });

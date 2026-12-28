@@ -7,8 +7,9 @@
  * - Only the file goes. Its folder's tombstone (mediaRetention.ts) keeps its name and date, and the page shows those in its place.
  * - Nothing goes that cannot be judged: a source of uses that cannot be read, or another portal of the same split that has not said what
  *   it uses, keeps every file.
- * - The main portal also lists which of its files could go early because the Final Factory portal has and keeps the same one (`Copies`).
- *   Only listed: no batch reads it. Never the other way round, so no file can go in both because the other has it.
+ * - The main portal also lists which of its files could go early because the Final Factory portal has and keeps the same one (`Copies`),
+ *   and with `retention.deleteCopies` on removes them: both copies are read in full right before each (`batchCopies`, `confirmCopy`).
+ *   Never the other way round, so no file can go in both because the other has it.
  * - One deleter at a time: a batch holds the portal's media lock (mediaLock.ts, w11651).
  */
 import { createHash } from 'node:crypto';
@@ -21,6 +22,8 @@ import zlib from 'node:zlib';
 import { playerAttachmentOf } from '../shared/attachments.ts';
 import { sourceSession, type AttachmentRecord, type AttachmentStore } from './attachments.ts';
 import { breathe, collectUses, IN_USE, LARGE_EXT, TranscriptScans, type UseNow, type Uses, type UseSources } from './inUse.ts';
+import { dropsWaiting } from './h4Files.ts';
+import { DUPLICATES_DIR, REMOVED_LOG } from './h4FreeOriginals.ts';
 import { whileCleaning } from './whileCleaning.ts';
 import { topicRequest, writeTombstone } from './mediaRetention.ts';
 import type { RetentionSettings } from './retention.ts';
@@ -59,6 +62,7 @@ interface Item {
   held?: string;
   nlink: number;
   inode: string;
+  ctimeMs?: number;
 }
 
 /** A large file kept outside this portal's folders, judged by the same uses (server/computerFiles.ts, w11680). */
@@ -132,15 +136,21 @@ export interface PlaceList {
 }
 
 /** Why a file both portals have stays here (docs/retention.md, "Files both portals have"). */
-export const STAYS = ['in use here', 'used here in the last days', 'whose it is not known', 'the copy goes soon or its use is not known', 'another name on this disk'] as const;
+export const STAYS = ['in use here', 'used here in the last days', 'whose it is not known', 'the copy goes soon or its use is not known', 'another name on this disk', 'no old link leads to the copy'] as const;
+/** The places whose old link in the main portal leads to the other one once the file is gone here (h4Forward.ts, MEDIA). */
+const LINKED: readonly Place[] = ['uploads', 'review', 'attachments'];
+/** The other must keep its copy at least this much longer. */
+const KEEPS_ON_MS = DAY;
 
-/** The main portal's files the other portal has too, by content read in full on both sides, in the same place. Listed, never deleted by it. */
+/** The main portal's files the other portal has too, by content read in full on both sides, in the same place. */
 export interface Copies {
   /** Would go: the other portal keeps its copy, and nothing of this portal uses the file. Not those the days alone remove. */
   go: Tally;
   byPlace: Partial<Record<Place, Tally>>;
   /** Of those, what is on this list as in use: only the other portal uses it. */
   inUseThere: Tally;
+  /** Of those, what this portal's own setting for the place keeps anyway. */
+  heldBySetting: Tally;
   stays: Partial<Record<(typeof STAYS)[number], Tally>>;
   /** Not proven: the other portal has no file there, or another content. */
   noCopy: Tally;
@@ -189,9 +199,13 @@ const HORIZON_DAYS = 120;
 const REMEMBER_DAYS = 400;
 /** What was removed within this counts toward the hour's cap, so a restart does not start a new one. */
 const CAP_WINDOW_MS = 55 * 60_000;
+/** What the lines of a removed copy name as their plan, in the record free-originals keeps. */
+const COPIES_PLAN = 'retention.deleteCopies';
 /** The other portal's word is good this long for a list, and for a deletion. */
 const SAID_LIST_MS = 26 * 3_600_000;
 const SAID_DELETE_MS = 3 * 3_600_000;
+/** Bytes a second when it reads whole files. */
+const READ_RATE = 8 * 1024 * 1024;
 export const EXCHANGE_MAX_BYTES = 32 * 1024 * 1024;
 /** How the main portal asks: the other's word names the content of every file, far over what a cell's answer may hold otherwise (64 KB). */
 export const LARGE_FILES_CALL = { deadlineMs: 120_000, maxBytes: EXCHANGE_MAX_BYTES };
@@ -243,11 +257,25 @@ export interface LargeFilesDeps {
   splitAt?(): number | undefined;
   /** Free bytes of the data disk. */
   free?(): Promise<number | undefined>;
+  /** Whether this portal may delete whole chats (dataGuard.deleteChats), and their pictures with them. */
+  losesChats?(): boolean;
   log(line: string): void;
   now?(): number;
   /** Bytes a second when it compares contents (the disk also serves the page). */
   readRate?: number;
 }
+
+/** A copy the main portal is about to remove: is the other's still there, the same, and kept? (`confirmCopy`) */
+export interface CopyQuestion {
+  place: Place;
+  /** Every place and path of it, as in `Said.keeps`. */
+  places: string[];
+  bytes: number;
+  sha256: string;
+  /** The days without use after which the main portal would remove it by its own rule; null: never. */
+  lasts: number | null;
+}
+export type CopyAnswer = { ok: true; inode: string } | { ok: false; why: string };
 
 export interface Batch {
   files: number;
@@ -271,6 +299,9 @@ export class LargeFiles {
   private keeps?: Said['keeps'];
   private keepsAt?: number;
   private listedCopies = false;
+  /** The project portal: file and content as in `Said.dates` -> the main portal's date of a copy it was about to remove. */
+  private keptDates?: Record<string, number>;
+  private confirming?: { at: number; said: LargeFiles['said']; judging: Awaited<ReturnType<LargeFiles['judging']>> };
   private busy: Promise<unknown> = Promise.resolve();
 
   constructor(d: LargeFilesDeps) {
@@ -288,6 +319,9 @@ export class LargeFiles {
 
   get listFile() {
     return path.join(this.dir, 'list.json');
+  }
+  private get keptDatesFile() {
+    return path.join(this.dir, 'kept-dates.json');
   }
   private get memoryFile() {
     return path.join(this.dir, 'in-use.json');
@@ -398,7 +432,7 @@ export class LargeFiles {
       if (n % 500 === 499) await breathe();
       const [content, days] = [this.contentOf(i), daysFor(i.place, s)];
       const v = judge(i, days);
-      if (!content || (v.why !== 'in use' && v.why !== 'young')) continue;
+      if (!content || (v.why !== 'in use' && v.why !== 'young') || (i.place === 'uploads' && this.d.losesChats?.())) continue;
       for (const p of this.placesOf(i)) out.push([p, content, v.why === 'in use' ? -1 : v.at! + days * DAY]);
     }
     Object.assign(this, { keeps: out, keepsAt: now });
@@ -416,48 +450,308 @@ export class LargeFiles {
   }
 
   private async copies(items: Item[], judge: Judge, here: Uses, s: RetentionSettings, now: number): Promise<Copies | undefined> {
-    const [keeps, theirs] = [this.said?.keeps, this.said?.uses];
-    if (!this.canList(now) || !keeps || !theirs) return undefined;
-    const out: Copies = { go: none(), byPlace: {}, inUseThere: none(), stays: {}, noCopy: none(), files: [] };
-    const split = this.d.splitAt?.();
+    if (!this.canList(now) || !this.said?.keeps) return undefined;
+    const out: Copies = { go: none(), byPlace: {}, inUseThere: none(), heldBySetting: none(), stays: {}, noCopy: none(), files: [] };
     for (const [n, i] of items.entries()) {
       if (n % 500 === 499) await breathe();
-      const days = daysFor(i.place, s);
-      const v = judge(i, days);
-      if (v.why === 'due') continue;
-      const [content, places] = [this.contentOf(i), this.placesOf(i)];
-      const until = places.map((p) => (content ? keeps.get(`${p}\n${content}`) : undefined));
-      // In another place, or gone there, is no copy: a link would not find it.
-      if (!content || until.some((u) => u === undefined) || !until.length) {
+      const c = this.copyOf(i, judge, here, s, now);
+      if (c.is === 'due') continue;
+      if (c.is === 'no copy') {
         add(out.noCopy, i.bytes);
         continue;
       }
-      let used = this.memory?.restarted ?? 0;
-      for (const t of i.tokens) used = Math.max(used, here.get(t) ?? 0);
-      // A name alone ("n:") says nothing of whose it is.
-      const ours = i.tokens.some((t) => /^[swrt]:/.test(t) && here.has(t));
-      const known = ours || i.tokens.some((t) => !t.startsWith('n:') && theirs.has(t));
-      // One that is this portal's own, or changed or was sent on here since the split, or that nothing says is the other's.
-      const own = Math.max(i.ownAt, i.mtimeMs);
-      const asOwn = ours || !(split !== undefined && Number.isFinite(split) && own <= split);
-      const recent = (at: number) => !(at <= now - days * DAY);
-      const why: (typeof STAYS)[number] | undefined =
-        used === IN_USE || i.held ? 'in use here'
-        : !known ? 'whose it is not known'
-        : recent(used) || (asOwn && recent(own)) ? 'used here in the last days'
-        : until.some((u) => u! <= now) ? 'the copy goes soon or its use is not known'
-        : i.nlink > 1 ? 'another name on this disk'
-        : undefined;
-      if (why) {
-        add((out.stays[why] ??= none()), i.bytes);
+      if (c.is === 'stays') {
+        add((out.stays[c.why] ??= none()), i.bytes);
         continue;
       }
       add(out.go, i.bytes);
       add((out.byPlace[i.place] ??= none()), i.bytes);
-      if (v.why === 'in use') add(out.inUseThere, i.bytes);
-      out.files.push({ place: i.place, file: i.file, bytes: i.bytes, sha256: content.slice(content.indexOf(':') + 1) });
+      if (c.inUseThere) add(out.inUseThere, i.bytes);
+      if (c.held) add(out.heldBySetting, i.bytes);
+      out.files.push({ place: i.place, file: i.file, bytes: i.bytes, sha256: c.sha256 });
     }
     return out;
+  }
+
+  /** What this portal may do with one file because the other has it too: the list and the deletion judge by this alone. */
+  private copyOf(i: Item, judge: Judge, here: Uses, s: RetentionSettings, now: number): CopyVerdict {
+    const [keeps, theirs] = [this.said?.keeps, this.said?.uses];
+    const days = daysFor(i.place, s);
+    const v = judge(i, days);
+    if (v.why === 'due') return { is: 'due' };
+    const [content, places] = [this.contentOf(i), this.placesOf(i)];
+    const until = places.map((p) => (content ? keeps?.get(`${p}\n${content}`) : undefined));
+    // In another place, or gone there, is no copy: a link would not find it.
+    if (!content || !theirs || until.some((u) => u === undefined) || !until.length) return { is: 'no copy' };
+    const split = this.d.splitAt?.();
+    let used = this.memory?.restarted ?? 0;
+    for (const t of i.tokens) used = Math.max(used, here.get(t) ?? 0);
+    // A name alone ("n:") says nothing of whose it is.
+    const ours = i.tokens.some((t) => /^[swrt]:/.test(t) && here.has(t));
+    const known = ours || i.tokens.some((t) => !t.startsWith('n:') && theirs.has(t));
+    // One that is this portal's own, or changed or was sent on here since the split, or that nothing says is the other's.
+    const own = Math.max(i.ownAt, i.mtimeMs);
+    const asOwn = ours || !(split !== undefined && Number.isFinite(split) && own <= split);
+    const recent = (at: number) => !(at <= now - days * DAY);
+    const why: (typeof STAYS)[number] | undefined =
+      used === IN_USE || i.held ? 'in use here'
+      : !known ? 'whose it is not known'
+      : recent(used) || (asOwn && recent(own)) ? 'used here in the last days'
+      : until.some((u) => u! <= now + KEEPS_ON_MS) ? 'the copy goes soon or its use is not known'
+      : i.nlink > 1 ? 'another name on this disk'
+      : !LINKED.includes(i.place) ? 'no old link leads to the copy'
+      : undefined;
+    if (why) return { is: 'stays', why };
+    return { is: 'go', sha256: content.slice(content.indexOf(':') + 1), inUseThere: v.why === 'in use', held: !!heldBySetting(i.place, Math.max(used, own), s, now) };
+  }
+
+  /**
+   * The main portal only, with `retention.deleteCopies` on: removes the files of the last list's `copies`, within the same hourly cap as
+   * `batch`. For each it reads its own copy in full, has the other portal read its own and say that it keeps it (`ask`), and then judges
+   * the file again. It leaves no "removed" words, since the file is not gone: its old link leads to the other copy while `leads` says so.
+   */
+  batchCopies(ask: (q: CopyQuestion) => Promise<CopyAnswer>, leads: () => boolean): Promise<Batch | undefined> {
+    return this.alone(async () => {
+      const s = this.d.settings();
+      if (!s.deleteCopies || !s.batchBytes || !s.batchFiles || !this.lends || !this.hashes) return undefined;
+      const list = await this.lastList();
+      const from = list && list.days === s.days ? (list.copies?.files ?? []) : [];
+      if (!from.length) return undefined;
+      if (!leads()) {
+        this.d.log('large files: no copies removed this hour: old links do not lead to the other portal');
+        return undefined;
+      }
+      const turn = await whileCleaning(this.d.dataDir, 'large-file copies', () => this.dropCopies(from, list!, ask, leads), { onlyLocked: true });
+      if ('done' in turn) return turn.done;
+      this.d.log(`large files: no copies removed this hour, ${turn.held} is deleting files`);
+      return undefined;
+    });
+  }
+
+  private async dropCopies(from: Copies['files'], list: LargeFileList, ask: (q: CopyQuestion) => Promise<CopyAnswer>, leads: () => boolean): Promise<Batch> {
+    const out: Batch = { files: 0, bytes: 0, skipped: 0, failed: 0 };
+    const start = this.d.settings();
+    const at = this.now();
+    const { judge, unread, again, here } = await this.judging(at, SAID_DELETE_MS);
+    const before = await this.removedLately().catch((e: Error) => void unread.push(`what was removed this hour cannot be read: ${e.message}`));
+    if (unread.length || !before) {
+      this.d.log(`large files: no copies removed this hour: ${unread.join('; ')}`);
+      return { ...out, stopped: unread.join('; ') };
+    }
+    const goes = (i: Item, s: RetentionSettings) => {
+      const c = this.copyOf(i, judge, here, s, at);
+      return c.is === 'go' && !c.held;
+    };
+    const there = new Map((await this.items()).map((i) => [`${i.place}\n${i.file}`, i]));
+    const by: Partial<Record<Place, Tally>> = {};
+    const refused = new Map<string, number>();
+    let taken = before.bytes;
+    for (const f of from) {
+      if (before.files + out.files >= start.batchFiles || taken >= start.batchBytes) break;
+      const i = there.get(`${f.place}\n${f.file}`);
+      if (!i) continue; // gone since the list
+      if (!goes(i, start)) {
+        out.skipped++;
+        continue;
+      }
+      const bytes = i.bytes + (i.with?.bytes ?? 0);
+      if (taken && taken + bytes > start.batchBytes) continue; // in an hour with room for it
+      try {
+        if ((await hashSlowly(i.file, this.d.readRate ?? READ_RATE)) !== f.sha256) {
+          out.skipped++;
+          refused.set('its bytes here changed', (refused.get('its bytes here changed') ?? 0) + 1);
+          continue;
+        }
+        const places = this.placesOf(i);
+        let answer: CopyAnswer;
+        try {
+          answer = await ask({ place: i.place, places, bytes: i.bytes, sha256: f.sha256, lasts: lasts(i.place, start) });
+        } catch (e) {
+          out.stopped = `${this.d.other} did not answer: ${(e as Error).message}`;
+          break;
+        }
+        if (!answer.ok) {
+          out.skipped++;
+          refused.set(answer.why, (refused.get(answer.why) ?? 0) + 1);
+          continue;
+        }
+        // The disk's number may read differently in the other's process; the file's own number does not.
+        const number = (inode: string) => inode.slice(inode.indexOf(':') + 1);
+        if (!answer.inode || number(answer.inode) === number(i.inode)) {
+          out.stopped = `${i.file} may be one and the same file in both portals`;
+          break;
+        }
+        // What uses it here may have changed while both were read.
+        const missing = await again();
+        if (missing.length) {
+          out.stopped = missing.join('; ');
+          break;
+        }
+        const s = this.d.settings();
+        if (!s.deleteCopies || s.days !== start.days || s.batchBytes !== start.batchBytes || s.batchFiles !== start.batchFiles || lasts(i.place, s) !== lasts(i.place, start) || !leads()) {
+          out.stopped = 'the setting changed';
+          break;
+        }
+        const fresh = (await this.items(i)).find((n) => n.file === i.file);
+        if (!fresh || fresh.stamp !== i.stamp || !goes(fresh, s)) {
+          out.skipped++;
+          continue;
+        }
+        const records = i.ids && this.d.attachments.all().filter((r) => i.ids!.includes(r.id));
+        // On record before it goes: a rollback of the split reads there which files only the other portal has.
+        const noted = { kind: i.place === 'uploads' ? 'pictures' : i.place, file: i.file, sha256: f.sha256 };
+        await this.noteCopy('removing', { ...noted, bytes: i.bytes, places, ...(records ? { records } : {}) });
+        let freed: number | undefined;
+        try {
+          freed = await this.removeCopy(i, (n) => {
+            const now = this.d.settings();
+            return now.deleteCopies && lasts(i.place, now) === lasts(i.place, start) && goes(n, now);
+          });
+        } catch (e) {
+          // An error after it went is still a removal: it counts, and is on record as one.
+          // sync-ok: one look at one file, after an error
+          if (fs.lstatSync(i.file, { throwIfNoEntry: false }) && (!i.ids || this.d.attachments.all().some((r) => i.ids!.includes(r.id)))) throw e;
+          this.d.log(`large files: ${i.file} went, with an error: ${(e as Error).message}`);
+          freed = i.bytes;
+        } finally {
+          await this.noteCopy(freed === undefined ? 'stays' : 'removed', noted).catch((e: Error) => this.d.log(`large files: ${i.file}: ${freed === undefined ? 'stays' : 'removed'}, not on record: ${e.message}`));
+        }
+        if (freed === undefined) {
+          out.skipped++;
+          continue;
+        }
+        taken += bytes;
+        out.files++;
+        out.bytes += freed;
+        add((by[i.place] ??= none()), freed);
+        const line = JSON.stringify({ at: new Date(this.now()).toISOString(), place: i.place, file: path.relative(this.d.dataDir, i.file), name: i.name, bytes, freed, copy: { in: this.d.other, places, sha256: f.sha256 }, ...(records ? { records } : {}), list: list.at });
+        try {
+          await fsp.appendFile(this.deletedFile, `${line}\n`);
+        } catch (e) {
+          this.d.log(`large files: removed ${line} (${path.basename(this.deletedFile)} could not be written: ${(e as Error).message})`);
+          out.stopped = 'the log of removed files could not be written';
+          break;
+        }
+      } catch (e) {
+        out.failed++;
+        this.d.log(`large files: the copy ${i.file} could not be removed: ${(e as Error).message}`);
+        if (out.failed >= 10) {
+          out.stopped = '10 files could not be removed';
+          break;
+        }
+      }
+    }
+    const parts = PLACES.filter((p) => by[p]).map((p) => `${p} ${say(by[p]!)}`);
+    const why = [...refused].map(([w, n]) => `${n}: ${w}`);
+    this.d.log(`large files: removed ${say(out)} that ${this.d.other} has and keeps${parts.length ? ` (${parts.join(', ')})` : ''}; ${out.skipped} on the list of ${list.at} were kept after all${why.length ? ` (${why.join('; ')})` : ''}, ${out.failed} failed${out.stopped ? `; stopped: ${out.stopped}` : ''}. Each file: ${path.relative(this.d.dataDir, this.deletedFile)}`);
+    return out;
+  }
+
+  /** A line of the record free-originals keeps too (h4FreeOriginals.ts), on the disk before this returns. */
+  private async noteCopy(state: 'removing' | 'removed' | 'stays', line: object): Promise<void> {
+    const dir = path.join(this.d.dataDir, DUPLICATES_DIR);
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    const f = await fsp.open(path.join(dir, REMOVED_LOG), 'a', 0o600);
+    try {
+      await f.appendFile(`${JSON.stringify({ at: new Date(this.now()).toISOString(), plan: COPIES_PLAN, by: 'large files', state, ...line })}\n`);
+      await f.sync();
+    } finally {
+      await f.close();
+    }
+  }
+
+  /** The bytes it gave back; undefined when it is not the file that was read and judged. */
+  private async removeCopy(i: Item, may: (i: Item) => boolean): Promise<number | undefined> {
+    // sync-ok: nothing may come between this look and the removal
+    const st = fs.lstatSync(i.file, { throwIfNoEntry: false });
+    if (!st?.isFile() || `${st.dev}:${st.ino}` !== i.inode || st.size !== i.bytes || st.mtimeMs !== i.mtimeMs || st.ctimeMs !== i.ctimeMs || st.nlink > 1 || fileWrites.busy(i.file)) return undefined;
+    if (i.ids) return (await this.d.attachments.expire(i.ids, (records) => may(attachmentItem(records, i)))) ? i.bytes : undefined;
+    if (!fs.lstatSync(path.dirname(i.file), { throwIfNoEntry: false })?.isDirectory() || !may(i)) return undefined;
+    let freed = i.bytes;
+    fs.unlinkSync(i.file);
+    if (i.with) {
+      try {
+        const p = fs.lstatSync(i.with.file, { throwIfNoEntry: false });
+        if (p?.isFile()) {
+          fs.unlinkSync(i.with.file);
+          if (p.nlink === 1) freed += p.size;
+        }
+      } catch (e) {
+        this.d.log(`large files: the preview ${i.with.file} stays: ${(e as Error).message}`);
+      }
+    }
+    return freed;
+  }
+
+  /**
+   * The project portal's half: reads its own copy in full and says whether it is the same and stays, by its own judgement now. It
+   * then keeps the date the main portal's copy gave it. What it says changes nothing in what its own rule removes: that never looks at
+   * whether the main portal has a file.
+   */
+  confirmCopy(asked: unknown): Promise<CopyAnswer> {
+    return this.alone(async () => {
+      const no = (why: string): CopyAnswer => ({ ok: false, why });
+      const q = asked as CopyQuestion;
+      if (!this.d.moved) return no('this portal keeps no copies for another');
+      if (!q || !LINKED.includes(q.place) || !Array.isArray(q.places) || !q.places.length || !q.places.every((p) => typeof p === 'string') || !/^[0-9a-f]{64}$/.test(q.sha256) || !Number.isFinite(q.bytes) || !(q.lasts === null || Number.isFinite(q.lasts))) return no('not a question this portal can read');
+      const turn = await whileCleaning(this.d.dataDir, 'large-file copies', async () => {
+        // An undo of the copying lists attachments this portal has yet to drop: they are as good as gone.
+        if (dropsWaiting(this.d.dataDir)) return no('attachments wait there to be dropped (an undo of the copying), or an import there cannot be read');
+        if (q.place === 'uploads' && this.d.losesChats?.()) return no('that portal may delete chats, and their pictures with them (dataGuard.deleteChats)');
+        const now = this.now();
+        const had = this.confirming;
+        // One batch asks up to 200 times: the full look once, then only what is new.
+        const cached = had && had.said === this.said && now - had.at < 10 * 60_000 && now >= had.at;
+        const judging = cached ? had.judging : await this.judging(now, SAID_DELETE_MS);
+        const find = async () => (await this.items({ place: q.place, file: q.place === 'attachments' ? q.sha256 : q.places[0] })).find((i) => {
+          const mine = new Set(this.placesOf(i));
+          return q.places.every((p) => mine.has(p));
+        });
+        const i = await find();
+        if (!i || i.bytes !== q.bytes) return no('the copy is not there');
+        if ((await hashSlowly(i.file, Math.max(this.d.readRate ?? READ_RATE, i.bytes / 60))) !== q.sha256) return no('the copy has other bytes');
+        const missing = [...judging.unread, ...(await judging.again())];
+        if (missing.length) return no(`whether the copy stays is not known: ${missing.join('; ')}`);
+        this.confirming = cached ? had : { at: now, said: this.said, judging };
+        const n = await find();
+        if (!n || n.inode !== i.inode || n.bytes !== i.bytes || n.mtimeMs !== i.mtimeMs || n.ctimeMs !== i.ctimeMs) return no('the copy changed while it was read');
+        const s = this.d.settings();
+        const days = daysFor(n.place, s);
+        const mine = lasts(n.place, s);
+        // The main portal's copy would outlast this one: then it must not go for this one's sake.
+        if (mine !== null && (q.lasts === null || mine < q.lasts)) return no(`that portal removes its copy after ${mine} days without use, this one ${q.lasts === null ? 'never' : `after ${q.lasts}`}`);
+        const v = judging.judge(n, days);
+        if (v.why !== 'in use' && !(v.why === 'young' && v.at! + days * DAY > now + KEEPS_ON_MS)) return no('the copy goes soon or its use is not known');
+        const keys = this.placesOf(n).map((p) => `${p}\n${q.bytes}:${q.sha256}`);
+        if (mine !== null && v.why === 'young' && keys.some((k) => v.at! < (this.said?.dates?.get(k) ?? 0))) return no('that portal counts its copy from an earlier day than this one');
+        await this.keepDates(keys);
+        return { ok: true, inode: n.inode } as const;
+      }, { onlyLocked: true });
+      return 'done' in turn ? turn.done : no(`${turn.held} is deleting files there`);
+    });
+  }
+
+  private async loadKeptDates(): Promise<Record<string, number>> {
+    if (this.keptDates) return this.keptDates;
+    try {
+      const v = JSON.parse(await fsp.readFile(this.keptDatesFile, 'utf8')) as Record<string, number>;
+      this.keptDates = Object.fromEntries(Object.entries(v).filter(([, at]) => at > 0));
+    } catch (e) {
+      // Without them a file counts from the move: kept longer.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') this.d.log(`large files: the dates of removed copies cannot be read: ${(e as Error).message}`);
+      this.keptDates = {};
+    }
+    return this.keptDates;
+  }
+
+  private async keepDates(keys: string[]): Promise<void> {
+    const kept = await this.loadKeptDates();
+    let changed = false;
+    for (const k of keys) {
+      const at = this.said?.dates?.get(k);
+      if (at && kept[k] !== at) [kept[k], changed] = [at, true];
+    }
+    if (changed) await fileWrites.writeJson(this.keptDatesFile, kept);
   }
 
   // ---------------------------------------------------------------- a batch
@@ -584,29 +878,21 @@ export class LargeFiles {
   /** What the last hour's batches removed, by their own log. */
   private async removedLately(): Promise<Tally> {
     const out = none();
-    let text: string;
-    try {
-      const f = await fsp.open(this.deletedFile, 'r');
-      try {
-        const { size: end } = await f.stat();
-        const from = Math.max(0, end - 4 * 1024 * 1024);
-        const { buffer, bytesRead } = await f.read(Buffer.alloc(end - from), 0, end - from, from);
-        text = buffer.subarray(0, bytesRead).toString('utf8');
-      } finally {
-        await f.close();
-      }
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return out;
-      throw e;
+    const lately = (v: { at: string }) => this.now() - Date.parse(v.at) < CAP_WINDOW_MS;
+    const logged = new Set<string>();
+    for (const v of await tailOf<{ at: string; bytes: number; file: string }>(this.deletedFile)) {
+      if (!lately(v)) continue;
+      add(out, v.bytes);
+      logged.add(path.resolve(this.d.dataDir, v.file));
     }
-    for (const line of text.split('\n')) {
-      try {
-        const v = JSON.parse(line) as { at: string; bytes: number };
-        if (this.now() - Date.parse(v.at) < CAP_WINDOW_MS) add(out, v.bytes);
-      } catch {
-        // cut at the front, or by a crash
-      }
+    // A copy whose line above was never written, since the process ended first.
+    const begun = new Map<string, number>();
+    for (const v of await tailOf<{ at: string; bytes: number; file: string; state: string; plan: string }>(path.join(this.d.dataDir, DUPLICATES_DIR, REMOVED_LOG))) {
+      if (v.plan !== COPIES_PLAN || !lately(v)) continue;
+      if (v.state === 'removing') begun.set(v.file, v.bytes);
+      else if (v.state === 'stays') begun.delete(v.file);
     }
+    for (const [file, bytes] of begun) if (!logged.has(file)) add(out, bytes);
     return out;
   }
 
@@ -675,15 +961,15 @@ export class LargeFiles {
       if (!(at <= now - days * DAY)) return { why: 'young', at, ...(gone ? { gone } : {}) };
       return unread.length ? { why: 'unknown' } : { why: 'due', at };
     };
+    const here: Uses = new Map(own.here);
+    for (const [t, at] of Object.entries(m.here ?? {})) if ((here.get(t) ?? 0) < at) here.set(t, at);
     const again = async () => {
-      const fresh = await collectUses({ ...this.d.uses, now: this.now }, this.scans, elsewhere);
-      for (const [t, end] of fresh.uses) if ((uses.get(t) ?? 0) < end) uses.set(t, end);
+      const fresh = await collectUses({ ...this.d.uses, now: this.now }, this.scans, elsewhere, known, this.d.splitAt?.());
+      for (const [into, from] of [[uses, fresh.uses], [here, fresh.here]]) for (const [t, end] of from) if ((into.get(t) ?? 0) < end) into.set(t, end);
       // A worker both portals know that began again since: the other has to read its own transcript of it first.
       const began = [...fresh.uses].filter(([t, end]) => end === IN_USE && t.startsWith('s:') && own.uses.get(t) !== IN_USE).map(([t]): [string, number] => [t, Infinity]);
       return other && this.said && !heardAll(this.said, began) ? [...fresh.unread, NOT_HEARD(other)] : fresh.unread;
     };
-    const here: Uses = new Map(own.here);
-    for (const [t, at] of Object.entries(m.here ?? {})) if ((here.get(t) ?? 0) < at) here.set(t, at);
     return { judge, unread, again, here };
   }
 
@@ -832,6 +1118,7 @@ export class LargeFiles {
     const moved = this.d.moved;
     if (!moved) return;
     const split = moved.splitAt();
+    const kept = await this.loadKeptDates();
     const runs = new Map<string, Set<string>>();
     try {
       // Copied again, or undone: what used it here in between is not known.
@@ -853,7 +1140,7 @@ export class LargeFiles {
       i.moved = true;
       const sha = ofIt ? path.basename(i.file) : this.hashes?.[i.file]?.mtimeMs === i.mtimeMs ? this.hashes[i.file].sha : undefined;
       const places = i.ids?.map((id) => `attachments/${id}`) ?? [this.placeOf(i.file)];
-      const theirs = places.map((p) => (sha && this.said?.dates?.get(`${p}\n${i.bytes}:${sha}`)) || IN_USE);
+      const theirs = places.map((p) => (sha && (this.said?.dates?.get(`${p}\n${i.bytes}:${sha}`) ?? kept[`${p}\n${i.bytes}:${sha}`])) || IN_USE);
       const before = Math.max(...theirs, ...(ofIt ?? []).map((r) => Date.parse(r!.createdAt) || IN_USE));
       if (before < Math.max(i.ownAt, i.mtimeMs)) i.before = before;
     }
@@ -900,7 +1187,7 @@ export class LargeFiles {
         try {
           if (h?.bytes === i.bytes && h.mtimeMs === i.mtimeMs) next[i.file] = h;
           else {
-            next[i.file] = { bytes: i.bytes, mtimeMs: i.mtimeMs, sha: await hashSlowly(i.file, this.d.readRate ?? 8 * 1024 * 1024) };
+            next[i.file] = { bytes: i.bytes, mtimeMs: i.mtimeMs, sha: await hashSlowly(i.file, this.d.readRate ?? READ_RATE) };
             unsaved += i.bytes;
           }
           if (!i.ids) out.push(`${i.bytes}:${next[i.file].sha}`);
@@ -912,29 +1199,42 @@ export class LargeFiles {
       this.hashes = next;
       this.contents = out;
       await fileWrites.writeJson(file, next);
+      if (!this.d.moved) return;
+      const kept = Object.entries(await this.loadKeptDates());
+      if (!kept.length) return;
+      const have = new Set((await this.items()).flatMap((i) => this.placesOf(i)));
+      const still = kept.filter(([k]) => have.has(k.slice(0, k.indexOf('\n'))));
+      if (still.length === kept.length) return;
+      this.keptDates = Object.fromEntries(still);
+      await fileWrites.writeJson(this.keptDatesFile, this.keptDates);
     });
   }
 
   // ---------------------------------------------------------------- the places
 
-  /** Every large file of this portal. A folder that cannot be read lists nothing. */
-  private async items(): Promise<Item[]> {
+  /**
+   * Every large file of this portal. A folder that cannot be read lists nothing. With `only`, those beside one file (its path, or as
+   * `placeOf` says it; an attachment's content): the same look at one place, without the walk of all.
+   */
+  private async items(only?: { place: Place; file: string }): Promise<Item[]> {
     const out: Item[] = [];
+    const rel = only && only.place !== 'attachments' ? (path.isAbsolute(only.file) ? this.placeOf(only.file) : only.file).split('/')[1] : undefined;
+    const within = async (place: Place, root: string) => (only && only.place !== place ? [] : (await folders(root)).filter((d) => !only || d === rel));
     const see = async (place: Place, dir: string, name: string, tokens: string[], owner?: string): Promise<Item | undefined> => {
       const file = path.join(dir, name);
       const st = await fsp.lstat(file).catch(() => undefined);
       if (!st?.isFile()) return undefined;
-      const i: Item = { place, file, name, bytes: st.size, mtimeMs: st.mtimeMs, ownAt: st.mtimeMs, tokens: [...tokens, `f:${path.basename(dir).toLowerCase()}/${name.toLowerCase()}`], ...(owner ? { owner } : {}), nlink: st.nlink, inode: `${st.dev}:${st.ino}` };
+      const i: Item = { place, file, name, bytes: st.size, mtimeMs: st.mtimeMs, ownAt: st.mtimeMs, tokens: [...tokens, `f:${path.basename(dir).toLowerCase()}/${name.toLowerCase()}`], ...(owner ? { owner } : {}), nlink: st.nlink, inode: `${st.dev}:${st.ino}`, ctimeMs: st.ctimeMs };
       out.push(i);
       return i;
     };
     const stem = (name: string) => name.slice(0, name.lastIndexOf('.')).toLowerCase();
 
-    for (const d of await folders(this.d.uploadsDir)) {
+    for (const d of await within('uploads', this.d.uploadsDir)) {
       for (const name of await files(path.join(this.d.uploadsDir, d))) await see('uploads', path.join(this.d.uploadsDir, d), name, [`s:${d}`, `x:${stem(name)}`], `s:${d}`);
     }
 
-    for (const d of await folders(this.d.reviewRoot)) {
+    for (const d of await within('review', this.d.reviewRoot)) {
       if (d.startsWith('.')) continue;
       const dir = path.join(this.d.reviewRoot, d);
       const req = topicRequest(d);
@@ -953,7 +1253,7 @@ export class LargeFiles {
     }
 
     const work = new Map([...this.d.uses.reports()].map((r) => [r.id.toLowerCase(), r.workId?.toLowerCase()]));
-    for (const d of await folders(this.d.reportsRoot)) {
+    for (const d of await within('report media', this.d.reportsRoot)) {
       const r = d.toLowerCase();
       if (!/^r\d+$/.test(r)) continue;
       const w = work.get(r);
@@ -962,12 +1262,13 @@ export class LargeFiles {
     }
 
     const bySha = new Map<string, AttachmentRecord[]>();
-    for (const r of this.d.attachments.all()) bySha.set(r.sha256, [...(bySha.get(r.sha256) ?? []), r]);
+    const sha = only?.place === 'attachments' ? path.basename(only.file) : undefined;
+    if (!only || sha) for (const r of this.d.attachments.all()) if (!sha || r.sha256 === sha) bySha.set(r.sha256, [...(bySha.get(r.sha256) ?? []), r]);
     for (const [sha, records] of bySha) {
       const file = this.d.attachments.blobPath(sha);
       const st = await fsp.lstat(file).catch(() => undefined);
       if (!st?.isFile()) continue;
-      const base: Item = { place: 'attachments', file, name: '', bytes: st.size, mtimeMs: st.mtimeMs, ownAt: 0, tokens: [], nlink: st.nlink, inode: `${st.dev}:${st.ino}` };
+      const base: Item = { place: 'attachments', file, name: '', bytes: st.size, mtimeMs: st.mtimeMs, ownAt: 0, tokens: [], nlink: st.nlink, inode: `${st.dev}:${st.ino}`, ctimeMs: st.ctimeMs };
       const i = attachmentItem(records, base);
       if (records.some((r) => playerAttachmentOf(r.name))) i.held = 'a packed game player';
       else if (records.some((r) => this.d.attachments.isPinned(r.id))) i.held = 'in use now';
@@ -975,11 +1276,13 @@ export class LargeFiles {
     }
 
     const voice = path.join(this.d.dataDir, 'voice-debug');
-    for (const name of await files(voice)) await see('voice recordings', voice, name, []);
+    if (!only || only.place === 'voice recordings') for (const name of await files(voice)) await see('voice recordings', voice, name, []);
     await this.dateMoved(out);
     return out;
   }
 }
+
+type CopyVerdict = { is: 'due' } | { is: 'no copy' } | { is: 'stays'; why: (typeof STAYS)[number] } | { is: 'go'; sha256: string; inUseThere: boolean; held: boolean };
 
 type Judge = (i: Item, days: number) => { why: 'due' | 'young' | 'in use' | 'unknown'; at?: number; gone?: boolean };
 
@@ -1000,8 +1303,39 @@ function attachmentItem(records: AttachmentRecord[], base: Item): Item {
 }
 
 const ownDays = (p: Place, s: RetentionSettings) => (p === 'attachments' ? s.attachmentDays : s.mediaDays);
+/** The last lines of a log, up to 4 MB; none when there is no such file. */
+async function tailOf<T>(file: string): Promise<T[]> {
+  let text: string;
+  try {
+    const f = await fsp.open(file, 'r');
+    try {
+      const { size: end } = await f.stat();
+      const from = Math.max(0, end - 4 * 1024 * 1024);
+      const { buffer, bytesRead } = await f.read(Buffer.alloc(end - from), 0, end - from, from);
+      text = buffer.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      await f.close();
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+  return text.split('\n').flatMap((line) => {
+    try {
+      return [JSON.parse(line) as T];
+    } catch {
+      return []; // cut at the front, or by a crash
+    }
+  });
+}
+
 /** The days a place's files are listed after: the one default, or this portal's own shorter ones. */
 const daysFor = (p: Place, s: RetentionSettings) => Math.min(ownDays(p, s) || s.days, s.days);
+/** After how many days without use this portal's rule removes a file of a place, as its settings are now; null: never (0, or 3650 days). */
+const lasts = (p: Place, s: RetentionSettings): number | null => {
+  const days = ownDays(p, s) ?? s.days;
+  return s.delete && days > 0 && days < 3650 ? days : null;
+};
 /** Whether this portal's own value keeps a listed file: 0 keeps every one, a longer one until that many days. */
 function heldBySetting(p: Place, usedAt: number, s: RetentionSettings, now: number): true | undefined {
   const own = ownDays(p, s);
@@ -1051,7 +1385,7 @@ export function describeList(l: LargeFileList, s: RetentionSettings): string[] {
   if (c) {
     const places = PLACES.filter((p) => c.byPlace[p]).map((p) => `${p} ${say(c.byPlace[p]!)}`);
     const stays = STAYS.filter((w) => c.stays[w]).map((w) => `${w} ${say(c.stays[w]!)}`);
-    out.push(`large files: copies the other portal keeps too (list only, nothing deletes these): ${say(c.go)} could go here early${places.length ? ` (${places.join(', ')})` : ''}, ${say(c.inUseThere)} of them in use there only; stay although the other portal has them: ${stays.join(', ') || 'none'}; no proven copy in the same place ${say(c.noCopy)}`);
+    out.push(`large files: copies the other portal keeps too (${s.deleteCopies ? 'to remove, within the hourly batch' : 'list only, nothing deletes these'}): ${say(c.go)} could go here early${places.length ? ` (${places.join(', ')})` : ''}, ${say(c.inUseThere)} of them in use there only; this portal's own settings keep ${say(c.heldBySetting)} of those; stay although the other portal has them: ${stays.join(', ') || 'none'}; no proven copy in the same place ${say(c.noCopy)}`);
   }
   const [dated, undated] = [sum((p) => p.dated), sum((p) => p.undated)];
   if (dated.files || undated.files) out.push(`large files: the move gave new dates to ${say(sum((p) => ({ files: p.dated.files + p.undated.files, bytes: p.dated.bytes + p.undated.bytes })))}: ${say(dated)} count from the date of the other portal's copy, ${say(undated)} from the move`);
@@ -1073,11 +1407,21 @@ export async function swapWords(files: LargeFiles, call: (body: unknown) => Prom
 
 const HOUR = 3_600_000;
 
+/** The main portal's question about one copy, to the other's `confirmCopy`. */
+export async function askCopy(q: CopyQuestion, call: (body: unknown) => Promise<{ status: number; body: string }>): Promise<CopyAnswer> {
+  const r = await call({ copy: q });
+  if (r.status !== 200) throw new Error(`${r.status || 'no answer'}: ${r.body.slice(0, 200)}`);
+  const a = (JSON.parse(r.body) as { copy?: { ok?: unknown; inode?: unknown; why?: unknown } }).copy;
+  if (a?.ok === true && typeof a.inode === 'string') return { ok: true, inode: a.inode };
+  if (a?.ok === false) return { ok: false, why: String(a.why).slice(0, 300) };
+  throw new Error('an answer it cannot read');
+}
+
 /**
  * The hours: a list a quarter of an hour after the start and then daily (at once when the days change), the two portals' words every
- * hour, a batch every hour while `retention.delete` is on. The first list goes out before the contents are compared and is made again after.
+ * hour, a batch every hour while `retention.delete` is on, then one of copies (`copies`) while `retention.deleteCopies` is. The first list goes out before the contents are compared and is made again after.
  */
-export function startLargeFiles(files: LargeFiles, o: { swap(): Promise<void>; settings(): RetentionSettings; log(line: string): void }): void {
+export function startLargeFiles(files: LargeFiles, o: { swap(): Promise<void>; copies?(): Promise<unknown>; settings(): RetentionSettings; log(line: string): void }): void {
   let compared = 0;
   const hour = async () => {
     try {
@@ -1093,6 +1437,7 @@ export function startLargeFiles(files: LargeFiles, o: { swap(): Promise<void>; s
         await files.list();
       }
       await files.batch();
+      await o.copies?.();
     } catch (e) {
       o.log(`large files: this hour's pass failed: ${(e as Error).message}`);
     }

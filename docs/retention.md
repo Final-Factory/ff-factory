@@ -15,6 +15,7 @@ days and of attachments after 30: from then on only this rule removes them.
 |---|---|---|
 | `retention.days` | 30 | 1 to 3650: days without use |
 | `retention.delete` | `false` | only a real `true` deletes. Set it to `false` and a batch stops before its next file. |
+| `retention.deleteCopies` | `false` | the main portal's switch for files Final Factory's portal has too ("Files both portals have"). Only a real `true` deletes; `retention.delete` does not touch it, nor it that one. |
 | `retention.deleteOnComputers` | `false` | the same switch for the two places on the computers (last section) |
 | `retention.batchMB` | 250 | the most one hourly batch removes; a single larger file goes alone |
 | `retention.batchFiles` | 200 | the most files in a batch |
@@ -98,15 +99,15 @@ other file. The list says how much counts from which date. The main portal's own
 ## Files both portals have
 
 The main portal also lists which of its files it could remove early because Final Factory's portal has the same one (`copies` in its
-`list.json`, and the log line "large files: copies the other portal keeps too"). **It is a list only: no batch reads it, and no setting
-turns it into a deletion.** Final Factory's portal never makes this list, so the two can never each count on the other's copy.
+`list.json`, and the log line "large files: copies the other portal keeps too"). **It deletes none of them until `retention.deleteCopies`
+is `true` there.** Final Factory's portal never makes this list and its switch does nothing: only the main portal can delete this way.
 
 A file is on it only when all of this holds:
 
 - Final Factory's portal has a file in the same place with the same content. Both sides read the whole file and compare its SHA-256; name,
   size and an attachment's recorded hash do not count. For an attachment every record of it must match.
 - That portal says it keeps its file, by its own rule and without looking at any copy elsewhere: it is in use there, or was within the
-  last 30 days. A file kept only because its use is not known, or one that comes due, does not count.
+  last 30 days, with more than a day of those left. A file kept only because its use is not known, or one that comes due, does not count.
 - The main portal does not use the file itself, now or in the last 30 days. A worker both portals know counts as Final Factory's alone only
   when it did nothing in the main portal since the split and no request there names it. What such a worker used before the split does
   not hold the file. What was in use in the main portal before it kept its own uses apart counts as its own, so the first weeks list too
@@ -118,11 +119,43 @@ The line says how much could go, how much of that is in use in Final Factory's p
 What the main portal's own 30-day rule would take now is left out, so the two numbers add up. As in the list
 of the 30-day rule, what the portal's own settings (`mediaDays`, `attachments.retentionDays`) hold is counted, not left out.
 
-Before anything may delete by this list: an old link to the main portal's copy must lead to the other one (`server/h4Forward.ts`), a
-file removed this way must not leave the "removed" words, which would stop that link, and Final Factory's portal must keep the date the
-main portal's copy gave it (without it the file counts from the move again: kept longer, never shorter). Right before each file the
-deletion must read both copies again (a file changed with its size and date kept is not noticed here), make sure they are two files and
-not one folder reached twice, and obey the portal's own settings.
+Report media and voice recordings are never on it: no old link of theirs leads to the other portal.
+
+**Right before each deletion**, one file at a time:
+
+1. The main portal judges the file again by the rule above, with its own uses, settings and switch as they are then.
+2. It reads its own file in full, and asks Final Factory's portal (`POST /internal/large-files` with `copy`). That portal takes its own
+   media lock, reads its file in full, judges it by its own rule, and answers with the SHA-256, the file's identity on the disk and whether it keeps it.
+   It says no when it would remove its copy after fewer days without use than the main portal would (never, while `retention.delete` is off
+   there or its own setting keeps every file), while it may delete chats (`dataGuard.deleteChats`), and while an undo of the split's
+   copying waits. So switch `retention.delete` on in the main portal before Final Factory's, or no copy goes.
+3. The contents must be the same and the two must be two files, not one reached twice. No answer, or any other answer, keeps the file.
+4. Final Factory's portal has by then written down the date the main portal's copy gave the file (`data/large-files/kept-dates.json`), so its
+   own 30 days go on from that date. Its rule never counts the main portal's copy as a reason to remove anything.
+5. The main portal looks at its use, its file and the switch once more, and removes it.
+
+These promises hold for the settings as they are then. A shorter `mediaDays`, `retentionDays` or `deleteChats` set later in Final Factory's
+portal, or a chat a person removes there, takes the only copy.
+
+It holds the media lock (on a full disk, where there is no room for one, it removes nothing) and shares the hour's cap (`batchMB`, `batchFiles`) with the 30-day rule, which goes first. `mediaDays: 0` or
+`attachments.retentionDays: 3650` on the main portal hold these files too. Only the file goes: no text, no chat, no record of a request.
+
+**Old links** to such a file open Final Factory's copy (`server/h4Forward.ts`); no "removed" words are left for it. A login without
+access to Final Factory's project gets "not found" from the main portal, as for its other files. When Final Factory's portal removes its
+copy after 30 days without use, the link shows that portal's "removed" words.
+
+**The log.** `data/large-files/deleted.jsonl` has a line for each file with `copy`: where the other one is and its SHA-256, and an
+attachment's `records`. `data/h4-duplicates/removed.jsonl` gets a line before (with the
+`records` too) and one after: the split's undo commands read it, and the cap counts from it what a crash left out of the other.
+
+**The way back**, while Final Factory's portal has its copy: an upload or review file is copied from the place named in `copy` to the same
+place in the main portal's folder, and its SHA-256 compared. An attachment goes to `data/attachments/import/<name>/`: its file, named by
+its SHA-256, beside a `records.json` of `{"records": [...]}` with the records of its log line. Make that folder under a name starting with
+a dot and rename it once whole; the portal takes it in within a minute. Undoing the split brings these files back by itself.
+
+To switch it on: read the list, lift `mediaDays` and `attachments.retentionDays` as below, open an old link of a file whose copy is gone
+from the main portal already, then set `retention.deleteCopies` to `true` on the main portal and compare `deleted.jsonl` with the list after
+the first hour. `false` stops it before the next file.
 
 ## What it writes
 

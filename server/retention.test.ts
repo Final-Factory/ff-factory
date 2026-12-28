@@ -4,7 +4,7 @@ import { RETENTION_DEFAULTS, retentionSettings } from './retention.ts';
 import { normalizeSetting } from './appConfig.ts';
 
 test('w11647: 30 days and list-only unless a real true says otherwise; the two old settings stay this portal\'s own values', () => {
-  assert.deepEqual(retentionSettings(undefined), { days: 30, delete: false, deleteOnComputers: false, batchBytes: 250 * 1024 * 1024, batchFiles: 200 });
+  assert.deepEqual(retentionSettings(undefined), { days: 30, delete: false, deleteCopies: false, deleteOnComputers: false, batchBytes: 250 * 1024 * 1024, batchFiles: 200 });
   assert.equal(RETENTION_DEFAULTS.delete, false);
   const kept = retentionSettings({ hostGuard: { cleanup: { mediaDays: 0 } }, attachments: { retentionDays: 3650 } });
   assert.deepEqual([kept.mediaDays, kept.attachmentDays, kept.delete], [0, 3650, false]);
@@ -38,4 +38,12 @@ test('w11647: a cap of 0 removes nothing, and one that cannot be read deletes no
   assert.deepEqual([s.batchBytes, s.batchFiles], [0, 0]);
   for (const bad of [{ batchMB: '50' }, { batchFiles: -1 }, { batchMB: 1.5 }]) assert.equal(retentionSettings({ retention: { delete: true, ...bad } } as never).delete, false, JSON.stringify(bad));
   assert.equal(retentionSettings({ retention: { delete: true } }).delete, true);
+});
+
+test('w11647: removing copies has a switch of its own, and only a real true is one', () => {
+  assert.equal(retentionSettings({ retention: { delete: true, deleteOnComputers: true } }).deleteCopies, false);
+  assert.deepEqual([retentionSettings({ retention: { deleteCopies: true } }).deleteCopies, retentionSettings({ retention: { deleteCopies: true } }).delete], [true, false]);
+  for (const bad of [{ deleteCopies: 'true' }, { deleteCopies: true, days: '30' }, { deleteCopies: true, batchMB: -1 }]) assert.equal(retentionSettings({ retention: bad as never }).deleteCopies, false);
+  assert.equal(normalizeSetting('retention.deleteCopies', 'true'), true);
+  assert.throws(() => normalizeSetting('retention.deleteCopies', 1));
 });
