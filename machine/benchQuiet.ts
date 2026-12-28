@@ -135,6 +135,8 @@ export interface QuietHolder {
   ticket: string;
   session?: string;
   ownerPid?: number;
+  /** w11662: the holder's own sandboxes, whose player slots its players run from (nightlyPlayers.ts). */
+  sandboxes?: string[];
   /** w10817: pause only these images (ciMemory.ts); unset, every build tool. */
   only?: RegExp;
   /** Why it pauses, and why it stops, for the log and the paused session's note; unset, a timed run's. */
@@ -211,7 +213,7 @@ export interface QuietPick {
  * BenchQuiet pauses other agents' heavy build tools (cargo/rustc/clippy/ffu*, subject to PAUSE_CAP_MS) during play tests.
  */
 export function nightlyQuietHolder(
-  tickets: readonly { ticket: string; what?: string; pid?: number; ownerPid?: number; session?: string; granted?: unknown; revoked?: unknown }[],
+  tickets: readonly { ticket: string; what?: string; pid?: number; ownerPid?: number; session?: string; sandbox?: string; granted?: unknown; revoked?: unknown }[],
   alive: (pid: number) => boolean = () => true,
 ): QuietHolder | undefined {
   const active = tickets.find((t) => !!t.granted && !t.revoked && /^nightly battery\b/i.test(t.what ?? '') && (!t.pid || alive(t.pid)));
@@ -220,6 +222,7 @@ export function nightlyQuietHolder(
     ticket: active.ticket,
     session: active.session,
     ownerPid: active.ownerPid ?? active.pid,
+    ...(active.sandbox ? { sandboxes: [active.sandbox] } : {}),
     why: `nightly e2e play tests (${active.what})`,
     over: 'nightly e2e play tests finished',
   };

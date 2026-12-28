@@ -271,6 +271,12 @@ test('unity slots: over the limit by processes started outside the gate, or RAM 
 // ---------------------------------------------------------------- the mailbox, the arbiter and the client, on disk
 
 function arbiter(t: { after: (fn: () => void) => void }, over: Partial<ArbiterDeps> & { procs?: () => Promise<Proc[]> } = {}) {
+  // Before tmpDir, as hooks run in the order they were added: the last look ends before its folder goes. One still writing a
+  // grant into the removed folder failed this file in CI (w11662).
+  t.after(async () => {
+    clearInterval(timer);
+    await slots.tick().catch(() => undefined);
+  });
   const dir = tmpDir('ff-slots-', t);
   const events: string[] = [];
   const dead = new Set<number>();
@@ -288,7 +294,6 @@ function arbiter(t: { after: (fn: () => void) => void }, over: Partial<ArbiterDe
   });
   // The daemon looks every few seconds; here every 10 ms, so a waiting client is answered.
   const timer = setInterval(() => void slots.tick().catch(() => undefined), 10);
-  t.after(() => clearInterval(timer));
   return { dir, slots, events, dead };
 }
 
@@ -447,8 +452,6 @@ test('unity slots: tells the orchestrator once when the machine stays over its l
 test('unity slots: the CLI: run waits, runs and releases; a second run waits for the first (real processes)', { timeout: 60_000 }, async (t) => {
   const { dir, slots } = arbiter(t, { limit: () => 1 });
   await slots.tick();
-  const timer = setInterval(() => void slots.tick(), 40);
-  t.after(() => clearInterval(timer));
   const script = path.join(import.meta.dirname, '..', 'machine', 'unitySlots.ts');
   const log = path.join(dir, 'order.log');
   const go = path.join(dir, 'go');
@@ -594,8 +597,6 @@ test('w1874: callerGone: Linux reads the parent live (reparented: gone); a Mac o
 test('w1874: a run records its session in the mailbox, read back by runsIn', async (t) => {
   const { dir, slots } = arbiter(t, { limit: () => 2 });
   await slots.tick();
-  const timer = setInterval(() => void slots.tick(), 40);
-  t.after(() => clearInterval(timer));
   const d = { dir, pid: process.pid, now: () => Date.now(), sleep: async (ms: number) => void (await settle(ms)), say: () => undefined };
   const h = await acquire(d, { count: 1, label: 'w1789 bench build A-dev', session: 'cc1272a4', pollMs: 20 });
   t.after(() => h.stop());
