@@ -41,6 +41,7 @@ function fakes(t: { after: (fn: () => void) => void }) {
   const refuses = new Set<Runtime>();
   let hold: Promise<void> | undefined;
   let release = () => {};
+  let hangAfterReply = false;
   const fake = (runtime: Runtime) => ({ prompt, options }: { prompt: AsyncIterable<any>; options: Record<string, any> }) => {
     const s: Start = { runtime, resume: options.resume, id: options.resume ?? `${runtime}-${starts.length + 1}`, read: [] };
     starts.push(s);
@@ -70,6 +71,7 @@ function fakes(t: { after: (fn: () => void) => void }) {
         }
         const live = text.split('end of the hand-off').at(-1)!.replace(/\n/g, ' ');
         yield { ...base(), type: 'assistant', message: { id: `m${++n}`, model, role: 'assistant', type: 'message', content: [{ type: 'text', text: `${runtime} answers: ${live}` }], usage, stop_reason: 'end_turn' } };
+        if (hangAfterReply) await new Promise(() => {});
         yield { ...result, subtype: 'success', is_error: false, result: 'ok' };
       }
     }
@@ -90,6 +92,7 @@ function fakes(t: { after: (fn: () => void) => void }) {
     refuses,
     last: () => starts.at(-1)!,
     holdTurns: () => void (hold = new Promise((r) => (release = r))),
+    hangAfterReply: (on: boolean) => void (hangAfterReply = on),
     letGo: () => {
       hold = undefined;
       release();
@@ -399,6 +402,27 @@ test('a message taken up from a hand-off is not handed over as unanswered again'
   await c.ask('And now?');
   assert.match(c.last().read[0].text, /Restart the beast computer/);
   assert.doesNotMatch(c.last().read[0].text, /\| NOT ANSWERED/);
+});
+
+test('a restart in the middle of the turn that took a message up does not hand it over again', async (t) => {
+  const c = setup(t);
+  await c.ask('Hello.');
+  c.refuses.add('claude');
+  c.say('Restart the beast computer.');
+  await c.idle();
+  c.refuses.delete('claude');
+  c.pick('agy');
+  c.hangAfterReply(true);
+  c.say('Status?');
+  await until('the reply', () => c.answered('Status?') > 0);
+  assert.equal(c.info().handOff, undefined);
+  c.hangAfterReply(false);
+  await c.restart();
+  await c.ask('Go on.');
+  c.pick('claude');
+  await c.ask('And now?');
+  assert.doesNotMatch(c.last().read[0].text.split('Restart the beast computer')[0], /\| NOT ANSWERED/);
+  assert.match(c.last().read[0].text, /Restart the beast computer/);
 });
 
 test("a third party's text nobody answered makes the turn that reads it in the hand-off a relayed one", async (t) => {

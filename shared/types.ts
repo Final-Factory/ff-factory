@@ -249,6 +249,8 @@ export interface SessionInfo {
    * its conversation there. `back`: it was on this side until `since` and the other side never answered, so that conversation may go on.
    */
   handOff?: { at: string; from: 'claude' | 'agy'; leaving?: string; back?: { id: string; since: string } };
+  /** w11755: the messages (uuids) the hand-off its conversation began with shows as not answered, until a turn ends well (HandOffStart.open). */
+  handOffOpen?: string[];
   /**
    * w9304: the conversation its last resume asked for that its runtime no longer has ("No conversation found with session
    * ID"), set by its process as it cleared sdkSessionId. `heal`: the portal starts it again in a fresh conversation with a

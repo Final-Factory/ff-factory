@@ -40,6 +40,7 @@ export function settleMove(info: SessionInfo, agy: boolean, share: boolean, now 
   const leaving = info.sdkSessionId;
   const owed = info.handOff;
   info.runtime = agy ? 'agy' : undefined;
+  info.handOffOpen = undefined;
   if (!agy && info.model && /^gemini/.test(info.model)) info.model = undefined;
   if (!share) {
     info.sdkSessionId = info.otherRuntimeSession;

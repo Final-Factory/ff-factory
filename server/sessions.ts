@@ -791,8 +791,6 @@ export class AgentSession implements SessionHandle {
   private relayedInTurn = false;
   /** w11755: the hand-off this process starts from holds a third party's text nobody answered: the turn that reads it is relayed. */
   private leadRelayed = false;
-  /** w11755: what the turn that reads the hand-off settles when it ends well (HandOffStart.open). */
-  private leadOpen: string[] = [];
   /** w11755: the older messages a new one stands for, by the new one's uuid (standIn). */
   private readonly standIns = new Map<string, string[]>();
   /** w11193: this process's results name the messages they answered, so one no result named was not answered. */
@@ -1209,13 +1207,13 @@ export class AgentSession implements SessionHandle {
     if (this.info.handOff) {
       this.info.sdkSessionId = undefined;
       this.meter = new ContextMeter();
-      this.leadOpen = [];
+      this.info.handOffOpen = undefined;
     }
     const lead = this.info.handOff ? this.handOff?.(this.info, new Set([...this.comingAgain, ...this.held.map((h) => h.uuid)])) : undefined;
     if (lead) {
       this.input.leadWith(lead);
       this.leadRelayed = !!lead.relayed;
-      this.leadOpen = lead.open ?? [];
+      if (lead.open?.length) this.update({ handOffOpen: lead.open });
       // A process started fresh begins its tally after this (launching is unset: nothing is resumed).
       this.leadChars = lead.text.length + lead.images.length * IMAGE_CHARS;
     }
@@ -1583,7 +1581,8 @@ export class AgentSession implements SessionHandle {
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).
         if (this.turnStarter && [...answered, ...passed].includes(this.turnStarter.uuid)) this.seatNext();
         const ok = m.subtype === 'success' && !m.is_error;
-        const settles = ok && !this.info.handOff ? this.leadOpen.splice(0) : [];
+        const settles = ok && !this.info.handOff ? (this.info.handOffOpen ?? []) : [];
+        if (settles.length) this.info.handOffOpen = undefined;
         this.store.append(id, {
           kind: 'result',
           ok,

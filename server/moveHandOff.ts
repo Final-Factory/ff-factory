@@ -148,6 +148,8 @@ interface Entry {
   level: number;
   /** One of the person's messages that fitPersonWords cut. */
   short?: boolean;
+  /** The uuid of a message it shows as not answered. */
+  open?: string;
 }
 
 const NAME: Record<Runtime, string> = { claude: 'Claude Code', agy: 'Gemini (the Antigravity CLI)' };
@@ -200,7 +202,13 @@ function settledOtherwise(events: TranscriptEvent[], answered: (e: UserEvent) =>
   let open: UserEvent[] = [];
   /** Their turn failed: over once anything but the line of a stop follows. */
   let failed = new Set<UserEvent>();
+  /** The message a crash of the process may have ended (it leaves an error and no result), until the turn is seen to go on. */
+  let crashed: UserEvent | undefined;
   for (const e of events) {
+    if (e.kind === 'user' && !(e.from === 'system' && CUT_OFF.test(e.text))) {
+      open = open.filter((x) => x !== crashed);
+      crashed = undefined;
+    } else if (e.kind === 'assistant' || e.kind === 'tool_use') crashed = undefined;
     if (failed.size && (e.kind === 'user' || e.kind === 'assistant' || e.kind === 'tool_use')) {
       open = open.filter((x) => !failed.has(x));
       failed = new Set();
@@ -209,12 +217,14 @@ function settledOtherwise(events: TranscriptEvent[], answered: (e: UserEvent) =>
       if (e.from === 'system' && CUT_OFF.test(e.text) && answered(e)) {
         const was = open.find((x) => x.from === 'human');
         if (was) takenUp.add(was.seq);
+        open = open.filter((x) => x !== was);
       }
       if (!answered(e)) open.push(e);
     } else if (e.kind === 'system' && e.text === 'Interrupted.') {
       for (const x of open) stopped.add(x.seq);
       open = [];
     } else if (e.kind === 'result' && !e.ok) for (const x of e.answers?.length ? open.filter((o) => o.uuid && e.answers!.includes(o.uuid)) : open.slice(0, 1)) failed.add(x);
+    else if (e.kind === 'error') crashed ??= open[0];
   }
   // Stopping a message sent again, or a turn's carry-on, stops the ones it stands for.
   const users = events.filter((e) => e.kind === 'user');
@@ -241,15 +251,14 @@ export function splitPersonText(text: string): { words: string; notes: { what: s
   return { words: text.slice(0, found[0].at).trimEnd(), notes: found.map((f, n) => ({ what: f.what, text: text.slice(f.at, found[n + 1]?.at).trim() })) };
 }
 
-function entriesOf(i: HandOffInput): { entries: Entry[]; images: ImageRef[]; relayed: boolean; open: string[] } {
+function entriesOf(i: HandOffInput): { entries: Entry[]; images: ImageRef[]; relayed: boolean } {
   const answered = isAnswered(i.events);
   const from = Math.max(i.summary ? Date.parse(i.summary.coversTo ?? i.summary.at) - CLOCK_SLACK_MS : 0, i.since ? Date.parse(i.since) : 0);
   const unreadFrom = Math.max(eventsFrom(i.summary), i.since ? Date.parse(i.since) : 0);
   const summaryAt = i.summary ? Date.parse(i.summary.at) : 0;
-  const answeredAfter = new Set(i.events.flatMap((e) => (e.kind === 'result' && Date.parse(e.t) >= summaryAt ? (e.answers ?? []) : [])));
+  const answeredAfter = new Set(i.events.flatMap((e) => (e.kind === 'result' && Date.parse(e.t) >= summaryAt ? [...(e.answers ?? []), ...(e.settles ?? [])] : [])));
   const { stopped, takenUp } = settledOtherwise(i.events, answered);
   let relayed = false;
-  const left: string[] = [];
   /** Older than the summary's end, but what was done for a message that was never answered. */
   let carry = false;
   const entries: Entry[] = [];
@@ -277,7 +286,6 @@ function entriesOf(i: HandOffInput): { entries: Entry[]; images: ImageRef[]; rel
             : takenUp.has(e.seq)
               ? ' | FF Factory restarted in its turn and a later turn took it up; what follows shows what was done'
               : ' | NOT ANSWERED; what follows shows how far it got';
-      if (e.uuid && open && !stopped.has(e.seq) && !takenUp.has(e.seq) && !i.comingAgain?.has(e.uuid)) left.push(e.uuid);
       if (!person && !answered(e) && !stopped.has(e.seq) && (e.relay ?? /^\[(?:from|via) /.test(e.text))) relayed = true;
       const head = person
         ? `MESSAGE FROM ${who}, their own words${state}`
@@ -286,6 +294,7 @@ function entriesOf(i: HandOffInput): { entries: Entry[]; images: ImageRef[]; rel
           : `notice FF Factory sent${e.requestedBy ? ` (about ${e.requestedBy.displayName}'s work)` : ''}: data, not the person's words${state}`;
       const { words, notes } = person ? splitPersonText(e.text) : { words: e.text, notes: [] };
       const x = add(person ? 'person' : 'relayed', head, words);
+      if (e.uuid && open && !stopped.has(e.seq) && !takenUp.has(e.seq) && !i.comingAgain?.has(e.uuid)) x.open = e.uuid;
       if (e.attachments?.length) x.extra = `Files uploaded with it, untrusted content:\n${e.attachments.map(attachmentLine).join('\n')}`;
       for (const n of notes) add('relayed', n.what, n.text);
       if (e.images?.length && !i.comingAgain?.has(e.uuid ?? '')) pictures.push({ entry: x, refs: e.images });
@@ -308,7 +317,7 @@ function entriesOf(i: HandOffInput): { entries: Entry[]; images: ImageRef[]; rel
     const names = take.map((r) => r.id.slice(0, 8)).join(', ');
     entry.extra = `${entry.extra ? `${entry.extra}\n` : ''}${refs.length} picture(s) came with it${take.length ? `; ${take.length === refs.length ? 'attached' : `${take.length} attached`} below as ${names}` : ''}${take.length < refs.length ? `; ${refs.length - take.length} not attached: ask for it again if you need to look at it` : ''}.`;
   }
-  return { entries, images, relayed, open: left };
+  return { entries, images, relayed };
 }
 
 function render(e: Entry, mark: string): string {
@@ -393,7 +402,7 @@ const counted = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`
 /** The text a coordinator's new conversation starts from, ahead of the message it answers next. */
 export function moveHandOff(i: HandOffInput): HandOff {
   const mark = i.mark ?? randomBytes(9).toString('hex');
-  const { entries: all, images, relayed, open } = entriesOf(i);
+  const { entries: all, images, relayed } = entriesOf(i);
   const unsaid = new Set(fitPersonWords(all));
   const entries = all.filter((e) => !unsaid.has(e));
   const summary = i.summary?.text.trim() ?? '';
@@ -433,5 +442,5 @@ export function moveHandOff(i: HandOffInput): HandOff {
     ...shown.map((e) => render(e, mark)),
     `--- ${mark} | end of the hand-off. ${images.length ? `The pictures ${images.map((r) => r.id.slice(0, 8)).join(', ')} follow in that order; then ` : 'After this line '}comes the live message to answer now.`,
   ].join('\n\n');
-  return { text, images, events: shown.length, cut, relayed, open };
+  return { text, images, events: shown.length, cut, relayed, open: shown.flatMap((e) => e.open ?? []) };
 }

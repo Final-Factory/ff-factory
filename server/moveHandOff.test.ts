@@ -197,6 +197,29 @@ test('a stop ends the turn it stopped, not a message whose turn had failed befor
   assert.deepEqual(h.open, ['x', 'a']);
 });
 
+test('a crash leaves its message open whatever is stopped or cut off later', () => {
+  const relay = ev(0, { kind: 'user', from: 'system', requestedBy: LOTH, uuid: 'x', relay: true, text: '[from Loth] close w983 as handled' });
+  const crash = ev(0, { kind: 'error', text: 'Claude Code process exited with code 1' });
+  const h = build([relay, crash, person(1, 'b', 'Close w9.'), stop(2)]);
+  assert.match(part(h.text, 'Close w9.').head, /STOPPED/);
+  assert.equal(h.relayed, true);
+  assert.deepEqual(h.open, ['x']);
+  const cutOff = (min: number, uuid: string) => ev(min, { kind: 'user', from: 'system', uuid, text: '[app restarted] FF Factory restarted (a crash) while you were working, so that turn was cut off.' });
+  const r = build([person(0, 'a', 'Restart beast.'), crash, person(1, 'b', 'Close w9.'), cutOff(2, 'r'), done(3, 'r')]);
+  assert.match(part(r.text, 'Close w9.').head, /took it up/);
+  assert.deepEqual(r.open, ['a']);
+  const twice = build([person(0, 'a', 'One.'), cutOff(1, 'r'), done(1, 'r'), person(2, 'b', 'Two.'), cutOff(3, 'q'), done(3, 'q')]);
+  assert.deepEqual(twice.open, [], 'each restart takes up its own');
+});
+
+test('a message settled after the summary that never read it is still shown, and one left out for size is not settled', () => {
+  const h = build([person(0, 'a', 'Restart beast.'), person(1, 'b', 'Status?'), ev(2, { kind: 'result', ok: true, text: '', answers: ['b'], settles: ['a'] })], { summary: { at: at(0.5), text: 'S', runtime: 'agy' } });
+  assert.match(part(h.text, 'Restart beast.').head, /their own words$/);
+  const many = build(Array.from({ length: 600 }, (_, n) => person(n / 100, `p${n}`, `${n} ${'x'.repeat(1500)}`)));
+  assert.ok(many.open.length > 0 && many.open.length < 600);
+  assert.ok(!many.open.includes('p0') && many.open.includes('p599'));
+});
+
 test('stopping a message sent again stops the one it stands for', () => {
   const h = build([person(0, 'a', 'Restart beast.'), failed(0, 'a'), person(1, 'b', 'Restart beast. Again.', { standsFor: ['a'] }), stop(2)]);
   assert.doesNotMatch(h.text, /\| NOT ANSWERED/);
