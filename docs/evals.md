@@ -45,9 +45,9 @@ sign-in at once, and a session's launch spec holds one. So the daemon asks the p
   players' text;
 - as the sign-in an agy run for that session's person would get now (their Account pool setting, holds and caps).
 
-It runs on a Windows machine whose read fence is enforced, and nowhere else: both sign-ins are in the run's folder while it goes,
+It runs on a Windows machine whose worker fence is on and whose read fence is enforced, and nowhere else: both sign-ins are in the run's folder while it goes,
 so no worker may be able to read that folder, and on Windows the run's processes end with the daemon. The daemon checks this
-before it asks the portal.
+before it asks the portal, and stops the run if either fence is turned off while it goes.
 
 It goes to the run on its stdin beside the Claude token and is masked in the output in every form it has: the vault's value,
 each file in it, and the tokens in those files. The portal logs each hand-out by account name. The run's folder, which holds the

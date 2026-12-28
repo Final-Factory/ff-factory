@@ -206,14 +206,26 @@ export interface EvalResult {
   id: string;
   script: string;
   code: number | null;
-  /** Why it ended, when not by itself: "cap", "time" or "caller". */
-  stopped?: 'cap' | 'time' | 'caller';
+  /** Why it ended, when not by itself: "cap", "time", "caller" or "fence" (this machine stopped keeping workers out of the run's folder). */
+  stopped?: 'cap' | 'time' | 'caller' | 'fence';
   stdout: string;
   stderr: string;
   json?: string;
   spend: EvalSpend;
   maxUsd: number;
   ms: number;
+}
+
+/**
+ * Why a machine may not hold moveTrial's sign-ins in a run's folder (EvalRunsDeps.signInRefusal). Windows only: there the run's
+ * processes end with the daemon (its kill-on-close job) and a kill takes the whole tree. The read fence alone is not enough:
+ * its labels stop a fenced (Low) worker only, and it still reads "on" after `worker_fence off`.
+ */
+export function signInRefusalOf(platform: string, workersFenced: boolean, readFenceOn: boolean): string | undefined {
+  if (platform !== 'win32') return 'it runs on Windows machines only (docs/evals.md)';
+  if (!workersFenced) return 'the worker fence is off on this machine, so a worker could read the sign-ins';
+  if (!readFenceOn) return "this machine's read fence is not enforced, so a worker could read the sign-ins";
+  return undefined;
 }
 
 /** What the route needs from the daemon. */
@@ -416,6 +428,8 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
     if (addSpend(spend, m) && spend.usd >= req.maxUsd) stop('cap');
   });
   const timer = setTimeout(() => stop('time'), d.maxRunMs ?? MAX_RUN_MS);
+  // Someone may turn a fence off while the sign-ins are on disk.
+  const fence = signIn ? setInterval(() => d.signInRefusal?.() && stop('fence'), 250) : undefined;
   const onAbort = () => stop('caller');
   signal?.addEventListener('abort', onAbort);
   const code = await new Promise<number | null>((resolve) => {
@@ -426,6 +440,7 @@ async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: stri
     child.on('exit', (c) => resolve(c));
   });
   clearTimeout(timer);
+  clearInterval(fence);
   signal?.removeEventListener('abort', onAbort);
   let json: string | undefined;
   try {

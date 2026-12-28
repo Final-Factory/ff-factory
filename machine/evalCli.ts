@@ -68,7 +68,7 @@ export function parseEvalArgs(argv: string[], read: (f: string) => string = (f) 
 export function spendLine(r: Pick<EvalResult, 'spend' | 'maxUsd' | 'ms' | 'stopped' | 'id'>): string {
   const s = r.spend;
   const k = (n: number) => `${Math.round(n / 1000)}k`;
-  const why = r.stopped === 'cap' ? ', stopped at its cap' : r.stopped === 'time' ? ', stopped at its time limit' : r.stopped === 'caller' ? ', stopped: the call was dropped' : '';
+  const why = r.stopped === 'cap' ? ', stopped at its cap' : r.stopped === 'time' ? ', stopped at its time limit' : r.stopped === 'fence' ? ', stopped: a fence was turned off on this machine' : r.stopped === 'caller' ? ', stopped: the call was dropped' : '';
   return `ff-eval: run ${r.id}: ${s.calls} model call(s), $${s.usd.toFixed(2)} of a $${r.maxUsd} cap, tokens in ${k(s.in)} out ${k(s.out)} cache read ${k(s.cr)} cache write ${k(s.cw)}, ${Math.round(r.ms / 1000)} s${why}; charged to your request`;
 }
 

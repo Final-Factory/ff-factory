@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DaemonRpc, RPC_ENV, RpcRefused, TOKEN_ENV, makeToken, type Caller } from './daemonRpc.ts';
-import { CEILING_USD, DEFAULT_MAX_USD, EVAL_BODY_LIMIT, credentialOf, evalEnv, evalRunsRpcHandlers, maskSecret, readEvalRequest, signInSecrets, type EvalResult } from './evalRuns.ts';
+import { CEILING_USD, DEFAULT_MAX_USD, EVAL_BODY_LIMIT, credentialOf, evalEnv, evalRunsRpcHandlers, maskSecret, readEvalRequest, signInRefusalOf, signInSecrets, type EvalResult } from './evalRuns.ts';
 import { exitCodeOf, parseEvalArgs } from './evalCli.ts';
 import { testChildEnv } from '../server/testChildEnv.ts';
 
@@ -120,6 +120,7 @@ if (mode === 'hang') setInterval(() => {}, 1000);
 const { CLAUDE_CODE_OAUTH_TOKEN: claude = '', FF_TRIAL_AGY_SIGNIN: google = '', FF_TRIAL_AGY: agy } = process.env;
 fs.writeFileSync(${JSON.stringify(path.join(obs, 'script.json'))}, JSON.stringify({ claude, google, agy, argv: process.argv.slice(2) }));
 fs.writeFileSync('scratch.txt', google);
+if (process.argv.includes('200000')) await new Promise((r) => setTimeout(r, 60000));
 const b64 = Object.values(JSON.parse(google).files)[0];
 const text = Buffer.from(b64, 'base64').toString('utf8');
 console.log(['KEPT', claude, google, b64, text, JSON.parse(text).token.refresh_token].join(' | '));
@@ -137,7 +138,7 @@ const googleSignIn = () => {
   return { refresh, file, bundle: JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': file } }) };
 };
 
-async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: number; credential?: string | null; agySignIn?: (caller: Caller, script: string) => Promise<string>; agyPath?: string; signInRefusal?: string | null; left?: string } = {}) {
+async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: number; credential?: string | null; agySignIn?: (caller: Caller, script: string) => Promise<string>; agyPath?: string; signInRefusal?: string | null | (() => string | undefined); left?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-eval-'));
   const obs = path.join(dir, 'obs');
   fs.mkdirSync(obs);
@@ -157,7 +158,7 @@ async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: nu
     env: testChildEnv({ CLAUDE_CODE_OAUTH_TOKEN: secret, ANTHROPIC_API_KEY: secret }),
     ...(o.maxRunMs ? { maxRunMs: o.maxRunMs } : {}),
     ...(o.agySignIn ? { agySignIn: o.agySignIn } : {}),
-    ...(o.signInRefusal === null ? {} : { signInRefusal: () => o.signInRefusal ?? undefined }),
+    ...(o.signInRefusal === null ? {} : { signInRefusal: () => (typeof o.signInRefusal === 'function' ? o.signInRefusal() : (o.signInRefusal ?? undefined)) }),
     agyPath: () => o.agyPath,
   });
   const key = randomBytes(32);
@@ -328,6 +329,26 @@ test('w11759: a machine where a worker could read the run folder is refused befo
   for (const h of [open, silent]) assert.ok(!fs.existsSync(path.join(h.obs, 'start.json')));
   // The other evals hold no Google sign-in and run as before.
   assert.equal((await open.cli(['promptEval', '--model', 'ok'])).code, 0);
+});
+
+test('w11759: only a Windows machine with both fences on may hold the sign-ins', () => {
+  assert.equal(signInRefusalOf('win32', true, true), undefined);
+  // `worker_fence off` leaves the read fence saying on, and its labels stop no unfenced worker.
+  assert.match(signInRefusalOf('win32', false, true)!, /worker fence is off/);
+  assert.match(signInRefusalOf('win32', true, false)!, /read fence is not enforced/);
+  for (const p of ['darwin', 'linux']) assert.match(signInRefusalOf(p, true, true)!, /Windows machines only/);
+});
+
+test('w11759: a fence turned off in the middle of a trial ends it and removes its folder', async (t) => {
+  let off = false;
+  const h = await harness(t, { agyPath: '/tools/agy', agySignIn: async () => googleSignIn().bundle, signInRefusal: () => (off ? 'the read fence is not enforced' : undefined) });
+  const run = h.handlers['eval/run']({ session: 'worker-1' }, { script: 'moveTrial', args: ['--long', '200000'] }) as Promise<EvalResult>;
+  for (let i = 0; i < 400 && !fs.existsSync(path.join(h.obs, 'script.json')); i++) await new Promise((r) => setTimeout(r, 50));
+  off = true;
+  const r = await run;
+  assert.equal(r.stopped, 'fence');
+  assert.equal(exitCodeOf(r), 2);
+  assert.deepEqual(fs.readdirSync(h.runs), []);
 });
 
 test('w11759: what a stopped daemon left is removed when the daemon starts, with no run asked for', async (t) => {
