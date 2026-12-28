@@ -89,13 +89,13 @@ for (const mode of MODES) test(`w6077: a thread that ends answers its programs -
   }
 });
 
-/** Whether the program still runs. On Linux an ended child of the dead thread stays a zombie (state Z): nobody reaps it. */
+/** Whether the program still runs. On Linux an ended child of the dead thread stays a zombie (state Z) until it is reaped (X for a moment). */
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
     if (process.platform === 'linux') {
       try {
-        return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'));
+        return !/^\d+ \(.*\) [ZX]/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'));
       } catch {
         return false;
       }

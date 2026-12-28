@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RETIRED_HELD, lightCapConfigError, lightCapOf, type LightCapMode } from './lightCap.ts';
+import { RETIRED_HELD, lightCapConfigError, lightCapOf, lightPlacedOf, type LightCapMode } from './lightCap.ts';
 import { SWEEP_WAITS, splitFolderState } from '../shared/folderState.ts';
 import { LIGHT_DIR, LightFolders, bareRemote, isLightId, isNetworkRemote, lightName, looseFiles, onlyHere, processesIn, reposIn, scanRepos, unsavedWork, type GitRun } from '../machine/lightFolders.ts';
 import { limitDownload } from './gitLimits.ts';
@@ -995,14 +995,14 @@ test('w7787: a worker the light sweep released (no branch) whose work is over re
 // ---------------------------------------------------------------- the limit per computer (w10659)
 
 test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer can have its own limit or mode, and an unknown value deletes nothing', () => {
-  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'on', loose: 'on' });
-  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'on', loose: 'on' });
-  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'on', loose: 'on' });
-  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8, early: 'on', loose: 'on' });
-  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4, early: 'on', loose: 'on' }, 'a derived limit has a floor');
-  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2, early: 'on', loose: 'on' }, 'an explicit one does not');
+  assert.deepEqual(lightCapOf(undefined, 'lothdesktop', 20), { mode: 'on', cap: 20, early: 'on', loose: 'on', placed: 'warn' });
+  assert.deepEqual(lightCapOf({ machines: { LothDesktop: 12 } }, 'lothdesktop', 20), { mode: 'on', cap: 12, early: 'on', loose: 'on', placed: 'warn' });
+  assert.deepEqual(lightCapOf({ machines: { lothdesktop: 'off' } }, 'lothdesktop', 20), { mode: 'off', cap: 20, early: 'on', loose: 'on', placed: 'warn' });
+  assert.deepEqual(lightCapOf({ default: 'warn', machines: { m5: 'on' } }, 'beast', 8), { mode: 'warn', cap: 8, early: 'on', loose: 'on', placed: 'warn' });
+  assert.deepEqual(lightCapOf(undefined, 'pc', 1), { mode: 'on', cap: 4, early: 'on', loose: 'on', placed: 'warn' }, 'a derived limit has a floor');
+  assert.deepEqual(lightCapOf({ machines: { pc: 2 } }, 'pc', 1), { mode: 'on', cap: 2, early: 'on', loose: 'on', placed: 'warn' }, 'an explicit one does not');
   for (const bad of ['on', { default: 'yes' }, { machines: { beast: 0 } }]) assert.equal(lightCapOf(bad, 'beast', 8).mode, 'warn');
-  assert.deepEqual(lightCapOf({ early: 'on', machines: { pc: 9 } }, 'pc', 20), { mode: 'on', cap: 9, early: 'on', loose: 'on' });
+  assert.deepEqual(lightCapOf({ early: 'on', machines: { pc: 9 } }, 'pc', 20), { mode: 'on', cap: 9, early: 'on', loose: 'on', placed: 'warn' });
   assert.equal(lightCapOf({ early: 'yes' }, 'pc', 20).early, 'warn');
   assert.deepEqual([lightCapOf({ early: 'warn' }, 'lothdesktop', 20).early, lightCapOf({ early: { m3: 'on' } }, 'LothDesktop', 20).early, lightCapOf({ loose: 'off' }, 'm3', 7).early], ['warn', 'on', 'on'], 'on by default; a setting wins');
   assert.equal(lightCapConfigError({ early: 'off' }), undefined);
@@ -1011,6 +1011,10 @@ test('w10659: the limit is the computer\'s agent cap, on everywhere; a computer 
   assert.deepEqual([lightCapOf(first, 'pc', 20), lightCapOf(first, 'beast', 20), lightCapOf(first, 'm3', 20)].map((l) => [l.early, l.loose]), [['on', 'off'], ['warn', 'on'], ['warn', 'on']], 'one computer goes first');
   assert.match(lightCapConfigError({ loose: { pc: 1 } }) ?? '', /loose must be/);
   assert.match(lightCapConfigError({ early: true }) ?? '', /early must be/);
+  // w11526: nothing is deleted for where a folder's repositories are until somebody says so, and a value the portal does not know deletes nothing.
+  for (const placed of ['off', 'warn', 'on', { default: 'warn', m3: 'on' }]) assert.equal(lightCapConfigError({ placed }), undefined);
+  assert.match(lightCapConfigError({ placed: { m3: true } }) ?? '', /placed must be/);
+  assert.deepEqual([undefined, {}, { placed: 'yes' }, { placed: { M3: 'on' } }, { placed: { beast: 'on' } }, { placed: { default: 'on', m3: 'off' } }].map((c) => lightPlacedOf(c, 'm3')), ['warn', 'warn', 'warn', 'on', 'warn', 'off']);
   assert.equal(lightCapConfigError({ default: 'on', machines: { lothdesktop: 20, m5: 'off' } }), undefined);
   for (const bad of ['on', [], { cap: 3 }, { default: 3 }, { machines: { m5: 0 } }, { machines: { m5: 1.5 } }]) assert.ok(lightCapConfigError(bad));
 });
