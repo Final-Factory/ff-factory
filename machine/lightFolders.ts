@@ -1576,7 +1576,7 @@ export class LightFolders {
   async make(id: string): Promise<string> {
     if (!this.o.fenced) return this.create(id);
     const p = this.mayMake(id);
-    if (fs.existsSync(p)) return this.wasMade(id, p, true);
+    if (await fs.promises.stat(p).catch(() => undefined)) return this.wasMade(id, p, true);
     if (!(await fencedFiles([{ op: 'dir', path: p }], 60_000))) return this.create(id);
     this.mayMake(id); // a delete of this number may have begun meanwhile
     return this.wasMade(id, p, false);
