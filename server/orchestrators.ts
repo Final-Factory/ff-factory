@@ -95,6 +95,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
+import { allowed, allowsRefusal, answered, cardCovers, cardRevokes, cardWords, didIt, holdsBack, needKey, revokes, TAKES_WHOLE, touches, unsays, withoutAllows } from '../shared/cardGrant.ts';
 import type { GamePr, GamePrReader } from './gameReviewMerge.ts';
 import { askedIn, changeOf, clearedToChange, DECLARABLE, type DeclaredKind, HAND_UP, type Known, mergeVerdict, recordOther, recordReview, reviewLine, reviewOf, reviewOfWork, wordsAskFor } from './gameReview.ts';
 import { GAME_ASK, type GameMergeAnswer, heldForGame, HOLD_WHY } from '../shared/gameHold.ts';
@@ -116,7 +117,7 @@ import {
 } from '../shared/crossChatAsk.ts';
 import { aboutProblem, answersProblem, cardClarityProblem, cardReviewProblem, pointerQuestionProblem } from '../shared/cardContext.ts';
 import type { CardCritic } from './cardCritic.ts';
-import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, parseReaction, REPLY_MARK, replyText, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
+import { answerExcerpt, answeredText, ANSWERS_MAX, excerptOf, isEmoji, PERSON_MESSAGE_CHARS, reactionRemovedText, reactionsByMessage, reactionText, parseReaction, REPLY_MARK, replyText, SENT_MARK, sentText, splitReply, splitSent, type Answered, type Quoted } from '../shared/replies.ts';
 import { grantCovers, grantKey, grantWords, GRANT_MS, isNo, isYes, PROPOSAL_MAX_AGE_MS, proposalText, type GateNeed, type ReactionGrant } from '../shared/reactionGrant.ts';
 import { NOTICE_TAG, parseNotice } from '../shared/notices.ts';
 import { MD_IMAGE } from '../shared/imagePaths.ts';
@@ -126,7 +127,7 @@ import { visualAskCheck } from './visualAsk.ts';
 import { notesSettle, personNotes, relatedRequests, settledRefusal } from './priorDecisions.ts';
 import { declineHold, declineLine, declineMatches, declineNotes, type Decline } from './declines.ts';
 import { CardReviews, CARD_REVIEW_TAG, type ReviewInput } from './cardReview.ts';
-import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, quotedCard, sentenceOf, sameCardText, sameSubject, sharesSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
+import { askedAgain, gatedTexts, gateProblem, noAnswer, plainReply, quotedCard, sentenceOf, sameCardText, sameQuestion, sameSubject, sharesSubject, verbatimParts, whichAsked, wholeSentences } from './cardGates.ts';
 import { allCards, approvalKey, cardReviewMode, copiesOf, flagHeld, flagKey, holding, openCards, questionKey, sameWait, standingCard } from '../shared/cardReview.ts';
 import { alreadySent, asksSame, block as needsYouBlock, howToAnswer, matchedAsk, needsYouDigestText, needsYouRecord, needsYouText, whoOf, workersNamedBy, type NeedsYouWait } from './needsYou.ts';
 import { asksANoteAnswers, asksAnsweredBy, asksWhatItAsks, onlyAsksBack, openAsksOf, sameAsk, WAIT_LINE_CHARS } from '../shared/waitSummary.ts';
@@ -335,7 +336,24 @@ const GATE_STATUSES: ReadonlySet<WorkItem['status']> = new Set(['blocked', 'ques
  */
 class GateRefused extends Error {}
 
+/** How long a click on a question also answers the same one asked again (w11794): facts beside it move on. */
+const ASKED_AGAIN_MS = 30 * 60_000;
+
 /** One turn's filings (w1867): when it started, what started it, how many, and what they were about. */
+/** Words of the person's after a card answer (w11794): `about` the card or question they answer, `gives` what that answer allows, `could` what any answer of that card did. */
+interface LaterWords {
+  said: string;
+  about?: string;
+  gives?: GateNeed;
+  could?: GateNeed[];
+  /** Typed in answer to another card, rather than one of its answers chosen: read as strictly as any message. */
+  typed?: boolean;
+  /** What a message that answers no card replies to. */
+  to?: string;
+  /** Written in the person's other orchestrator chat. */
+  elsewhere?: boolean;
+}
+
 interface TurnFilings {
   id: string;
   at: string;
@@ -1081,6 +1099,8 @@ export class PermissionAnswerRefused extends Error {
 export const DECISION_WORDS_HOURS = 72;
 type PersonEvent = Extract<TranscriptEvent, { kind: 'user' }>;
 export const DECISION_WORDS_MIN = 4;
+/** w11794: how long what a card answer did is remembered: well past the answer's own life (GRANT_MS). */
+const CARD_USED_MS = 72 * 3_600_000;
 /** w11623: where a refused quote was found, too long ago to pass. */
 const tooOld = (n: string, at: string) => `in a message of ${n}'s own of ${at.slice(0, 16).replace('T', ' ')} UTC, older than the ${DECISION_WORDS_HOURS} hours one counts for (found, but too old: ask them again)`;
 const wordCount = (quoted: string) => quoted.replace(/^["'\s]+|["'\s.,;!]+$/g, '').split(/\s+/).filter(Boolean).length;
@@ -1464,6 +1484,70 @@ export class Orchestrators {
     return cards.length || since === undefined ? cards : [{ since, asks: askedOn(w) }];
   }
 
+  private clickKey = (w: WorkItem, asked: string) => `answer ${w.id} ${asked.replace(/\s+/g, ' ').trim().toLowerCase()}`;
+
+  /** w11794: whether a click on `asked` of `w` at `at`, or a later one, was recorded as its answer already. */
+  private clickUsed(chat: SessionHandle, w: WorkItem, asked: string, at: string): boolean {
+    const key = this.clickKey(w, asked);
+    return !!chat.info.cardUsed?.some((u) => u.key === key && Date.parse(u.at) >= Date.parse(at));
+  }
+
+  private useClick(chat: SessionHandle, w: WorkItem, c: { asked: string; at: string }) {
+    if (this.clickUsed(chat, w, c.asked, c.at)) return;
+    const key = this.clickKey(w, c.asked);
+    const now = this.now().getTime();
+    chat.info.cardUsed = [...(chat.info.cardUsed ?? []).filter((u) => u.key !== key && now - Date.parse(u.at) < CARD_USED_MS), { key, at: c.at }];
+    this.store.putSession(chat.info);
+  }
+
+  /**
+   * w11794: the person's own click on a question of `w` that this note records, though a relayed message opened this turn or the
+   * turn it came in has ended: the newest click per question in the last GRANT_MS, not recorded yet, whose answer the note
+   * carries. `other`: they clicked something this note does not say. Only for a note alone: a close or a priority needs its own words.
+   */
+  private clickFor(chat: SessionHandle, owner: Requester, w: WorkItem, input: UpdateInput): { at: string; message: string; answer: string } | { other: string } | undefined {
+    const note = input.note?.trim();
+    const alone = new Set(['id', 'note', 'answers_question', 'words']);
+    if (!note || Object.entries(input).some(([k, v]) => v !== undefined && v !== false && !alone.has(k)) || !this.openFor(w).length) return undefined;
+    const flat = (s: string) => (s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
+    const seen = new Set<string>();
+    const others: string[] = [];
+    /** What they typed after it, newest first. */
+    const typed: string[] = [];
+    const from = this.now().getTime() - GRANT_MS;
+    const chats = [chat, ...this.chatsOf(owner.userId).filter((x) => x.info.id !== chat.info.id)];
+    // Their no marks in either chat, each with the text of the message it is on.
+    const nos = chats.flatMap((x) => (x.info.cardUsed ?? []).flatMap((u) => {
+      const e = /^no \d+$/.test(u.key) ? this.store.eventAt(x.info.id, Number(u.key.slice(3))) : undefined;
+      return /^no \d+$/.test(u.key) ? [{ at: Date.parse(u.at), on: e && 'text' in e && typeof e.text === 'string' ? e.text : '' }] : [];
+    }));
+    const messages = chats.flatMap((x) => [...this.store.personMessagesBack(x.info.id, from)].map((e) => ({ e, x })));
+    for (const { e, x } of messages.sort((a, b) => Date.parse(b.e.t) - Date.parse(a.e.t) || Number(b.x !== chat) - Number(a.x !== chat))) {
+      if (e.standsFor?.length || e.relay || !e.requestedBy || !same(e.requestedBy.userId, owner.userId)) continue;
+      const said = personPart(e.text).trim();
+      const c = clicked(said);
+      if (!c) {
+        const card = this.cardUnder(x.info.id, e, said);
+        const held = holdsBack(card ? card.ask.question : this.repliedTo(x.info.id, e), said);
+        // An answer to another card is about that card, unless it names this request or this question's subject.
+        typed.push(held ? 'no' : card && answered(card.ask, said) !== undefined ? `${card.ask.question}\n${TAKES_WHOLE.test(said) ? 'no' : said}` : said);
+        continue;
+      }
+      if (c.id !== w.id || seen.has(flat(c.asked))) continue;
+      seen.add(flat(c.asked));
+      if (x !== chat) continue;
+      // Words of theirs after the click that may take it back: what they say now is for the orchestrator to read and quote.
+      const labels = this.openFor(w).flatMap((o) => o.asks.flatMap((a) => (a.options ?? []).map((q) => q.label))).join(' ');
+      if (typed.some((s) => unsays(s, w.id, `${c.asked} ${labels}`))) continue;
+      const names = new RegExp(`\\b${w.id}\\b`, 'i');
+      if (nos.some((n) => n.at >= Date.parse(e.t) && (!/\bw\d+\b/i.test(n.on) || names.test(n.on) || holdsBack(n.on, 'yes')))) continue;
+      if (this.clickUsed(chat, w, c.asked, e.t)) continue;
+      if (flat(c.answer) && ` ${flat(note)} `.includes(` ${flat(c.answer)} `)) return { at: e.t, message: e.text, answer: c.answer };
+      others.push(`"${clip(c.answer, 80)}"`);
+    }
+    return others.length ? { other: others.join(' and ') } : undefined;
+  }
+
   /** Which card a person's message answered, and with what (w11569), by request and the message's time: the last 500. */
   private readonly answeredWith = new Map<string, { key: string; said: string }[]>();
 
@@ -1472,22 +1556,24 @@ export class Orchestrators {
    * makes of it. Typed words go to the one question they had by then; of several, to the one their words, else the note, are
    * about, and a bare "yes" to the one shown. Undefined `on`: none, or it is not clear which, and `why` says what to do.
    */
-  private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean; spent?: () => void } {
+  private answersWhich(w: WorkItem, who: string, note: string, heard: readonly { text: string; at: string }[], words: string | undefined, earlier: boolean, usedBy: (asked: string, at: string) => boolean): { on?: OpenFor; answer?: string; question?: number; also?: string; why?: string; stale?: boolean; spent?: () => void; click?: { asked: string; at: string } } {
     const open = this.openFor(w);
     const had = (o: OpenFor, at: string) => (earlier ? o.since < Date.parse(at) : o.since <= Date.parse(at));
     const said = heard.map((m) => ({ ...m, raw: m.text, text: personPart(m.text).trim(), click: clicked(personPart(m.text)) }));
     const typed = said.filter((m) => !m.click);
-    const hits = new Map<string, { on: OpenFor; answer: string; asked: string; question?: number }>();
+    const hits = new Map<string, { on: OpenFor; answer: string; asked: string; question?: number; click: { asked: string; at: string } }>();
     for (const m of said) {
       const c = m.click;
       if (c?.id !== w.id) continue;
-      const on = open.find((o) => had(o, m.at) && clickedOn(c.asked, !o.r || o.r === w.needsYou ? w : { ...w, question: undefined, flag: undefined, needsYou: o.r }));
+      // w11794: or a click on the same question's earlier card, unless it answered that one already.
+      const before = (o: OpenFor) => !!o.r?.earlierSince && Date.parse(o.r.earlierSince) < Date.parse(m.at) && this.now().getTime() - Date.parse(m.at) < ASKED_AGAIN_MS && !usedBy(c.asked, m.at);
+      const on = open.find((o) => (had(o, m.at) || before(o)) && clickedOn(c.asked, !o.r || o.r === w.needsYou ? w : { ...w, question: undefined, flag: undefined, needsYou: o.r }));
       if (!on) continue;
       const n = (on.r?.asks?.length ?? 0) > 1 ? on.r!.asks!.findIndex((a) => quotes(c.asked, a.question)) : -1;
       // The part of the card this click answered is recorded already.
       if (n >= 0 && on.r!.answeredAsks?.includes(n)) continue;
       // Clicked again, the last one counts.
-      hits.set(`${open.indexOf(on)}:${n}`, { on, answer: c.answer, asked: c.asked, ...(n >= 0 ? { question: n + 1 } : {}) });
+      hits.set(`${open.indexOf(on)}:${n}`, { on, answer: c.answer, asked: c.asked, click: { asked: c.asked, at: m.at }, ...(n >= 0 ? { question: n + 1 } : {}) });
     }
     const flat = (s: string) => (s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
     const clicks = [...hits.values()];
@@ -2184,7 +2270,7 @@ export class Orchestrators {
     const missing = works.filter((w) => v.missing.includes(w.id));
     for (const w of missing) {
       if (!isOpen(w) || w.approval?.state === 'declined' || w.approval?.state === 'pending') continue;
-      w.approval = { state: 'pending', why: `${HOLD_WHY}${ref} changes the game (${v.files.slice(0, 3).join(', ')}${v.files.length > 3 ? ` and ${v.files.length - 3} more files` : ''}), and it started as ${w.gameReview!.kind}: ${w.gameReview!.why}` };
+      w.approval = { state: 'pending', why: `${HOLD_WHY}${ref} changes the game (${v.files.slice(0, 3).join(', ')}${v.files.length > 3 ? ` and ${v.files.length - 3} more files` : ''}), and it started as ${w.gameReview!.kind}: ${w.gameReview!.why}`, at: this.now().toISOString() };
       w.gameReview = { ...w.gameReview!, merge: { ref, head: pr.head, at: this.now().toISOString(), files: v.files.slice(0, 20) } };
       this.stamp(w, `game review: ${ref} is not merged until a reviewer approves its change to the game: ${v.why} (w11793)`);
       this.store.putWork(w);
@@ -2522,7 +2608,12 @@ export class Orchestrators {
     const shown = !!was?.standing && !was.answered && was.worker === r.worker && (was.shown || !was.held) && sameCardText(r, was);
     // An answer they gave between the two asks is still their answer.
     const since = shown ? askedSince(w) : undefined;
-    w.needsYou = { ...r, standing: true, ...(shown ? { shown, ...(was!.foldedInto ? { foldedInto: was!.foldedInto } : {}) } : {}), ...(since && Number.isFinite(since) ? { since: new Date(since).toISOString() } : {}) };
+    // w11794: nor is a click on the card this one replaces lost, when this one asks the very same in other words around it. One a
+    // person answered is done with; one its worker took back itself is not.
+    const open = !!was?.standing && !was.sharedWith && was.worker !== undefined && was.worker === r.worker && was.key !== undefined && (!was.answered || was.answered.by === `worker ${was.worker}`);
+    const first = open && !w.needsYouMore?.some((x) => x.at === was!.at && x.worker === was!.worker) && sameQuestion(r, was!) ? (was!.answered ? (was!.held ? NaN : Date.parse(was!.since ?? was!.at)) : askedSince(w)!) : NaN;
+    const earlierSince = Number.isFinite(first) ? (was!.earlierSince ?? new Date(first).toISOString()) : open && sameQuestion(r, was!) ? was!.earlierSince : undefined;
+    w.needsYou = { ...r, standing: true, ...(shown ? { shown, ...(was!.foldedInto ? { foldedInto: was!.foldedInto } : {}) } : {}), ...(since && Number.isFinite(since) ? { since: new Date(since).toISOString() } : {}), ...(earlierSince ? { earlierSince } : {}) };
     // w2867: kept as sent without a message when the person already has the question (told says how).
     this.stamp(w, told ? `[needs you] kept for ${r.who.join(', ')}, not sent: ${told}` : `[needs you]${r.digest ? ' (digest)' : ''} ${cardReviewMode(this.d.cfg.cardReview) === 'on' ? `raised for ${r.who.join(', ')}` : `sent to ${r.who.join(', ')}'s orchestrator`}: ${clip(r.question.replace(/\s+/g, ' '), 160)}`);
     this.store.putWork(w);
@@ -2710,7 +2801,7 @@ It is for your part of the work, not an answer to another worker's question.`;
       const ids = mine.map((x) => x.id).join(' and ');
       const what = to !== asker ? `worker ${asker} asked before ${ids} moved to you` : 'you waited on';
       const where = mine.length > 1 ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids}: it answers it on all of them` : mine[0] !== w ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids} as well: it answers it there` : '';
-      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}"${(r.asks ?? []).map((a) => `\n${a.question === r.question ? '' : `"${clip(a.question, 600)}" `}with the answers ${a.options.map((o) => `"${o.label}"${o.description ? ` (${clip(o.description, 300)})` : ''}`).join(' or ')}`).join('')}. An answer means what it meant there, not in your own wording. If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
+      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.earlierSince ? ' They may have clicked it on your card before this one, which asked the same with other words around it: if a fact you gave changed since, ask again and say what changed.' : ''}${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}"${(r.asks ?? []).map((a) => `\n${a.question === r.question ? '' : `"${clip(a.question, 600)}" `}with the answers ${a.options.map((o) => `"${o.label}"${o.description ? ` (${clip(o.description, 300)})` : ''}`).join(' or ')}`).join('')}. An answer means what it meant there, not in your own wording. If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
     };
     // The other workers (not `w`'s), each resumed with the answer tagged with a request it holds; what became of each is said.
     const others = (): string => {
@@ -4912,8 +5003,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       const turn = this.reactionTurn(chat, { verb: input.approve ? 'approve' : 'decline', refs: [w.id] }, input.words);
       if (!turn.own) throw new GateRefused(`only ${owner.displayName}, in their own words, approves or declines ${w.id}${turn.hint}. A decision of theirs that waits for a fact ("once #1314 merges") is recorded with update_work when, in their turn`);
       const done = input.approve ? this.approveIntake(w.id, owner) : this.declineIntake(w.id, owner, input.note);
+      turn.use();
       if (turn.words) {
-        turn.use();
         this.stamp(done, `${owner.displayName}'s own answer: ${turn.words}`);
         this.store.putWork(done);
       }
@@ -4955,9 +5046,13 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     // What the person asks now is what the dispatcher acts on: it counts as theirs only when said in their own turn, and
     // in a turn a relayed message joined only with their words quoted (w5507).
-    const mine = this.turnOwnWords(chat, input.words);
-    const theirs = mine.own;
+    const mine: ReturnType<Orchestrators['turnOwnWords']> = this.turnOwnWords(chat, input.words);
     const what: string[] = [];
+    // w11794: their click on this very question, whichever turn it arrived in, is their own answer without any words.
+    const click = mine.own ? undefined : this.clickFor(chat, owner, w, input);
+    if (click && 'other' in click) what.push(`${owner.displayName} clicked ${click.other} on it: record that with a note of exactly the answer clicked`);
+    else if (click) Object.assign(mine, { own: true, earlier: true, at: click.at, message: click.message, words: `"${clip(click.answer, 300)}" (${owner.displayName}'s click on its card, ${click.at.slice(0, 16).replace('T', ' ')} UTC)` });
+    const theirs = mine.own;
     // w11569: their words answer the question they are about, and only when they came after its person had it. A click says so
     // itself, and its answer or an earlier message's words are the answer, never this note's account of them. A note that
     // answers nothing is kept as theirs all the same.
@@ -4971,7 +5066,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       what.push(why);
     };
     if (note && mine.own && this.openFor(w).length) {
-      const to = heard.length ? this.answersWhich(w, owner.displayName, note, heard, input.words, !!mine.earlier) : { stale: askedSince(w) === Infinity };
+      const to = heard.length ? this.answersWhich(w, owner.displayName, note, heard, input.words, !!mine.earlier, (asked, at) => this.clickUsed(chat, w, asked, at)) : { stale: askedSince(w) === Infinity };
       // Read before the card moves to the front: an escalated error is held by the card there.
       flagWaits = !!to.on?.r && flagHeld(w);
       this.bring(w, to.on?.r);
@@ -4979,7 +5074,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         note = to.answer;
         if (to.question) input.answers_question = to.question;
         if (to.also) what.push(to.also);
-      } else if (to.why) refuse(to.why);
+      } else if (to.why || (click && 'answer' in click)) refuse(to.why ?? `${owner.displayName}'s click answers no question open here now`);
       else if (mine.earlier) {
         const theirs = personPart(mine.message!).trim();
         if (to.stale) refuse(`the words quoted are from before ${owner.displayName} had the question, so they do not answer it`);
@@ -4993,6 +5088,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         else refuse(`${askedSince(w) === Infinity ? 'a question on it is still being checked and' : 'the question on it came after their message:'} ${owner.displayName} has not seen it, so this note does not answer it (if they did, quote their own whole sentences about it in words)`);
       }
       if (mine.own) to.spent?.();
+      if (mine.own && to.click) this.useClick(chat, w, to.click);
     }
     this.markAsked(w, mine);
     // w11674: a hold's words are its own ask (holdAsked).
@@ -5101,18 +5197,22 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       // w10341: only theirs, in a turn they started or by their click. The orchestrator's own cancel (to file it again with
       // its attachments, w10339) is no decision of theirs, and kept as one it held the refile and nine sibling requests.
       if (input.close === 'cancelled' && note?.trim()) {
-        if ((chat.turnFrom ?? chat.lastFrom) === 'human' || this.reactionTurn(chat, { verb: 'close_cancelled', refs: [w.id] }, input.words).own)
+        const turn = this.reactionTurn(chat, { verb: 'close_cancelled', refs: [w.id] }, input.words);
+        if ((chat.turnFrom ?? chat.lastFrom) === 'human' || turn.own) {
+          turn.use();
           this.recordDecline({ what: w.title, from: w.id, words: note.trim(), by: owner.displayName, userId: owner.userId, at: this.now().toISOString(), via: 'cancel', own: true });
-        else what.push(`not kept as ${owner.displayName}'s decline, since no message of theirs started this turn (w10341; if they did decide against it, record_decline with their words)`);
+        } else what.push(`not kept as ${owner.displayName}'s decline, since no message of theirs started this turn (w10341; if they did decide against it, record_decline with their words)`);
       }
     }
-    this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${this.ownWords(chat, note)})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
+    const said = click && 'answer' in click ? `"${clip(click.answer, 400)}"` : this.ownWords(chat, note);
+    this.stamp(w, `${owner.displayName}${forOwner ? ` (an owner, on ${names(w.requesters)}'s request, in their own words: ${said})` : ''}: ${what.join('; ')}${w.humanAsked ? '' : ' (not in a turn of theirs)'}`);
     // w11569: with one question answered, the one kept behind it is before its people again.
     this.promoteCard(w);
-    const freed = input.close ? '' : this.askedLater(chat, owner, w, input.words ?? (w.humanAsked ? note : undefined));
+    // A click names a choice an agent wrote: recording one outside their own turn asks for no game change (w11794).
+    const freed = input.close ? '' : this.askedLater(chat, owner, w, input.words ?? (w.humanAsked && !click ? note : undefined));
     this.store.putWork(w);
     if (freed) this.dispatchOrGather(w, 'work_request', owner, requestNotice(w, this.blockingOverlaps(w)));
-    if (forOwner) this.tellOwnersOfAct(w, owner, answering ? `answered the question on it: ${clip(firstLine(note ?? ''), 200)}` : `changed its ${what.join('; ')}`, this.ownWords(chat, note));
+    if (forOwner) this.tellOwnersOfAct(w, owner, answering ? `answered the question on it: ${clip(firstLine(note ?? ''), 200)}` : `changed its ${what.join('; ')}`, said);
     // The others it is for hear that it closed.
     const others = w.requesters.filter((r) => !same(r.userId, owner.userId));
     if (input.close && others.length) this.toPeople(others, dispatchNotice(w, `${input.close === 'done' ? 'closed as done' : 'cancelled'} by ${owner.displayName}`, note));
@@ -5248,7 +5348,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const checked = checkAsk(input);
     if ('problem' in checked) throw new Error(checked.problem);
     // w7369 & w9137: the card stands on its own in plain, short words with no internals.
-    const thin = this.cardContextRefusal(checked.ask, input);
+    const thin = this.cardContextRefusal(withoutAllows(checked.ask), input);
     if (thin) {
       console.log(`ask_person refused (w7369/w9137) for ${owner.displayName}: ${thin.slice(0, 160)}`);
       throw new Error(thin);
@@ -5265,6 +5365,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (settled) throw new Error(settled);
     const missing = this.previewsMissing(checked.ask, input, owner.displayName);
     if (missing) throw new Error(missing);
+    // w11794: what an answer lets this orchestrator do stands on the card, and nothing else on it may say otherwise.
+    const allows = allowsRefusal(checked.ask, (s) => splitMedia(s).text);
+    if (allows) throw new Error(allows);
     // w9238: every still/clip on an ask_person card must be published to the portal, never a local machine path,
     // and review cards must ask one decision, caption stills with what to look at, and state option costs.
     const reviewRoot = reviewRootOf(this.d.cfg);
@@ -5275,7 +5378,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       console.log(`ask_person refused (w9238) for ${owner.displayName}: unpublished local media "${localMedia}"`);
       throw new Error(`"${localMedia}" is on a worker machine, not published to the portal, so the card would show no picture (w9238). Ask the worker to publish it with publish_review and use the /srv/fff/review/... path. Nothing was shown.`);
     }
-    const reviewBad = cardReviewProblem([checked.ask], { about: checked.ask.about, reviewRoot });
+    const reviewBad = cardReviewProblem([withoutAllows(checked.ask)], { about: checked.ask.about, reviewRoot });
     if (reviewBad) {
       console.log(`ask_person refused (w9238) for ${owner.displayName}: ${reviewBad.slice(0, 160)}`);
       throw new Error(`${reviewBad} Nothing was shown: call ask_person again with it.`);
@@ -5699,6 +5802,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       return true;
     }
     const grant = this.armReaction(sessionId, seq, emoji, by);
+    // w11794: a no also takes back an answer to a card before it (saidNo); taking the 👎 off does not give it again.
+    const chat = this.sessions.get(sessionId);
+    // A yes to "should I hold it?" is a no to the action (w11794).
+    const marked = this.store.eventAt(sessionId, seq);
+    if ((isNo(emoji) || (isYes(emoji) && marked && 'text' in marked && typeof marked.text === 'string' && holdsBack(marked.text, 'yes'))) && same(this.ownerOf(chat.info)?.userId ?? '', by.userId)) this.markCards(chat, [`no ${seq}`]);
     this.sessions.send(sessionId, reactionText(by.displayName, emoji, quoted, !!grant), 'system', undefined, { requestedBy: by, joins: true });
     return true;
   }
@@ -5725,6 +5833,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * Whether message or card `seq` was there before the request `need` decides on last came before its reviewers again (a
+   * change to the game its worker proposed, a merge held): a yes to it answered something else (w11794).
+   */
+  private outdated(chat: SessionHandle, seq: number, need: GateNeed): boolean {
+    const a = need.verb === 'approve' || need.verb === 'decline' ? this.store.work.get(need.refs?.[0] ?? '')?.approval : undefined;
+    return a?.state === 'pending' && !!a.at && Date.parse(this.store.eventAt(chat.info.id, seq)?.t ?? '') < Date.parse(a.at);
+  }
+
+  /**
    * Whether this turn is the person's own for `need` (w1039): a turn they started with a message of theirs, or the harness's
    * turn that a click of theirs on the orchestrator's proposal covers. `words` is the record to keep for a click: `👍 on
    * #22038: "...close w983 as handled..."`; `use` marks it spent once the action went through, so one click does each
@@ -5732,15 +5849,196 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    */
   private reactionTurn(chat: SessionHandle, need: GateNeed, quoted?: string): { own: boolean; words?: string; use: () => void; hint: string } {
     const mine = this.turnOwnWords(chat, quoted);
-    if (mine.own) return { own: true, ...(mine.words ? { words: mine.words } : {}), use: () => {}, hint: '' };
+    // Done on their own words, it is done: their answer to a card that asked the same does not do it a second time.
+    if (mine.own) return { own: true, ...(mine.words ? { words: mine.words } : {}), use: () => this.spendCards(chat, need), hint: '' };
     const now = this.now().getTime();
-    const live = (this.grants.get(chat.info.id) ?? []).filter((g) => now - g.at < GRANT_MS);
+    const live = (this.grants.get(chat.info.id) ?? []).filter((g) => now - g.at < GRANT_MS && !this.outdated(chat, g.seq, need));
     for (const g of live) {
       const sentence = grantCovers(g, need);
-      if (sentence) return { own: true, words: grantWords(g, sentence), use: () => void g.used.push(grantKey(need)), hint: '' };
+      if (sentence) return { own: true, words: grantWords(g, sentence), use: () => (g.used.push(grantKey(need)), this.spendCards(chat, need)), hint: '' };
     }
-    const hint = mine.hint + (live.length ? ` (${live.map((g) => `${g.emoji} on #${g.seq}`).join(', ')} covers only the action and the requests one sentence of that message proposes together; none of them proposes this)` : '');
+    const cards = this.cardAnswers(chat);
+    const card = this.coveringCards(chat, need, cards).find((c) => !this.outdated(chat, c.seq, need));
+    if (card) return { own: true, words: cardWords(card.seq, card.said, splitMedia(card.ask.question).text), use: () => this.spendCards(chat, need), hint: '' };
+    const asked = cards.length ? ` (their answer to ${cards.slice(0, 5).map((c) => `card #${c.seq}`).join(', ')} covers only what the option they chose says it lets you do (its allows), once, for ${GRANT_MS / 3_600_000} hours, until a later message of theirs takes it back; none covers this)` : '';
+    const hint = mine.hint + asked + (live.length ? ` (${live.map((g) => `${g.emoji} on #${g.seq}`).join(', ')} covers only the action and the requests one sentence of that message proposes together; none of them proposes this)` : '');
     return { own: false, hint, use: () => {} };
+  }
+
+  /**
+   * w11794: the person's answers to this orchestrator's own cards (ask_person) in the last GRANT_MS, the newest per card: a
+   * click on an option or a typed reply, whichever turn it arrived in. Read from the transcript each time, so a restart
+   * loses none. Only a message the harness stored as the chat's own person's, whose quote is exactly the one FF Factory
+   * makes of that card: words that claim or quote an answer are none. `later` is what they wrote after it.
+   */
+  private cardAnswers(chat: SessionHandle): { seq: number; ask: Ask; toolUseId: string; said: string; at: string; answerSeq: number; later: LaterWords[] }[] {
+    const id = chat.info.id;
+    const owner = this.ownerOf(chat.info);
+    if (!owner || chat.info.kind !== 'orchestrator' || this.isDispatcher(chat.info)) return [];
+    const out: ReturnType<Orchestrators['cardAnswers']> = [];
+    const seen = new Set<number>();
+    const later: LaterWords[] = [];
+    const since = this.now().getTime() - GRANT_MS;
+    // A person has two orchestrator chats (their projects' and the portal's): a "stop" in the other one counts too.
+    const all = [chat, ...this.chatsOf(owner.userId).filter((c) => c.info.id !== id)].flatMap((c) => [...this.store.personMessagesBack(c.info.id, since)].map((e) => ({ e, chatId: c.info.id, elsewhere: c.info.id !== id })));
+    for (const { e, elsewhere, chatId } of all.sort((a, b) => Date.parse(b.e.t) - Date.parse(a.e.t) || Number(b.elsewhere) - Number(a.elsewhere))) {
+      // A message sent again (w11755) is in the transcript at its own time too.
+      if (e.standsFor?.length) continue;
+      const said = personPart(e.text).trim();
+      const click = clicked(said);
+      if (click) {
+        later.unshift({ said: click.answer, about: `${click.id} ${click.asked}` });
+        continue;
+      }
+      const card = e.requestedBy && same(e.requestedBy.userId, owner.userId) && !e.relay && !e.text.includes(SENT_MARK) ? this.cardUnder(chatId, e, said) : undefined;
+      if (!card) {
+        later.unshift({ said, ...(elsewhere ? { elsewhere } : {}), to: this.repliedTo(chatId, e) });
+        continue;
+      }
+      if (!elsewhere && !seen.has(card.seq)) out.push({ ...card, said, at: e.t, answerSeq: e.seq, later: [...later] });
+      if (!elsewhere) seen.add(card.seq);
+      const chose = card.ask.options[answered(card.ask, said) ?? -1];
+      later.unshift({ said, about: `${splitMedia(card.ask.question).text}\n${card.ask.about ?? ''}`, ...(chose ? {} : { typed: true }), gives: allowed(chose), could: card.ask.options.flatMap((o) => allowed(o) ?? []) });
+    }
+    return out;
+  }
+
+  /** What a person's message answers: the message it quotes, else all the orchestrator wrote since their last one. */
+  private repliedTo(id: string, e: { seq: number; text: string }): string {
+    const seq = splitReply(e.text, NOTE_MARKS).quote?.seq;
+    const ev = seq !== undefined && seq < e.seq ? this.store.eventAt(id, seq) : undefined;
+    if (seq !== undefined) return ev && 'text' in ev && typeof ev.text === 'string' ? ev.text : '';
+    const before = this.store.readTranscriptFrom(id, Math.max(0, e.seq - 60)).filter((x) => x.seq < e.seq);
+    const last = before.findLastIndex((x) => x.kind === 'assistant');
+    return before.slice(before.slice(0, last + 1).findLastIndex((x) => x.kind === 'user' && x.from === 'human') + 1).flatMap((x) => (x.kind === 'assistant' ? [x.text] : [])).join('\n');
+  }
+
+  /** The card of this orchestrator's a person's message replies to (its quote as FF Factory writes it), asked at most PROPOSAL_MAX_AGE_MS before. */
+  private cardUnder(id: string, e: { seq: number; t: string; text: string }, said: string): { seq: number; ask: Ask; toolUseId: string } | undefined {
+    const seq = splitReply(e.text, NOTE_MARKS).quote?.seq;
+    if (seq === undefined || seq >= e.seq) return undefined;
+    const ev = this.store.eventAt(id, seq);
+    if (ev?.kind !== 'tool_use' || !isAskTool(ev.name) || Date.parse(e.t) - Date.parse(ev.t) > PROPOSAL_MAX_AGE_MS) return undefined;
+    const checked = checkAsk(ev.input);
+    const whole = replyText(said, this.quoteOf(id, seq, true));
+    if (!('ask' in checked) || !e.text.startsWith(whole)) return undefined;
+    // Only FF Factory's own notes stand below the quote; anything else is no reply as it writes one.
+    const below = e.text.slice(whole.length).trim();
+    if (below && !NOTE_MARKS.some((m) => m.trim() && below.startsWith(m.trim()))) return undefined;
+    return { seq, ask: checked.ask, toolUseId: ev.toolUseId };
+  }
+
+  /** The person's live card answers that cover `need` and have not done it yet, newest first. */
+  private coveringCards(chat: SessionHandle, need: GateNeed, cards = this.cardAnswers(chat)) {
+    return cards.filter(
+      (c) =>
+        !chat.info.cardUsed?.some((u) => u.key === `${c.seq} ${needKey(need)}`) &&
+        cardCovers(c.ask, c.said, need) &&
+        !this.takenBack(c, need) &&
+        !this.saidNo(chat, c, need) &&
+        this.stands(chat, c, need),
+    );
+  }
+
+  /** What a card and the answer chosen on it are about. */
+  private givenBy(c: { ask: Ask; said: string }): string {
+    return [splitMedia(c.ask.question).text, c.ask.about ?? '', c.ask.options[answered(c.ask, c.said) ?? -1]?.label ?? ''].join('\n');
+  }
+
+  /** Whether anything the person wrote after answer `c` takes it back for `need`. */
+  private takenBack(c: { ask: Ask; said: string; later: LaterWords[] }, need: GateNeed): boolean {
+    const given = this.givenBy(c);
+    return c.later.some((l) => holdsBack(l.about ?? l.to ?? '', l.said) || ((l.about === undefined && !l.elsewhere) || l.typed ? revokes(l.said, need, given) : cardRevokes(l.about ?? '', l.said, need, given, l.gives, l.could)));
+  }
+
+  /**
+   * Whether card `c` was before the person (one the harness refused never was), and since their answer no newer card that could
+   * allow `need` was, nor did words routed here from another of their chats stop it.
+   */
+  private stands(chat: SessionHandle, c: { seq: number; toolUseId: string; answerSeq: number; ask: Ask; said: string }, need: GateNeed): boolean {
+    const since = this.store.readTranscriptFrom(chat.info.id, c.seq);
+    const refused = new Set(since.flatMap((x) => (x.kind === 'tool_result' && x.isError ? [x.toolUseId] : [])));
+    if (refused.has(c.toolUseId)) return false;
+    return !since.some((x) => {
+      if (x.kind === 'user' && x.from !== 'human' && x.text.startsWith(ROUTED_TAG)) return x.seq > c.answerSeq && cardRevokes('', x.text.slice(x.text.indexOf('\n') + 1), need, this.givenBy(c));
+      if (x.kind !== 'tool_use' || !isAskTool(x.name) || x.toolUseId === c.toolUseId || refused.has(x.toolUseId) || x.seq < c.answerSeq) return false;
+      const k = checkAsk(x.input);
+      return 'ask' in k && k.ask.options.some((o) => {
+        const n = allowed(o);
+        return !!n && needKey(n) === needKey(need);
+      });
+    });
+  }
+
+  /** Whether the person put a 👎 or ❌ after answer `c` on its card, or on a message about what `need` is. */
+  private saidNo(chat: SessionHandle, c: { seq: number; at: string }, need: GateNeed): boolean {
+    const owner = this.ownerOf(chat.info);
+    return [chat, ...(owner ? this.chatsOf(owner.userId).filter((x) => x.info.id !== chat.info.id) : [])].some((x) => x.info.cardUsed?.some((u) => {
+      const seq = /^no (\d+)$/.exec(u.key)?.[1];
+      if (!seq || Date.parse(u.at) < Date.parse(c.at)) return false;
+      const e = x === chat && Number(seq) === c.seq ? undefined : this.store.eventAt(x.info.id, Number(seq));
+      const text = !e ? '' : 'text' in e && typeof e.text === 'string' ? e.text : JSON.stringify('input' in e ? e.input : '');
+      // As typed words are read: any no, unless it is plainly on another request.
+      return !e || !/\bw\d+\b/i.test(text) || touches(text, need) || holdsBack(text, 'yes');
+    }));
+  }
+
+  /**
+   * `need` went through: every card answer that allows it (whatever fact it waited for) has done it, so none does it again (kept on the session). A deploy
+   * and a restart are the whole portal's: done for one person, the answers in every orchestrator's chat have had theirs.
+   */
+  private spendCards(chat: SessionHandle, need: GateNeed, own = false) {
+    const chats = need.verb === 'deploy' || need.verb === 'restart' ? [...this.sessions.sessions.values()].filter((s) => s.info.kind === 'orchestrator') : [chat];
+    for (const c of chats) {
+      const keys = this.cardAnswers(c).flatMap((x) => {
+        const given = allowed(x.ask.options[answered(x.ask, x.said) ?? -1]);
+        // The turn their answer itself opened sent a job in other words than the card's: that was what the answer was for.
+        const same = given && (didIt(given, need) || (own && need.verb === 'job' && given.verb === 'job' && !x.later.length));
+        return same ? [`${x.seq} ${needKey(given)}`] : [];
+      });
+      this.markCards(c, keys);
+    }
+  }
+
+  private markCards(chat: SessionHandle, keys: readonly string[]) {
+    if (!keys.length) return;
+    const now = this.now();
+    chat.info.cardUsed = [...(chat.info.cardUsed ?? []).filter((u) => now.getTime() - Date.parse(u.at) < CARD_USED_MS && !keys.includes(u.key)), ...keys.map((key) => ({ key, at: now.toISOString() }))];
+    this.store.putSession(chat.info);
+  }
+
+  /** The action of `need` went through on the person's own turn or words, at a gate that does not ask reactionTurn. */
+  cardSpent(chatId: string, need: GateNeed) {
+    const chat = this.sessions.sessions.get(chatId);
+    if (chat) this.spendCards(chat, need, true);
+  }
+
+  /** w11794: the ops worker refused `need` as busy: offered back when it is free (offerCards). Kept on the session, so a restart in between loses none. */
+  opsBusy(chatId: string, need: GateNeed) {
+    const chat = this.sessions.sessions.get(chatId);
+    if (chat) this.markCards(chat, this.coveringCards(chat, need).map((c) => `busy ${c.seq} ${needKey(need)}`));
+  }
+
+  /**
+   * w11794: the ops worker is free: each of `chats` with an answer of its person's whose action it refused as busy, and which
+   * still stands, is told so, once per refusal. It only reminds: the gate looks again.
+   */
+  offerCards(chats: readonly string[]) {
+    for (const id of chats) {
+      const chat = this.sessions.sessions.get(id);
+      const waits = chat?.info.cardUsed?.filter((u) => u.key.startsWith('busy ')) ?? [];
+      if (!chat || !waits.length) continue;
+      const open = this.cardAnswers(chat).flatMap((c) => {
+        const need = allowed(c.ask.options[answered(c.ask, c.said) ?? -1]);
+        return need && waits.some((u) => u.key === `busy ${c.seq} ${needKey(need)}`) && this.coveringCards(chat, need, [c]).length ? [{ need, c }] : [];
+      });
+      chat.info.cardUsed = chat.info.cardUsed!.filter((u) => !waits.includes(u));
+      this.store.putSession(chat.info);
+      if (!open.length) continue;
+      const n = this.ownerOf(chat.info)?.displayName ?? 'your person';
+      const what = open.map(({ need, c }) => `- ${needKey(need)}: ${cardWords(c.seq, c.said, splitMedia(c.ask.question).text)}`).join('\n');
+      this.sessions.send(id, `[ops worker] free now. It was busy when you called it for this, and ${n}'s answer to your card still stands and is not used:\n${what}\nIf it is still right to do, call ops_worker for exactly that now, with no words: the answer counts as ${n}'s own for it, once. If something changed since they answered, ask them instead.`, 'system', undefined, { joins: true });
+    }
   }
 
   /**
@@ -6098,13 +6396,16 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return { acts: found ?? (last ? read(last) : routedLast ? { at: routedLast.wrote ?? routedLast.at, typed: true } : undefined), quoted: found };
   }
 
-  /** Whether a click of the person's covers `need` now, spending it: the ops worker's gates (server/opsWorker.ts) ask this. */
-  reactionCovers(chatId: string, need: GateNeed): boolean {
+  /**
+   * The person's click or answer to a card that covers `need` now, as the words for the record, spending it: the ops worker's
+   * gates (server/opsWorker.ts) ask this. `peek` (w11794) leaves it unspent, for a gate that may yet refuse as busy.
+   */
+  reactionCovers(chatId: string, need: GateNeed, o: { peek?: boolean } = {}): string | undefined {
     const chat = this.sessions.sessions.get(chatId);
-    if (!chat) return false;
+    if (!chat) return undefined;
     const r = this.reactionTurn(chat, need);
-    if (r.words) r.use();
-    return !!r.words;
+    if (r.words && !o.peek) r.use();
+    return r.words;
   }
 
   // ---------------------------------------------------------------- held calls and conditional decisions (w830)
@@ -6201,7 +6502,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
       const a = actions[0];
       const verb = a === 'approve' ? 'approve' : a === 'decline' ? 'decline' : a === 'done' ? 'close_done' : 'close_cancelled';
-      const turn = this.reactionTurn(chat, { verb, refs: [w.id], also: waits ? [waits.ref] : [] }, input.words); // w5896: or their earlier words
+      const turn = this.reactionTurn(chat, { verb, refs: [w.id], also: waits ? [waits.ref] : [], ...(waits ? { when: { kind: waits.kind, ref: waits.ref } } : {}) }, input.words); // w5896: or their earlier words
       if (actions.length === 1 && waits && turn.words) click = turn;
       else hint = turn.hint;
       if (!click) throw new GateRefused(`a decision that waits for a fact is recorded only on ${n}'s own words${hint}`);
@@ -6237,7 +6538,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const now = this.now();
     const d: ConditionalDecision = { id: `${w.id}.c${seq}`, by: asRequester(owner), at: now.toISOString(), words: clip(words, 500), action, ...(note ? { note: clip(note, 1000) } : {}), when, expires: new Date(now.getTime() + days * 86_400_000).toISOString() };
     w.conditional = [...others, d];
-    click?.use();
+    const did: GateNeed = { verb: action === 'approve' ? 'approve' : action === 'decline' ? 'decline' : action === 'done' ? 'close_done' : 'close_cancelled', refs: [w.id], also: [when.ref] };
+    if (click) click.use();
+    else this.spendCards(chat, did);
     this.stamp(w, `${n}: conditional decision ${d.id} recorded ${click ? 'on their click' : 'in their own turn'}: ${actionName(action)} when ${conditionName(when)}: "${d.words}"`);
     this.store.putWork(w);
     return `Recorded ${conditionalLine(w, d)}. FF Factory checks it every few minutes and carries it out by itself once that is a fact, and tells you; it never does if that can no longer happen (you are told then). Don't ask ${n} again. conditional_decisions lists it, and cancels it if ${n} changes their mind.`;
@@ -6939,7 +7242,9 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const whose = `${names(w.requesters)}'s`;
     const act = input.question_for ? 'moves its question' : input.priority ? 'changes its priority' : input.hold ? 'changes its hold' : 'answers its question';
     const mine = this.turnOwnWords(chat, input.words);
-    if (!mine.own) {
+    // w11794: their click on its card answers it in any turn.
+    const click = mine.own || !answer ? undefined : this.clickFor(chat, by, w, input);
+    if (!mine.own && !(click && 'answer' in click)) {
       // A note alone outside their turn stays a note (w677, w10806); a priority, hold or move waits for their own words. A turn a
       // relayed message joined takes their words quoted (w5507).
       if (answer) return false;
@@ -14571,7 +14876,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
               ? `needs a human: an FFBox desync PR${pr ? ` (#${pr})` : ''} that changes what is captured during play has a measured performance cost: ${m.perfEscalation}`
               : `needs a human: an FFBox crash or hang fix${pr ? ` (#${pr})` : ''} has a measured per-frame or per-tick cost: ${m.perfEscalation}`,
         };
-        w.approval = { state: 'pending', why: w.triage.reason };
+        w.approval = { state: 'pending', why: w.triage.reason, at: this.now().toISOString() };
         w.status = 'new';
         w.outcome = clip(`Performance escalation: ${m.perfEscalation}`, 300);
         this.stamp(w, `worker ${s.id} measured a performance cost and left the PR open for a developer (PERF-ESCALATION): ${m.perfEscalation}`);
@@ -14587,7 +14892,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       } else if (m.designQuestion && this.asksForGameChange(w, m.designQuestion)) {
         // w100240: a yes to a game change is an approval, which the dispatcher and the merge check read; an answer in words is not.
         const what = m.designQuestion.replace(GAME_ASK, '');
-        w.approval = { state: 'pending', why: `${HOLD_WHY}its worker proposes a change to the game: ${what}` };
+        w.approval = { state: 'pending', why: `${HOLD_WHY}its worker proposes a change to the game: ${what}`, at: this.now().toISOString() };
         w.status = 'new';
         w.outcome = clip(`Game change proposed: ${what}`, 300);
         this.stamp(w, `worker ${s.id} found that the game must change and waits for a reviewer: ${what} (w100240)`);

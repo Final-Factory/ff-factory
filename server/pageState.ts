@@ -13,6 +13,7 @@ import type { AppState, Machine, SessionInfo, StandingAgent, WorkItem } from '..
 export const PAGE_OMITTED_SESSION_FIELDS = [
   'labelAt',
   'routedWords',
+  'cardUsed',
   'timedVerdict',
   'followUpOn',
   'sdkSessionId',

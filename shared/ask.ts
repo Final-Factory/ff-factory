@@ -11,6 +11,7 @@
 // server, so both and `node --test` load it.
 import { noteIndex, splitReply } from './replies.ts';
 import { MD_IMAGE } from './imagePaths.ts';
+import { ALLOWS_LEAD, allowsLine, parseAllows } from './cardGrant.ts';
 
 /** The tool's name; the transcript shows it as `mcp__<server>__ask_person`. */
 export const ASK_TOOL = 'ask_person';
@@ -76,6 +77,11 @@ export interface AskOption {
   description: string;
   /** The orchestrator's pick. At most one; it is shown first, marked "Recommended". */
   recommended?: boolean;
+  /**
+   * What choosing it lets the orchestrator do, in one of the fixed forms of shared/cardGrant.ts (w11794). The description ends
+   * with that in FF Factory's own words (allowsLine), so every place that draws the card shows it.
+   */
+  allows?: string;
 }
 
 export interface Ask {
@@ -158,7 +164,7 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
   if (!Array.isArray(o.options) || o.options.length < MIN_OPTIONS || o.options.length > MAX_OPTIONS) return { problem: `options: ${MIN_OPTIONS} to ${MAX_OPTIONS} (the page adds "${CHAT_MORE_LABEL}" itself)` };
   const options: AskOption[] = [];
   const warnings: string[] = [];
-  for (const [i, raw] of (o.options as { label?: unknown; description?: unknown; changes?: unknown; cost?: unknown; stills?: unknown; recommended?: unknown }[]).entries()) {
+  for (const [i, raw] of (o.options as { label?: unknown; description?: unknown; changes?: unknown; cost?: unknown; stills?: unknown; recommended?: unknown; allows?: unknown }[]).entries()) {
     const full = oneLine(raw?.label, LABEL_INPUT_CHARS);
     if (!full) return { problem: 'every option needs a label' };
     const label = shortenLabel(full);
@@ -172,12 +178,24 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
     if (mediaCount(written) > MAX_MEDIA) return { problem: tooMuchMedia(`option ${i + 1} ("${label}")`, mediaCount(written)) };
     // The full label rides in front of the words the option had, and the room grows by its length so those are not cut for it.
     const description = label === full ? (written ? withMedia(written, DESCRIPTION_CHARS) : '') : withMedia(`${full}${splitMedia(written).text ? ' - ' : ''}${written}`, DESCRIPTION_CHARS + full.length + 3);
-    options.push({ label, description, ...(raw?.recommended === true ? { recommended: true } : {}) });
+    const allows = typeof raw?.allows === 'string' && raw.allows.trim() ? raw.allows.replace(/\s+/g, ' ').trim() : undefined;
+    const says = allows === undefined ? undefined : parseAllows(allows);
+    if (says && 'problem' in says) return { problem: `option ${i + 1} ("${label}") ${says.problem}` };
+    const lets = allowsLine(allows);
+    const shownText = lets ? `${description}${description ? ' ' : ''}${lets}` : description;
+    // The person must see FF Factory's line whole: a picture's markup before it or in it would swallow it.
+    if (lets && !splitMedia(shownText).text.endsWith(lets)) return { problem: `option ${i + 1} ("${label}"): what it allows would not show whole on the card; take the picture markup ("![") out of its description and its allows` };
+    options.push({ label, description: lets ? `${description}${description ? ' ' : ''}${lets}` : description, ...(raw?.recommended === true ? { recommended: true } : {}), ...(allows ? { allows } : {}) });
+  }
+  const about = oneLine(o.about || o.what_changed, ABOUT_CHARS);
+  if (options.some((x) => x.allows)) {
+    const written = [question, about, ...options.flatMap((x) => [x.label, x.description.replace(allowsLine(x.allows), '')])].join('\n');
+    if (written.toLowerCase().includes(ALLOWS_LEAD.toLowerCase())) return { problem: `only FF Factory writes "${ALLOWS_LEAD} ..." on a card; leave it out, and say what an answer does in allows` };
+    if (/[^\P{Cf}\u200D]/u.test(written)) return { problem: 'the card has invisible characters in it; write it again without them' };
   }
   const picks = options.filter((x) => x.recommended);
   if (picks.length > 1) return { problem: 'mark ONE option recommended: the one you most prefer' };
   if (picks.length === 1) options.unshift(...options.splice(options.indexOf(picks[0]), 1));
-  const about = oneLine(o.about || o.what_changed, ABOUT_CHARS);
   return { ask: { question, ...(about ? { about } : {}), options }, warnings };
 }
 

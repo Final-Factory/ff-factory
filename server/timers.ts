@@ -78,6 +78,8 @@ export interface TimerRecord {
   callerSessionId?: string;
   /** w11657: set in a read-only diagnosis job (w7289): its fires only read too. Absent (older records too): not limited by the timer. */
   readOnly?: boolean;
+  /** w11794: the job it was set in was opened by an answer to a card (OpsJob.fromCard), and so is the one it opens. */
+  fromCard?: boolean;
 }
 
 /** The job a timer acts for (the orchestration worker's, w1106): absent for an orchestrator's own timers. */
@@ -87,6 +89,8 @@ export interface TimerAuthority {
   callerSessionId?: string;
   /** w11657: the job it was set in only reads, so the timer's turn does too, whatever job is open then. */
   readOnly?: boolean;
+  /** w11794: the job it was set in was opened by an answer to a card (OpsJob.fromCard), and so is the one it opens. */
+  fromCard?: boolean;
 }
 
 /** What a timer's owner, a person's view or a tool sees of one. */
@@ -344,7 +348,7 @@ export class Timers {
       updatedAt: iso,
       fires: 0,
       enabled: true,
-      ...(authority ? { person: authority.person, workIds: [...authority.workIds], ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}), ...(authority.readOnly ? { readOnly: true } : {}) } : {}),
+      ...(authority ? { person: authority.person, workIds: [...authority.workIds], ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.fromCard ? { fromCard: true } : {}) } : {}),
     };
     this.apply(t, input, now, true);
     this.timers.set(t.id, t);
@@ -512,12 +516,12 @@ export class Timers {
     // One person's job per message (w1106): the first pending timer's person (and originating callerSessionId, w10800),
     // and every pending one matching it, read-only ones apart from the others (w11657). The rest wait for the end of the turn this one starts (turnEnded).
     // An orchestrator's own timers have no person: all go.
-    const whose = (t: TimerRecord) => `${t.person?.userId.toLowerCase() ?? ''}\0${t.callerSessionId ?? ''}\0${t.readOnly ? 'read-only' : ''}`;
+    const whose = (t: TimerRecord) => `${t.person?.userId.toLowerCase() ?? ''}\0${t.callerSessionId ?? ''}\0${t.readOnly ? 'read-only' : ''}\0${t.fromCard ? 'card' : ''}`;
     const due = pending.filter((t) => whose(t) === whose(pending[0]));
     const person = due[0].person;
     const callerSessionId = due[0].callerSessionId;
     const authority: TimerAuthority | undefined = person
-      ? { person, workIds: [...new Set(due.flatMap((t) => t.workIds ?? []))], ...(callerSessionId ? { callerSessionId } : {}), ...(due[0].readOnly ? { readOnly: true } : {}) }
+      ? { person, workIds: [...new Set(due.flatMap((t) => t.workIds ?? []))], ...(callerSessionId ? { callerSessionId } : {}), ...(due[0].readOnly ? { readOnly: true } : {}), ...(due[0].fromCard ? { fromCard: true } : {}) }
       : undefined;
     const now = this.now();
     // Batching window (w9225): if another active timer of the same owner & person is due before this batch's hold

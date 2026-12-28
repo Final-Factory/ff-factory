@@ -1015,6 +1015,84 @@ test('w1039: a click of the person\'s that covers a deploy opens it; one that co
   ops.close();
 });
 
+test('w11794: a card answer refused only because the worker is busy is not spent; the worker offers it back when it is free, and the job is held to it', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 40 }) as never);
+  const dir = tmpDir('ffsb-ops-card-');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  let own = true;
+  let left = 2;
+  const spent: string[] = [];
+  const waits: string[] = [];
+  let offered = 0;
+  const ops = new OpsWorker({
+    sessions, store, options: () => ({}), tellOrchestrator: () => {}, personTurn: () => own, file: path.join(dir, 'ops-worker.json'), workProblem: () => undefined,
+    reactionCovers: (_id, need, o) => {
+      if (!left) return undefined;
+      if (!o?.peek) (left--, spent.push(need.verb));
+      return '"Yes, deploy now" to card #7: "May I deploy the portal now?"';
+    },
+    opsBusy: (_id, need) => void waits.push(need.verb),
+    offerCards: () => void offered++,
+  });
+  const loth = orch('lo', LOTH);
+  ops.send(loth, '#slow m3');
+  const h = () => sessions.get(OPS_ID);
+  for (const end = Date.now() + 3_000; !isMidTurn(h().info) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
+  own = false;
+  assert.throws(() => ops.deploy(loth, 'deploy'), /busy with your job/);
+  assert.throws(() => ops.send(loth, 'look at m5 for w5', false, ['w5']), /busy with your open job/);
+  assert.deepEqual([spent, waits], [[], ['deploy', 'job']]);
+  for (const end = Date.now() + 15_000; (!offered || isMidTurn(h().info)) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(offered, 'told it is free');
+  assert.throws(() => ops.send(loth, 'look at m5', true, ['w5']), /does not name w5/);
+  ops.send(loth, 'look at m5 for w5', true, ['w5']);
+  assert.deepEqual(spent, ['job']);
+  const job = () => store.readTranscript(OPS_ID, 80).filter((e) => e.kind === 'user').map((e) => (e as { text: string }).text).join('\n---\n');
+  assert.match(job(), /allowed this with "Yes, deploy now" to card #7[^\n]*Do only what that asks/);
+  for (const end = Date.now() + 15_000; isMidTurn(h().info) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+  left = 0;
+  assert.throws(() => ops.send(loth, 'and wipe m3 too', false, [], false, true), /opened this job with an answer to a card/);
+  left = 1;
+  ops.deploy(loth, 'and also the map');
+  assert.deepEqual(spent, ['job', 'deploy']);
+  assert.match(job(), /They allowed it with "Yes, deploy now" to card #7[^\n]*not their words[^\n]*and also the map/);
+  assert.throws(() => ops.deploy(loth, 'again'), /needs Lothsahn's own words/);
+  ops.close();
+  h().stop(true);
+});
+
+test('w11794: a job a card answer allowed gets no deletion plan from its text, and lifts no read-only job', async () => {
+  const { ops, st, settle } = freshJobRig();
+  const deps = (ops as unknown as { d: { file: string; reactionCovers?: unknown; workProblem?: unknown } }).d;
+  deps.workProblem = () => undefined;
+  const state = () => {
+    ops.readOnlyGate();
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(deps.file), 'ops-readonly.json'), 'utf8')) as { readOnly: boolean; freePlans: string[] };
+  };
+  const loth = orch('lo', LOTH);
+  const free = 'fffctl migrate-h4 free-originals --apply --plan 20261227T050000Z-abc123';
+  st.personTurn = false;
+  deps.reactionCovers = () => '"Yes" to card #7: "May I have the ops worker look at w5?"';
+  ops.send(loth, `Look at w5.\n${free}`, true, ['w5']);
+  await settle();
+  assert.deepEqual(state().freePlans, []);
+  ops.send(loth, 'diagnose', false, [], false, false, undefined, true);
+  await settle();
+  assert.equal(state().readOnly, true);
+  ops.send(loth, `${free} w5`, false, ['w5'], false, true);
+  await settle();
+  assert.equal(state().readOnly, true);
+  assert.deepEqual(state().freePlans, []);
+  // The person's own turn does both, as before.
+  st.personTurn = true;
+  ops.send(loth, free, false, ['w5'], false, true);
+  await settle();
+  assert.equal(state().readOnly, false);
+  assert.equal(state().freePlans.length, 1);
+  ops.close();
+});
+
 test("w5507: in a turn relayed text joined, the ops gates hand the person's words to the turn check: send's words, deploy's text or words, restart's words", async () => {
   setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
   const dir = tmpDir('ffsb-ops-w-');

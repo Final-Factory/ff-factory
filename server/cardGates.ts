@@ -508,6 +508,39 @@ export function sameCardText(a: Pick<WorkNeedsYou, 'question' | 'asks' | 'about'
   return text(a) === text(b);
 }
 
+type AskedCard = Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after' | 'previews'>;
+/** Beside the same question, what may make it another decision: a number, a "not", and what cannot be taken back. */
+const NUMBERS = /\d[\d.,]*|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozens?|hundreds?|thousands?|millions?)\b/gi;
+const NOTS = /\b(?:not|no|never|none|nothing|without|cannot)\b|n['’]t\b/gi;
+const GRAVE = /[$€£%]|\b(?:delet|remov|clear|reset|admin|role\b|wip|eras|destroy|overwrit|spend|pay|cost|pric|money|dollar|euro|live\b|production|releas|publish|public|deploy|restart|player|save|backup|backed|merg|secur|token|access|passw|secret|credential|account)/i;
+/** Words that point at what stands beside the question: with another text beside it, it may ask something else. */
+const POINTS = /\b(this|that|these|those|it|its|them|above|below|attached|following|proposed|plan|design|version|build|go ahead|proceed|continue)\b/i;
+/** A choice between named answers says by itself what is chosen, whatever the words around it. */
+const CHOICE = /^\s*(?:which|what|who|where|how)\b/i;
+/**
+ * w11794: whether card `now` asks its person the question(s) of `was` over again, so that a click on `was` answers it too: the
+ * same questions with the same answers, each meaning the same. Its headline and context may be reworded only when each question
+ * says by itself what it asks, and with no new picture to judge, no new number, no "not" more or less,
+ * and nothing in it that deletes, costs or goes live.
+ */
+export function sameQuestion(now: AskedCard, was: AskedCard): boolean {
+  const asks = (r: AskedCard) => (r.asks?.length ? r.asks : [{ question: r.question, about: '', options: [] }]);
+  const text = (r: AskedCard) => asks(r).map((q) => [q.question, ...q.options.map((o) => `${o.label}: ${o.description ?? ''}`).sort()].map(same).join('\n')).join('\n\n');
+  if (!!now.asks?.length !== !!was.asks?.length || text(now) !== text(was)) return false;
+  if ((now.previews ?? []).some((p) => !was.previews?.includes(p))) return false;
+  if (sameCardText(now, was)) return true;
+  // A yes or a no is to what stands beside the question: "Nobody uses it" and "Everybody does" make two decisions of the same words.
+  if (asks(now).some((q) => !CHOICE.test(plain(q.question)))) return false;
+  const beside = (r: AskedCard) => [r.question, r.about ?? '', r.after ?? '', ...asks(r).map((q) => q.about ?? '')].join('\n');
+  const [fresh, old] = [beside(now), beside(was)];
+  // What cannot be undone, costs money or goes to players: judged with the words beside it, so they must be the same.
+  if (GRAVE.test(`${text(now)}\n${fresh}\n${old}`)) return false;
+  const figures = (s: string): string[] => s.match(NUMBERS) ?? [];
+  const nots = (s: string) => (s.match(NOTS) ?? []).length;
+  if (figures(fresh).some((x) => !figures(old).includes(x)) || nots(fresh) !== nots(old)) return false;
+  return asks(now).every((q) => !POINTS.test(plain(q.question)) && tokens(q.question).size >= 4);
+}
+
 /** What can be wrong with a card, in fixed words: all a card on what only a person decides may be sent back with. */
 export const WRONG = {
   facts: 'A fact or a number in it is wrong or has no source: check each one, and say which are measured, sourced or a guess.',

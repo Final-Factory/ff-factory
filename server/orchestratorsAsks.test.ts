@@ -1096,14 +1096,14 @@ test("w11193: only an owner's own click or words answer the other owner's questi
   assert.deepEqual([w().question, tab(BEN)], [undefined, []]);
   await until('Ben is told who answered', () => heard(ben.info.id, '[from another owner]').some((e) => e.text.startsWith('[from another owner] Lothsahn answered the question on it')));
   // Claude Code may run their click in one turn with a harness message ahead of it: that turn is the harness's (w607), and
-  // the note then says what counts: the click's own words quoted.
+  // their click still answers what it was on (w11794), but only with what they clicked.
   w().status = 'question';
   w().question = { text: 'And the other one?', at: new Date(Date.now() - 5000).toISOString() };
   store.putWork(w());
   says(ownerAnswerMessage(w(), 'Close the other one', ['Ben']));
   loth.lastFrom = 'system';
-  assert.match((await call(loth.info, 'update_work', { id: 'w1', note: 'Close the other one.' })).text, /DID NOT ANSWER/);
-  assert.doesNotMatch((await call(loth.info, 'update_work', { id: 'w1', note: 'Close the other one.', words: 'Close the other one' })).text, /DID NOT ANSWER/);
+  assert.match((await call(loth.info, 'update_work', { id: 'w1', note: 'Keep the other one.' })).text, /DID NOT ANSWER/);
+  assert.doesNotMatch((await call(loth.info, 'update_work', { id: 'w1', note: 'Close the other one.' })).text, /DID NOT ANSWER/);
   assert.equal(w().question, undefined);
   // With nothing asked, a note is a note and no warning comes with it.
   loth.lastFrom = 'system';

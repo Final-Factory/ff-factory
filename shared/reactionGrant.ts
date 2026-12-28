@@ -18,6 +18,9 @@ export interface GateNeed {
   refs?: string[];
   /** Each must be somewhere in the message: the fact a conditional decision waits for ("w1037", a pull request). */
   also?: string[];
+  /** w11794, for a card's answer, which must say the same: the fact the call waits for, whole, and an ops job's text. */
+  when?: { kind: 'pr_merged' | 'pr_closed' | 'request_done'; ref: string };
+  text?: string;
 }
 
 /** One click that is armed: an answer to a proposal the orchestrator made, good for a while and for what it proposed. */
@@ -53,7 +56,7 @@ const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * stands right before the verb and the sentence ends after the portal, so nothing else rides along ("... and wipe its
  * data"). It says no when in doubt: the person can still ask in words.
  */
-function startsPortalOf(s: string, refs: readonly string[]): boolean {
+export function startsPortalOf(s: string, refs: readonly string[]): boolean {
   if (/\b(not|never|without|leave|instead|rather|once|after|until|unless|when|if|started|stop)\b|n['’]t\b/i.test(s)) return false;
   if (refs.length !== 1) return false;
   const id = `["'\u201c\u2018\`(]*(?<![\\w-])${esc(refs[0])}(?![\\w-])["'\u201d\u2019\`)]*`;
@@ -105,6 +108,10 @@ export function mentions(text: string, ref: string): boolean {
   return forms.some((f) => new RegExp(`(?<![\\w])${esc(f)}(?![\\w])`, 'i').test(text));
 }
 
+/** The same for a close as done, whose reason often says "not", "cancelled" or "instead". */
+const PUTS_OFF = /\b(?:hold|wait|postpone|delay|pause|skip|abort|put (?:\w+ )?off)\b/i;
+/** Words of a proposal to put an action off or give it up. */
+export const HOLDS_BACK = /\b(?:hold|wait|halt|stop|cancel|abort|undo|revert|skip|postpone|delay|pause|forget|ignore|later|tomorrow|tonight|instead|not|rethink|think (?:again|about|it over)|take\b.*\bback|keep\b.*\bback|put\b.*\boff|leave\b.*\b(?:for|until|till|alone)|before i|(?:last|previous) (?:answer|yes|click))\b/i;
 /**
  * Whether a click covers `need`. Returns the sentence of the proposal it answered (the person's words for the record), or
  * undefined. A yes (👍 ✅) covers the action the message proposes: the verb and every ref in one sentence of an offer or a
@@ -122,11 +129,13 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
   else if (need.verb === 'decline') verb = VERBS.approve;
   else return undefined;
   if ((need.also ?? []).some((a) => !mentions(g.text, a))) return undefined;
-  const hit = sentencesOf(g.text).find((s) => refs.every((r) => mentions(s, r)) && verb(s, refs));
+  // A yes to "should I hold the deploy?" is no yes to the deploy (w11794).
+  const holds = (s: string) => g.yes && need.verb !== 'close_cancelled' && (need.verb === 'close_done' ? PUTS_OFF : HOLDS_BACK).test(s);
+  const hit = sentencesOf(g.text).find((s) => refs.every((r) => mentions(s, r)) && verb(s, refs) && !holds(s));
   return hit ? hit : undefined;
 }
 
-export const grantKey = (need: GateNeed) => `${need.verb} ${(need.refs ?? []).join(',').toLowerCase()}`;
+export const grantKey = (need: GateNeed) => `${need.verb} ${(need.refs ?? []).map((r) => r.toLowerCase()).sort().join(',')}`;
 
 /** `👍 on #22038: "...close w983 as handled..."`: what a decision's record says it rests on. */
 export function grantWords(g: Pick<ReactionGrant, 'emoji' | 'seq'>, sentence: string): string {

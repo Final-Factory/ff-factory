@@ -5217,6 +5217,50 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
   - A call a gate refuses in a reaction's turn is **held** like a timer's (w830) and offered back, under HELD_MARK, with the
     person's next typed message: a 👍 on "shall I approve w5?" while w5 is *not* the sentence's request gets "say it and I
     will". The refusal names the click and says what it covers.
+- **An answer to a card is the person's own answer (w11794).** What a person clicks on or types under their orchestrator's
+  own card (`ask_person`) lets it do exactly what that card asked, once, whichever turn it arrives in. On 2026-12-28 "Yes,
+  deploy now" joined a turn a relayed message had started while the ops worker was busy, and the deploy was refused a turn
+  later: three words, where a quote needs `DECISION_WORDS_MIN` (4).
+  - *What counts* (`Orchestrators.cardAnswers`). Read from the transcript each time: a message stored as the chat's own
+    person's (never the harness's, a relayed one's or another person's), whose quote is exactly the one FF Factory makes of
+    that card. A text that claims or quotes an answer is none, and the 4-word minimum for a quote with no card stays.
+  - *Scope* (`shared/cardGrant.ts`). Nothing is guessed from the card's prose. An option says in its `allows` field, in one of a
+    few fixed forms, what choosing it lets the orchestrator do: `deploy`, `restart`, `approve w5`, `decline w5`, `close_done w5`,
+    `close_cancelled w5` (these four also with ` when pr_merged owner/repo#12`, ` when pr_closed ...` or ` when request_done w7`),
+    `main_clone w5 <machine>`, `cell_start <project>` (with its `memory_max` behind it, if any), `approve_delegation <id>` or `job: <the exact ops worker message>` (at most
+    200 characters). FF Factory adds that to the option's description in its own words ("Lets your orchestrator do this once,
+    within 2 hours: ..."), so the person reads it wherever the card is drawn, and the answer covers exactly that call
+    (`needKey`): not another request, fact, repository, machine or job text.
+  - *Which option* (`answered`). A click, the option's label or number, or a plain yes in any everyday words that fits one option
+    only. A yes with anything more ("yes, but wait for w5") allows nothing: ask again.
+  - *Before it is shown* (`allowsRefusal`). A card is sent back when an option allows something at once while its label or the
+    question names a condition or another time, or what stands beside them says the action goes, starts or waits then ("It goes out
+    on Friday"; "the chat is away while it restarts" is a consequence and passes), when it does not name the request it allows something on, and when it asks for a deploy, a
+    restart or a decision on a request and no option has `allows` (`nothing` says that this is meant). `checkAsk`
+    refuses one on which FF Factory's line would not show whole (picture markup, invisible characters) or that writes such a line itself.
+    An option whose label says no ("No, leave it", "Not now") may allow nothing (`NAYS`).
+  - *Rights.* An ops job it allows stays read-only if it was, gets no deletion plan from its text, and closes only requests its
+    text names. A follow-up on a job a card opened needs the person's own turn or words.
+  - *Life.* Two hours (`GRANT_MS`), once per action, spent as well when the action went through on the person's own words
+    (a job sent in the turn the answer itself opened spends it also in other words); a deploy or a
+    restart, whoever's it was, spends the waiting yes to one in every orchestrator's chat. What
+    they write after it takes it back (`revokes`) unless it is a yes, thanks, a plain "did it go live?", or plainly about another
+    request: it names one and shares no word with the card. When in doubt it is taken back: asking again costs one click. The
+    answer to another card, and words in the person's other orchestrator chat, take it back when they say stop, wait or
+    "everything", or share a subject with it (`cardRevokes`). So do a yes to "should I hold it?" or "take back your last answer?", typed, clicked
+    or as a 👍 (`holdsBack`), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
+    asks the same. A yes or a 👍 approves or declines a request only when its card or message is newer than the hold it would end
+    (`outdated`): one from before its worker proposed a game change answered something else. What was used is kept on the session (`cardUsed`),
+    so a restart gives none back.
+  - *Busy ops worker.* A deploy, a restart or a job refused only as busy spends nothing; when the worker's turn ends,
+    `offerCards` tells the orchestrator once per refusal that the answer still stands, also after a portal restart. The gate looks again at the call.
+  - *Workers' cards.* `update_work` records a click on a request's question as the person's own answer in any turn, with no
+    `words` (`clickFor`): the click's answer is what is kept, and only a note that carries it counts. When the worker asked the
+    identical question again (`sameQuestion`: same question, options and descriptions, no new number, "not" or picture), a click
+    of the last 30 minutes on the earlier card answers the new one (`needsYou.earlierSince`), once. A yes or no question, and a card on what deletes, costs, saves or
+    goes live, must be the same in every word; only a choice ("Which project ...?") may have other words around it, and
+    its worker is told so with the answer. What they typed after the click about the same question, or to take it back, in either chat, stops it.
+  - Tests: `server/cardGrant.test.ts`, `server/opsWorker.test.ts`.
 - **Tests:** `server/replies.test.ts` (the orchestrator's input for a reply and a reaction, on its own answer, a relayed
   worker update and the person's own message; the gates after each; the quote is data; w1039: a 👍 approving, a 👎
   declining, a click on a message that proposed nothing, a decision for later and a close on a click, the text rules),
