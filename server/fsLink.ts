@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { launchedProgram, workersReach } from './safeGit.ts';
+import { wayReachedLater } from './fenceWay.ts';
+import { launchedProgram } from './safeGit.ts';
 import { execFileOffThread } from './spawnThread.ts';
 
 /**
@@ -371,15 +372,15 @@ for (const o of a.ops) {
  * A rejection carries why; `code` ENOENT when a level is missing and `make` was not asked. Asynchronous: the loop is never held
  * (10 s at most, or `timeoutMs`).
  */
-export function pinnedOps(root: string, folder: string, opts: { make?: boolean; timeoutMs?: number }, ops: PinnedOp[]): Promise<void> {
+export async function pinnedOps(root: string, folder: string, opts: { make?: boolean; timeoutMs?: number }, ops: PinnedOp[]): Promise<void> {
   const rel = path.relative(path.resolve(root), path.resolve(folder));
-  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) return Promise.reject(new Error(`${folder} is not inside ${root}`));
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) throw new Error(`${folder} is not inside ${root}`);
   const parts = rel === '' ? [] : rel.split(path.sep);
   const arg = JSON.stringify({ root: path.resolve(root), parts, make: opts.make === true, ops });
+  // In a folder a project's fenced run writes, the child stands inside that fence too (w11555): it reads what it copies by path.
+  const p = ((await wayReachedLater(folder, true)) && launchedProgram(process.execPath, ['-e', PINNED_CHILD])) || { cmd: process.execPath, args: ['-e', PINNED_CHILD], env: undefined };
   return new Promise((resolve, reject) => {
     // the ops go on stdin (w8299 review: a 244 KB hook file in the argument list is E2BIG on Linux, too long on Windows)
-    // In a folder a project's fenced run writes, the child stands inside that fence too (w11555): it reads what it copies by path.
-    const p = (workersReach(folder) && launchedProgram(process.execPath, ['-e', PINNED_CHILD])) || { cmd: process.execPath, args: ['-e', PINNED_CHILD], env: undefined };
     execFileOffThread(p.cmd, p.args, { ...(p.env ? { env: p.env } : {}), cwd: path.resolve(root), timeout: opts.timeoutMs ?? 10_000, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1 << 16, input: arg }, (err, _out, stderr) => {
       if (!err) return resolve();
       const why = String(stderr).trim().split('\n').slice(-1)[0] || err.message;

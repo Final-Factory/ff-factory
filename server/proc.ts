@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type Fenced, gitFence, gitStart, isGit, launchedProgram, REFUSED_EXIT, refusedStderr, splitGlobal, workersReach } from './safeGit.ts';
+import { type Fenced, gitFence, gitStart, isGit, launchedProgram, REFUSED_EXIT, refusedStderr, splitGlobal } from './safeGit.ts';
+import { wayReachedLater } from './fenceWay.ts';
 import { startProgram } from './pipedChild.ts';
 import { limitDownload } from './gitLimits.ts';
 import { mayPrune, PRUNE_ASK, pruneFloor } from './gitRetention.ts';
@@ -242,7 +243,7 @@ export async function copyTree(src: string, dst: string, opts: { signal?: AbortS
 export async function removeTree(dir: string, o: { run?: typeof run; platform?: NodeJS.Platform } = {}): Promise<RunResult> {
   const plain = o.run ?? run;
   // w11555: a run can put a link into a tree while it is deleted, and a delete outside the fence may follow it.
-  const fenced = workersReach(dir);
+  const fenced = await wayReachedLater(dir);
   const exec: typeof run = fenced
     ? async (cmd, args, opts) => {
         try {
