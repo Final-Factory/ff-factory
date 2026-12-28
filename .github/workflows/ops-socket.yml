@@ -24,8 +24,16 @@ on:
       - 'deploy/vm/guest/units/fff-ops.socket'
       - 'deploy/vm/guest/fff-ops-launch'
       - 'deploy/vm/guest/fff-ops-shell-env'
+      - 'deploy/vm/guest/fff-ops-agy'
+      - 'deploy/vm/guest/fff-ops-mcp-relay'
+      - 'deploy/vm/guest/units/fff-ops@.service.in'
+      - 'deploy/vm/guest/units/fff-ops-scratch.service.in'
       - 'deploy/vm/test/fff-ops-socket.*'
+      - 'deploy/vm/test/fff-ops-agy.*'
       - 'server/opsWorker.ts'
+      - 'server/opsAgyProxy.ts'
+      - 'server/agyQuery.ts'
+      - 'server/uvGhPin.ts'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/ops-socket.yml'
@@ -59,3 +67,6 @@ jobs:
       # fff-ops.socket's settings, the real launcher and the portal's opsSpawner: a new process right after a stop runs.
       - name: fff-ops.socket under real systemd
         run: sudo --preserve-env=PATH deploy/vm/test/fff-ops-socket.test.sh
+      # The real, pinned Antigravity CLI in the shipped unit, against a stand-in for Google (w11734).
+      - name: agy in fff-ops@.service under real systemd
+        run: sudo --preserve-env=PATH deploy/vm/test/fff-ops-agy.test.sh
