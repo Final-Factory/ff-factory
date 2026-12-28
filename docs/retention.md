@@ -107,17 +107,22 @@ A file is on it only when all of this holds:
   size and an attachment's recorded hash do not count. For an attachment every record of it must match.
 - That portal says it keeps its file, by its own rule and without looking at any copy elsewhere: it is in use there, or was within the
   last 30 days. A file kept only because its use is not known, or one that comes due, does not count.
-- The main portal does not use the file itself, now or in the last 30 days. A request or worker of Final Factory's that the main portal
-  also still knows is not a use of the main portal's own.
-- Its owner is known, and it has one name on the disk.
+- The main portal does not use the file itself, now or in the last 30 days. A worker both portals know counts as Final Factory's alone only
+  when it did nothing in the main portal since the split and no request there names it. What such a worker used before the split does
+  not hold the file. What was in use in the main portal before it kept its own uses apart counts as its own, so the first weeks list too
+  little rather than too much.
+- One of the portals knows its owner, whatever its age, and it has one name on the disk.
 - The other portal's word is less than 26 hours old, and both portals could read all their sources.
 
 The line says how much could go, how much of that is in use in Final Factory's portal only, and how much stays for each reason.
-What the main portal's own 30-day rule would take now is left out, so the two numbers add up.
+What the main portal's own 30-day rule would take now is left out, so the two numbers add up. As in the list
+of the 30-day rule, what the portal's own settings (`mediaDays`, `attachments.retentionDays`) hold is counted, not left out.
 
 Before anything may delete by this list: an old link to the main portal's copy must lead to the other one (`server/h4Forward.ts`), a
 file removed this way must not leave the "removed" words, which would stop that link, and Final Factory's portal must keep the date the
-main portal's copy gave it (without it the file counts from the move again: kept longer, never shorter).
+main portal's copy gave it (without it the file counts from the move again: kept longer, never shorter). Right before each file the
+deletion must read both copies again (a file changed with its size and date kept is not noticed here), make sure they are two files and
+not one folder reached twice, and obey the portal's own settings.
 
 ## What it writes
 

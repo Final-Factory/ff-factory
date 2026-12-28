@@ -147,7 +147,7 @@ export interface UseSources {
   now(): number;
 }
 
-const breathe = () => new Promise<void>((r) => setImmediate(r));
+export const breathe = () => new Promise<void>((r) => setImmediate(r));
 /** Between two slices of a transcript: some 15 MB a second at most, so a first read of gigabytes leaves the disk to the portal. */
 const SLICE_PAUSE_MS = 16;
 
@@ -159,9 +159,10 @@ const memoryTokens = new Map<string, { of: string; tokens: string[] }>();
 /**
  * Collects every use there is now. `elsewhere`: workers the other portal says are in use; what this portal's own transcript of one
  * points at is in use too (the split left workers both portals know). They get no `s:` of their own here, or each portal would hold
- * them for the other for good. `known`: every worker the other portal knows.
+ * them for the other for good. `known`: every worker the other portal knows; one that did
+ * nothing here since `splitAt` is that portal's alone (UseNow.here).
  */
-export async function collectUses(src: UseSources, scans: TranscriptScans, elsewhere: Iterable<string> = [], known: ReadonlySet<string> = new Set()): Promise<UseNow> {
+export async function collectUses(src: UseSources, scans: TranscriptScans, elsewhere: Iterable<string> = [], known: ReadonlySet<string> = new Set(), splitAt?: number): Promise<UseNow> {
   const at = src.now();
   const uses: Uses = new Map();
   const here: Uses = new Map();
@@ -182,6 +183,9 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
   };
 
   const kinds = new Map<string, string>();
+  /** Workers the other portal has too that did nothing here since the split: theirs, unless a request here names them. */
+  const left = new Set<string>();
+  const before = (at?: string) => !at || Date.parse(at) <= splitAt!;
   const active = new Map<string, string>();
   /** Stopped, and nothing says it finished, with the request its title names: in use unless the ledger has, or had, a request of it. */
   const unsure = new Map<string, string | undefined>();
@@ -190,12 +194,13 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
     for (const s of src.sessions()) {
       kinds.set(s.id, s.kind);
       const waits = !!s.waitingOn || !!s.openAsks?.length;
+      if (known.has(s.id) && !LIVE.has(s.status) && !waits && Number.isFinite(splitAt) && [s.lastActivityAt, s.requestsClosedAt, s.turnOpenSince, s.cutOffSince].every(before)) left.add(s.id);
       if (waits) hold(JSON.stringify([s.waitingOn, s.openAsks]));
       // A chat that never ends (an orchestrator, the ops worker, a standing agent) does not hold its old pictures: they count from
       // their own time.
       if (s.kind === 'worker' && (s.status === 'stopped' || s.status === 'error') && !s.stoppedOnPurpose && !s.saidDone && !s.requestsClosedAt) unsure.set(s.id, /^\s*(w\d+)\b/i.exec(s.title ?? '')?.[1].toLowerCase());
       if (s.kind !== 'worker') used(`s:${s.id}`, 0);
-      else active.set(s.id, s.lastActivityAt), (known.has(s.id) && !LIVE.has(s.status) && !waits ? later.bind(null, uses) : used)(`s:${s.id}`, LIVE.has(s.status) || waits || cutOff(s) ? IN_USE : Math.max(Date.parse(s.lastActivityAt) || IN_USE, Date.parse(s.requestsClosedAt ?? '') || 0));
+      else active.set(s.id, s.lastActivityAt), (left.has(s.id) ? later.bind(null, uses) : used)(`s:${s.id}`, LIVE.has(s.status) || waits || cutOff(s) ? IN_USE : Math.max(Date.parse(s.lastActivityAt) || IN_USE, Date.parse(s.requestsClosedAt ?? '') || 0));
     }
   });
 
@@ -228,7 +233,7 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
   // is in that portal's word.)
   for (const [s, id] of unsure) {
     const end = id && requestEnd.get(id);
-    const say = known.has(s) ? later.bind(null, uses) : used;
+    const say = left.has(s) ? later.bind(null, uses) : used;
     if (end) say(`s:${s}`, end);
     else if (!id || numberOf(id) > newest) say(`s:${s}`, IN_USE);
   }

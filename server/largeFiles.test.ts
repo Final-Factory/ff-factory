@@ -943,6 +943,77 @@ test('w11647: copies: a use of main’s own that ended counts from its end, also
   assert.deepEqual(went(await hub.files.list()), ['shown.png'], 'its worker ended 31 days ago, the card 28');
 });
 
+for (const [name, was] of [
+  ['main’s own pass before the other’s first word', undefined],
+  ['the version before this one', {}],
+  ['an older version that ran for a while in between', { here: {}, hereAt: NOW - 2 * DAY }],
+] as const)
+  test(`w11647: copies: a use of main’s own that ended is known from ${name}`, async (t) => {
+    const { hub, cell, read, both, went } = halves(t);
+    cell.use.sessions = [cell.worker('ff', 0, { status: 'running' })];
+    both('data/uploads/ff/card.png', 45);
+    both('data/uploads/ff/free.png', 45);
+    if (was) {
+      fs.mkdirSync(path.join(hub.data, 'large-files'), { recursive: true });
+      fs.writeFileSync(path.join(hub.data, 'large-files/in-use.json'), JSON.stringify({ seen: { 'x:card': NOW - DAY, 'f:ff/card.png': NOW - DAY }, gone: {}, read: {}, ...was }));
+    } else {
+      hub.use.standing = [{ brief: 'uploads/ff/card.png' }];
+      await hub.files.list();
+      hub.use.standing = [];
+      for (const p of [hub, cell]) p.clock.now += DAY;
+    }
+    await read();
+    assert.deepEqual(went(await hub.files.list()), ['free.png']);
+  });
+
+for (const [name, days, over] of [
+  ['idle, worked in main 2 days ago', 2, { status: 'idle' }],
+  ['cut off in a turn in main yesterday', 1, { status: 'stopped', turnOpenSince: new Date(NOW - DAY).toISOString() }],
+  ['whose request in main closed 10 days ago', 10, { status: 'stopped', requestsClosedAt: new Date(NOW - 10 * DAY).toISOString() }],
+] as const)
+  test(`w11647: copies: what a worker both portals know used in main since the split stays: ${name}`, async (t) => {
+    const { hub, cell, read, both, went } = halves(t);
+    cell.use.sessions = [cell.worker('shared', 25, { status: 'stopped', saidDone: 'x' }), cell.worker('ff', 0, { status: 'running' })];
+    hub.use.sessions = [hub.worker('shared', days, over)];
+    both('data/uploads/shared/pic.png', 45);
+    both('data/uploads/ff/named.png', 45);
+    both('data/uploads/ff/free.png', 45);
+    fs.mkdirSync(path.join(hub.data, 'transcripts'));
+    fs.writeFileSync(path.join(hub.data, 'transcripts/shared.jsonl'), '{"text":"uploads/ff/named.png"}\n');
+    await read();
+    assert.deepEqual(went(await hub.files.list()), ['free.png']);
+  });
+
+test('w11647: copies: an old file of nobody known, and a voice recording under another name, stay', async (t) => {
+  const { hub, cell, read, both, went } = halves(t);
+  both('data/uploads/lost/x.png', 45);
+  both('review/w6-gone/whose.png', 45);
+  const body = randomBytes(100);
+  hub.put('data/voice-debug/x.wav', 25, body);
+  cell.put('data/voice-debug/other.wav', 20, body);
+  cell.use.standing = [{ brief: 'play voice-debug/x.wav' }];
+  await read();
+  const l = await hub.files.list();
+  assert.deepEqual(went(l), []);
+  assert.equal(l.copies!.stays['whose it is not known']?.files, 2);
+});
+
+test('w11647: copies: what Final Factory keeps has a date of its own, and a source it cannot read asks for no list every hour', async (t) => {
+  const { hub, cell, talk, read, both } = halves(t);
+  cell.use.sessions = [cell.worker('ff', 0, { status: 'running' })];
+  both('data/uploads/ff/a.png', 45);
+  await read();
+  const w = JSON.parse(gunzipSync(Buffer.from((await cell.files.word())!.gz, 'base64')).toString());
+  for (const keepsAt of [NOW - 27 * 3_600_000, undefined, 'x']) {
+    await hub.files.take({ gz: gzipSync(JSON.stringify({ ...w, keepsAt })).toString('base64') });
+    assert.equal((await hub.files.list()).copies, undefined, String(keepsAt));
+  }
+  fs.writeFileSync(path.join(cell.data, 'timers.json'), '{');
+  await talk();
+  assert.equal((await hub.files.list()).copies, undefined);
+  assert.equal(hub.files.owesCopies, false);
+});
+
 test('w11647: copies: a copy that Final Factory may delete, or that nothing vouches for lately, is no copy', async (t) => {
   const { hub, cell, talk, read, both, went } = halves(t);
   cell.use.sessions = [cell.worker('ff', 0, { status: 'running' })];
