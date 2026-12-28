@@ -13,7 +13,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DaemonRpc, RPC_ENV, RpcRefused, TOKEN_ENV, makeToken, type Caller } from './daemonRpc.ts';
 import { CEILING_USD, DEFAULT_MAX_USD, EVAL_BODY_LIMIT, credentialOf, evalEnv, evalRunsRpcHandlers, maskSecret, readEvalRequest, signInSecrets, type EvalResult } from './evalRuns.ts';
-import { parseEvalArgs } from './evalCli.ts';
+import { exitCodeOf, parseEvalArgs } from './evalCli.ts';
 import { testChildEnv } from '../server/testChildEnv.ts';
 
 const HERE = import.meta.dirname;
@@ -124,6 +124,7 @@ const b64 = Object.values(JSON.parse(google).files)[0];
 const text = Buffer.from(b64, 'base64').toString('utf8');
 console.log(['KEPT', claude, google, b64, text, JSON.parse(text).token.refresh_token].join(' | '));
 console.error(google);
+console.log('RESULT: everything kept');
 `,
   );
   return root;
@@ -136,12 +137,16 @@ const googleSignIn = () => {
   return { refresh, file, bundle: JSON.stringify({ v: 1, files: { '.gemini/antigravity-cli/oauth_token.json': file } }) };
 };
 
-async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: number; credential?: string | null; agySignIn?: (caller: Caller, script: string) => Promise<string>; agyPath?: string } = {}) {
+async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: number; credential?: string | null; agySignIn?: (caller: Caller, script: string) => Promise<string>; agyPath?: string; signInRefusal?: string | null; left?: string } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-eval-'));
   const obs = path.join(dir, 'obs');
   fs.mkdirSync(obs);
   const root = fakeInstall(obs);
   const runs = path.join(dir, 'runs');
+  if (o.left) {
+    fs.mkdirSync(path.join(runs, o.left), { recursive: true });
+    fs.writeFileSync(path.join(runs, o.left, 'x'), 'old');
+  }
   const secret = `sk-ant-oat01-${randomBytes(24).toString('hex')}`;
   const charged: { caller: Caller; r: EvalResult }[] = [];
   const handlers = evalRunsRpcHandlers({
@@ -152,6 +157,7 @@ async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: nu
     env: testChildEnv({ CLAUDE_CODE_OAUTH_TOKEN: secret, ANTHROPIC_API_KEY: secret }),
     ...(o.maxRunMs ? { maxRunMs: o.maxRunMs } : {}),
     ...(o.agySignIn ? { agySignIn: o.agySignIn } : {}),
+    ...(o.signInRefusal === null ? {} : { signInRefusal: () => o.signInRefusal ?? undefined }),
     agyPath: () => o.agyPath,
   });
   const key = randomBytes(32);
@@ -306,6 +312,39 @@ test('w11759: no other eval asks for the Google sign-in, and without one moveTri
   assert.match((await noAgy.cli(['moveTrial'])).err, /not in place yet/);
   assert.equal(asked, 0);
   assert.ok(!ran(noAgy));
+});
+
+test('w11759: a machine where a worker could read the run folder is refused before the portal is asked', async (t) => {
+  let asked = 0;
+  const agySignIn = async () => (asked++, googleSignIn().bundle);
+  const open = await harness(t, { agyPath: '/tools/agy', agySignIn, signInRefusal: 'the read fence is not enforced' });
+  const r = await open.cli(['moveTrial']);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /does not run here: the read fence is not enforced/);
+  // A daemon that does not say is refused too.
+  const silent = await harness(t, { agyPath: '/tools/agy', agySignIn, signInRefusal: null });
+  assert.match((await silent.cli(['moveTrial'])).err, /does not run here/);
+  assert.equal(asked, 0);
+  for (const h of [open, silent]) assert.ok(!fs.existsSync(path.join(h.obs, 'start.json')));
+  // The other evals hold no Google sign-in and run as before.
+  assert.equal((await open.cli(['promptEval', '--model', 'ok'])).code, 0);
+});
+
+test('w11759: what a stopped daemon left is removed when the daemon starts, with no run asked for', async (t) => {
+  const h = await harness(t, { left: 'left-by-a-stopped-daemon' });
+  for (let i = 0; i < 100 && fs.readdirSync(h.runs).length; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(fs.readdirSync(h.runs), []);
+});
+
+test('w11759: a move trial that did not reach its result is exit code 2, never "something was lost"', () => {
+  const done = { script: 'moveTrial', code: 1, stdout: 'LOST | x\nRESULT: 1 lost\n' };
+  assert.equal(exitCodeOf(done), 1);
+  assert.equal(exitCodeOf({ ...done, code: 0, stdout: 'RESULT: everything kept\n' }), 0);
+  assert.equal(exitCodeOf({ ...done, stdout: 'LOST | x\n' }), 2);
+  assert.equal(exitCodeOf({ ...done, stopped: 'time' }), 2);
+  assert.equal(exitCodeOf({ ...done, code: null }), 2);
+  assert.equal(exitCodeOf({ script: 'promptEval', code: null, stdout: '' }), 1);
+  assert.equal(exitCodeOf({ script: 'promptEval', code: 3, stdout: '', stopped: 'cap' }), 3);
 });
 
 test('w11759: every secret in a Google sign-in is masked, whatever its shape', () => {

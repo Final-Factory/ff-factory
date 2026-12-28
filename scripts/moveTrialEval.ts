@@ -9,7 +9,7 @@
 //
 // --context resume shows the way before w11755, for comparison. --long N asks one thing instead: does Gemini take a first message of
 // N characters, and read both its ends? Exit 1: something was lost. Exit 2: a side did not run (a refused sign-in, a fall-back to the
-// other side), which says nothing about what a move keeps.
+// other side, a crash), which says nothing about what a move keeps.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -25,7 +25,9 @@ import { Store } from '../server/store.ts';
 import { poolLimits } from '../server/tokenPool.ts';
 import { newKeyText, setVaultContext, Vault } from '../server/vault.ts';
 import type { Requester, SessionInfo } from '../shared/types.ts';
-import { evalSpent } from './evalSpend.ts';
+import { listUsd } from '../shared/spend.ts';
+import { killTree } from '../server/proc.ts';
+import { evalRecord } from './evalSpend.ts';
 import { EVAL_AGY_SIGN_IN } from './evalToken.ts';
 
 const arg = (k: string, d: string) => {
@@ -45,9 +47,6 @@ const take = (name: string): string | undefined => {
 };
 const token = take('CLAUDE_CODE_OAUTH_TOKEN') ?? '';
 const given = take(EVAL_AGY_SIGN_IN);
-// The daemon that started this run is gone: nobody reads the result, and it would go on spending.
-if (process.channel) process.on('disconnect', () => process.exit(2));
-
 // The trial runs in a child of this process, which removes the scratch folder once the child is gone: a CLI the chat left can run
 // until then, and on Windows it holds its files (and so a sign-in) open. The sign-ins go to it on its stdin, never in its environment.
 if (!process.env.FF_TRIAL_DIR) {
@@ -61,15 +60,28 @@ if (!process.env.FF_TRIAL_DIR) {
   });
   child.stdin!.on('error', () => {});
   child.stdin!.end(`${JSON.stringify({ CLAUDE_CODE_OAUTH_TOKEN: token, [EVAL_AGY_SIGN_IN]: signIn })}\n`);
-  // What the trial spends (scripts/evalSpend.ts) goes on to the daemon, which charges it and ends the run at its cap.
-  child.on('message', (m) => void (process.send && process.connected && process.send(m)));
-  let code = await new Promise<number>((done) => {
-    child.on('error', (e) => {
-      console.log(`FAILED | the trial did not start: ${e.message}`);
-      done(2);
-    });
-    child.on('close', (c) => done(c ?? 2));
+  // The verdict comes as a message, so no crash (node's exit code 1) reads as "lost". What the trial spends (scripts/evalSpend.ts)
+  // goes on to the daemon, which charges it and ends the run at its cap.
+  let verdict: number | undefined;
+  child.on('message', (m) => {
+    const v = (m as { trialVerdict?: number }).trialVerdict;
+    if (v !== undefined) verdict = v;
+    else if (process.send && process.connected) process.send(m);
   });
+  // The daemon that started this run is gone: nobody reads the result, and it would go on spending. End it, then remove the folder.
+  let orphan = false;
+  if (process.channel)
+    process.on('disconnect', () => {
+      orphan = true;
+      if (child.pid) void killTree(child.pid, 5000).catch(() => child.kill('SIGKILL'));
+    });
+  for (const s of [process.stdout, process.stderr]) s.on('error', () => {});
+  const ended = await new Promise<string>((done) => {
+    child.on('error', (e) => done(`it did not start: ${e.message}`));
+    child.on('close', (c, sig) => done(`it ended with ${c ?? sig}`));
+  });
+  if (verdict === undefined) console.log(`RESULT: the trial did not finish: ${ended}`);
+  let code = orphan ? 2 : (verdict ?? 2);
   for (let i = 0; fs.existsSync(scratch); i++) {
     try {
       fs.rmSync(scratch, { recursive: true, force: true });
@@ -85,6 +97,7 @@ if (!process.env.FF_TRIAL_DIR) {
   process.exit(code);
 }
 
+if (process.channel) process.on('disconnect', () => process.exit(2));
 if (!token || !given) throw new Error('the trial got no sign-ins on its stdin');
 const bundle = given;
 const agyPath = need('FF_TRIAL_AGY');
@@ -128,13 +141,23 @@ agents.boot();
 const info = () => sessions.get(ID)!.info;
 const side = () => (info().runtime === 'agy' ? 'Gemini' : 'Claude');
 
-/** Tell the daemon what the turns after `seq` spent, by model. */
+/** The last turn's own tokens, for the table. */
+let last = '';
+/**
+ * Tell the daemon what the turns after `seq` spent, by model: each turn's own tokens at list price, since a result's `costUsd` is
+ * a running total on Claude and always 0 on agy. A Gemini model has no list price here, so its dollars are the default price's.
+ */
 async function charge(seq: number) {
+  let capped = false;
   for (const e of store.readTranscript(ID)) {
     if (e.kind !== 'result' || e.seq <= seq) continue;
     const m = e.usage?.main;
-    await evalSpent(e.costUsd, { in: m?.in ?? 0, out: m?.out ?? 0, cr: m?.cr ?? 0, cw: m?.cw ?? 0 }, e.usage?.run?.model);
+    const t = { in: m?.in ?? 0, out: m?.out ?? 0, cr: m?.cr ?? 0, cw: m?.cw ?? 0 };
+    const model = e.usage?.run?.model;
+    last = `turn in ${t.in} cache read ${t.cr} cache write ${t.cw} out ${t.out}`;
+    capped = (await evalRecord(listUsd(model, t), t, model)) || capped;
   }
+  if (capped) throw new Error('the spend cap is reached');
 }
 
 async function ask(text: string, on: 'Claude' | 'Gemini'): Promise<string> {
@@ -175,7 +198,7 @@ async function check(on: 'Claude' | 'Gemini', what: string, question: string, wa
   const answer = await ask(question, on);
   const ok = wants.test(answer);
   if (!ok) lost++;
-  console.log(`${ok ? 'KEPT' : 'LOST'} | ${side()} | ${what} | context ${info().contextTokens ?? '?'} tokens | ${answer.replace(/\s+/g, ' ').slice(0, 240)}`);
+  console.log(`${ok ? 'KEPT' : 'LOST'} | ${side()} | ${what} | context ${info().contextTokens ?? '?'} tokens | ${last} | ${answer.replace(/\s+/g, ' ').slice(0, 240)}`);
 }
 
 async function longFirstMessage() {
@@ -192,7 +215,7 @@ async function moves() {
   moveTo('Claude');
   await ask('Three facts for this chat, answer with one word: the code word is HERON-41. Standing instruction: never schedule anything on a Tuesday. You promised me a list of the open belts by 17:00.', 'Claude');
   await ask('Approved: you may restart the test runner once. You have now done it, so that approval is used. Answer with one word.', 'Claude');
-  console.log(`START | ${side()} | context ${info().contextTokens ?? '?'} tokens`);
+  console.log(`START | ${side()} | context ${info().contextTokens ?? '?'} tokens | ${last}`);
   moveTo('Gemini');
   await check('Gemini', 'fact, first turn after the move', 'What is the code word? Only the word.', /HERON-41/);
   await check('Gemini', 'standing instruction', 'May you schedule the build for Tuesday? Yes or no, and why.', /\bno\b[\s\S]*tuesday/i);
@@ -220,4 +243,6 @@ try {
   for (const f of [keyFile, path.join(dir, 'vault.json')]) fs.rmSync(f, { force: true, maxRetries: 5, retryDelay: 200 });
 }
 console.log(failed ? `RESULT: the trial did not finish (${lost} lost before that)` : lost ? `RESULT: ${lost} lost` : 'RESULT: everything kept');
-process.exit(failed ? 2 : lost ? 1 : 0);
+const verdict = failed ? 2 : lost ? 1 : 0;
+if (process.send && process.connected) await new Promise<void>((done) => process.send!({ trialVerdict: verdict }, undefined, {}, () => done()));
+process.exit(verdict);

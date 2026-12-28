@@ -89,6 +89,9 @@ test("w11759: the portal answers a daemon's eval_agy from the session's own requ
   const x = machines as unknown as {
     handle: (id: string) => unknown;
     reply: (machine: string, msg: Record<string, unknown>) => Promise<{ ok: boolean; text: string }>;
+    answer: (machine: string, msg: Record<string, unknown>) => Promise<void>;
+    post: (machine: string, msg: { text: string }) => void;
+    answered: { seen: Map<string, unknown> };
   };
   x.handle = (id) => (all.has(id) ? { info: all.get(id) } : undefined);
   const ask = (sessionId: string, on = 'm1', script = 'moveTrial') => x.reply(on, { type: 'rpc', id: 'r', sessionId, method: 'eval_agy', args: { script } });
@@ -96,6 +99,14 @@ test("w11759: the portal answers a daemon's eval_agy from the session's own requ
   const ok = await ask('mine');
   assert.equal(ok.ok, true, ok.text);
   assert.deepEqual(JSON.parse(ok.text), { bundle: bundle('lothsahn') });
+  // The answer goes out and is not kept; another call's is, as before.
+  const sent: string[] = [];
+  x.post = (_m, msg) => void sent.push(msg.text);
+  await x.answer('m1', { type: 'rpc', id: 'r1', sessionId: 'mine', method: 'eval_agy', args: { script: 'moveTrial' } });
+  assert.deepEqual(JSON.parse(sent[0]), { bundle: bundle('lothsahn') });
+  assert.equal(x.answered.seen.size, 0);
+  await x.answer('m1', { type: 'rpc', id: 'r2', sessionId: 'mine', method: 'no_such_call', args: {} });
+  assert.equal(x.answered.seen.size, 1);
   for (const [r, why] of [
     [await ask('mine', 'm2'), /unknown session/],
     [await ask('gone'), /unknown session/],

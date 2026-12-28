@@ -224,6 +224,11 @@ export interface EvalRunsDeps {
   credential: (session: string) => ReturnType<typeof credentialOf>;
   /** The Google sign-in (its vault value) the portal gives `caller`'s session for `script`, or its refusal (RpcRefused). */
   agySignIn?: (caller: Caller, script: string) => Promise<string>;
+  /**
+   * Why this machine may not hold a Google sign-in in a run's folder, or undefined when it may: a run keeps both sign-ins there
+   * while it goes, so only where no worker can read it. Left out: refused.
+   */
+  signInRefusal?: () => string | undefined;
   /** This machine's pinned agy, once it is placed. */
   agyPath?: () => string | undefined;
   /** Charge a run's spend to the session's request (the portal's spend ledger). */
@@ -287,6 +292,20 @@ async function removeRunDir(dir: string, tries = 40): Promise<string | undefined
   }
 }
 
+/** Remove the run folders no run of this process owns, as listed now. */
+async function sweepRuns(d: EvalRunsDeps, own: Set<string>, tries: number): Promise<void> {
+  let names: string[];
+  try {
+    names = fs.readdirSync(d.dir).filter((n) => !own.has(n));
+  } catch {
+    return; // no run yet
+  }
+  for (const n of names) {
+    const why = await removeRunDir(path.join(d.dir, n), tries);
+    if (why) d.log?.(`eval/run: the folder an earlier run left, ${n}, is not removed yet (it may hold a sign-in): ${why}`);
+  }
+}
+
 const defaultKill = (child: ChildProcess) => {
   child.kill('SIGKILL');
 };
@@ -317,6 +336,8 @@ export function addSpend(t: EvalSpend, m: unknown): boolean {
 export function evalRunsRpcHandlers(d: EvalRunsDeps): Record<string, RpcHandler> {
   const running = new Set<string>();
   const dirs = new Set<string>();
+  // What a daemon that stopped in the middle of a run left may hold its sign-ins: gone at the next start, not at the next eval.
+  void sweepRuns(d, dirs, 40);
   return {
     'eval/run': async (caller, body, signal) => {
       if ((d.mode?.() ?? 'on') === 'off') throw new RpcRefused('eval/run: off on this machine (daemon.json evalRuns)', 403);
@@ -333,6 +354,8 @@ export function evalRunsRpcHandlers(d: EvalRunsDeps): Record<string, RpcHandler>
         let agyExe: string | undefined;
         if (EVAL_SCRIPTS[req.script].agy) {
           if (!('CLAUDE_CODE_OAUTH_TOKEN' in cred)) throw new RpcRefused(`eval/run: ${req.script} needs a Claude subscription token, and this session runs on an API key`, 403);
+          const no = d.signInRefusal ? d.signInRefusal() : 'this machine does not say who can read its run folders';
+          if (no) throw new RpcRefused(`eval/run: ${req.script} does not run here: ${no}`, 403);
           agyExe = d.agyPath?.();
           if (!agyExe) throw new RpcRefused("eval/run: this machine's copy of the Antigravity CLI is not in place yet; try again in a minute", 503);
           if (!d.agySignIn) throw new RpcRefused(`eval/run: ${req.script} is not available on this machine`, 503);
@@ -353,8 +376,7 @@ type Credentials = { CLAUDE_CODE_OAUTH_TOKEN?: string; ANTHROPIC_API_KEY?: strin
 async function run(d: EvalRunsDeps, caller: Caller, req: EvalRequest, root: string, script: string, cred: Credentials, agyExe: string | undefined, dirs: Set<string>, signal?: AbortSignal): Promise<EvalResult> {
   const { FF_TRIAL_AGY_SIGNIN: signIn, ...claude } = cred;
   const secrets = [...Object.values(claude), ...(signIn ? signInSecrets(signIn) : [])];
-  // A folder an earlier run could not remove (a daemon that stopped in the middle of it) may hold a sign-in: gone before the next.
-  if (fs.existsSync(d.dir)) for (const old of fs.readdirSync(d.dir)) if (!dirs.has(old)) await removeRunDir(path.join(d.dir, old), 1);
+  await sweepRuns(d, dirs, 1);
   const id = `${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`;
   const dir = path.join(d.dir, id);
   dirs.add(id);

@@ -6281,7 +6281,8 @@ export class MachineManager {
   private readonly answered = new AnsweredCalls<ToDaemon>();
 
   private async answer(id: string, msg: Extract<FromDaemon, { type: 'rpc' }>) {
-    const reply = await this.answered.once(`${id}:${msg.id}`, () => this.reply(id, msg));
+    // eval_agy's answer is a sign-in, so it is not kept: the same call sent again is answered afresh (w11759).
+    const reply = msg.method === 'eval_agy' ? await this.reply(id, msg) : await this.answered.once(`${id}:${msg.id}`, () => this.reply(id, msg));
     this.post(id, reply, false);
   }
 

@@ -37,18 +37,23 @@ export function evalBudgetLeft(): number | undefined {
   return c === undefined ? undefined : Math.max(0.01, c - total);
 }
 
-/**
- * Record one model call's spend: told to the daemon when it started this eval (awaited, so the message is out before an exit),
- * and the eval ends with exit code 3 once the cap is reached.
- */
-export async function evalSpent(usd: number, tokens: EvalTokens, model?: string): Promise<void> {
+/** Record one model call's spend and tell the daemon; true once the cap is reached. For an eval with something to clean up first. */
+export async function evalRecord(usd: number, tokens: EvalTokens, model?: string): Promise<boolean> {
   const d = Number.isFinite(usd) && usd > 0 ? usd : 0;
   total += d;
   const msg: EvalSpendMessage = { evalSpent: { usd: d, ...tokens, ...(model ? { model } : {}) } };
   if (process.send && process.connected) await new Promise<void>((resolve) => process.send!(msg, undefined, {}, () => resolve()));
   const c = cap();
-  if (c !== undefined && total >= c) {
-    process.stderr.write(`eval: the spend cap of $${c.toFixed(2)} is reached ($${total.toFixed(2)} spent): stopping\n`);
+  return c !== undefined && total >= c;
+}
+
+/**
+ * Record one model call's spend: told to the daemon when it started this eval (awaited, so the message is out before an exit),
+ * and the eval ends with exit code 3 once the cap is reached.
+ */
+export async function evalSpent(usd: number, tokens: EvalTokens, model?: string): Promise<void> {
+  if (await evalRecord(usd, tokens, model)) {
+    process.stderr.write(`eval: the spend cap of $${cap()!.toFixed(2)} is reached ($${total.toFixed(2)} spent): stopping\n`);
     process.exit(3);
   }
 }

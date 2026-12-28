@@ -45,10 +45,15 @@ sign-in at once, and a session's launch spec holds one. So the daemon asks the p
   players' text;
 - as the sign-in an agy run for that session's person would get now (their Account pool setting, holds and caps).
 
+It runs on a Windows machine whose read fence is enforced, and nowhere else: both sign-ins are in the run's folder while it goes,
+so no worker may be able to read that folder, and on Windows the run's processes end with the daemon. The daemon checks this
+before it asks the portal.
+
 It goes to the run on its stdin beside the Claude token and is masked in the output in every form it has: the vault's value,
 each file in it, and the tokens in those files. The portal logs each hand-out by account name. The run's folder, which holds the
-sign-ins while it runs, is removed at its end, and one a stopped daemon left is removed by the next run. Exit code: 0 everything
-kept, 1 something lost, 2 a side did not run. The session itself must run on Claude (its own token is the first sign-in).
+sign-ins while it runs, is removed at its end, and one a stopped daemon left is removed when the daemon starts again. The portal does not keep its answer.
+Exit code: 0 everything kept, 1 something lost, 2 the trial did not finish (a side did not run, a stop, a crash), which measures
+nothing. Spend is each turn's own tokens at list price; Gemini has none in `shared/spend.ts`, so its dollars are an estimate. The session itself must run on Claude (its own token is the first sign-in).
 
 ## What the daemon does (`machine/evalRuns.ts`, op `eval/run`)
 

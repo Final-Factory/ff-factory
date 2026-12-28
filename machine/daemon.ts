@@ -9399,6 +9399,9 @@ export class Daemon {
         if (typeof bundle !== 'string' || !bundle) throw new RpcRefused('eval/run: the portal answered with no Google sign-in', 503);
         return bundle;
       },
+      // Windows only: there the run's processes end with the daemon (its kill-on-close job) and a kill takes the whole tree.
+      signInRefusal: () =>
+        process.platform !== 'win32' ? 'it runs on Windows machines only (docs/evals.md)' : this.readFenceEnforced() ? undefined : "this machine's read fence is not enforced, so a worker could read the sign-ins",
       agyPath: () => this.pinnedAgyDecision(),
       charge: (caller, r) =>
         this.out({ type: 'eval_cost', sessionId: caller.session, runId: r.id, script: r.script, usd: r.spend.usd, tokens: { in: r.spend.in, out: r.spend.out, cr: r.spend.cr, cw: r.spend.cw }, models: r.spend.models, calls: r.spend.calls, at: Date.now() }),

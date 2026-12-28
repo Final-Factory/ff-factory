@@ -109,6 +109,12 @@ export async function evalMain(argv: string[], env: NodeJS.ProcessEnv = process.
     } else process.stderr.write('ff-eval: the run wrote no --json result\n');
   }
   process.stderr.write(`${spendLine(r)}\n`);
+  return exitCodeOf(r);
+}
+
+/** The run's own exit code. moveTrial's 1 means "something was lost", so a run that did not get to its RESULT line is 2, never 1. */
+export function exitCodeOf(r: Pick<EvalResult, 'script' | 'code' | 'stopped' | 'stdout'>): number {
+  if (r.script === 'moveTrial' && (r.stopped || r.code === null || !/^RESULT: /m.test(r.stdout))) return 2;
   return r.code ?? 1;
 }
 
