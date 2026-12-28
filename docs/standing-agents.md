@@ -70,7 +70,8 @@ Run history (last 50, per agent) records trigger, start/end, outcome (`ok`, `err
 ## Tools and guard
 
 Every standing agent gets Read, Glob, Grep, Skill, and Write/Edit **only inside its folder**. It
-loads user settings (so the ff-agents / ff-discord plugin skills are available) but no MCP servers
+loads user settings (so the ff-agents skills are available; ff-discord, ff-speckit, ff-marketing and the claude.ai connectors only when its
+name or charter names that work, w11747, docs/worker-base.md) but no MCP servers
 except its own. Permission mode is `bypassPermissions`, bounded by two `PreToolUse` hooks:
 
 1. `sandboxGuard`, the same one workers get: no direct push to the game repo's master/main (or its retired develop), no force push,

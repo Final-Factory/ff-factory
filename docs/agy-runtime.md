@@ -131,6 +131,8 @@ What agy cannot enforce, and what happens instead:
 
 A session on agy gets its own global `config/plugins.json` in its `--gemini-dir` (server/agyQuery.ts `writePluginBridge`). It inherits the `.agents/plugins.json` of every Claude Code plugin marketplace the run has (`<CLAUDE_CONFIG_DIR or ~/.claude>/plugins/marketplaces/<name>/`). So a marketplace that is also an Antigravity plugin source (each plugin folder holds a `plugin.json` and `skills/<name>/SKILL.md`, and the repo root lists the plugins folder in `.agents/plugins.json`) gives its skills to the person's agy sessions with no install step. A marketplace without that file is skipped.
 
+A plugin the session starts without on Claude (its settings' `enabledPlugins` false, server/sessionTools.ts, w11747) is an `exclude` of that marketplace's entry, agy's own field (its built-in customization guide, agy 1.5.30: `exclude` skips a directory of that name), so both runtimes leave out the same plugins. Not seen in a live agy session yet: on 2026-12-27 no Final Factory marketplace ships an `.agents/plugins.json`.
+
 ## The weekly cap (w9491)
 
 Ben, 2026-12-16: "make sure that this portal cannot use more than 80% of my weekly google usage so i have 20% for my personal

@@ -16,7 +16,7 @@
 // on GitHub (labels, registration) changes. What is suspended is kept in <root>/tmp-daemon/ci-load-gate.json (w8348), so a daemon
 // restarted while they are suspended resumes them.
 import os from 'node:os';
-import { daemonStateFile, readDaemonState, writeDaemonState } from './daemonState.ts';
+import { daemonStateFile, readDaemonState, writeDaemonState, writeDaemonStateLater } from './daemonState.ts';
 import { holdsJob, listenerLog, runnerCensus, type ListenerLog, type RunnerCensus } from './benchRunners.ts';
 import { startedText } from './hostGuard.ts';
 import type { Proc } from './unity.ts';
@@ -178,7 +178,8 @@ export interface LoadGateDeps {
   /** w11667: whether this daemon holds a ci_runners plan. False (its kept file is gone or unreadable): a runner suspended as scaled down stays so until the portal's plan. */
   scalePlanned?(): boolean;
   read(): LoadGateState | undefined;
-  write(s: LoadGateState): void;
+  /** Written in the order asked for. A suspend waits for the promise; it never rejects (writeLoadGateFileLater logs). */
+  write(s: LoadGateState): unknown;
   log(text: string): void;
   now(): number;
 }
@@ -497,7 +498,7 @@ export class LoadGate {
         }
         const scaled = !this.hold();
         this.st.suspended.push({ pid, root: w.root, at: new Date(this.d.now()).toISOString(), ...(scaled ? { scaled: true as const } : {}) });
-        this.d.write(this.st);
+        await this.d.write(this.st); // on disk before the suspend, as in suspendIdle
         const err = await this.d.suspend(pid, false);
         this.nextLook = 0;
         if (err) {
@@ -646,7 +647,7 @@ export class LoadGate {
       // w5916: written first, so a daemon that dies between the suspend and the write still resumes it on the lift
       // (resuming a listener that was never suspended does nothing).
       this.st.suspended.push({ pid: l.pid, root: l.root, at: at(), ...(scaled(l.root) ? { scaled: true as const } : {}) });
-      this.d.write(this.st);
+      await this.d.write(this.st);
       const err = await this.d.suspend(l.pid, false);
       if (err) {
         drop(l.pid);
@@ -773,4 +774,9 @@ export function writeLoadGateFile(root: string, s: LoadGateState, log: (t: strin
   } catch (e) {
     log(`ci load gate: could not write ${file}: ${(e as Error).message}`);
   }
+}
+
+/** writeLoadGateFile off the event loop (w11748): for the running gate. Never rejects. */
+export function writeLoadGateFileLater(root: string, s: LoadGateState, log: (t: string) => void = () => undefined): Promise<void> {
+  return writeDaemonStateLater(root, LOAD_GATE_STATE, JSON.stringify(s)).catch((e) => log(`ci load gate: could not write ${loadGateFile(root)}: ${(e as Error).message}`));
 }

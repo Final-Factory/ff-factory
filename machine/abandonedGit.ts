@@ -27,7 +27,7 @@ import { deletable, leftFiles, removeLeft, isDownload, NO_DOWNLOAD } from './git
 import type { Proc, UnityPlatform } from './unity.ts';
 import { sameRoot, type ProcEnv } from './leftovers.ts';
 import { inspectProcs, type ProcFacts } from './unityReaper.ts';
-import { readDaemonState, writeDaemonState } from './daemonState.ts';
+import { readDaemonState, writeDaemonStateLater } from './daemonState.ts';
 import { splitArgs } from './unitySlots.ts';
 
 /** A guess with a margin: the longest a helper of an ended git was seen to take to exit by itself is a few seconds. */
@@ -116,7 +116,7 @@ export function abandonedGitNotLooked(cfg: Parameters<typeof gitMark>[0]): strin
 /** How many looks this daemon has made, kept across its restarts. */
 export interface LookCount {
   read(): number;
-  write(looks: number): void;
+  write(looks: number): void | Promise<void>;
 }
 
 /** The count in the daemon's own state folder, which no worker writes; one of its own for a daemon that shares its root. Not readable: none made. */
@@ -132,7 +132,7 @@ export function lookCount(cfg: { root: string; sharedRoot?: boolean; project?: s
         return 0;
       }
     },
-    write: (looks) => writeDaemonState(cfg.root, name, `${JSON.stringify({ looks })}\n`),
+    write: (looks) => writeDaemonStateLater(cfg.root, name, `${JSON.stringify({ looks })}\n`),
   };
 }
 
@@ -198,11 +198,11 @@ class FirstDay {
     return this.made < FIRST_DAY_LOOKS;
   }
 
-  look(): void {
+  async look(): Promise<void> {
     if (this.count === 'set' || !this.on()) return;
     this.made!++;
     try {
-      this.count.write(this.made!);
+      await this.count.write(this.made!);
     } catch (e) {
       if (!this.failed) this.said(`abandoned git: could not keep the count of looks, so a restart starts the first day again: ${(e as Error).message.slice(0, 200)} (w11147)`);
       this.failed = true;
@@ -273,7 +273,7 @@ export class AbandonedGitFinder {
       const all = await this.pick();
       this.looks++;
       const dayWords = this.day.words();
-      this.day.look();
+      await this.day.look();
       const key = (g: AbandonedGit): string => this.keyOf(g);
       const here = new Set(all.map(key));
       for (const k of this.first.keys()) if (!here.has(k)) this.first.delete(k);
@@ -283,7 +283,7 @@ export class AbandonedGitFinder {
       if (due.length) await this.act(due, mode, now);
       if (this.filesAt === undefined || now - this.filesAt >= FILES_EVERY_MS) await this.files(now);
       // Counted only while the files' last look is not overdue: a computer where a git always runs shows nothing new.
-      if (this.filesAt !== undefined && now - this.filesAt < FILES_EVERY_MS) this.filesDay.look();
+      if (this.filesAt !== undefined && now - this.filesAt < FILES_EVERY_MS) await this.filesDay.look();
       this.summaryAt ??= now - SUMMARY_EVERY_MS + FIRST_SUMMARY_MS;
       if (now - this.summaryAt >= SUMMARY_EVERY_MS) {
         this.d.log(`abandoned git: ${this.looks} look(s), ${this.found} found since the last such line; ${this.filesSaid} (${mode}${dayWords}, files ${this.d.filesMode()}${this.filesDay.words()}, w11147)`);

@@ -33,7 +33,7 @@ import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newSt
 import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
 import { createRequire } from 'node:module';
 import { CATALOG, buildOptions, githubCredentialEnv, type CatalogTool, type LaunchSpec, type ToolHandler } from '../server/launch.ts';
-import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, NOT_RUNNING, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
+import { type LightSweepAsk, MAIN_CLONE_NO_AGENTS, NOT_FROM_HUB, NOT_RUNNING, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION, REFUSED_HEADER, RELOCATE_FALLBACK_MINUTES, SELF_UPDATE_VERSION, STOPPED_BEFORE_START, cellRefusalNote, relocateProblem, type DaemonLiveView, type FromDaemon, type SignalName, type ToDaemon } from '../server/machineProtocol.ts';
 import { writeFileDurable } from '../server/durable.ts';
 import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts';
 import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
@@ -252,7 +252,7 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
-import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, unitCpuWeight, writeUnitHeals } from './runnerUnits.ts';
+import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, unitCpuWeight, writeUnitHealsLater } from './runnerUnits.ts';
 import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
@@ -287,7 +287,7 @@ import { WinCiFirst, machineBusyMs, readLowered, winCiFirstSettings, writeLowere
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { followListenerLog, WinSuspender } from './runnerDrain.ts';
-import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFile, type MemSnapshot } from './loadRunners.ts';
+import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFileLater, type MemSnapshot } from './loadRunners.ts';
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
@@ -318,6 +318,7 @@ import { claudeDirNow, inProject, projectNow, setProjectToken } from '../server/
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
+import { stateWritesDone } from './daemonState.ts';
 import { CiRunnerScale, readPlanFile, writePlanFile } from './ciRunnerScale.ts';
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcKeys, RpcRefused, legacyRpcInfoFile, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
@@ -1377,6 +1378,11 @@ export class Daemon {
   );
   /** Per session, the sends still fetching their attachments: later messages wait for them, so the order holds. */
   private readonly sending = new Map<string, Promise<void>>();
+  /** w11745: how often each session was stopped on purpose (or removed) while a message to it was in `sending`: those start nothing. */
+  private readonly sendsStopped = new Map<string, number>();
+  private stopSending(id: string) {
+    if (this.sending.has(id)) this.sendsStopped.set(id, (this.sendsStopped.get(id) ?? 0) + 1);
+  }
   private attempt = 0;
   private lastPong = 0;
   /** When the link heartbeat last ran: a beat that comes late was a stall here, not the portal's silence (w4926). */
@@ -2453,9 +2459,9 @@ export class Daemon {
     return true;
   }
 
-  /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
+  /** After shutdown(): at least 500 ms as before, and until the hosts' commands and the daemon's own state files (w11748) are written (capped). */
   exitWhenWritten(): Promise<void> {
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => undefined);
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => stateWritesDone());
   }
 
   /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
@@ -3203,7 +3209,7 @@ export class Daemon {
           }
         : {}),
       read: () => (runnerStateRoot ? readLoadGateFile(runnerStateRoot, log) : undefined),
-      write: (st) => runnerStateRoot && writeLoadGateFile(runnerStateRoot, st, log),
+      write: (st) => (runnerStateRoot ? writeLoadGateFileLater(runnerStateRoot, st, log) : undefined),
       log: (line) => log(line),
       now: () => Date.now(),
     });
@@ -3323,7 +3329,7 @@ export class Daemon {
         removeDropin: (unit, name) => fs.rmSync(path.join(userUnits, `${unit}.d`, name), { force: true }),
         cgroupWeight: linuxReads.cgroupWeight,
       },
-      ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
+      ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHealsLater(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
@@ -13179,7 +13185,18 @@ export class Daemon {
         // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
         const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
         const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        // w11745: stopped on purpose while this message waited (its admission, its slot, its files): it starts nothing. A stop
+        // used to reach only a running process, so a worker taken off its request in those seconds started all the same.
+        const stops = this.sendsStopped.get(id) ?? 0;
+        const stopped = () => (this.sendsStopped.get(id) ?? 0) !== stops;
         const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
+          if (stopped()) {
+            log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
+            lease?.refused();
+            if (portal.sentTo.has(id)) this.out({ type: 'failed', sessionId: id, error: STOPPED_BEFORE_START, uuid: msg.uuid });
+            this.awake();
+            return;
+          }
           try {
             const why = refusal();
             if (why) {
@@ -13255,7 +13272,7 @@ export class Daemon {
         const parentFile = this.cfg.parentAdmission;
         if (parentFile && !this.entries.get(id)?.s.live) {
           before = (before ?? Promise.resolve()).then(async () => {
-            if (this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
+            if (stopped() || this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
             parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
           });
         }
@@ -13264,7 +13281,7 @@ export class Daemon {
         const sandbox = msg.spec.sandbox;
         if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
           before = (before ?? Promise.resolve()).then(async () => {
-            if (this.entries.get(id)?.s.live || refusal()) return;
+            if (stopped() || this.entries.get(id)?.s.live || refusal()) return;
             lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
             leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
           });
@@ -13273,7 +13290,7 @@ export class Daemon {
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
         // message sent meanwhile waits its turn behind this one.
         const job = (before ?? Promise.resolve()).then(async () => {
-          if (!files.length) return deliver();
+          if (!files.length || stopped()) return deliver();
           const why = refusal();
           if (why) return deliver();
           let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
@@ -13578,12 +13595,14 @@ export class Daemon {
         return;
       }
       case 'stop':
+        if (msg.pending) this.stopSending(msg.sessionId);
         this.entries.get(msg.sessionId)?.s.stop();
         this.awake();
         return;
       case 'remove': {
         const e = this.entries.get(msg.sessionId);
         const portal = this.portals.only;
+        this.stopSending(msg.sessionId);
         if (msg.split) portal.partKnown.add(msg.sessionId);
         const erase = !this.notErasable(msg.sessionId); // w11194: asked before it is let go too
         const known = this.ownPortalKnows(msg.sessionId); // w11545: asked before it is let go; what another portal's worker left stays

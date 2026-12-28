@@ -28,6 +28,7 @@ import { opsAgyTool } from './opsAgyProxy.ts';
 import { restoreBundle } from './agyAccounts.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { shimNode } from './agentNode.ts';
+import { allowedServers, pluginsOffByMarketplace } from './sessionTools.ts';
 import { OUTPUT_TOKENS_PER_CHAR } from '../shared/spend.ts';
 
 /** The env variable that carries the vault's sign-in into a session (and marks it as an agy session). */
@@ -658,18 +659,26 @@ export async function marketplacePluginLists(env: Record<string, string | undefi
 /**
  * w8912: agy's global plugin list in the session's own --gemini-dir (`<gemini-dir>/config/plugins.json`) inherits every
  * marketplace's list, so the skills a person's Claude plugins carry reach the session on agy too. Paths use forward slashes.
+ * w11747: `off` (by marketplace) are the plugins this session starts without on Claude; agy's own `exclude` keeps them out here,
+ * and a kept home's list is brought up to date with it.
  */
-export async function writePluginBridge(geminiDir: string, lists: string[]): Promise<string | undefined> {
+export async function writePluginBridge(geminiDir: string, lists: string[], off: Record<string, string[]> = {}): Promise<string | undefined> {
   if (!lists.length) return undefined;
   const file = path.join(geminiDir, 'config', 'plugins.json');
-  let cur: { inherits?: { path: string }[]; entries?: unknown[] } = {};
+  type Inherit = { path: string; exclude?: string[] };
+  let cur: { inherits?: Inherit[]; entries?: unknown[] } = {};
   try {
     cur = JSON.parse(await fencedRead(file)); // what is read here is written back where the run can read it
   } catch {
     /* none yet */
   }
-  const have = new Set((cur.inherits ?? []).map((i) => i.path));
-  const inherits = [...(cur.inherits ?? []), ...lists.map((l) => l.replace(/\\/g, '/')).filter((l) => !have.has(l)).map((l) => ({ path: l }))];
+  const ours = lists.map((l): Inherit => {
+    const p = l.replace(/\\/g, '/');
+    const exclude = off[p.split('/').at(-3) ?? '']; // <marketplace>/.agents/plugins.json
+    return { path: p, ...(exclude?.length ? { exclude } : {}) };
+  });
+  const have = new Set(ours.map((i) => i.path));
+  const inherits = [...(cur.inherits ?? []).filter((i) => !have.has(i.path)), ...ours];
   const data = JSON.stringify({ ...cur, inherits }, null, 2);
   if (await fencedFiles([{ op: 'file', path: file, data, mode: 0o600 }], 60_000)) return file;
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
@@ -886,7 +895,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const env = { ...(process.env as Record<string, string | undefined>), ...(options?.env ?? {}) };
     const bundle = env[AGY_BUNDLE_ENV];
     const cwd = options?.cwd ?? process.cwd();
-    const servers = Object.keys(options?.mcpServers ?? {});
+    // w11747: the session's MCP allowlist holds here too.
+    const allowed = allowedServers(options?.mcpServers, options?.settings);
+    if (allowed.leftOut.length) console.warn(`agy: MCP servers left out of this session: ${allowed.leftOut.join(', ')} (w11747)`);
+    const servers = Object.keys(allowed.servers ?? {});
     const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
     // w11734: the operations worker's agy has its home inside the fff-ops sandbox; nothing of the run is written here.
     const ops = isOpsSpawner(options?.spawnClaudeCodeProcess);
@@ -1234,7 +1246,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         stopped();
         await (restoring = (async () => {
           await restoreBundle(home, bundle);
-          await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env));
+          await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env), pluginsOffByMarketplace(options?.settings));
           if (standing) {
             const there = await Promise.all(AGY_FOLDER_CONFIG.map((d) => fs.promises.lstat(path.join(cwd, d)).then(() => true, (e: NodeJS.ErrnoException) => e.code !== 'ENOENT')));
             const own = AGY_FOLDER_CONFIG.find((_d, i) => there[i]);
@@ -1277,7 +1289,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         throw Object.assign(new Error(`not offered: ${method}`), { code: -32601 });
       };
       await r.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-      const mcp = await (relay ? bridgeMcp(options?.mcpServers, undefined, relay) : bridgeMcp(options?.mcpServers, deps.relayNode ?? relayNode(env)));
+      const mcp = await (relay ? bridgeMcp(allowed.servers, undefined, relay) : bridgeMcp(allowed.servers, deps.relayNode ?? relayNode(env)));
       mcpClose = mcp.close;
       const sp_ = options?.systemPrompt;
       const append = typeof sp_ === 'string' ? sp_ : sp_ && typeof sp_ === 'object' && 'append' in sp_ ? String(sp_.append ?? '') : '';

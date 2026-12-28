@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ownFolderUnder } from '../server/fsLink.ts';
+import { offLoop } from '../server/fsChecks.ts';
 import { defaultCsc } from './csHelper.ts';
 
 /**
@@ -138,7 +138,7 @@ export class RunnerConsoleHook {
   /** Built under a random name and renamed in, so no runner ever loads half a file. */
   private async build(runnerRoot: string, file: string): Promise<void> {
     const dir = path.dirname(file);
-    ownFolderUnder(this.d.root, dir, { make: true });
+    await offLoop('ownFolder', this.d.root, dir, { make: true }); // off the event loop (w11748)
     const part = path.join(dir, `part-${randomBytes(12).toString('hex')}`);
     try {
       fs.writeFileSync(`${part}.cs`, RUNNER_CONSOLE_HOOK_CS, { flag: 'wx' });

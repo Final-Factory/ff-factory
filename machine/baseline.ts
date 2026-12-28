@@ -11,6 +11,7 @@ import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinn
 import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
+import { perProject } from '../server/projectRun.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { agentPythonDir, pinnedAgentPython, pinnedAgentPythonReady } from '../server/agentPython.ts';
 import { trustedPython } from './evidenceGate.ts';
@@ -312,8 +313,8 @@ export async function installFlags(root: string | undefined, platform: NodeJS.Pl
 }
 
 /** The helper read in flight (one at a time) and the last one that finished, for a hello that could not wait for it. */
-let helperRead: Promise<Record<string, string>> | undefined;
-let lastHelpers: Record<string, string> | undefined;
+const helperRead = perProject<Promise<Record<string, string>>>();
+const lastHelpers = perProject<Record<string, string>>();
 
 /** The flag a hello carries when its helper read had not finished and none had before: shown, never taken as ok. */
 export const HELPERS_PENDING = { 'install.helpers': 'pending' } as const;
@@ -325,10 +326,10 @@ export const HELPERS_PENDING = { 'install.helpers': 'pending' } as const;
  * hello carries it). Never throws.
  */
 export async function helperFlagsFor(read: () => Promise<Record<string, string>>, waitMs: number): Promise<Record<string, string>> {
-  const run = (helperRead ??= read()
+  const run = (helperRead.now ??= read()
     .catch(() => ({}) as Record<string, string>)
-    .then((r) => ((lastHelpers = r), r))
-    .finally(() => (helperRead = undefined)));
+    .then((r) => ((lastHelpers.now = r), r))
+    .finally(() => (helperRead.now = undefined)));
   let cancel = () => {};
   const late = new Promise<undefined>((res) => {
     const t = setTimeout(() => res(undefined), waitMs);
@@ -336,18 +337,18 @@ export async function helperFlagsFor(read: () => Promise<Record<string, string>>
   });
   const got = await Promise.race([run, late]);
   cancel();
-  return got ?? lastHelpers ?? { ...HELPERS_PENDING };
+  return got ?? lastHelpers.now ?? { ...HELPERS_PENDING };
 }
 
 /** w7093: the helper read still running after a hello answered without it (late, pending or the last read's), else undefined. */
 export function helperReadInFlight(): Promise<Record<string, string>> | undefined {
-  return helperRead;
+  return helperRead.now;
 }
 
 /** For tests: forget the helper read in flight and the last one. */
 export function resetHelperFlags(): void {
-  helperRead = undefined;
-  lastHelpers = undefined;
+  helperRead.now = undefined;
+  lastHelpers.now = undefined;
 }
 
 /** w8386: the daemon's own Unity locations (unity_editor_root, unity_path), whose editors the install's rules must cover. */

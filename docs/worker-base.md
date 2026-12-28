@@ -242,11 +242,41 @@ lothsahn, 2026-10-24: "File the compaction pilot plus the base-context trim and 
 name in `WORKER_HIDDEN_SKILLS`, which keeps a person's `/name` working. Claude Code reads skillOverrides for bundled, user and
 synced skills and never for a plugin's (its `QDe`: `if(e.type!=="prompt"||e.source==="plugin")return"on"`, CLI 2.1.284), so a
 plugin goes by `enabledPlugins`: the marketing plugin is off unless the worker's title or one of its requests names marketing
-work (`MARKETING_WORK`). Invocations over beast's 361 worker sessions of 2026-10-10..24 (measured, Skill tool calls): publish-skills
+work (`MARKETING_WORK`; more plugins since w11747, below). Invocations over beast's 361 worker sessions of 2026-10-10..24 (measured, Skill tool calls): publish-skills
 104, drive-game 35, unity-ui 23, determinism-audit 16, ci-release 13, evidence-gate 12, watch-video 9, deep-think 2, playtest 2,
 add-network-operation 1, speckit-specify 2, speckit-plan 1, claude-api 1; no other skill. A probe session's listing went from 18,098
 to 11,593 characters (46 to 32 skills; measured: the first message's `skill_listing` is written before the API call, so a probe
 needs no login).
+
+## Plugins and MCP servers by task (w11747)
+
+lothsahn (w11747): "Can you make sure our Claude and Gemini sessions are not using unnecessary mcp servers or plugins". One rule,
+`server/sessionTools.ts`, for sandbox workers and standing agents, on Claude Code and on agy. The words are a worker's title and its
+requests' titles, briefs and constraints, or a standing agent's name and charter.
+
+| what | loads |
+|---|---|
+| ff-agents | always |
+| ff-discord | the work names Discord, Max, a release, a build for testers or patch notes (`DISCORD_WORK`; the ci-release skill posts with it) |
+| ff-speckit | the work names a spec or speckit (`SPEC_WORK`); lothsahn's "no ff-speckit for workers" (w1469) with a way in |
+| ff-marketing | marketing work (`MARKETING_WORK`), as before |
+| claude.ai connectors | the work names Gmail, Drive, Calendar, e-mail or outreach (`CONNECTOR_WORK`), or config `claudeAiConnectors` says `true` for the role |
+| Unity bridge | game sandboxes, but when every request held is on another repository and none names Unity, the editor or the game; without it `ff-agents:build-verifier` and `ff-agents:game-driver` leave the agent listing |
+| other MCP servers | only those of the repository's own `.mcp.json`: the launch spec's `mcpAllow` becomes Claude Code's `allowedMcpServers`, and one log line names each server of the home left out. Work that has the connectors runs without this list: connector names in it are not tested |
+
+On agy the MCP list holds in `agyQuery`, and a plugin off here is an `exclude` in its `plugins.json` (docs/agy-runtime.md). The guards
+are hooks of FF Factory's own launch, in no plugin, so this rule cannot drop one. Orchestrators, the dispatcher and the operations worker
+load no plugin and only their own MCP server already.
+
+A worker handed a request that needs a plugin its process started without restarts before that turn (`codeMove`); nothing restarts to drop
+one. A conversation whose set changes writes its cache again once.
+
+**The way back:** config `sessionTools` "all" (`set_app_config`, no deploy) loads what loaded before, from each process's next start.
+
+Measured on lothdesktop, 2026-12-27, by the first request of a real launch (`buildOptions`, three portal tools, no CLAUDE.md; characters
+of tools, system prompt and messages): before 64,736; a light folder's worker after 57,221; a game sandbox's after 58,340; one on
+Discord work 63,305 (no Unity bridge was started in any of them). A server added to the home loaded before and in none of the others. In
+the 477 transcripts since 2026-12-13, 10 skill launches, all ff-agents.
 
 ## The decisions (ranked by tokens saved per risk; as audited)
 
