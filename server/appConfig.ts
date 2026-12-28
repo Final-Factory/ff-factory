@@ -861,7 +861,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     case 'lightFolderCap': {
       if (value === undefined || value === null) return undefined;
       const err = lightCapConfigError(value);
-      if (err) throw new Error(`${err}; null puts back the default ("on" everywhere, each computer's limit following its agent limit)`);
+      if (err) throw new Error(`${err}; null puts back the default ("on" everywhere but placed, which is "warn", each computer's limit following its agent limit)`);
       return value;
     }
     case 'moveRescue': {

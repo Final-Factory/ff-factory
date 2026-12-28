@@ -122,6 +122,8 @@ on:
       - 'server/w11194WorktreesHeld.test.ts'
       - 'server/w11491PlacedPaths.test.ts'
       - 'server/w11491PlacedTestKit.ts'
+      - 'server/w11526PlacedGit.test.ts'
+      - 'machine/gitOwn.ts'
       - 'server/w11194WorktreeSiblings.test.ts'
       - 'server/w11194WorktreeSiblingClones.test.ts'
       - 'server/w11194WorktreeSiblingCopies.test.ts'

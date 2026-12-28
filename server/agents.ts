@@ -133,7 +133,7 @@ import { ciRunnersText, RUNNERS_ELSEWHERE } from './ciRunners.ts';
 import { FFU_SLOT_SETTING, FFU_SLOTS_DEFAULT_MAX, FFU_SLOTS_MOST, ffuSlotCountArg, ffuSlotCountLine, ffuSlotCountOf } from '../shared/ffuSlotCount.ts';
 import { CI_MEMORY_SETTING, ciMemoryArg, ciMemoryLine, ciMemoryOf } from '../shared/ciMemorySetting.ts';
 import { HEAVY_WORK_CARRY_ON, HEAVY_WORK_WAIT, heavyPauseOf, slotPausedText, WORK_SETTINGS, WORK_SETTING_DEFAULTS, type HeavyBar, kindBarOf, untilText, workBarText, workSettingOf, type WorkBar, type WorkSettingKey } from '../shared/workSettings.ts';
-import { LIGHT_CAP_FLOOR, lightCapOf } from './lightCap.ts';
+import { LIGHT_CAP_FLOOR, lightCapOf, lightPlacedOf } from './lightCap.ts';
 /** What machine_settings changes: the on/off work settings, and the agent limit, a number (w10894). */
 const MACHINE_SETTINGS = [...WORK_SETTINGS, 'agentLimit', FFU_SLOT_SETTING, CI_MEMORY_SETTING] as const;
 type MachineSettingKey = (typeof MACHINE_SETTINGS)[number];
@@ -1399,7 +1399,7 @@ export class Agents {
           folder: sb,
           mode: () => this.cfg.looseAttachments,
           attachments: this.attachments,
-          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose, sweep),
+          del: (savedLoose) => machines.deleteLightFolder(id, sb, false, false, this.folderSaves.asks(id, sb), undefined, savedLoose, sweep, lightPlacedOf(this.cfg.lightFolderCap, id)),
         }),
       daemonUpdating: (id) => this.rollout.updating(id),
       split: (s) => !!store.split?.(s),
@@ -1408,7 +1408,7 @@ export class Agents {
       lightSweepLeft: () => this.cfg.lightSweepLeft,
       looseAttachments: () => this.cfg.looseAttachments,
       lightCap: (m) => (machines.offersLightRetire(m.id) ? lightCapOf(this.cfg.lightFolderCap, m.id, agentCap(m)) : undefined),
-      retireLight: (id, sb, loose) => machines.deleteLightFolder(id, sb, false, true, undefined, loose),
+      retireLight: (id, sb, loose) => machines.deleteLightFolder(id, sb, false, true, undefined, loose, undefined, undefined, lightPlacedOf(this.cfg.lightFolderCap, id)),
       soon: () => void setTimeout(() => !this.closed && this.releasePass(), 5000).unref?.(),
       pass: (run) => {
         this.workByWorker = workByWorker(this.store.work.values());

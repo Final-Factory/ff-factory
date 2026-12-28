@@ -2564,17 +2564,32 @@ takes such work".
     is not believed), and annotated tags and refs to a file or folder that no remote lists, though their commits are saved: a tag's text is in no
     branch (w11285). A ref whose file a crash spoilt keeps the folder too, as does a commit only a linked worktree's HEAD names. A git call that fails counts as work, and so does a process list that cannot be read. It also refuses within 15 min of a message sent to an agent
     there. A refused folder is tried again after 6 h. Commits only a reflog holds are not looked for.
-  - **Kept only for where a repository is (w11491), warn-only.** A bare repository, a clone or a linked worktree inside another
+  - **Kept only for where a repository is (w11491, w11526).** A bare repository, a clone or a linked worktree inside another
     clone or in build output, and a linked worktree keep the folder even when all in them is saved. When that is all the
     check found, the daemon goes on: each such repository gets the checks of any other clone (a bare one has no checkout, so
     its refs, stash, origin and anything git did not put in it), and every worktree and the repository it belongs to
-    must be in this folder and be among those checked. The refusal, so the journal's `kept: ...` or `not retired: ...` line, then ends with
-    `Warn-only (w11491): would delete it: ...` and what was checked, or `it would stay: <the first reason>`. The folder stays
-    either way; no setting deletes for this yet. Whatever else keeps a folder is said as before, with no further look. The
-    look ends with the check's 5 min and asks GitHub under a limit of its own (60 calls an hour), so it takes none from the
-    checks that decide. It does not look at whether a clone elsewhere borrows from the folder (a walk of the whole install),
-    nor for what only a reflog, `FETCH_HEAD` or a remote's copy, or somebody's own file or hook in a `.git` folder, holds, and says so. "changed while it was checked" the first time is mostly git's own: `git status` in a
-    bare repository's worktree writes its index, which lies in the folder; the next check finds it settled. Where a commit is found saved by its content it stays so: git then sets the time of an object it has already, in a bare repository a file of the folder. Tests: `server/w11491PlacedRepos.test.ts`, `server/w11491PlacedNamed.test.ts`, `server/w11491PlacedPaths.test.ts`.
+    must be in this folder and be among those checked. What follows is `lightFolderCap.placed` (same values as `early`, read for each delete):
+
+    | `placed` | What happens |
+    |---|---|
+    | `"warn"` (unset) | the folder stays. The refusal, so the journal's `kept: ...` or `not retired: ...` line, ends with `Warn-only (w11491): would delete it: ...` and what was checked, or `it would stay: <the first reason>` |
+    | `"on"` | all saved: the folder goes on to every check any other folder gets (a clone elsewhere that borrows from it, a change meanwhile, programs, agents) and is deleted; the journal says `Kept only for where its repositories were, all checked and saved`. Else it stays, with `Checked further (w11526): it would stay: ...` |
+    | `"off"` | the folder stays, and nothing is looked at further |
+
+    Way back: `{ "placed": "warn" }` or `"off"` (or `{ "placed": { "<id>": "warn" } }` for one computer) counts from the next delete asked, with no restart or deploy; a delete already at
+    the daemon ends as it was asked. set_app_config replaces the whole `lightFolderCap` value, so keep its other keys. While a computer's `machines.cleanup.staleOutput` is `dry-run` the daemon reads `"on"` as `"warn"`, for the folder limit
+    too, and the sweep, which asks no further then, still says the `Warn-only` words (one look in 6 h for each folder). A plain delete
+    (nobody said the worker is finished) never deletes for it. A refused folder is asked about again after up to 6 h, so `"on"` can take that long to show.
+
+    In a git folder (a bare repository's, or the `.git` of a clone inside another; `machine/gitOwn.ts`) these are somebody's own, and keep the folder: a file git does not
+    name, a hook other than a sample or git-lfs's own, own text in `info/exclude`, `info/attributes` or `description`, any LFS
+    object, notes no remote has, and a file under `logs` or `refs` that is no reflog or ref (in a linked worktree's record too). These do not count, as in
+    any clone: commits only a reflog, `FETCH_HEAD`, `ORIG_HEAD` or a remote-tracking ref names, the last commit message, and `config`.
+
+    The look ends with the check's 5 min and asks GitHub under a limit of its own (60 calls an hour), so it takes none from the
+    checks that decide. With `"on"` the look for borrowing clones gets 3 min more; later than that the folder stays and is asked again. The mark that tells whether
+    a folder changed while it was checked leaves out the times of a bare repository's objects and packs and of its worktrees' indexes, which git sets as it only reads; their names and sizes stay in it.
+    Tests: `server/w11491Placed*.test.ts`, `server/w11526Placed*.test.ts`, `server/w11705LightSweep.test.ts`.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
     `deleting` and no new folder gets it.

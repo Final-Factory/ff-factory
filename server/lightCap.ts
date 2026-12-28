@@ -24,6 +24,12 @@ export interface LightFolderCapConfig {
    * its folder. "off" refuses as before; "warn" does too, and the refusal says what would be copied.
    */
   loose?: LightModes;
+  /**
+   * w11526: what happens to a folder that only where its repositories are keeps (a bare one, one inside another, a linked
+   * worktree), everything in them saved. "off" looks no further; "warn" says in the refusal whether it could go; "on" deletes it,
+   * after every check any other folder gets, but where the computer's clean-up is on dry-run (machines.cleanup.staleOutput).
+   */
+  placed?: LightModes;
 }
 
 /**
@@ -33,6 +39,9 @@ export interface LightFolderCapConfig {
 export const LIGHT_EARLY_DEFAULT: LightModes = 'on';
 /** `loose` when unset: on for every computer since 2026-12-25, after m3 ran it first and freed three folders kept by loose files alone. */
 export const LIGHT_LOOSE_DEFAULT: LightModes = 'on';
+
+/** `placed` when unset: nothing is deleted for it until a person says so. */
+export const LIGHT_PLACED_DEFAULT: LightModes = 'warn';
 
 /** The least a derived limit is: a computer set to run one or two agents still keeps some waiting workers' folders. */
 export const LIGHT_CAP_FLOOR = 4;
@@ -45,10 +54,13 @@ const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isI
  * lothdesktop), so every agent that can run has a folder and only waiting ones lose theirs, but never under LIGHT_CAP_FLOOR. A value the portal does not know
  * (a hand-edited config) reads as "warn", the side that deletes nothing.
  */
-export function lightCapOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number; early: LightCapMode; loose: LightCapMode } {
+export function lightCapOf(c: unknown, machine: string, agents: number): { mode: LightCapMode; cap: number; early: LightCapMode; loose: LightCapMode; placed: LightCapMode } {
   const cfg: LightFolderCapConfig = c && typeof c === 'object' ? c : {};
-  return { ...limitOf(c, machine, agents), early: modeOn(cfg.early, machine, LIGHT_EARLY_DEFAULT), loose: modeOn(cfg.loose, machine, LIGHT_LOOSE_DEFAULT) };
+  return { ...limitOf(c, machine, agents), early: modeOn(cfg.early, machine, LIGHT_EARLY_DEFAULT), loose: modeOn(cfg.loose, machine, LIGHT_LOOSE_DEFAULT), placed: lightPlacedOf(c, machine) };
 }
+
+/** What `placed` is on `machine` now: read for each delete, so a change counts from the next one asked. */
+export const lightPlacedOf = (c: unknown, machine: string): LightCapMode => modeOn(c && typeof c === 'object' ? (c as LightFolderCapConfig).placed : undefined, machine, LIGHT_PLACED_DEFAULT);
 
 function modeOn(v: unknown, machine: string, unset: LightModes): LightCapMode {
   if (v && typeof v === 'object') {
@@ -75,11 +87,11 @@ export const lightNumber = (id: string): number => Number(id.slice('agent'.lengt
 
 /** Why `v` is no valid lightFolderCap setting (set_app_config), or undefined. */
 export function lightCapConfigError(v: unknown): string | undefined {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", early?, loose?: "off"|"warn"|"on" or { default?, <machine id>: ... }, machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return 'lightFolderCap must be an object: { default?: "off"|"warn"|"on", early?, loose?, placed?: "off"|"warn"|"on" or { default?, <machine id>: ... }, machines?: { <machine id>: "off"|"warn"|"on"|<limit> } }';
   const c = v as Record<string, unknown>;
-  for (const k of Object.keys(c)) if (k !== 'default' && k !== 'early' && k !== 'loose' && k !== 'machines') return `lightFolderCap has no key "${k}" (default, early, loose, machines)`;
+  for (const k of Object.keys(c)) if (k !== 'default' && k !== 'early' && k !== 'loose' && k !== 'placed' && k !== 'machines') return `lightFolderCap has no key "${k}" (default, early, loose, placed, machines)`;
   if (c.default !== undefined && !isMode(c.default)) return 'lightFolderCap.default must be "off", "warn" or "on"';
-  for (const k of ['early', 'loose']) {
+  for (const k of ['early', 'loose', 'placed']) {
     const v = c[k];
     const ok = v === undefined || isMode(v) || (!!v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every(isMode));
     if (!ok) return `lightFolderCap.${k} must be "off", "warn" or "on", or an object of machine id (or "default") to one of them`;

@@ -100,6 +100,7 @@ import { editorOfNoProject } from '../server/staleLock.ts';
 import { TRIM_DEFAULTS, projectOpen, staleCacheEntries, trimLibraryCaches, type TrimPolicy } from '../server/cacheTrim.ts';
 import { DEFAULT_BUILD } from '../server/placement.ts';
 import { RELEASE_SANDBOX } from '../server/releaseSeat.ts';
+import type { LightCapMode } from '../server/lightCap.ts';
 import { type GitRun, isLightId, LightFolders, type SweepChecks, looseFiles, scanRepos, unsavedWork } from './lightFolders.ts';
 import { absent, lookBegins, unsavedFiles } from './closedTempUnsaved.ts';
 import { UNTOLD, WorkerFilesLook, folderUserOf } from './workerFilesLook.ts';
@@ -1282,6 +1283,8 @@ const HOME = os.homedir();
 const LIVE_LINE_MERGE_MS = 5000;
 /** w10659: a light folder sent a message this recently is not retired: its worker may be starting, or have just stopped. */
 const RETIRE_QUIET_MS = 15 * 60_000;
+/** How long what was said of a folder's repositories serves while the clean-up only lists it (w11526). */
+const LISTED_VERDICT_MS = 6 * 3_600_000;
 const RE_MEM_TOTAL = /^MemTotal:\s+(\d+)\s+kB/m;
 const RE_MEM_AVAIL = /^MemAvailable:\s+(\d+)\s+kB/m;
 const RE_SWAP_TOTAL = /^SwapTotal:\s+(\d+)\s+kB/m;
@@ -5519,14 +5522,14 @@ export class Daemon {
    * w11705: what the portal's sweep of finished workers' light folders asks here, with the checks of the closed workers' temp folder
    * clean-up (w11679): throws while the folder must wait, before anything asks git or a remote; answers what `LightFolders.remove` asks later.
    */
-  private async lightSweepChecks(id: string, p: string, ask: LightSweepAsk, since: number): Promise<SweepChecks> {
+  private async lightSweepChecks(id: string, p: string, ask: LightSweepAsk, since: number, placed?: LightCapMode): Promise<SweepChecks> {
     const stays = (why: string) => new Error(`delete refused: light folder ${id}: ${why}; nothing was deleted; ${SWEEP_WAITS}`);
     const of = this.lightWorkersOf(p, ask);
     this.noteLightOver(); // one named here for the first time starts its wait now
     const waits = () => this.lightWaits(id, p, of, since);
     const early = await waits();
     if (early) throw stays(early);
-    if (this.workerTempsKept()) throw stays('the clean-up of stale output is on dry-run here, so it is only listed as one that would go (machines.cleanup.staleOutput)');
+    if (this.workerTempsKept()) throw stays('the clean-up of stale output is on dry-run here, so it is only listed as one that would go (machines.cleanup.staleOutput)' + (placed === 'off' ? '' : await this.listedVerdict(id, p, since)));
     const used = await this.filesLook.inUse(p).catch((e: Error) => `whether something uses it ${UNTOLD} (${e.message})`);
     // Time alone does not make it readable: said as every other look that got no answer.
     if (used?.includes(UNTOLD)) throw new Error(`delete refused: light folder ${id}: ${used}; ${UNCHECKED}`);
@@ -5538,6 +5541,21 @@ export class Daemon {
       again: async (at, gone, from) => (await waits()) ?? (await this.filesLook.inUse(at, gone, from)) ?? (await waits()), // the look between took time
     };
   }
+
+  /**
+   * w11526: what is said of where a folder's repositories are, while the clean-up is on dry-run: the sweep then never gets as far as that
+   * look, so nobody saw what the look would come to. Once in 6 h for each folder, as a refused one was asked about before the sweep waited.
+   */
+  private async listedVerdict(id: string, p: string, since: number): Promise<string> {
+    const st = await fs.promises.lstat(p).catch(() => undefined);
+    const folder = `${st?.ino} ${st?.birthtimeMs}`;
+    const was = this.listedVerdicts.get(id);
+    if (was?.folder === folder && Date.now() - was.at < LISTED_VERDICT_MS) return was.text;
+    const text = await this.light.placedVerdict(id, () => this.lightBusy(id, since)).catch(() => '');
+    this.listedVerdicts.set(id, { folder, at: Date.now(), text });
+    return text;
+  }
+  private readonly listedVerdicts = new Map<string, { folder: string; at: number; text: string }>();
 
   /** The workers with a folder here, as the last half minute's look read them: one not in it yet only waits longer. */
   private tempIds = new Set<string>();
@@ -13642,6 +13660,8 @@ export class Daemon {
                   ...(Array.isArray(msg.savedLoose) && msg.savedLoose.length ? { savedLoose: msg.savedLoose } : {}),
                   ...(msg.looseFor && (msg.loose === 'on' || msg.loose === 'warn') ? { loose: { to: this.sessionTemp(msg.looseFor), warn: msg.loose === 'warn' } } : {}),
                 };
+            // w11526: a computer whose clean-up is only listed deletes nothing for this either, by the folder limit too.
+            const placed = msg.placed === 'on' && this.workerTempsKept() ? 'warn' : msg.placed === 'on' || msg.placed === 'off' ? msg.placed : 'warn';
             const checked = 'force' in given && given.force
               ? 'nothing: a forced delete'
               : 'saved' in given && !given.retire
@@ -13653,9 +13673,9 @@ export class Daemon {
               const at = this.light.pathOf(msg.sandbox);
               const there = !!at && fs.existsSync(at);
               // w11705: the portal's sweep, not a person or the folder limit.
-              const sweep = there && msg.sweep && msg.force !== true && msg.retire !== true ? await this.lightSweepChecks(msg.sandbox, at, msg.sweep, since) : undefined;
+              const sweep = there && msg.sweep && msg.force !== true && msg.retire !== true ? await this.lightSweepChecks(msg.sandbox, at, msg.sweep, since, placed) : undefined;
               const last = there ? await lastCommits(at) : '';
-              const text = await this.light.remove(msg.sandbox, { ...given, ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
+              const text = await this.light.remove(msg.sandbox, { ...given, placed: 'force' in given ? placed : placed === 'off' ? 'off' : 'warn', ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
               if (there && !fs.existsSync(at)) report({ checked, last });
               return text;
             }).then((text) => {

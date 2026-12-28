@@ -1451,7 +1451,7 @@ What frees a light folder that was kept, so that none pile up:
 |---|---|
 | its worker closed, or something was written, under 30 minutes ago; something uses it | the sweep asks again every 10 minutes (`LIGHT_WAITS_MS`), so within about 10 minutes of the wait's end. Nobody is told, and its worker keeps its place in it |
 | the same for 6 hours (`LIGHT_WAITS_SAY_MS`): its worker's request is stalled, or a program nobody ends works in it | said once in the portal's report. It is still asked about every 10 minutes and goes once the request closes or the program ends; from then on `lightFolderCap` may retire it too, by its own checks. The 6 hours start again when its worker works in it again, or when the portal restarts |
-| list-only (`dry-run`) | within about 10 minutes of the switch going back to `on`. Until then finished workers' folders do add up |
+| list-only (`dry-run`) | within about 10 minutes of the switch going back to `on`. Until then finished workers' folders do add up. A folder with a bare, nested or linked repository also says whether where they are would keep it (`lightFolderCap.placed`, docs/machines.md, w11526) |
 | it holds unsaved work or files | one request is filed to save or drop them (`folderSaves`, w10896), and its DONE clears that state for the next sweep. With `folderSaves` off, a worker or a person clears it; it is asked about every 6 hours |
 | part of it could not be read, or a remote did not answer | asked again after 1 or 6 hours |
 | its look was cut short, or it could not be put back | put back at the daemon's next start or pass, then as above. Its number is not given out meanwhile |

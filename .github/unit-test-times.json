@@ -190,6 +190,8 @@
   "server/w11491PlacedRepos.test.ts": 10,
   "server/w11496ScannedClones.test.ts": 11,
   "server/w11510HoldScope.test.ts": 8,
+  "server/w11526Placed.test.ts": 34,
+  "server/w11526PlacedGit.test.ts": 11,
   "server/w11527ComparedKept.test.ts": 18,
   "server/w11545CleanupUnknown.test.ts": 10,
   "server/w11560PortalMark.test.ts": 11,
