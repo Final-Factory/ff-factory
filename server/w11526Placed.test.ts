@@ -92,6 +92,55 @@ describe('w11526', SIDE_BY_SIDE, () => {
     assert.ok(fs.existsSync(c.w1));
   });
 
+  test('w11526: over "warn" keeps a bare or nested clone with a commit only squash-merged or a log left over, which over true lets go', async (t) => {
+    for (const nested of [true, false]) {
+      for (const log of nested ? [false, true] : [false]) {
+        const c = bareAndTrees(t);
+        fs.rmSync(c.dir, { recursive: true });
+        fs.mkdirSync(c.dir);
+        const outer = path.join(c.dir, 'r');
+        if (nested) gitExecFileSync(['clone', '-q', c.far, outer], { stdio: 'ignore' });
+        const at = nested ? path.join(outer, 'build', 'dep') : path.join(c.dir, 'only.git');
+        gitExecFileSync(['clone', '-q', ...(nested ? [] : ['--bare']), c.far, at], { stdio: 'ignore' });
+        if (log) put(at, 'my.log');
+        else {
+          const tree = path.join(c.root, 'tree');
+          gitExecFileSync(['clone', '-q', c.far, tree], { stdio: 'ignore' });
+          commit(tree, 'part');
+          sh(at, 'fetch', '-q', tree, 'HEAD:refs/heads/mine');
+          put(c.seed, 'part');
+          sh(c.seed, 'add', '.');
+          sh(c.seed, 'commit', '-q', '-m', 'squashed (#1)');
+          sh(c.seed, 'push', '-q', 'origin', 'main');
+          sh(at, 'fetch', '-q', 'origin');
+        }
+        assert.match(await kept(c, { over: 'warn' }), log ? /uncommitted or untracked/ : /commit/, `nested ${nested}, log ${log}`);
+        await goes(c);
+      }
+    }
+  });
+
+  test('w11526: a hook that comes into a nested clone after the checks, or a switch to list-only, keeps it', async (t) => {
+    const c = bareAndTrees(t);
+    fs.rmSync(c.dir, { recursive: true });
+    const outer = path.join(c.dir, 'r');
+    gitExecFileSync(['clone', '-q', c.far, outer], { stdio: 'ignore' });
+    const inner = path.join(outer, 'build', 'dep');
+    gitExecFileSync(['clone', '-q', c.far, inner], { stdio: 'ignore' });
+    const hook = path.join(inner, '.git', 'hooks', 'pre-commit');
+    const late = { of: async () => void put(hook) } as unknown as Borrowers;
+    for (const o of MODES) {
+      await assert.rejects(folders(c, { borrowers: late }).remove('agent1', { ...o, placed: 'on' }), /changed while it was checked \(.*hooks\/pre-commit/);
+      assert.ok(fs.existsSync(hook));
+      fs.rmSync(hook);
+    }
+    assert.match(await kept(c, { over: true, listOnly: () => true }), /only listed/);
+    fs.writeFileSync(path.join(inner, '.git', 'refs', 'stash'), '');
+    assert.match(await kept(c), /its stashes could not be read/);
+    fs.rmSync(path.join(inner, '.git', 'refs', 'stash'));
+    await goes(c);
+  });
+
   test('w11526: over "warn" (a plain check after a finished worker\'s) deletes only when the strict look agrees', async (t) => {
     await goes(bareAndTrees(t), { over: 'warn' });
     const c = bareAndTrees(t);

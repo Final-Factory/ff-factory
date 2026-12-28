@@ -22,7 +22,9 @@ describe('w11526', SIDE_BY_SIDE, () => {
       ['lfs/objects/ab/cd/abcd', 'x', /lfs/],
       ['logs/refs/heads/todo', 'call them back\n', /logs\/refs\/heads\/todo/],
       ['refs/heads/todo.txt.lock', 'x', /todo\.txt\.lock/],
+      ['refs/heads/left.lock', `${sh(c.bare, 'rev-parse', 'main')}\n`, /left\.lock/],
       [`worktrees/${record}/logs/todo`, 'x', /todo/],
+      [`worktrees/${record}/info/todo`, 'x', /info\/todo/],
     ];
     for (const [file, text, why] of own) {
       const p = path.join(c.bare, file);

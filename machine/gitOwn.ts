@@ -63,7 +63,8 @@ async function oddUnder(at: string, rel: string, ok: (text: string) => boolean):
     // A stash git cannot read is asked for by name, and said in its own words.
     else if (r !== 'refs/stash' && r !== 'logs/refs/stash') {
       const text = await textOf(p, LOG_MAX);
-      if (text === undefined || !ok(text)) odd.push(r);
+      // A lock git left behind may name a commit nothing else does.
+      if (text === undefined || n.name.endsWith('.lock') || !ok(text)) odd.push(r);
     }
   }
   return odd;

@@ -13675,7 +13675,7 @@ export class Daemon {
               // w11705: the portal's sweep, not a person or the folder limit.
               const sweep = there && msg.sweep && msg.force !== true && msg.retire !== true ? await this.lightSweepChecks(msg.sandbox, at, msg.sweep, since, placed) : undefined;
               const last = there ? await lastCommits(at) : '';
-              const text = await this.light.remove(msg.sandbox, { ...given, placed: 'force' in given ? placed : placed === 'off' ? 'off' : 'warn', ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
+              const text = await this.light.remove(msg.sandbox, { ...given, placed: 'force' in given ? placed : placed === 'off' ? 'off' : 'warn', listOnly: () => this.workerTempsKept(), ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
               if (there && !fs.existsSync(at)) report({ checked, last });
               return text;
             }).then((text) => {
