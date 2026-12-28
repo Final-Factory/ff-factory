@@ -295,7 +295,7 @@ const maskAll = (s: string, secrets: string[]) => [...secrets].sort((a, b) => b.
 async function removeRunDir(dir: string, tries = 40): Promise<string | undefined> {
   for (let i = 1; ; i++) {
     try {
-      fs.rmSync(dir, { recursive: true, force: true });
+      await fs.promises.rm(dir, { recursive: true, force: true });
       return undefined;
     } catch (e) {
       if (i >= tries) return (e as Error).message;
@@ -308,7 +308,8 @@ async function removeRunDir(dir: string, tries = 40): Promise<string | undefined
 async function sweepRuns(d: EvalRunsDeps, own: Set<string>, tries: number): Promise<void> {
   let names: string[];
   try {
-    names = fs.readdirSync(d.dir).filter((n) => !own.has(n));
+    const all = await fs.promises.readdir(d.dir);
+    names = all.filter((n) => !own.has(n)); // after the read: a run is in `own` before its folder is made
   } catch {
     return; // no run yet
   }
