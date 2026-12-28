@@ -183,6 +183,16 @@ test('one linked PR merged closes the request (its worker said DONE), logs how, 
   assert.deepEqual(await sweep.checkPrs(), [], 'closed once');
 });
 
+test('w11771: the merged pull request of a group is linked to every member and closes only those its worker reported done', async (t) => {
+  const { request, worker, pr, world, sweep, get } = setup(t);
+  const group = { id: 'g1', state: 'started' as const, members: ['w1', 'w2', 'w3'], lead: 'w1', why: 'one panel', repo: REPO, at: ago(60), by: 'dispatcher' };
+  const s = worker('s1', { lastResult: 'w1 and w2 are verified; w3 is not.\nDONE: w1\nDONE: w2\nw3: still open: its test' });
+  for (const id of ['w1', 'w2', 'w3']) request(id, { group, sessionIds: [s.id] });
+  world.prs = [pr(11, { body: 'Three splitter fixes\n\nRequest: w1\nRequest: w2\nRequest: w3' })];
+  assert.deepEqual((await sweep.checkPrs()).sort(), ['w1', 'w2']);
+  assert.deepEqual(['w1', 'w2', 'w3'].map((id) => [get(id).status === 'done', get(id).prs?.[0]?.number]), [[true, 11], [true, 11], [false, 11]]);
+});
+
 test('a PR is linked when the request’s own worker opened it (its gh pr create) after the request was filed, not when a report merely mentions it', async (t) => {
   const { request, worker, pr, world, sweep, get, opened } = setup(t);
   request('w1', { sessionIds: ['s1'] });

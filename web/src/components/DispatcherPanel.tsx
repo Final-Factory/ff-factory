@@ -10,7 +10,7 @@ import { effectivePriority, raisedWhy } from '../../../shared/effectivePriority'
 import { isMine, ledgerOrder } from '../../../shared/workOrder';
 import { WORK_LIVE_LABEL, WORK_LIVE_STATES, liveCounts, type WorkLive, type WorkLiveState } from '../../../shared/workState';
 import { gatesName, gatesOf } from '../../../shared/blockers';
-import { namesReporter, namesRequesters, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
+import { groupLine, namesReporter, namesRequesters, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { FFBOX_LAN_LABEL, ffboxConversationHref, isFfboxConversationId } from '../../../shared/ffboxLinks';
 import { sessionRoute, useOnYou } from '../attention';
 import { attempt, focusWait, reloadTranscript, sessionIndex, sessionsByIds, toast } from '../store';
@@ -964,6 +964,11 @@ const WorkRow = memo(function WorkRow({
           {w.status === 'blocked' && w.blocked && (
             <p className="small tone-violet" data-testid={`blocked-${w.id}`}>
               Blocked on {gatesName(gatesOf(w), now)}: {gatesOf(w).map((g) => g.what).join('; ')} (set by {w.blocked.by}, {fmtRelative(w.blocked.at, now)}). It starts by itself when {w.alsoBlocked?.length ? 'all of them clear' : 'that clears'}.
+            </p>
+          )}
+          {w.group && (
+            <p className="small dim" data-testid={`group-${w.id}`}>
+              {groupLine(w)}.
             </p>
           )}
           <RequestSpendBlock id={w.id} app={app} />

@@ -36,6 +36,8 @@ export const BLOCKER_STUCK_MS: Record<WorkBlockerKind, number | undefined> = {
   ffuslot: DAY,
   // w11690: over the limit is working as asked; Orchestrators.openPrPass releases it, with no count too.
   openprs: undefined,
+  // w11771: it starts with its group's lead; Orchestrators.groupPass frees it when the group ends or its lead cannot start.
+  group: undefined,
 };
 
 /**
@@ -280,6 +282,8 @@ export function blockerName(b: Pick<WorkBlocker, 'kind' | 'ref' | 'on' | 'until'
       return `an ffu build slot on ${b.ref ?? 'its machine'}`;
     case 'openprs':
       return `fewer open pull requests in ${b.ref ?? 'its repository'}`;
+    case 'group':
+      return `the start of its group${b.ref ? ` with ${b.ref}` : ''}`;
   }
 }
 
@@ -431,6 +435,7 @@ export const BLOCKER_KIND_HELP: Record<WorkBlockerKind, string> = {
   disk: `free disk space (ref: a machine id; w3338): clears ${DISK_RESUME_MARGIN_GB} GB above its warning line; refused if above it`,
   ffuslot: 'an ffu build slot on its worker\'s computer (w10898; ref: the machine id): clears when one is that worker\'s to take, in line order; only the worker sets it (blocked_on ffu_slot)',
   openprs: 'its repository having fewer open pull requests than placement.openPrLimit (w11690; ref: the repository): clears when there is room for its turn; only FF Factory sets it, on requests no worker has started',
+  group: 'the request that leads its group (w11771; ref: that request): one worker starts on them all when it does; set and lifted by group_work and FF Factory only',
 };
 
 export interface BlockerFacts {
@@ -789,6 +794,7 @@ export function blockerVerdict(b: WorkBlocker, f: BlockerFacts, waiter?: string)
       return late(p?.text ?? `PR ${b.ref} is open`);
     }
     case 'openprs':
+    case 'group':
       return { state: 'open', why: b.what };
     case 'steam': {
       // w2459: clears once enough computers are signed in to different Steam accounts for the pair run (busy or offline
@@ -1021,6 +1027,8 @@ export function blockerProblem(b: Pick<WorkBlocker, 'kind' | 'ref' | 'until' | '
     }
     case 'openprs':
       return 'FF Factory alone sets an openprs gate (placement.openPrLimit, w11690)';
+    case 'group':
+      return 'a group gate comes from group_work (w11771)';
     case 'ffuslot':
       return b.ref ? undefined : 'blocker.ref: the machine id';
     case 'disk':

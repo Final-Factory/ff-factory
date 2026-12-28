@@ -133,6 +133,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'placement.minPriority': { m3: 'high' },
   'placement.spillAtPercent': 80,
   'placement.exclusions': 'enforce',
+  'placement.grouping': 'off',
   'placement.openPrLimit': { 'Final-Factory/ffu': 30 },
   'placement.openPrAdjust': { 'Final-Factory/ffu': { mode: 'on', floor: 20, ceiling: 50 } },
   'placement.raiseBlockers': 'off',

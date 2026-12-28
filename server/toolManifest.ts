@@ -63,6 +63,8 @@ export const TOOL_MANIFEST = {
   record_decline: { group: 'ledger', kinds: [P] },
   update_work: { group: 'ledger', kinds: [P], always: [P] },
   decide_work: { group: 'ledger', kinds: [D], always: [D] },
+  // w11771: groups of small requests.
+  group_work: { group: 'ledger', kinds: [D] },
   conditional_decisions: { group: 'ledger', kinds: [P] },
   grant_bench_turn: { group: 'ledger', kinds: [P] },
   clear_crash_hold: { group: 'ledger', kinds: [P] },
