@@ -634,6 +634,10 @@ export class RemoteSession implements SessionHandle {
     if (requestedBy && from !== 'system') this.info.lastRequestedBy = requestedBy;
     this.link.dispatchSend(this, text, from, uuid, images, requestedBy, attachments);
     this.stoppedStarting = false;
+    if (this.info.startWithdrawn) {
+      delete this.info.startWithdrawn;
+      this.link.touch(this);
+    }
     this.lastFrom = from;
     // A new turn ends what it declared about the last one (w691): it says again if a person is still needed.
     if (this.info.waitingOn) {
@@ -694,6 +698,8 @@ export class RemoteSession implements SessionHandle {
     // Not one its connected daemon had already lost: that one ended before this stop.
     if (onPurpose && (this.liveFlag || !this.link.isOnline(this.info.machineId!))) this.stoppedAt = Date.now();
     if (onPurpose && this.link.isStarting(this)) this.stoppedStarting = true;
+    // w11797: before the stop forgets them (stoppedOnPurpose), and saved with it.
+    if (onPurpose && (this.link.isStarting(this) || this.link.undelivered(this).length)) this.info.startWithdrawn = new Date().toISOString();
     if (onPurpose) this.link.stoppedOnPurpose(this);
     // A worker stopped on purpose (stop_agent, the UI) keeps its sandbox only until the release pass saves and releases
     // it (w656): new work never starts on its branch or its files, and it is placed again when it resumes.
@@ -716,6 +722,12 @@ export class RemoteSession implements SessionHandle {
     this.link.forget(this);
   }
 }
+
+/** No resume, no message sent again: stopped on purpose, or its requests moved to another computer (w11797). */
+const staysStopped = (i: SessionInfo) => !!i.stoppedOnPurpose || !!i.noResume?.move;
+
+/** w11797: how long a withdrawn start is withdrawn again at its computer's hello: a daemon holds one only while it runs. */
+const WITHDRAWN_MS = 24 * 3600_000;
 
 /** w11545: how many removed sessions a machine's record names, newest last (`Machine.removedSessions`). */
 const REMOVED_KEPT = 200;
@@ -1533,7 +1545,7 @@ export class MachineManager {
     const c = this.cutOff.get(machineId);
     if (!c || this.outdated(machineId)) return;
     this.cutOff.delete(machineId);
-    const all = c.sessions.filter((sid) => !live.has(sid) && this.handle(sid) && !this.handle(sid)!.info.stoppedOnPurpose);
+    const all = c.sessions.filter((sid) => !live.has(sid) && this.handle(sid) && !staysStopped(this.handle(sid)!.info));
     if (!all.length) return;
     const tooOld = now - c.at > RESUME_WITHIN_MS;
     // w5942 warns (the default); w5950's "on" takes a worker whose work moved off it while its computer was away out of the
@@ -1604,7 +1616,7 @@ export class MachineManager {
       this.store.putSession(i);
     }
     const timer = setTimeout(() => {
-      if (this.handle(i.id) !== s || s.liveFlag || i.stoppedOnPurpose || !this.isOnline(machineId)) return;
+      if (this.handle(i.id) !== s || s.liveFlag || staysStopped(i) || !this.isOnline(machineId)) return;
       try {
         this.sessions.send(
           i.id,
@@ -1634,8 +1646,8 @@ export class MachineManager {
    */
   private redeliver(s: RemoteSession, why: string, now = Date.now(), sends = this.unreported.of(s.info.id)): boolean {
     const i = s.info;
-    if (!sends.length || i.stoppedOnPurpose) return false;
-    const shown = new Set(this.store.readTranscript(i.id).flatMap((e) => (e.kind === 'user' && e.uuid ? [e.uuid] : [])));
+    if (!sends.length || staysStopped(i)) return false;
+    const shown = this.shownTo(i.id);
     let any = false;
     // The newest first: each goes ahead of what is queued, so the oldest ends up first.
     for (const e of [...sends].reverse()) {
@@ -1666,7 +1678,7 @@ export class MachineManager {
   private diedBeforeTaking(machineId: string, s: RemoteSession, now = Date.now()): boolean {
     const i = s.info;
     const dead = () => !s.liveFlag && i.status === 'stopped' && HOST_DIED.test(i.statusDetail ?? '');
-    if (!dead() || i.stoppedOnPurpose || !this.unreported.of(i.id).length) return false;
+    if (!dead() || staysStopped(i) || !this.unreported.of(i.id).length) return false;
     const why = `on ${machineId}: ${i.statusDetail}`;
     if (i.machineSandbox && !i.heldSince) {
       i.heldSince = new Date(now).toISOString();
@@ -2943,6 +2955,22 @@ export class MachineManager {
   /** w11745: the messages handed to `s`'s daemon with its start, which no report of it has answered yet. */
   startSends(s: SessionHandle): UnreportedSend[] {
     return this.isStarting(s) ? this.unreported.of(s.info.id) : [];
+  }
+
+  /**
+   * w11797: the messages handed to `s`'s daemon that its transcript never showed, however long ago and over a portal restart
+   * (startSends knows only a start of this portal's last START_COUNT_MS), oldest first.
+   */
+  undelivered(s: SessionHandle): UnreportedSend[] {
+    const sends = this.unreported.of(s.info.id);
+    if (!sends.length) return sends;
+    const shown = this.shownTo(s.info.id);
+    return sends.filter((e) => !shown.has(e.uuid));
+  }
+
+  /** The messages worker `id`'s transcript shows it took. */
+  shownTo(id: string): Set<string> {
+    return new Set(this.store.readTranscript(id).flatMap((e) => (e.kind === 'user' && e.uuid ? [e.uuid] : [])));
   }
 
   /** w11604: whether a turn sent to `id` has no report from its daemon yet: it may still refuse it. */
@@ -4749,6 +4777,11 @@ export class MachineManager {
             // otherwise have its sandboxes released at the next place-again pass, before their workers resume in them.
             s.info.heldSince = new Date().toISOString();
             this.store.putSession(s.info);
+          }
+          // w11797: its start was withdrawn, maybe while this computer was away: said again, before anything else goes to it.
+          if (!s.liveFlag && s.info.stoppedOnPurpose && s.info.startWithdrawn && Date.now() - Date.parse(s.info.startWithdrawn) < WITHDRAWN_MS) {
+            this.post(id, { type: 'stop', sessionId: sid, pending: true }, false);
+            console.log(`machine ${id}: ${sid}'s start was withdrawn at ${s.info.startWithdrawn}: its daemon is told again (w11797)`);
           }
         }
         // w11611: before anything resumes a worker, and also when this portal restarted since the drop (no droppedAt then).
