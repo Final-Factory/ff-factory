@@ -1841,6 +1841,10 @@ the pull request standing in for the request as filed, which has no priority, ho
 
 These are upper bounds: holds, priorities and different people, which the pull requests do not show, only take groups away.
 
+A hand check of 20 groups of each kind at 12 hours (a worker's reading of the titles and changed files): of the proposed,
+12 right, 4 loose, 3 wrong (two that named only a file everything touches, `sector.rs` and `run_tests_parallel.py`, and
+one ship-parking fix beside two comet fixes) and one a revert with its original; of the `auto` ones, 15 right, 3 loose, 2 wrong.
+
 ### A repo-wide CI hold (w7945)
 
 On 2026-12-03 about 30 queued Final-Factory/ffu PR runs were cancelled so that ffu #1605, #1606 and #1607 would go
