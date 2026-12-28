@@ -686,3 +686,11 @@ test('w11794: another choice clicked later in the person\'s other chat replaces 
   await x.call(chat.info, 'update_work', { id: 'w7', note: FIRST });
   assert.ok(!w().needsYou!.answered);
 });
+
+test('w11794: a hold that also names a worker, or two messages in a row after the question, still ends it', (t) => {
+  const after = (text: string, ...answers: string[]) => standsAfter(t, 'deploy', (x) => void (said(x, text), answers.forEach((a) => x.says(a))));
+  for (const s of ['The ops worker is busy, so I will leave the deploy for tomorrow.', 'I will not deploy today, the ops worker is busy.', 'I will hold the deploy until the worker on w5 is done.', 'The worker found a problem and is not done, so I will hold the deploy.', 'I will hold the deploy until the ops worker is done and Ben has looked.', 'I will wait until the ops worker is free, then ask you again.']) assert.equal(after(s, 'ok'), false, s);
+  assert.equal(after('I will cancel the deploy, since the worker is busy with the release.', 'yes'), false);
+  assert.equal(after('Should I hold the deploy until tomorrow?', 'what is w5 about?', 'Yes'), false);
+  assert.equal(after('I will wait until the ops worker is free, then deploy.', 'ok'), true);
+});

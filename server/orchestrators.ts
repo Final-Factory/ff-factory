@@ -5909,7 +5909,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const ev = seq !== undefined && seq < e.seq ? this.store.eventAt(id, seq) : undefined;
     if (seq !== undefined) return ev && 'text' in ev && typeof ev.text === 'string' ? ev.text : '';
     const before = this.store.readTranscriptFrom(id, Math.max(0, e.seq - 60)).filter((x) => x.seq < e.seq);
-    return before.slice(before.findLastIndex((x) => x.kind === 'user' && x.from === 'human') + 1).flatMap((x) => (x.kind === 'assistant' ? [x.text] : [])).join('\n');
+    const last = before.findLastIndex((x) => x.kind === 'assistant');
+    return before.slice(before.slice(0, last + 1).findLastIndex((x) => x.kind === 'user' && x.from === 'human') + 1).flatMap((x) => (x.kind === 'assistant' ? [x.text] : [])).join('\n');
   }
 
   /** The card of this orchestrator's a person's message replies to (its quote as FF Factory writes it), asked at most PROPOSAL_MAX_AGE_MS before. */

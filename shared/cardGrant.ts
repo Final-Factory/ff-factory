@@ -184,13 +184,15 @@ export function cardCovers(ask: Card, said: string, need: GateNeed): boolean {
 export const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|think|second\s+thoughts|take\b.*\bback|sorry|oops|hmm+|rather|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
 /** A sentence that offers to do it without asking, except to wait only until the ops worker is free. */
 const OFFERS = /\b(?:i(?:['’]ll| will| would| can| could)|let me|then i|say yes)\b/i;
+/** A wait for the ops worker to be free and for nothing else. */
+const OPS_FREE = /\b(?:wait|hold)\b[^.,;:]{0,30}\b(?:until|till)\s+(?:the ops worker (?:is|has) (?:free|done|finished)|it is free)(?=\W*(?:$|(?:and )?then (?:i(?:['’]ll| will) )?(?:deploy|start|send|do|run|put)\b))/i;
 /** An answer that takes the person's last answer back. */
 export const TAKES_WHOLE = /\btake\b.*\bback\b|\b(?:undo|forget|scratch|ignore)\b/i;
 /** Whether `said` is a yes to a message or card that asks whether to hold something back. */
 export function holdsBack(asked: string, said: string): boolean {
   if (TAKES_WHOLE.test(said)) return true;
   const first = tokensOf(typedOf(said).replace(/👍\p{Emoji_Modifier}?|✅/gu, ' yes '))[0] ?? '';
-  return (YES.has(first) || YES_PHRASE.test(typedOf(said)) || PRAISE.test(typedOf(said))) && asked.split(/(?<=[.!?])[*_)"'”’`]*\s+|\n/).some((x) => (x.includes('?') || (OFFERS.test(x) && !/\bworker\b.*\b(?:busy|free|finish\w*|done)\b/i.test(x))) && HOLDS_BACK.test(x));
+  return (YES.has(first) || YES_PHRASE.test(typedOf(said)) || PRAISE.test(typedOf(said))) && asked.split(/(?<=[.!?])[*_)"'”’`]*\s+|\n/).some((x) => x.includes('?') ? HOLDS_BACK.test(x) : OFFERS.test(x) && HOLDS_BACK.test(x.replace(OPS_FREE, '')));
 }
 /** A question that names nothing of its own: it points at what the person just answered. */
 const POINTS = /\b(?:it|this|that|sure|still|ahead|anyway|now|go on|(?:your|last|previous) (?:answer|yes|click))\b/i;
