@@ -630,16 +630,32 @@ function quotedAt(text: string, at: number): boolean {
 }
 const COUNT_WORDS: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
 const FILE_COUNT = /\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:[\w-]+\s+){0,3}?(?:requests?|briefs?|stages?)\b/i;
+/**
+ * w11803: "open" also means read: "I couldn't open those three requests" (w100257, 2026-12-28) is about requests that exist
+ * and was counted as three to file. So "open" with those/these/that/this, or with "above", "named" or an id right after,
+ * hands up nothing, unless the words say they are to be filed ("those three follow-up requests", "the briefs are below").
+ * The other verbs (file, create, ...) only fit a request that does not exist yet: "I couldn't file those three requests" counts.
+ */
+const CREATES = /\b(?:file|create|submit|raise|make|an?|any|new)\b/i;
+const POINTS_BACK = /\bopen\s.*\b(?:those|these|that|this)\b/i;
+const NAMED_AFTER = /^\s+(?:above|(?:(?:you|it|the brief) )?(?:name[sd]?|mention(?:s|ed)?|cite[sd]?)|\(?w\d+)\b/i;
+const TO_FILE = /\b(?:follow-?ups?|briefs|stages?|to file)\b/i;
+const opensExisting = (said: string, after: string, line: string) =>
+  !CREATES.test(said) && (POINTS_BACK.test(said) || NAMED_AFTER.test(after)) && !TO_FILE.test(line);
+/** The sentence around `at`: from the last sentence end or line break before it to the next one after it. */
+function sentenceAt(text: string, at: number): string {
+  const before = text.slice(0, at);
+  const start = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('. '), before.lastIndexOf('! '), before.lastIndexOf('? ')) + 1;
+  const end = text.slice(at).search(/[.!?](?:\s|$)|\n/);
+  return text.slice(start, end < 0 ? undefined : at + end + 1).replace(/[*_`]+/g, '').trim();
+}
 export function unfiledFollowUpsIn(report: string | undefined): { line: string; count: number } | undefined {
   const text = report ?? '';
-  const m = [...text.matchAll(CANNOT_FILE)].find((x) => !quotedAt(text, x.index ?? 0));
+  const m = [...text.matchAll(CANNOT_FILE)].find(
+    (x) => !quotedAt(text, x.index) && !opensExisting(x[0], text.slice(x.index + x[0].length), sentenceAt(text, x.index)),
+  );
   if (!m) return undefined;
-  // The sentence it is in: from the last sentence end or line break before it to the next one after it.
-  const before = text.slice(0, m.index);
-  const start = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('. '), before.lastIndexOf('! '), before.lastIndexOf('? ')) + 1;
-  const rest = text.slice(m.index);
-  const end = rest.search(/[.!?](?:\s|$)|\n/);
-  const line = text.slice(start, end < 0 ? undefined : m.index + end + 1).replace(/[*_`]+/g, '').trim();
+  const line = sentenceAt(text, m.index);
   const n = FILE_COUNT.exec(line);
   const count = n ? (COUNT_WORDS[n[1].toLowerCase()] ?? Number(n[1])) : 1;
   return { line: line.slice(0, 600), count: Math.min(Math.max(count || 1, 1), 12) };
