@@ -1460,6 +1460,21 @@ export async function repoStamp(dir: string): Promise<string | undefined> {
   return `${head}|${refVal}|${mtimes.join(',')}`;
 }
 
+let keeps = 0;
+/** Writes `file` whole beside it and puts it in place; false when it could not. */
+async function keepWhole(file: string, text: string): Promise<boolean> {
+  const tmp = `${file}.tmp-${process.pid}-${++keeps}`; // two passes may keep one file at once
+  try {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(tmp, text);
+    await fs.promises.rename(tmp, file);
+    return true;
+  } catch {
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+    return false;
+  }
+}
+
 /**
  * w9564: remembers "has work" verdicts for unchanged repos across clean-up passes so ~150 static tmp repos are not
  * re-checked with git on every pass. Only non-undefined (kept) verdicts are cached, so a repo that gains work is never
@@ -1526,23 +1541,18 @@ export class RepoVerdictCache {
       this.dirty = true;
       this.dirtyCount++;
     }
-    if (this.dirtyCount >= 50) this.save(now);
+    if (this.dirtyCount >= 50) await this.save(now);
     return why;
   }
 
-  save(now = Date.now()): void {
+  /** Off the event loop (w11778). Never fails a pass. */
+  async save(now = Date.now()): Promise<void> {
     if (!this.file || !this.dirty) return;
     for (const [k, v] of this.entries) if (now - v.at >= this.ttlMs) this.entries.delete(k);
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries)));
-      fs.renameSync(tmp, this.file);
-      this.dirty = false;
-      this.dirtyCount = 0;
-    } catch {
-      // never fail a pass on cache write
-    }
+    const text = JSON.stringify(Object.fromEntries(this.entries));
+    this.dirty = false;
+    this.dirtyCount = 0;
+    if (!(await keepWhole(this.file, text))) this.dirty = true;
   }
 
   get size(): number {
@@ -1620,18 +1630,13 @@ export class FailedLeftoverCache {
     this.dirty = true;
   }
 
-  save(now = Date.now()): void {
+  /** Off the event loop (w11778). Never fails a pass. */
+  async save(now = Date.now()): Promise<void> {
     if (!this.file || !this.dirty) return;
     for (const [k, v] of this.entries) if (now - v.at >= this.ttlMs) this.entries.delete(k);
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries([...this.entries].map(([k, v]) => [k, { ...v, rules: this.rules }]))));
-      fs.renameSync(tmp, this.file);
-      this.dirty = false;
-    } catch {
-      // never fail a pass on cache write
-    }
+    const text = JSON.stringify(Object.fromEntries([...this.entries].map(([k, v]) => [k, { ...v, rules: this.rules }])));
+    this.dirty = false;
+    if (!(await keepWhole(this.file, text))) this.dirty = true;
   }
 
   get size(): number {
@@ -2902,8 +2907,8 @@ export async function planCleanup(opts: {
   for (const lib of opts.libraries ? await staleUnityLibraries(opts.libraries.roots, opts.libraries.deleteDays, now) : []) {
     if (!neverDelete(lib.path, opts.guard)) items.set(lib.path, { path: lib.path, rule: 'stale-library', why: `Unity Library of a project not opened for ${lib.days} days (Unity rebuilds it on open)` });
   }
-  opts.repoCache?.save(now);
-  opts.failedLeftovers?.save(now);
+  await opts.repoCache?.save(now);
+  await opts.failedLeftovers?.save(now);
   const all = [...items.values()];
   return [...all.filter((i) => i.archiveAt === undefined), ...all.filter((i) => i.archiveAt !== undefined).sort((a, b) => a.archiveAt! - b.archiveAt!)];
 }
@@ -3003,7 +3008,7 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, inUs
     const gone = await guard.deleting?.(it).catch(() => undefined);
     if (await removeRenamed(it, out, failedLeftovers, ask, guard.unlock, guard.testRoot)) gone?.();
   });
-  failedLeftovers?.save();
+  await failedLeftovers?.save();
   return out;
 }
 

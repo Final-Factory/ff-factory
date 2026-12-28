@@ -12,12 +12,16 @@ import { DAEMON_LOCK_WAIT_MS, portRegistry } from '../machine/compileCachePorts.
 import { readDaemonState, removeDaemonState, writeDaemonState, writeOwnFile } from '../machine/daemonState.ts';
 import { slotPortsText } from '../machine/compileCache.ts';
 import { pidAlive } from '../machine/pids.ts';
+import { maintainLogs } from '../machine/logRetention.ts';
 import { writeInPlace } from '../machine/readFence.ts';
+import { renewNote, type Note } from '../machine/sandboxWorkers.ts';
 import { serveChecks } from './checkLane.ts';
 import type { CleanupFacts } from './cleanupFolders.ts';
 import { fenceThread } from './fenceGuard.ts';
 import { isLink, ownFolderUnder, readRegularText } from './fsLink.ts';
 import { makeSessionGit } from './sessionGit.ts';
+import type { UsageSample } from '../shared/usageHistory.ts';
+import { appendUsageSample } from './usageHistoryStore.ts';
 
 const CHECKS = {
   areLinks: (paths: string[]) => paths.map((p) => isLink(p)),
@@ -42,6 +46,10 @@ const CHECKS = {
   queueTickets: (lock: string, boot: number | undefined) => queueTickets(lock, pidAlive, boot),
   keepSlotWord: (root: string, by: string, owners: NonNullable<CleanupFacts['owners']>, now: number, linked: boolean) => keepSlotWord(root, by, owners, now, linked),
   slotSetAside: (root: string, now: number) => Object.keys(readSetAsides(slotsBase(root), now)).length > 0,
+  /** w11778: a running worker's note and the usage sample, both written on a timer. */
+  renewNote: (dir: string, worker: string, note: Note) => renewNote(dir, worker, note),
+  usageSample: (dir: string, sample: UsageSample) => appendUsageSample(dir, sample),
+  maintainLogs: (dir: string) => maintainLogs(dir, { only: 'rest' }),
   writeClaim: (root: string, pid: number, leftGB: number, now: number) => writeClaim(root, pid, leftGB, now),
   readClaims: (root: string, now: number, own: number, peers?: number[]) => readClaims(root, { now, own, alive: pidAlive, peers }),
   readClaimsWithPids: (root: string, now: number, own: number, peers?: number[]) => {

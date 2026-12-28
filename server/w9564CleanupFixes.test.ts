@@ -43,7 +43,7 @@ test('w10985: an update that changes the rules judges a kept repository again, a
     let judged = false;
     const cache = new RepoVerdictCache(file, undefined, judgedBy);
     const why = await cache.check('unpushed', repo, async () => ((judged = true), says), now);
-    cache.save(now);
+    await cache.save(now);
     return { judged, why };
   };
 

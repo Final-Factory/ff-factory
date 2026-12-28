@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dataFile, realGit, type GitRun } from './lightFolders.ts';
 import { within as pathIn } from '../server/cleanup.ts';
+import { offLoop } from '../server/fsChecks.ts';
 import { unknownWorkerWhy } from '../server/knownWorker.ts';
 
 /**
@@ -50,6 +51,8 @@ export interface SandboxWorkersDeps {
   changed(): void;
   log(line: string): void;
   git?: GitRun;
+  /** Tests: renewNote in place of the file-check thread's. */
+  renew?(dir: string, worker: string, note: Note): Promise<boolean>;
   now?(): number;
 }
 
@@ -95,7 +98,7 @@ export function cloneStranger(clone: string, lights: { id: string; path: string 
   return strange.length ? unknownWorkerWhy(strange.sort().join(', ')) : undefined;
 }
 
-interface Note {
+export interface Note {
   /** Its agent host's folder. */
   host?: string;
   /** When its daemon last saw it running (ms). */
@@ -126,6 +129,19 @@ function writeNote(file: string, note: Note): void {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(note));
   fs.renameSync(tmp, file);
+}
+
+/**
+ * Worker `worker`, whose note is at `dir`, still runs there: its note anew. False when there is no such note, and none is made: the
+ * sandbox was deleted or renamed since it was asked. Called on the file-check thread (w11778), beside this process's own writeNote.
+ */
+export function renewNote(dir: string, worker: string, note: Note): boolean {
+  const file = noteFile(dir, worker);
+  const tmp = `${file}.${process.pid}.again.tmp`;
+  if (!fs.existsSync(file)) return false;
+  fs.writeFileSync(tmp, JSON.stringify(note));
+  fs.renameSync(tmp, file);
+  return true;
 }
 
 /** Note `workers` at `dir`, whose notes are made in one step: a folder half written would say that nobody else was there. */
@@ -235,6 +251,8 @@ export class SandboxWorkers {
   private readonly held = new Map<string, number>();
   /** The sandboxes whose note could not be written, said once each. */
   private readonly unwritten = new Set<string>();
+  /** The running workers whose note is being written again now (stillRuns). */
+  private readonly renewing = new Set<string>();
   private looking?: Promise<void>;
 
   constructor(d: SandboxWorkersDeps) {
@@ -402,14 +420,13 @@ export class SandboxWorkers {
   ran(id: string, session: string, starting = false): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
-    const host = this.d.hostDir(session);
     const before = readNote(p.path, session);
     const had = fs.existsSync(noteFile(p.path, session));
     try {
       this.note(p);
       if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (w === UNRECORDED || (this.strange(w) && w !== session && !this.notedRunning(p.path, w))) fs.rmSync(noteFile(p.path, w), { force: true });
       const empty = p.light && isEmpty(p.path);
-      writeWorkers(p.path, [session], { at: this.now(), ...(host ? { host } : {}), ...(this.d.scope ? { scope: this.d.scope() } : {}) });
+      writeWorkers(p.path, [session], this.noteOf(session));
       if (empty) this.whole(p.path);
       this.unwritten.delete(id);
     } catch (e) {
@@ -425,6 +442,36 @@ export class SandboxWorkers {
       else if (!had) fs.rmSync(noteFile(p.path, session), { force: true });
     }
     return why;
+  }
+
+  private noteOf(session: string): Note {
+    const host = this.d.hostDir(session);
+    return { at: this.now(), ...(host ? { host } : {}), ...(this.d.scope ? { scope: this.d.scope() } : {}) };
+  }
+
+  /**
+   * w11778: `ran` for a worker that goes on running, every 30 s: its note is written on the file-check thread, so a slow disk holds
+   * nothing here. What `ran` does besides (a first note, an empty agent folder's notes of others, its log line) it still does itself,
+   * and only then.
+   */
+  async stillRuns(id: string, session: string, live: () => boolean): Promise<void> {
+    const key = `${id}/${session}`;
+    const p = this.place(id);
+    if (!p || this.renewing.has(key)) return;
+    this.renewing.add(key);
+    try {
+      const note = this.noteOf(session);
+      const others = p.light && !(await fs.promises.readdir(p.path).catch(() => ['?'])).length ? await fs.promises.readdir(notesDir(p.path)).catch(() => []) : [];
+      const own = path.basename(noteFile(p.path, session));
+      if (!others.some((n) => n.endsWith('.json') && n !== own) && (await this.renew(p.path, session, note).catch(() => false))) this.unwritten.delete(id);
+      else if (live()) this.ran(id, session);
+    } finally {
+      this.renewing.delete(key);
+    }
+  }
+
+  private renew(dir: string, session: string, note: Note): Promise<boolean> {
+    return (this.d.renew ?? ((...a) => offLoop('renewNote', ...a)))(dir, session, note);
   }
 
   /** Without the mark the folder's files are only kept. */
@@ -444,13 +491,23 @@ export class SandboxWorkers {
 
   /** Every sandbox without a note gets one, while this daemon's memory of who was there is still everyone: before another portal's workers come. */
   noteAll(): void {
+    for (const p of this.d.places()) this.noteOne(p);
+  }
+
+  /** w11778: `noteAll`, every 30 s: whether a sandbox has its note is asked off the event loop. */
+  async noteAllLater(): Promise<void> {
     for (const p of this.d.places()) {
-      try {
-        if (fs.existsSync(p.path)) this.note(p);
-      } catch (e) {
-        if (!this.unwritten.has(p.id)) this.d.log(`sandbox ${p.id}: could not note who was there: ${(e as Error).message}`);
-        this.unwritten.add(p.id);
-      }
+      const gone = (at: string) => fs.promises.stat(at).then(() => false, (e) => codeOf(e) === 'ENOENT');
+      if ((await gone(notesDir(p.path))) && !(await gone(p.path))) this.noteOne(p);
+    }
+  }
+
+  private noteOne(p: Place): void {
+    try {
+      if (fs.existsSync(p.path)) this.note(p);
+    } catch (e) {
+      if (!this.unwritten.has(p.id)) this.d.log(`sandbox ${p.id}: could not note who was there: ${(e as Error).message}`);
+      this.unwritten.add(p.id);
     }
   }
 

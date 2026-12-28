@@ -89,9 +89,10 @@ export interface LogMaintenance {
 
 /**
  * One pass over a logs folder: adopt `.prev` files, roll big live files where safe, gzip all but each base's newest
- * archive, prune the oldest. Never throws; what failed is in `errors`.
+ * archive, prune the oldest. Never throws; what failed is in `errors`. `only`: the daemon rolls on its own thread, where no line of
+ * its own can come between the copy and the cut, and does the rest on the file-check thread (w11778).
  */
-export function maintainLogs(dir: string, o: { now?: Date; platform?: NodeJS.Platform; retention?: Partial<LogRetention> } = {}): LogMaintenance {
+export function maintainLogs(dir: string, o: { now?: Date; platform?: NodeJS.Platform; retention?: Partial<LogRetention>; only?: 'roll' | 'rest' } = {}): LogMaintenance {
   const r = { ...LOG_RETENTION, ...o.retention };
   const now = o.now ?? new Date();
   const platform = o.platform ?? process.platform;
@@ -105,7 +106,7 @@ export function maintainLogs(dir: string, o: { now?: Date; platform?: NodeJS.Pla
   };
   if (!safeStat(dir)?.isDirectory()) return res;
 
-  for (const a of listArchives(dir).filter((x) => x.prev)) {
+  for (const a of o.only === 'roll' ? [] : listArchives(dir).filter((x) => x.prev)) {
     tryDo(`adopt ${a.name}`, () => {
       const to = archivePath(dir, a.base, new Date(a.at)) + (a.gz ? '.gz' : '');
       fs.renameSync(path.join(dir, a.name), to);
@@ -113,7 +114,7 @@ export function maintainLogs(dir: string, o: { now?: Date; platform?: NodeJS.Pla
     });
   }
 
-  for (const base of LOG_BASES) {
+  for (const base of o.only === 'rest' ? [] : LOG_BASES) {
     // Windows' daemon.log and daemon.err.log are held by the running daemon's redirect (not O_APPEND): the supervisor rolls them.
     if (platform === 'win32' && base !== 'supervisor.log') continue;
     const live = path.join(dir, base);
@@ -126,6 +127,8 @@ export function maintainLogs(dir: string, o: { now?: Date; platform?: NodeJS.Pla
       res.rolled.push(path.basename(to));
     });
   }
+
+  if (o.only === 'roll') return res;
 
   const all = listArchives(dir);
   for (const base of LOG_BASES) {

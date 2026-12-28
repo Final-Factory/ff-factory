@@ -61,7 +61,7 @@ test('w11194: a verdict no longer counts once the clone, or what proved its work
     const l = new CloneLedger(w.file);
     l.begin(a, now);
     await l.keep(a, 'said', await cloneStamp(a), now, 'on', { by });
-    l.save();
+    await l.save();
     assert.equal(await fresh(), true);
   };
   await kept();

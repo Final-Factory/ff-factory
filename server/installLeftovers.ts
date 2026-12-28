@@ -3052,7 +3052,7 @@ export async function planInstallLeftovers(o: {
     plan.items = [...items.values()];
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
-    o.repoCache?.save(now);
+    await o.repoCache?.save(now);
     return plan;
   }
 
@@ -3078,7 +3078,7 @@ export async function planInstallLeftovers(o: {
     const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
     if (kept.length) plan.held = kept;
     noteClosedKept();
-    o.repoCache?.save(now);
+    await o.repoCache?.save(now);
     return plan;
   }
 
@@ -3440,7 +3440,7 @@ export async function planInstallLeftovers(o: {
   const kept = held.filter((h) => !plan.items.some((i) => within(h.path, i.path)));
   if (kept.length) plan.held = kept;
   noteClosedKept();
-  o.repoCache?.save(now);
+  await o.repoCache?.save(now);
   return plan;
 }
 

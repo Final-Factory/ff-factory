@@ -500,8 +500,8 @@ export class DiskUsage {
     this.last = report;
     try {
       // In place (truncate and write the same file): its read give-back on the fences is by inode (server/daemonReads.ts).
-      fs.mkdirSync(this.d.appDir, { recursive: true });
-      fs.writeFileSync(diskUsageFile(this.d.appDir), JSON.stringify(report));
+      await fs.promises.mkdir(this.d.appDir, { recursive: true });
+      await fs.promises.writeFile(diskUsageFile(this.d.appDir), JSON.stringify(report));
     } catch (e) {
       this.d.log(`disk usage: could not keep the result: ${(e as Error).message}`);
     }
