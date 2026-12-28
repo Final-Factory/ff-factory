@@ -48,7 +48,7 @@ export interface OpenPrReadings {
   at: string;
   /** Merged in the last MERGE_WINDOW_H hours. */
   merged: number;
-  /** Median minutes until a runner took the checks of a pull request, over WAIT_WINDOW_H; null when none ran. */
+  /** Median minutes until a runner took the first job of a pull request's checks, over the runs that ended in WAIT_WINDOW_H; null when none ran. */
   waitMin: number | null;
   /** Over BREAK_WINDOW_H: main breaks a merge is at fault for, and merges. */
   breaks: number;
@@ -122,7 +122,7 @@ export function openPrAdjusts(set: Record<string, OpenPrAdjust> | undefined): Ma
 const pct = (n: number) => `${Math.round(n * 1000) / 10}%`;
 const one = (n: number) => `${Math.round(n * 10) / 10}`;
 
-/** Which way the readings point, and why. `held`: requests waiting for a place now. */
+/** Which way the readings point, and why. `held`: requests waiting for a place now, 0 while places are free. */
 export function openPrDirection(r: OpenPrReadings, open: number, held: number, floor: number): { step: -1 | 0 | 1; why: string } {
   const perHour = r.merged / MERGE_WINDOW_H;
   const drain = perHour ? open / perHour : open ? Infinity : 0;
@@ -156,6 +156,7 @@ function unusable(r: OpenPrReadings | undefined, now: number): string | undefine
   return now - Date.parse(r.at) > READINGS_OLD_MS ? `the merge readings are from ${r.at.slice(0, 16)}Z, over ${READINGS_OLD_MS / MIN} min old` : undefined;
 }
 
+const ENDED = 'ended';
 const underOf = (fixed: number, a: OpenPrAdjust) => `${fixed}/${a.mode}/${a.floor}-${a.ceiling}`;
 
 /** The limit in force now. `fixed` is placement.openPrLimit's number. */
@@ -167,6 +168,12 @@ export function openPrLimitNow(fixed: number, a: OpenPrAdjust | undefined, state
   if (lost) return { limit: fixed, why: `the fixed number of placement.openPrLimit, since ${lost}` };
   const band = `adjusts itself from ${a.floor} to ${a.ceiling}`;
   return s ? { limit: s.value, why: `${band}; since ${s.at.slice(0, 16)}Z: ${s.why}` } : { limit: clamp(fixed, a), why: `${band}; starts from placement.openPrLimit` };
+}
+
+/** Adjusting was switched off, or the repository has no limit (`fixed` unset): switched on again, it starts from the fixed number. */
+export function endOpenPrAdjust(repo: string, state: OpenPrAdjustState | undefined, fixed: number | undefined): { state: OpenPrAdjustState; say: string[] } | undefined {
+  if (!state || state.under === ENDED) return undefined;
+  return { state: { ...state, under: ENDED }, say: [`open pull request limit of ${repo}: no longer adjusts itself; ${fixed === undefined ? 'no limit is set' : `the fixed number ${fixed} holds`}`] };
 }
 
 /**
@@ -189,7 +196,9 @@ export function adjustOpenPrLimit(x: { repo: string; fixed: number; adjust: Open
   };
   if (!s || s.under !== under) {
     const to = clamp(x.fixed, a);
-    move(s?.value ?? x.fixed, to, s ? `its settings changed: starts again from the fixed number ${x.fixed}, floor ${a.floor}, ceiling ${a.ceiling}` : `starts from the fixed number ${x.fixed}, floor ${a.floor}, ceiling ${a.ceiling}`);
+    // From the number that was in force: an adjusted one only while it was on.
+    const from = s?.under.split('/')[1] === a.mode ? s.value : to;
+    move(from, to, s ? `its settings changed: starts again from the fixed number ${x.fixed}, floor ${a.floor}, ceiling ${a.ceiling}` : `starts from the fixed number ${x.fixed}, floor ${a.floor}, ceiling ${a.ceiling}`);
   }
   const lost = unusable(r, now) ?? (x.open === undefined ? 'the open pull requests have no recent count' : undefined);
   const kind = lost && (r ? (x.open === undefined && !unusable(r, now) ? 'count' : 'old') : 'missing');
@@ -216,7 +225,8 @@ export async function readOpenPrReadings(h: TestHistory, repo: string, now: numb
   const reader = h.reader();
   try {
     const [merges] = await reader.read('SELECT count(*) AS day, coalesce(sum(merged_at >= ?), 0) AS late FROM ci_prs WHERE repo = ? AND merged_at >= ? AND merged_at <= ?', ago(MERGE_WINDOW_H), repo, ago(BREAK_WINDOW_H), at);
-    const waits = await reader.read("SELECT queue_s FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND created_at >= ? AND reason IN ('pr-gate', 'recheck') AND queue_s IS NOT NULL", repo, ago(WAIT_WINDOW_H));
+    // By completion: a run that waited long is also recorded long after its creation.
+    const waits = await reader.read("SELECT queue_s FROM ci_runs INDEXED BY ci_runs_created WHERE repo = ? AND created_at >= ? AND completed_at >= ? AND reason IN ('pr-gate', 'recheck') AND queue_s IS NOT NULL", repo, ago(24), ago(WAIT_WINDOW_H));
     const wait = percentile(waits.map((r) => Number(r.queue_s)), 50);
     const { breaks } = await deriveMainBreaks(h, repo, ago(BREAK_WINDOW_H), at, reader.read);
     const firsts = await reader.read('SELECT request, min(created_at) AS first FROM ci_prs WHERE repo = ? AND request IN (SELECT request FROM ci_prs WHERE repo = ? AND created_at >= ?) GROUP BY request HAVING first >= ?', repo, repo, ago(24), ago(24));

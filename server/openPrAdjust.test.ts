@@ -153,10 +153,10 @@ function live(t: TestContext, o: { open: number; adjust?: OpenPrAdjust; state?: 
 const row = (n: number, over: Partial<WorkItem> = {}) => ({ id: `w${n}`, repo: FFU, status: 'queued' as const, createdAt: iso(NOW - 60 * MIN + n * MIN), queuedFor: { at: iso(NOW - MIN) }, ...over });
 
 test('w11769: the raised limit lets more start, the gate says the number and why, and it is kept across a restart', (t) => {
-  const e = live(t, { open: 24 });
+  const e = live(t, { open: 25 });
   putRequests(e.store, Array.from({ length: 9 }, (_, i) => row(i + 1)));
   e.o.openPrPass();
-  assert.deepEqual(e.free(), ['w1'], '25, as fixed');
+  assert.deepEqual(e.free(), [], '25, as fixed');
   assert.match(e.store.work.get('w2')!.blocked!.what, /no new work starts there at 25 or more \(adjusts itself from 20 to 45; starts from placement.openPrLimit\)/);
   e.o.openPrPass();
   assert.equal(e.at.saves, 1, 'nothing moved: nothing kept again');
@@ -165,16 +165,20 @@ test('w11769: the raised limit lets more start, the gate says the number and why
   assert.equal(e.at.state!.value, 30);
   e.at.now += MIN;
   e.o.openPrPass();
-  assert.equal(e.free().length, 6);
-  assert.match(e.store.work.get('w9')!.blocked!.what, /at 30 or more \(adjusts itself from 20 to 45; since 2026-12-28T15:00Z: raised: 8 wait for a place/);
+  assert.equal(e.free().length, 5);
+  assert.match(e.store.work.get('w9')!.blocked!.what, /at 30 or more \(adjusts itself from 20 to 45; since 2026-12-28T15:00Z: raised: 9 wait for a place/);
+  for (let i = 0; i < 2; i++) {
+    e.at.now += ADJUST_EVERY_MS;
+    e.o.openPrPass();
+  }
+  assert.equal(e.at.state!.value, 30, 'places are free, so more would start nothing: the computers are full');
 
-  const again = live(t, { open: 24, state: e.at.state });
+  const again = live(t, { open: 25, state: e.at.state });
   putRequests(again.store, Array.from({ length: 9 }, (_, i) => row(i + 1)));
   again.o.openPrPass();
-  assert.equal(again.free().length, 6);
+  assert.equal(again.free().length, 5);
 
   again.at.readings = undefined;
-  again.at.open = 25;
   again.o.openPrPass();
   assert.equal(again.free().length, 0, 'no readings: 25 again');
   assert.match(again.store.work.get('w9')!.blocked!.what, /at 25 or more \(the fixed number of placement.openPrLimit, since the merge readings are missing\)/);
@@ -182,13 +186,64 @@ test('w11769: the raised limit lets more start, the gate says the number and why
 
 test('w11769: in the log only or off, what starts is what the fixed number lets start', (t) => {
   for (const mode of ['log', 'off'] as const) {
-    const e = live(t, { open: 24, adjust: { ...ON, mode } });
+    const e = live(t, { open: 25, adjust: { ...ON, mode } });
     putRequests(e.store, [row(1), row(2), row(3)]);
     for (let i = 0; i < 3; i++, e.at.now += ADJUST_EVERY_MS) e.o.openPrPass();
     assert.equal(e.at.state?.value, mode === 'log' ? 35 : undefined);
     assert.ok(e.store.work.get('w3')!.status === 'blocked', mode);
     assert.match(e.store.work.get('w3')!.blocked!.what, mode === 'log' ? /at 25 or more \(placement.openPrLimit; adjusting itself, in the log only, would have \d+\)/ : /at 25 or more \(placement.openPrLimit\)/);
   }
+});
+
+test('w11769: the reason is whole in the gate, with started requests beside the open ones', (t) => {
+  const e = live(t, { open: 24 });
+  (e.d as { workLiveOf?: unknown }).workLiveOf = undefined;
+  const busy = (n: number) => row(n, { status: 'active', queuedFor: undefined, sessionIds: [`s${n}`], firstStartAt: iso(NOW - HOUR), links: { [`s${n}`]: { at: iso(NOW - HOUR) } } as unknown as WorkItem['links'] });
+  putRequests(e.store, [...Array.from({ length: 7 }, (_, i) => busy(i + 20)), row(1), row(2)]);
+  const what = () => e.store.work.get('w2')!.blocked!.what;
+  e.o.openPrPass();
+  e.at.now += ADJUST_EVERY_MS;
+  e.o.openPrPass();
+  e.at.now += MIN;
+  e.o.openPrPass();
+  assert.match(what(), /and 7 started requests whose .* at 30 or more \(.*raised: 2 wait for a place, 24 open merge in about 3 h at 8 merges an hour, checks wait 5 min for a runner\)$/);
+  e.at.readings = undefined;
+  e.o.openPrPass();
+  assert.match(what(), /since the merge readings are missing\)$/);
+  e.at.readings = good();
+  e.d.cfg.placement = { openPrAdjust: { [FFU]: { ...ON, mode: 'log' } } } as object;
+  e.o.openPrPass();
+  assert.match(what(), /in the log only, would have \d+\)$/);
+});
+
+test('w11769: switched off and on again, or its limit taken away and given back, it starts from the fixed number', (t) => {
+  const state: OpenPrAdjustState = { value: 45, at: iso(NOW), why: 'raised', under: '25/on/20-45', moves: [] };
+  for (const off of [{ openPrAdjust: { [FFU]: { ...ON, mode: 'off' } } }, { openPrAdjust: { [FFU]: ON }, openPrLimit: { [FFU]: 'off' } }]) {
+    const e = live(t, { open: 25, state });
+    putRequests(e.store, [row(1)]);
+    const on = e.d.cfg.placement;
+    e.d.cfg.placement = off;
+    e.o.openPrPass();
+    e.o.openPrPass();
+    assert.equal(e.at.saves, 1);
+    e.d.cfg.placement = on;
+    e.o.openPrPass();
+    assert.equal(e.at.state!.value, 25);
+    assert.deepEqual(e.free(), []);
+  }
+});
+
+test('w11769: a state that cannot be kept stops neither the holds nor the releases', (t) => {
+  const e = live(t, { open: 24 });
+  putRequests(e.store, [row(1), row(2)]);
+  e.o.openPrAdjust!.save = () => {
+    throw new Error('database is locked');
+  };
+  e.o.openPrPass();
+  e.at.open = 20;
+  e.at.now += ADJUST_EVERY_MS;
+  e.o.openPrPass();
+  assert.deepEqual(e.free(), ['w1', 'w2']);
 });
 
 test('w11769: every exemption stands while the limit is at its floor', (t) => {
@@ -234,7 +289,7 @@ test('w11769: the readings come from the test history alone, at most every 15 mi
       repo: FFU, runId, attempt: 1, workflow: 'ci.yml', name: null, event: 'push', reason, branch: 'main', sha: `s${runId}`, pr: null, request: null, status: 'completed', conclusion,
       createdAt: iso(at), startedAt: iso(at), completedAt: iso(at + 10 * MIN), queueS, runS: 60, runnerS: 60, greenKey: null, url: null, jobs: [],
     }) as unknown as Parameters<TestHistory['addCiRuns']>[0][number];
-    history.addCiRuns([run(1, NOW - HOUR, 600, 'pr-gate'), run(2, NOW - 2 * HOUR, 1200, 'recheck'), run(3, NOW - 4 * HOUR, 9999, 'pr-gate'), run(4, NOW - HOUR, 9999, 'main-batch'), run(5, NOW - 8 * HOUR, 0, 'main-batch', 'failure')]);
+    history.addCiRuns([run(1, NOW - HOUR, 600, 'pr-gate'), run(2, NOW - 2 * HOUR, 1200, 'recheck'), run(3, NOW - 4 * HOUR, 9999, 'pr-gate'), { ...run(6, NOW - 5 * HOUR, 7200, 'pr-gate'), completedAt: iso(NOW - HOUR) }, run(4, NOW - HOUR, 9999, 'main-batch'), run(5, NOW - 8 * HOUR, 0, 'main-batch', 'failure')]);
     history.noteCompileError(FFU, 5, 1, 'error[E0308]');
 
     const c = make();
@@ -242,7 +297,7 @@ test('w11769: the readings come from the test history alone, at most every 15 mi
     await c.look();
     const without = make({ [FFU]: { mode: 'off', floor: 1, ceiling: 2 } });
     const first = asked.splice(0).length;
-    assert.deepEqual(c.openPrReadings(FFU), { at: iso(NOW), merged: 2, waitMin: 15, breaks: 1, mergedDay: 3, startToPrH: 4 });
+    assert.deepEqual(c.openPrReadings(FFU), { at: iso(NOW), merged: 2, waitMin: 20, breaks: 1, mergedDay: 3, startToPrH: 4 });
     assert.deepEqual(make().openPrReadings(FFU), c.openPrReadings(FFU), 'a restarted portal reads them back');
 
     now += 5 * MIN;

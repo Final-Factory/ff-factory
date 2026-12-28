@@ -1808,17 +1808,18 @@ and falls back to, and everything above holds whatever the number is: what is ne
   `on` puts the adjusted number in force. `log` works it out and logs it while the fixed number stays in force. `off`
   leaves the fixed number alone. Unset, ffu has `log` with 25 to 60 and no other repository adjusts. A repository whose
   `placement.openPrLimit` is `"off"` has no limit to adjust.
-- **It moves by 5, at most every 3 hours.** It goes **down** when pull requests wait a median of 60 minutes or more for a
-  runner (runs of the last 3 hours), when at least 4 merges and 10% of them broke main in 24 hours, or when the open pull
+- **It moves by 5, at most every 3 hours.** It goes **down** when pull requests wait a median of 60 minutes or more for the
+  first runner of a run (runs that ended in the last 3 hours), when at least 4 merges and 10% of them broke main in 24 hours, or when the open pull
   requests would take over 10 hours to merge at the pace of the last 6 hours while at least the floor are open. It goes
-  **up** only when requests are held for a place, the open ones would merge in under 5 hours, the wait is known and under
+  **up** only when requests are held and no place is free, the open ones would merge in under 5 hours, the wait is known and under
   30 minutes, and breaks are under 5% (or fewer than 4). Between those it stays.
 - **Where the readings come from**: the test history's own tables, once per 15 minutes, on the CI collector's look. They
-  ask GitHub nothing. When the look could not read GitHub no new reading is taken. A CI jam shows late, because a run's
+  ask GitHub nothing. When the look could not read GitHub no new reading is taken, and a repository the collector does
+  not read never has any, so its fixed number holds. A CI jam shows late, because a run's
   wait is recorded once the run has finished; the merge pace covers that gap.
 - **Readings missing or over 60 minutes old**: the fixed number is in force, the gate says so, and the adjusted number
   stands still until they are back. It stands still too while the count of open pull requests is missing.
-- **A change by hand holds at once.** A new fixed number, floor, ceiling or mode starts the limit again from the fixed
+- **A change by hand holds at once.** A new fixed number, floor, ceiling or mode (off and on again too) starts the limit again from the fixed
   number, kept inside the floor and the ceiling.
 - **Where it shows**: each held request's gate gives the number in force and why it is that (in `log`, also what it would
   have been). The portal log has a line for every move, with its reason; search it for `open pull request limit of`. The

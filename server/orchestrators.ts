@@ -143,7 +143,7 @@ import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, result
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
 import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
-import { adjustOpenPrLimit, openPrAdjusts, openPrLimitNow, type OpenPrAdjustState, type OpenPrReadings } from './openPrAdjust.ts';
+import { adjustOpenPrLimit, endOpenPrAdjust, openPrAdjusts, openPrLimitNow, type OpenPrAdjustState, type OpenPrReadings } from './openPrAdjust.ts';
 import { atWork, firstStart, hadWorker, limitedRepoOf, mayOpenPr, OPEN_PR_LIVE_MS, OPEN_PR_RELEASES, OPEN_PR_TURN_MS, openPrCandidate, openPrExempt, openPrLimits, planOpenPrs, waitedOnByStarted, type OpenPrCount, type OpenPrPlan } from './openPrLimit.ts';
 import { failureLine, failureOf, failurePriority, kindOfKey, structuredFailure, wordFailure, type Failure } from './failurePriority.ts';
 import { openQuestionsOf } from './reports.ts';
@@ -7407,7 +7407,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       ...(b.on && (b.kind === 'request' || b.kind === 'lock') ? { on: b.on } : {}),
       ...(b.holder && b.kind === 'lock' ? { holder: b.holder.trim().toLowerCase() } : {}),
       ...(b.until ? { until: new Date(Date.parse(b.until)).toISOString() } : {}),
-      what: clip(b.what.trim(), 200),
+      what: clip(b.what.trim(), b.kind === 'openprs' ? 600 : 200),
       at,
       by,
       ...(sha ? { sha } : {}),
@@ -12746,19 +12746,33 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const by = this.openPrAdjust;
     if (!by) return;
     const fixed = openPrLimits(this.d.cfg.placement?.openPrLimit);
-    for (const [key, adjust] of openPrAdjusts(this.d.cfg.placement?.openPrAdjust)) {
-      const at = all.get(key);
+    const adjusts = openPrAdjusts(this.d.cfg.placement?.openPrAdjust);
+    const keep = (repo: string, key: string, state: OpenPrAdjustState, say: readonly string[]) => {
+      this.openPrAdjustStates.set(key, state);
+      for (const line of say) console.log(line);
+      try {
+        by.save(repo, state);
+      } catch (e) {
+        console.warn(`open pull request limit of ${repo}: its state could not be kept for a restart: ${(e as Error).message}`);
+      }
+    };
+    for (const key of new Set([...fixed.keys(), ...adjusts.keys(), ...this.openPrAdjustStates.keys()])) {
+      const adjust = adjusts.get(key);
       const limit = fixed.get(key);
-      if (!at || !limit) continue;
+      if (!adjust || !limit) {
+        const ended = endOpenPrAdjust(limit?.repo ?? key, this.openPrAdjustState(key, key), limit?.limit);
+        if (ended) keep(key, key, ended.state, ended.say);
+        continue;
+      }
+      const at = all.get(key);
+      if (!at) continue;
       const count = at.plan.unknown ? undefined : this.openPrCount?.(limit.repo);
       const did = adjustOpenPrLimit({
         repo: limit.repo, fixed: limit.limit, adjust, state: this.openPrAdjustState(key, limit.repo), readings: by.readings(limit.repo),
-        open: count && count !== 'off' ? count.open : undefined, held: at.candidates.length - at.plan.free.size, now: this.now().getTime(),
+        open: count && count !== 'off' ? count.open : undefined, held: at.plan.room ? 0 : at.candidates.length, now: this.now().getTime(),
       });
       if (!did.changed) continue;
-      this.openPrAdjustStates.set(key, did.state);
-      by.save(limit.repo, did.state);
-      for (const line of did.say) console.log(line);
+      keep(limit.repo, key, did.state, did.say);
     }
   }
 
