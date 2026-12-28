@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { opsAgyTool } from './opsAgyProxy.ts';
 import { restoreBundle } from './agyAccounts.ts';
+import { guardStdin } from './childStdin.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { shimNode } from './agentNode.ts';
 import { allowedServers, pluginsOffByMarketplace } from './sessionTools.ts';
@@ -122,6 +123,8 @@ class Rpc {
     throw Object.assign(new Error(`method not found: ${m}`), { code: -32601 });
   };
   private proc: ChildProcess;
+  /** Why no answer can come any more: a request made after it fails at once instead of waiting for ever. */
+  private dead?: Error;
   constructor(proc: ChildProcess) {
     this.proc = proc;
     proc.stdout!.setEncoding('utf8');
@@ -164,6 +167,7 @@ class Rpc {
   request<T = Json>(method: string, params: Json): Promise<T> {
     const id = this.next++;
     return new Promise<T>((resolve, reject) => {
+      if (this.dead) return reject(this.dead);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
       this.write({ jsonrpc: '2.0', id, method, params });
     });
@@ -172,6 +176,7 @@ class Rpc {
     this.write({ jsonrpc: '2.0', method, params });
   }
   failAll(e: Error) {
+    this.dead ??= e;
     for (const p of this.pending.values()) p.reject(e);
     this.pending.clear();
   }
@@ -635,6 +640,8 @@ export interface AgyQueryDeps {
   platform?: NodeJS.Platform;
   /** Tests: override the Node binary passed to bridgeMcp for agyMcpRelay.mjs. */
   relayNode?: string;
+  /** Tests: how long a failed write waits for agy's exit before agy counts as still running (childStdin.ts). */
+  stdinGraceMs?: number;
 }
 
 /**
@@ -1281,6 +1288,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         r.failAll(e);
         push({ error: e });
       });
+      // w11767: agy often ends (a refused turn, a stop) while a reply to it is being written; its exit is reported above.
+      guardStdin(proc, (cause) => {
+        const e = new Error(`agy still runs but takes no more input: ${cause.message}`, { cause });
+        r.failAll(e);
+        push({ error: e });
+      }, deps.stdinGraceMs);
       r.onNotify = (method, params) => {
         if (method === 'session/update' && (!sessionId || params.sessionId === sessionId)) onUpdate((params.update ?? {}) as Json);
       };
