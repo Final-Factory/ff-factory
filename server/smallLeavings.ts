@@ -98,13 +98,13 @@ function names(dir: string): string[] {
 
 /** Why the entries of `dir` cannot be judged, or undefined: they can, or it is not there. */
 function unread(dir: string): string | undefined {
-  if (!lstat(dir)) return undefined;
   if (isLink(dir)) return 'the folder is a link, which is never followed';
   try {
     fs.readdirSync(dir);
     return undefined;
   } catch (e) {
-    return `the folder cannot be read (${(e as NodeJS.ErrnoException).code ?? 'error'})`;
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? undefined : `the folder cannot be read (${code ?? 'error'})`;
   }
 }
 
@@ -268,7 +268,7 @@ export async function smallLeavings(o: SmallLeavingsAsk, only?: string): Promise
   // ---- old timed runs: the runner trims to its newest 10 only when it runs the next one
   const runs = at('timing', 'runs');
   const runNames = names(runs).filter((n) => /^tr_[0-9a-z]+(?:\.tar\.gz)?$/i.test(withoutCleanSuffix(n)));
-  const timed = runNames.length ? ((await reallyInside(o.root, runs)) ? timedHold(o) : 'the folder leads out of the install folder') : undefined;
+  const timed = runNames.length ? ((await reallyInside(o.root, runs)) ? timedHold(o) : 'the folder leads out of the install folder, or where it leads cannot be read') : undefined;
   const runsUnread = !runNames.length && only === undefined && unread(runs);
   if (runsUnread) add({ path: runs, base: at('timing'), why: "the old timed runs' results, not judged in this pass", held: runsUnread });
   if (timed) {

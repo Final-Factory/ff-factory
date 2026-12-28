@@ -306,7 +306,12 @@ test('w11175: a folder whose parent is a link out of the root is left alone', as
   assert.deepEqual(await timing(), [['timing/runs', 'the folder is a link, which is never followed']]);
   fs.renameSync(path.join(root, 'timing'), path.join(root, 'timing-was'));
   link(out, path.join(root, 'timing'));
-  assert.deepEqual(await timing(), [['timing/runs', 'the folder leads out of the install folder']]);
+  assert.deepEqual(await timing(), [['timing/runs', 'the folder leads out of the install folder, or where it leads cannot be read']]);
+  // One that cannot be read (a file stands there) is named too; one that is not there is not.
+  fs.renameSync(path.join(root, 'timing'), path.join(root, 'timing-link'));
+  assert.deepEqual(await timing(), []);
+  put(path.join(root, 'timing', 'runs'));
+  assert.deepEqual(await timing(), [['timing/runs', 'the folder cannot be read (ENOTDIR)']]);
 });
 
 test('w11175: an interrupted removal is taken up again after an hour, whoever has the name now', async (t) => {

@@ -42,6 +42,19 @@ test('w11175: before a delete the word must be as young as any delete needs, and
   assert.equal(await new SharedRootPeers(() => []).timedHoldForDelete(), undefined);
 });
 
+test('w11175: a runner that cannot tell the other daemon still plays its runs, one after the other', async () => {
+  const played: string[] = [];
+  const said: string[] = [];
+  const runner = new TimedRunner({ log: (l: string) => said.push(l), send: () => {}, busyChanged: () => { throw new Error('disk full'); } } as unknown as ConstructorParameters<typeof TimedRunner>[0]);
+  const r = runner as unknown as { run(o: { id: string }): Promise<void>; enqueue(o: unknown): void };
+  r.run = async (o) => void played.push(o.id);
+  for (const id of ['tr_a', 'tr_b']) r.enqueue({ id, requests: ['w1'] });
+  for (let i = 0; i < 100 && (played.length < 2 || runner.busy()); i++) await new Promise((done) => setTimeout(done, 20));
+  assert.deepEqual(played, ['tr_a', 'tr_b']);
+  assert.equal(runner.busy(), false);
+  assert.ok(said.some((l) => l.includes('disk full')));
+});
+
 test("w11175: the daemon's plan asks for the other's timed runs, and its runner tells the other when one begins and ends", () => {
   const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
   for (const x of ['peerTimed: () => this.peerTimed(),', 'busyChanged: () => this.writeSharedRootFacts(true),']) assert.ok(src.includes(x), x);

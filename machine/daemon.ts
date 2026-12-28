@@ -4466,7 +4466,7 @@ export class Daemon {
       const procs = await (this.freshProcs ?? this.procs)().catch(() => undefined);
       const seen = await procPlaces();
       // w11175: for a timed run's results, the other daemon's word on its own runs, read anew.
-      const peerRun = path.basename(path.dirname(it.path)) === 'runs' ? (this.peerTimed() ?? (await this.rootPeers.timedHoldForDelete())) : undefined;
+      const peerRun = path.basename(path.dirname(it.path)) === 'runs' ? ((await this.rootPeers.timedHoldForDelete()) ?? this.peerTimed()) : undefined;
       return {
         root: this.cfg.root!,
         now: Date.now(),
