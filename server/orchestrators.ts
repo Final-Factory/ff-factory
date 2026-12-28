@@ -6384,10 +6384,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * what it names (an OS, a GPU, a screen). Pinned work goes there or waits for it, Blocked while that computer is offline or
    * paused; nothing else waits on an unavailable computer. "none" lifts the pin.
    */
-  setPin(w: WorkItem, machine: string, note: string): string {
+  setPin(w: WorkItem, machine: string, note: string, alone = false): string {
     const m = placeId(machine);
     // w11771: a confirmed or started group is one job on one computer, so a pin (and its end) is for all of it.
-    const mates = w.group && w.group.state !== 'proposed' ? this.groupMembers(w).filter((x) => x.id !== w.id && isOpen(x)) : [];
+    const mates = alone ? [] : this.pinMates(w);
     const all = [w, ...mates].map((x) => x.id).join(', ');
     const job = mates.length ? ` with its whole group ${w.group!.id} (${all})` : '';
     if (m === 'none' || m === '') {
@@ -6403,6 +6403,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         this.stamp(x, `dispatcher: pin lifted${job}: ${clip(note.trim(), 200)}`);
         this.store.putWork(x);
       }
+      const named = [w, ...mates].find((x) => machinePinOf(x, this.machineIds()));
+      if (mates.length && named) return `${all} are one job: their pin is lifted, but ${named.id} must still run on ${this.pinIds(named)} (${machinePinOf(named, this.machineIds())!.why}), and the group goes there with it. Take ${named.id} out (group_work split) for the others to go anywhere.`;
       return mates.length ? `${all} are one job, so none of them is pinned now: it goes on any computer that fits.` : `${w.id} is pinned nowhere now: it goes on any computer that fits.`;
     }
     if (!this.machineIds().map(placeId).includes(m)) throw new Error(`pin: ${machine} is no computer FF Factory knows (${this.machineIds().join(', ')})`);
@@ -6410,10 +6412,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     // w8420: build or test work is never pinned to a computer that takes none (it could never run there).
     const nbPin = barredWorkOf(workBarsOf(m), w, '', m);
     if (nbPin) throw new Error(`${workBarText(m, nbPin)}. ${w.id} is not pinned to ${m}: pin it to another computer, or not at all.`);
-    for (const x of mates) {
-      const no = this.pinBar(x, [m]);
-      if (no) throw new Error(`${w.id} is in one job with ${mates.map((y) => y.id).join(', ')} (group ${w.group!.id}), which runs on one computer, and ${x.id} cannot go to ${m}: ${no}. None of them is pinned. Take ${x.id} out first (group_work split), or pin the group to another computer.`);
-    }
+    this.requirePinFits(w, mates, m);
     for (const x of [w, ...mates]) {
       this.pinTo(x, [m], `the dispatcher: ${clip(note.trim(), 280)}`);
       this.stamp(x, `pinned to ${m} by the dispatcher${job}: ${clip(note.trim(), 200)}`);
@@ -6421,6 +6420,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     const away = this.d.machineAway?.(m);
     return `${mates.length ? `${all} are one job (group ${w.group!.id}), so all of them are pinned to ${m} (to pin ${w.id} alone, lift this with pin "none", take it out with group_work split, then pin it)` : `${w.id} is pinned to ${m}`}: it runs there and nowhere else${away ? `, and waits Blocked (${needsAwayText(m, away)}) until it is back` : ''}.`;
+  }
+
+  /** The open requests that go where `w` goes: the others of its confirmed or started group (w11771). */
+  private pinMates(w: WorkItem): WorkItem[] {
+    return w.group && w.group.state !== 'proposed' ? this.groupMembers(w).filter((x) => x.id !== w.id && isOpen(x) && !this.pastGroup(x)) : [];
+  }
+
+  /** Throws, before anything is pinned, when one of `w`'s group cannot go to `m` with it. */
+  private requirePinFits(w: WorkItem, mates: readonly WorkItem[], m: string) {
+    for (const x of mates) {
+      const no = this.pinBar(x, [m]);
+      if (no) throw new Error(`${w.id} is in one job with ${mates.map((y) => y.id).join(', ')} (group ${w.group!.id}), which runs on one computer, and ${x.id} cannot go to ${m}: ${no}. None of them is pinned. Take ${x.id} out first (group_work split), or pin the group to another computer.`);
+    }
   }
 
   /** `x` runs on `ids` only, and every form of its place in the queue says so at once (w9287), a held one's too (w11771). */
@@ -7026,8 +7038,17 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     // The one exception to "nothing on an unavailable computer": work that needs exactly that computer, said outright.
     if (input.pin !== undefined) {
-      const pinned = this.setPin(this.requireWork(input.id), input.pin, input.note);
-      const decided = input.action ? this.decide({ ...input, pin: undefined }) : '';
+      const it = this.requireWork(input.id);
+      // Started past its group's gate on a person's word, it goes alone, and so does its pin (w11771).
+      const pinned = this.setPin(it, input.pin, input.note, !!input.override_gate?.trim() && it.group?.state === 'confirmed' && it.group.lead !== it.id);
+      let decided = '';
+      try {
+        if (input.action) decided = this.decide({ ...input, pin: undefined });
+      } catch (e) {
+        // The pin stands, for all of its group: a refusal of the rest must not hide that.
+        if (!this.pinMates(it).length) throw e;
+        throw new Error(`${(e as Error).message} (The pin was done: ${pinned})`);
+      }
       return `${pinned} ${decided}`.trim();
     }
     const into = input.into ? this.requireWork(input.into) : undefined;
@@ -11004,6 +11025,16 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   pinByPerson(w: WorkItem, machine: string, words: string): void {
     const m = placeId(machine);
     const why = `a person's words, passed by the dispatcher: ${clip(words.trim(), 280)}`;
+    // w11771: its group goes with it: the lead's of a confirmed one (another member is started alone), any member's of a started one.
+    const mates = w.group?.state === 'started' || w.group?.lead === w.id ? this.pinMates(w) : [];
+    // A started one's worker has them all already, so the person's words are for each.
+    if (w.group?.state !== 'started') this.requirePinFits(w, mates, m);
+    for (const x of mates) {
+      if (x.machinePin?.ids.join() === m && x.machinePin.why === why) continue;
+      this.pinTo(x, [m], why);
+      this.stamp(x, `pinned to ${m} with ${w.id}, one job (group ${w.group!.id}, w11771): ${why}`);
+      this.store.putWork(x);
+    }
     if (w.machinePin?.ids.length === 1 && w.machinePin.ids[0] === m && w.machinePin.why === why) return;
     w.machinePin = { ids: [m], why };
     w.awayKept = undefined;
@@ -13127,12 +13158,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return (machinePinOf(w, this.machineIds()) ?? w.machinePin)?.ids.join(' or ');
   }
 
+  /** Queued or taken up past the group's gate on a person's word (override_gate): it goes on by itself, its computer its own. */
+  private pastGroup(w: WorkItem): boolean {
+    return w.group?.state === 'confirmed' && w.group.lead !== w.id && !gatesOf(w).some((g) => g.kind === 'group');
+  }
+
   /** The member whose computer a confirmed group follows: the first pinned one still in it (its lead first), else `w` itself. */
   private groupPinned(w: WorkItem): WorkItem | undefined {
     if (!w.group || w.group.state === 'proposed') return undefined;
-    // One past the group's gate goes on by itself, so its computer is its own.
-    const inIt = (m: WorkItem) => isOpen(m) && (m.id === m.group?.lead || gatesOf(m).some((g) => g.kind === 'group'));
-    return this.groupMembers(w).find((m) => inIt(m) && this.pinIds(m)) ?? w;
+    return this.groupMembers(w).find((m) => isOpen(m) && !this.pastGroup(m) && this.pinIds(m)) ?? w;
   }
 
   /** A group runs on one computer: a pin keeps `w` out unless `as`, whose place the group takes, has the same one (w11771). */
@@ -13146,14 +13180,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   /**
    * A confirmed group's computer is the one its first pinned member must run on, however that pin was set (a person's words
-   * with a start, its own constraints): the others are pinned there too, except one that cannot go, which then leaves.
+   * a wait for a computer that is away, its own constraints): the others are pinned there too, except one that cannot go,
+   * which then leaves. One that leaves for another reason neither gives nor takes a pin.
    */
-  private shareGroupPin(from: WorkItem) {
+  private shareGroupPin(from: WorkItem, facts: GroupFacts) {
     const pin = machinePinOf(from, this.machineIds());
-    if (!pin) return;
+    if (!pin || this.groupProblem(from, facts, from)) return;
     const why = `its group ${from.group!.id} runs on one computer, and ${from.id} is pinned there: ${clip(pin.why, 200)}`;
     for (const m of this.groupMembers(from)) {
-      if (m.machinePin || this.pinBar(m, pin.ids)) continue;
+      if (m.machinePin || this.pastGroup(m) || this.pinBar(m, pin.ids) || this.groupProblem(m, facts, m)) continue;
       this.pinTo(m, pin.ids, m.id === from.id ? pin.why : why);
       if (m.id !== from.id) this.stamp(m, `pinned to ${pin.ids.join(' or ')} (w11771): ${why}`);
       this.store.putWork(m);
@@ -13275,12 +13310,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         continue;
       }
       if (w.group.state === 'started' || this.groupMembers(w).some((m) => facts.underWay!(m.id))) continue;
-      if (w.group.state === 'confirmed' && mode !== 'off') {
+      const past = this.pastGroup(w);
+      if (w.group.state === 'confirmed' && mode !== 'off' && !past) {
         const pinned = this.groupPinned(w);
-        if (pinned) this.shareGroupPin(pinned);
+        if (pinned) this.shareGroupPin(pinned, facts);
       }
-      // Queued or taken up past the group's gate on a person's word (override_gate): it goes on by itself.
-      const past = w.group.state === 'confirmed' && w.group.lead !== w.id && !gatesOf(w).some((g) => g.kind === 'group');
       const why = mode === 'off' ? 'grouping is switched off (placement.grouping)' : past ? 'it no longer waits for the group' : this.groupProblem(w, facts);
       const alone = this.groupMembers(w).length < GROUP_MIN;
       if (!why && !alone) continue;
@@ -13392,7 +13426,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.groupApart = [...new Set([...(w.groupApart ?? []), ...others])].slice(-40);
     if (g.state === 'started') return this.splitStarted(w, why);
     this.leaveGroup(w, why);
-    return `${w.id} is out of ${g.state === 'proposed' ? 'the proposed group' : `group ${g.id}`} (${others.join(', ')}) and starts on its own.`;
+    return `${w.id} is out of ${g.state === 'proposed' ? 'the proposed group' : `group ${g.id}`} (${others.join(', ')}) and starts on its own.${w.machinePin ? ` It keeps its pin to ${w.machinePin.ids.join(' or ')}, and so do the others: decide_work pin "none" lifts it.` : ''}`;
   }
 
   private groupWorker(w: WorkItem): string | undefined {
@@ -13502,7 +13536,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (this.groupingMode() === 'off') return [lead];
     const facts = { ...this.groupFacts(), underWay: (id: string) => id !== lead.id && !!this.d.startUnderWay?.(id) };
     // The lead's pin only: the computer of this start is chosen, so a member pinned elsewhere leaves instead.
-    this.shareGroupPin(lead);
+    this.shareGroupPin(lead, facts);
     const alone = this.groupProblem(lead, facts, lead);
     if (alone) {
       this.leaveGroup(lead, alone, false);

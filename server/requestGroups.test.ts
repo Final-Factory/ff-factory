@@ -286,6 +286,49 @@ test("w11771: a person's computer for the lead, given with its start, takes the 
   assert.deepEqual(e.pins(), Array(3).fill('laptop'));
 });
 
+test("w11771: a person's computer for the start of a pinned group moves the whole group's pin, or is refused", (t) => {
+  const e = pinLedger(t);
+  e.pin(2, 'laptop');
+  e.o.pinByPerson(e.w(1), 'desk', 'lothsahn: these on the desk computer');
+  assert.deepEqual(e.o.groupToStart(e.w(1)).map((w) => w.id), ['w1', 'w2', 'w3']);
+  assert.deepEqual(e.pins(), Array(3).fill('desk'));
+  e.edit(3, { constraints: 'Must run on desk.' });
+  assert.throws(() => e.o.pinByPerson(e.w(1), 'laptop', 'lothsahn: on the laptop'), /w3 cannot go to laptop/);
+  assert.deepEqual(e.pins(), Array(3).fill('desk'));
+});
+
+test('w11771: a started group is pinned as one, by the dispatcher or by a person', (t) => {
+  const e = pinLedger(t);
+  for (const n of [1, 2, 3]) e.edit(n, { status: 'active', group: { ...e.w(n).group!, state: 'started' } });
+  e.pin(2, 'laptop');
+  assert.deepEqual(e.pins(), Array(3).fill('laptop'));
+  e.o.pinByPerson(e.w(3), 'desk', 'lothsahn: move it to the desk computer');
+  assert.deepEqual(e.pins(), Array(3).fill('desk'));
+});
+
+test('w11771: a decision refused after its pin says the group is pinned; one started alone is pinned alone', (t) => {
+  const e = pinLedger(t);
+  const queue = (over: object) => e.o.decide({ id: 'w2', action: 'queue', pin: 'laptop', note: 'its screen', ...over } as Parameters<typeof e.o.decide>[0]);
+  assert.throws(() => queue({}), /one job with w1.*The pin was done: w2, w1, w3 are one job/);
+  assert.deepEqual(e.pins(), Array(3).fill('laptop'));
+  const f = pinLedger(t);
+  f.o.decide({ id: 'w2', action: 'queue', pin: 'laptop', note: 'its screen', override_gate: 'lothsahn: start w2 now' } as Parameters<typeof f.o.decide>[0]);
+  f.o.groupPass();
+  assert.deepEqual([f.pins(), f.w(2).group, f.w(1).group?.members], [[undefined, 'laptop', undefined], undefined, ['w1', 'w3']]);
+});
+
+test('w11771: a member that leaves for another reason neither gives nor takes a pin', (t) => {
+  const e = pinLedger(t);
+  e.edit(1, { constraints: 'Must run on laptop.' });
+  e.edit(3, { priority: 'urgent' });
+  e.o.groupPass();
+  assert.deepEqual([e.pins(), e.w(3).group], [['laptop', 'laptop', undefined], undefined]);
+  const f = pinLedger(t);
+  f.edit(1, { constraints: 'Must run on laptop.', priority: 'urgent' });
+  f.o.groupPass();
+  assert.deepEqual([f.pins(), f.w(2).group?.members], [Array(3).fill(undefined), ['w2', 'w3']]);
+});
+
 test("w11771: a member's own constraints pin the group at the next look; one that names another computer leaves", (t) => {
   const e = pinLedger(t);
   e.edit(2, { constraints: 'Must run on laptop.' });

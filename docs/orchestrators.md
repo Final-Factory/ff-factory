@@ -1910,9 +1910,10 @@ groups, each minute, before the open pull request limit.
   gate, and the limit on open pull requests counts the group once. A member that stops fitting leaves by itself; "Start now"
   starts that one alone. When the lead leaves, the next leads. A group
   runs on one computer: `decide_work pin` on any member, before or after the start, pins (or with `"none"` unpins) all of
-  them and says so, and is refused, changing nothing, when one of them cannot go there. A pin that comes another way (a
-  person's words with the start, a member's own constraints) is given to the others at the next look or start, and only one
-  that cannot go there leaves. To pin one alone, split it off first. The row and `list_work` show the group, its members and why.
+  them and says so, and is refused, changing nothing, when one of them cannot go there. A person's words with the
+  lead's start (`pin_words`) do the same. A member's own constraints ("must run on X") pin the others at the next look, and
+  only one that cannot go there leaves. To pin one alone, split it off first. The row and `list_work` show the group, its
+  members and why.
 - **The start** gives the worker each member's request as filed, its notes, related requests and files, and links every
   member to it. The pull request has one `Request:` line for each, and each one's `Discord:` and `Report:` lines, so links,
   reports and notices reach every member as they do for one request.
