@@ -15,7 +15,7 @@ export const inPlaceMask = (n: number) => Buffer.from(n >= 10 ? `[redacted${'*'.
 /** w6479: which file this is under its name: its inode (Windows' file index) and its birth time, as ext4 reuses inodes. */
 export const fileId = (st: fs.Stats) => `${st.ino}:${st.birthtimeMs}`;
 
-export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number }, from = 0, o: { dryRun?: boolean } = {}): Promise<{ count: number; size: number; id: string }> {
+export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number }, from = 0, o: { dryRun?: boolean } = {}): Promise<{ count: number; size: number; id: string; mtimeMs: number }> {
   // w3855: read by the thread pool, CHUNK at a time, so a chunk's scan is the event loop's only long piece (it was 8 MB read here)
   const fh = await fs.promises.open(file, 'r');
   // Opened for writing at the first match only. A project's run can put another file or a link at the name in between, and this
@@ -52,7 +52,7 @@ export async function scrubInPlace(file: string, m: { re: RegExp; maxLen: number
       pos += upTo;
       await new Promise((r) => setImmediate(r));
     }
-    return { count, size, id };
+    return { count, size, id, mtimeMs: st.mtimeMs };
   } finally {
     try {
       await out?.close();

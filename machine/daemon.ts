@@ -6467,6 +6467,8 @@ export class Daemon {
         // w9235: each start reads every transcript: 19% of LothDesktop's loop for its first ten minutes
         // w11555: a thread's writes are not made inside a project's fence (fenceGuard.ts); its transcripts are few
         thread: !fencesAll(this.cfg),
+        // w11779: a restart read every transcript twice over (beast: 649 MB/s), for values the daemon before had looked for
+        record: fencesAll(this.cfg) || !this.cfg.token ? undefined : { file: path.join(appDirOfConfig(this.cfg), 'scrub-record.jsonl'), key: this.cfg.token },
       }).start();
     }
     // The pause (w1532): its schedule and a person's 90 minutes run here; the tray app shows it and feeds it on a Windows PC.

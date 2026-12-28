@@ -158,15 +158,15 @@ export const secretValuesVersion = () => valuesVersion;
 export const knownSecretValues = (): readonly string[] => knownValues;
 
 /**
- * The values learnt after `version`, and whether every one of them was minted just now (`recent`): what a back-scan of
- * files already read must look for. `undefined` when that version is too old to tell: look for every value.
+ * The values learnt after `version` that were not minted just now, and whether all were (`recent`): what a back-scan of files
+ * already read must look for. `undefined` when that version is too old to tell: look for every value.
  */
 export function secretValuesSince(version: number): { values: string[]; recent: boolean } | undefined {
   if (version >= valuesVersion) return { values: [], recent: true };
   const later = added.filter((a) => a.version > version);
   if (!later.length || later[0].version !== version + 1) return undefined;
   const live = new Set(knownValues);
-  return { values: [...new Set(later.flatMap((a) => a.values))].filter((v) => live.has(v)), recent: later.every((a) => a.recent) };
+  return { values: [...new Set(later.filter((a) => !a.recent).flatMap((a) => a.values))].filter((v) => live.has(v)), recent: later.every((a) => a.recent) };
 }
 
 /**
