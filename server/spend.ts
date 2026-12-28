@@ -16,13 +16,14 @@
 // - The record outlives the ledger (which drops requests a week after they close) and the transcripts (the data guard,
 //   server/dataGuard.ts, prunes them): everything the page and the report show comes from spend.json.
 import fs from 'node:fs';
+import readline from 'node:readline';
 import path from 'node:path';
 import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, readJsonDurable, checkObject } from './durable.ts';
 import { fileWrites, linesNow } from './writeLane.ts';
 import { SESSION_REQUESTS_TOP } from './toolOutput.ts';
 import type { SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { WORK_OPEN } from '../shared/types.ts';
-import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
+import { UNRECORDED_ACCOUNT, coordKey, coordLabel, isCoordinatorRole, COORDINATION_NOTE, gemBasis, gemEffectiveTokens, allTokens, type Coordination, type GemDays, type GemUse, type How, PHASES, PHASE_LABEL, perDayEstimateNote, type PerDayEstimate, type Phase, type PhaseDay, type PhaseRow, type ReportOptions, type RequestSpend, type SessionRun, type SessionSpend, type SpendBasis, type SpendPersonRow, type SpendPlanRow, type SpendProjectRow, type SpendReport, type SpendRole, type SpendRoleRow } from '../shared/spend.ts';
 export type { How, ReportOptions, RequestSpend, SessionSpend, SpendReport, SpendRole };
 import { addCats, carriedTotals, addModels, addTok, fmtTokens, fmtUsd, listUsd, priceOf, scaleTok, sumTok, zeroTok, CATEGORY_LABEL, CHARS_PER_TOKEN, OUTPUT_TOKENS_PER_CHAR, type Cats, type MeterTurn, type ModelTok, type Tok, type TurnUsage } from '../shared/spend.ts';
 import { formatCalibration, type CalibrationTurn } from './quotaCalibration.ts';
@@ -35,6 +36,8 @@ interface SpendFile {
   backfill?: { at: string; sessions: number; turns: number; usd: number };
   /** Sessions the backfill read and found no turn in (w2026): read once, not again on every start. */
   backfillNone?: string[];
+  /** w11792: when the days before the per-day record of models and accounts were read back from the turn log (once). */
+  perDay?: { at: string; days: number };
 }
 
 /** What the store needs from the portal. */
@@ -423,6 +426,67 @@ export function attribute(info: Pick<SessionInfo, 'id' | 'kind' | 'orchestratorR
 // The store
 // ---------------------------------------------------------------------------------------------------------------------
 
+const roundDays = (days: Record<string, ModelTok>): Record<string, ModelTok> => Object.fromEntries(Object.entries(days).map(([d, m]) => [d, roundModels(m)]));
+
+/**
+ * w11792: add a turn's spend by model (or account) to its day, in place. A turn taken back out (f < 0, a correction) leaves no figure
+ * below zero, and nothing on a day that holds no record: that day stays an estimate.
+ */
+function addToDay(days: Record<string, ModelTok>, d: string, m: ModelTok, f: number): void {
+  if (f < 0 && !days[d]) return;
+  const sum = addModels(days[d] ?? {}, m, f);
+  days[d] = f < 0 ? positive(sum) : sum;
+}
+
+/** Without the figures below zero, and without the entries that hold nothing. */
+function positive(m: ModelTok): ModelTok {
+  return Object.fromEntries(
+    Object.entries(m)
+      .map(([k, t]) => [k, subTok(t, zeroTok())] as const)
+      .filter(([, t]) => t.usd > 1e-9 || allTokens(t) > 1e-6),
+  );
+}
+
+/** `t` shared out as `mix` is, each count by its own share, so the parts add up to `t`. */
+function spread(t: Tok, mix: ModelTok): ModelTok {
+  const entries = Object.entries(mix);
+  const sum = sumTok(entries.map(([, x]) => x));
+  const share = (x: Tok, k: keyof Tok) => (sum[k] > 0 ? x[k] / sum[k] : sum.usd > 0 ? x.usd / sum.usd : allTokens(sum) > 0 ? allTokens(x) / allTokens(sum) : 1 / entries.length);
+  return Object.fromEntries(entries.map(([k, x]) => [k, { in: t.in * share(x, 'in'), out: t.out * share(x, 'out'), cr: t.cr * share(x, 'cr'), cw: t.cw * share(x, 'cw'), usd: t.usd * share(x, 'usd') }]));
+}
+
+/**
+ * w11792: a request's spend in a window by model (or account): the days' own record, and what no record covers (`rest`, on `restDays`)
+ * split as the part of the request's whole life (`life`) that no day records. The parts add up to the window's spend.
+ */
+function windowMix(days: Record<string, Tok>, perDay: Record<string, ModelTok> | undefined, life: ModelTok, sinceDay: string, untilDay: string): { mix: ModelTok; rest: Tok; restDays: string[] } {
+  let mix: ModelTok = {};
+  let rest = zeroTok();
+  const restDays: string[] = [];
+  for (const [d, t] of Object.entries(days)) {
+    if (d < sinceDay || d > untilDay || !(t.usd > 0 || allTokens(t) > 0)) continue;
+    const rec = positive(perDay?.[d] ?? {});
+    const left = subTok(t, sumTok(Object.values(rec)));
+    // a thousandth is rounding (the record is saved rounded), not a turn
+    const whole = Object.keys(rec).length > 0 && left.usd <= Math.max(0.001, t.usd * 0.001) && (t.usd > 0 || allTokens(left) <= Math.max(5, allTokens(t) * 0.001));
+    if (whole) {
+      mix = addModels(mix, spread(t, rec));
+      continue;
+    }
+    mix = addModels(mix, rec);
+    rest = addTok(rest, left);
+    restDays.push(d);
+  }
+  if (restDays.length) {
+    let other = life;
+    for (const m of Object.values(perDay ?? {})) other = addModels(other, m, -1);
+    other = positive(other);
+    if (!(sumTok(Object.values(other)).usd > 0.001)) other = positive(life);
+    mix = addModels(mix, spread(rest, Object.keys(other).length ? other : { unknown: rest }));
+  }
+  return { mix, rest, restDays };
+}
+
 /** A request's entry as spend.json keeps it: its counts rounded. */
 const persistRequest = (r: RequestSpend): RequestSpend => ({
   ...r,
@@ -434,6 +498,8 @@ const persistRequest = (r: RequestSpend): RequestSpend => ({
   cats: roundCats(r.cats),
   ...(r.phaseDays ? { phaseDays: roundPhaseDays(r.phaseDays) } : {}),
   days: Object.fromEntries(Object.entries(r.days).map(([d, t]) => [d, roundTok(t)])),
+  ...(r.modelDays ? { modelDays: roundDays(r.modelDays) } : {}),
+  ...(r.accountDays ? { accountDays: roundDays(r.accountDays) } : {}),
   sessions: Object.fromEntries(Object.entries(r.sessions).map(([k, v]) => [k, { ...v, total: roundTok(v.total), models: roundModels(v.models) }])),
 });
 /** A session's entry as spend.json keeps it. */
@@ -467,6 +533,7 @@ export class SpendStore {
   backfill?: SpendFile['backfill'];
   /** Sessions the backfill read that had no turn before the live record (w2026): before it they were read again on every start. */
   readonly backfillNone = new Set<string>();
+  perDay?: SpendFile['perDay'];
   private readonly file: SnapshotFile;
   private readonly path: string;
   private readonly ctx: SpendContext;
@@ -493,6 +560,7 @@ export class SpendStore {
     for (const r of Object.values(f?.requests ?? {})) this.requests.set(r.id, r);
     for (const s of Object.values(f?.sessions ?? {})) this.sessions.set(s.id, s);
     this.backfill = f?.backfill;
+    this.perDay = f?.perDay;
     for (const id of f?.backfillNone ?? []) this.backfillNone.add(id);
     // w1160: coordination days are keyed by the coordinator's session; the first version keyed them by "dispatcher" and the like,
     // on days that were wrong. Those go, and every coordinator without coordV 2 is rebuilt from its transcript (rebuildCoordination).
@@ -510,8 +578,8 @@ export class SpendStore {
     return { version: 1, requests, sessions, ...this.persistedTail() };
   }
 
-  private persistedTail(): Pick<SpendFile, 'backfill' | 'backfillNone'> {
-    return { ...(this.backfill ? { backfill: this.backfill } : {}), ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}) };
+  private persistedTail(): Pick<SpendFile, 'backfill' | 'backfillNone' | 'perDay'> {
+    return { ...(this.backfill ? { backfill: this.backfill } : {}), ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}), ...(this.perDay ? { perDay: this.perDay } : {}) };
   }
 
   /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855). */
@@ -990,6 +1058,8 @@ export class SpendStore {
       if (a.estimated) r.estimated = addTok(r.estimated, scaleTok(a.total, f));
       const d = day(at);
       r.days[d] = addTok(r.days[d] ?? zeroTok(), scaleTok(a.total, f));
+      addToDay((r.modelDays ??= {}), d, a.models, f);
+      addToDay((r.accountDays ??= {}), d, Object.fromEntries(parts.map(([acc, p]) => [acc, scaleTok(a.total, p)])), f);
       if (isCoordinatorRole(s.role) && !isBucket(al.id)) {
         const byDay = ((r.coordDays ??= {})[s.id] ??= {});
         byDay[d] = addTok(byDay[d] ?? zeroTok(), scaleTok(a.total, f));
@@ -1009,6 +1079,66 @@ export class SpendStore {
       }
       if (phased) r.phaseDays = addPhaseDay(r.phaseDays ?? {}, day(at), phased, f);
     }
+  }
+
+  /**
+   * w11792: the days before `modelDays` and `accountDays` were recorded, read back once from the turn log, which holds each live turn's
+   * models, requests and (from w9226) account. A day is taken only when the log holds no more than the request's record of it (a
+   * correction the log does not know of took some out) and no less than was recorded live; what the log lacks stays an estimate in the
+   * reports. Read as a stream, so the loop is not held. Returns the request-days filled.
+   */
+  async rebuildPerDay(): Promise<number> {
+    if (this.perDay) return 0;
+    let files: string[] = [];
+    try {
+      files = (await fs.promises.readdir(this.turnDir)).filter((f) => /^\d{4}-\d{2}\.jsonl$/.test(f)).sort();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+    type Logged = { models: ModelTok; accounts: ModelTok; fixed: boolean };
+    const logged = new Map<string, Record<string, Logged>>();
+    for (const f of files) {
+      for await (const line of readline.createInterface({ input: fs.createReadStream(path.join(this.turnDir, f)), crlfDelay: Infinity })) {
+        let t: TurnLine;
+        try {
+          t = JSON.parse(line) as TurnLine;
+        } catch {
+          continue; // a torn line
+        }
+        if (!t.at || !t.models || !t.req) continue;
+        for (const [id, w] of t.req) {
+          let byDay = logged.get(id);
+          if (!byDay) logged.set(id, (byDay = {}));
+          const e = (byDay[day(t.at)] ??= { models: {}, accounts: {}, fixed: false });
+          e.models = addModels(e.models, t.models, w);
+          if (t.fix) e.fixed = true;
+          else if (t.acct) e.accounts = addModels(e.accounts, { [t.acct]: sumTok(Object.values(t.models)) }, w);
+        }
+      }
+    }
+    let n = 0;
+    for (const [id, byDay] of logged) {
+      const r = this.requests.get(id);
+      if (!r) continue;
+      for (const [d, e] of Object.entries(byDay)) {
+        const had = r.days[d];
+        if (!had) continue;
+        const take = (days: Record<string, ModelTok>, m: ModelTok): boolean => {
+          const got = positive(m);
+          const sum = sumTok(Object.values(got));
+          const now = sumTok(Object.values(days[d] ?? {}));
+          if (!Object.keys(got).length || sum.usd > had.usd * 1.001 + 0.001 || sum.usd < now.usd || allTokens(sum) < allTokens(now)) return false;
+          days[d] = got;
+          return true;
+        };
+        if (take((r.modelDays ??= {}), e.models)) n++;
+        // a correction's line names no account: that day's accounts stay an estimate
+        if (!e.fixed) take((r.accountDays ??= {}), e.accounts);
+      }
+    }
+    this.perDay = { at: new Date(this.now()).toISOString(), days: n };
+    this.changed();
+    return n;
   }
 
   private requestRec(id: string, items: readonly WorkItem[] | undefined, at: string): RequestSpend {
@@ -1853,12 +1983,19 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
   const estimated = sumTok(rows.map((x) => (x.r.total.usd > 0 ? scaleTok(x.r.estimated, x.window.usd / x.r.total.usd) : zeroTok())));
   let models: ModelTok = {};
   let byAccount: Record<string, Tok> = {};
-  for (const x of rows) {
-    const f = x.r.total.usd > 0 ? x.window.usd / x.r.total.usd : allTokens(x.r.total) > 0 ? allTokens(x.window) / allTokens(x.r.total) : 0;
-    if (f <= 0) continue;
-    models = addModels(models, x.r.models, f);
-    byAccount = addModels(byAccount, x.r.accounts ?? { [UNRECORDED_ACCOUNT]: x.r.total }, f);
+  const guessed = { model: { usd: 0, days: new Set<string>() }, account: { usd: 0, days: new Set<string>() } };
+  const guess = (by: 'model' | 'account', w: ReturnType<typeof windowMix>) => {
+    guessed[by].usd += w.rest.usd;
+    for (const d of w.restDays) guessed[by].days.add(d);
+    return w.mix;
+  };
+  for (const { r } of rows) {
+    models = addModels(models, guess('model', windowMix(r.days, r.modelDays, r.models, sinceDay, untilDay)));
+    byAccount = addModels(byAccount, guess('account', windowMix(r.days, r.accountDays, r.accounts ?? { [UNRECORDED_ACCOUNT]: r.total }, sinceDay, untilDay)));
   }
+  const estimateOf = (by: 'model' | 'account'): PerDayEstimate | undefined => (guessed[by].days.size ? { usd: guessed[by].usd, days: [...guessed[by].days].sort() } : undefined);
+  const modelsEstimated = estimateOf('model');
+  const accountsEstimated = estimateOf('account');
   const catShare = (r: RequestSpend, usd: number) => {
     const sum = Object.values(r.cats).reduce((a, c) => a + c.usd, 0);
     return sum > 0 ? Object.entries(r.cats).map(([cat, c]) => ({ cat, usd: (c.usd / sum) * usd, pct: c.usd / sum })) : [];
@@ -2149,6 +2286,8 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     estimated,
     models,
     accounts,
+    ...(modelsEstimated ? { modelsEstimated } : {}),
+    ...(accountsEstimated ? { accountsEstimated } : {}),
     top,
     workers,
     coordination,
@@ -2267,10 +2406,11 @@ export function phaseLine(r: PhaseRow): string {
 /** The report as text for the orchestrators' spend_report tool. */
 export function renderReport(r: SpendReport): string {
   const lines: string[] = [];
+  const note = (by: 'model' | 'account', e: PerDayEstimate | undefined) => (e ? ` ${perDayEstimateNote(e, by)}` : '');
   lines.push(`Spend ${r.sinceDay} to ${r.untilDay} (UTC days): ${tokLine(r.total)}.${r.estimated.usd > 0.005 ? ` Of that ${fmtUsd(r.estimated.usd)} is estimated (sessions that ran before the tracking, daemons that did not send usage, backfilled transcripts); the rest is Claude Code's own per-turn usage.` : ' All of it is Claude Code\'s own per-turn usage.'}`);
   const m = Object.entries(r.models).sort((a, b) => b[1].usd - a[1].usd);
-  if (m.length) lines.push(`By model: ${m.map(([k, v]) => `${k} ${fmtUsd(v.usd)} (${pct(r.total.usd ? v.usd / r.total.usd : 0)}; in ${fmtTokens(v.in)}, out ${fmtTokens(v.out)}, read ${fmtTokens(v.cr)}, write ${fmtTokens(v.cw)})`).join('; ')}.`);
-  if (r.accounts.length) lines.push(`By Claude account the turns ran on (the account of the process that ran each turn, last four characters only): ${r.accounts.map((a) => `${a.account} ${fmtUsd(a.usd)} (${pct(r.total.usd ? a.usd / r.total.usd : 0)})`).join('; ')}.`);
+  if (m.length) lines.push(`By model: ${m.map(([k, v]) => `${k} ${fmtUsd(v.usd)} (${pct(r.total.usd ? v.usd / r.total.usd : 0)}; in ${fmtTokens(v.in)}, out ${fmtTokens(v.out)}, read ${fmtTokens(v.cr)}, write ${fmtTokens(v.cw)})`).join('; ')}.${note('model', r.modelsEstimated)}`);
+  if (r.accounts.length) lines.push(`By Claude account the turns ran on (the account of the process that ran each turn, last four characters only): ${r.accounts.map((a) => `${a.account} ${fmtUsd(a.usd)} (${pct(r.total.usd ? a.usd / r.total.usd : 0)})`).join('; ')}.${note('account', r.accountsEstimated)}`);
   const loose = r.buckets.reduce((a, b) => a + b.usd, 0);
   lines.push(`Of that: the workers' own cost on requests ${fmtUsd(r.workers.usd)}; coordination on requests ${fmtUsd(r.coordination.usd)}${byLine(r.coordination)}; not any request's ${fmtUsd(loose)}. ${COORDINATION_NOTE}`);
   if (r.buckets.length) lines.push(`Not any request's: ${r.buckets.map((b) => `${b.title} ${fmtUsd(b.usd)}`).join('; ')}.`);

@@ -1891,6 +1891,9 @@ setTimeout(async () => {
   if (!isDryRun) {
     const n = spend.backfillRuns();
     if (n) console.log(`spend: model and effort filled in for ${n} past sessions (w2653)`);
+    // w11792: the days before spend was kept by model and account per day, once, from the turn log; after the repairs, which move turns.
+    const d = await spend.rebuildPerDay().catch((e) => (console.warn(`spend: the per-day models were not read back: ${(e as Error).message}`), 0));
+    if (d) console.log(`spend: models per day read back from the turn log for ${d} request-days (w11792)`);
   }
 }, 150_000).unref();
 

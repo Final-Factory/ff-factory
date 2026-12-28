@@ -47,7 +47,7 @@ A new entry is added when the model, effort or label changes. Requests carry `fi
 **The turn log.** Every live turn is also appended to `data/spend-turns/YYYY-MM.jsonl` (UTC month), one line:
 `{at, s, role, m, sb, model, effort, src, req: [[id, weight]], models, est}`. It is what lets the export cut any time range
 exactly; `spend.json` keeps whole-life totals and UTC days only. It starts at w2653's deploy (2026-10-31); `correctHistory` and
-the transcript backfill do not write it. No account is in it.
+the transcript backfill do not write it. From w9226 a line also names its account's label (`acct`), which the export leaves out.
 
 **Backfill** (`SpendStore.backfillRuns`, at start and every 5 minutes for sessions the transcript backfill added since): a
 session with no `runs` gets one, at its first turn. Model: the session's own while it is still in the state (set from the SDK's
@@ -118,6 +118,20 @@ characters of a token ever appear). `spend.json` keeps it per request and per se
 account the turns ran on" and, for one request, "Per Claude account", so a request taken over by another person (docs/vault.md
 section 10) shows the turns before the switch on one account and after it on the other. A host session (an orchestrator, the
 dispatcher) shows its account key; a turn from before w1031, or a backfilled one, is "not recorded (before w1031)".
+
+## By model and by account, per day (w11792)
+
+`spend_report`'s lines by model and by account count the turns in the window. `SpendStore.add` keeps each request's spend per UTC day
+by model (`modelDays`) and by account (`accountDays`) beside `days`, and `buildReport` sums them (`windowMix`). Before w11792 the report
+scaled each request's whole-life mix to the window, so a request that once ran on Opus 5.5 showed Opus 5.5 on every later day.
+
+- **Older days** are read back once from the turn log (`SpendStore.rebuildPerDay`, after the start-up repairs; `perDay` in
+  `spend.json` marks it done). A day where the log holds more than the request's record of it is left alone.
+- **What no record covers** (days before the turn log, 2026-10-31; turns the log lost; accounts before w9226, which the log did not
+  name) is split as the rest of that request's spend was, the recorded days taken out. The report says how much and on which days:
+  "$X of the split by model is estimated (...)". `modelsEstimated` and `accountsEstimated` carry it.
+- The parts always add up to the window's total. The lines by role are still scaled from each request's whole life.
+- **Size**: about 0.1 KB per request, day and model, and 0.1 to 0.15 KB per request, day and account (estimated from the entry's JSON).
 
 ## Which request a turn belongs to
 
