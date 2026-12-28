@@ -28,7 +28,7 @@ function start(t: TestContext, dir: string, id: string) {
 const watchersOf = (d: Daemon) => WATCHERS.filter((w) => (d as unknown as Record<string, unknown>)[w]);
 
 test('its start sets no watcher, exit hook or variable of the process, its lines name it, and its end is its own', async (t) => {
-  const dir = tmpDir('w11567-inside-', t);
+  const dir = tmpDir('w11567-inside-'); // not with t: that would remove it before the daemons in it are shut down
   const lines: string[] = [];
   t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.join(' ')));
   splitProcessEnv();
