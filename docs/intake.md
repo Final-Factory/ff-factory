@@ -1069,7 +1069,11 @@ So FF Factory runs it itself, after the night's report (`server/steamPair.ts`): 
 BEAST, both names fixed in the code. No worker reaches another worker or another computer.
 
 1. The night's report names the Windows player it built: `steamPair: { "player": "att_..." }`, a `publish_attachment`
-   player of the night's own commit. Without it the test is skipped ("the night has no finished build").
+   player of the night's own commit. Without it the test is skipped ("the night has no finished build"). The night's
+   worker publishes it while the battery plays: `nightly_worker.sh check <date>` prints a `next: publish tonight's
+   player` line, the worker calls `publish_attachment` with the night's full commit as `player`, and
+   `nightly_worker.sh player <date> <att id>` records the id for the report (FinalFactory #4991). A refused publish
+   goes in the worker's report and never fails the night.
 2. Once a minute FF Factory looks for a free sandbox on both computers, with the checks every pair run gets (online, not
    paused, room, two different Steam accounts signed in). It waits up to 3 hours and never pushes other work aside.
 3. It files one request (`pair.portalRun`) and starts both workers together, or neither. Each gets a fixed brief from
@@ -1103,6 +1107,15 @@ before the go loses it, so that night's test does not run.
 started) or `"on"`. Only an owner sets it, with `set_app_config`; it is live. Back to `"off"` ends a running test within a
 minute and stops its workers. Before `"on"`: the game repo's part (`steam_pair_leg.py`, the lobby tag and the
 report's player id), Steam signed in on LothDesktop, and lothsahn's yes with the measured cost of a night.
+
+Still to prove or to tell lothsahn before that yes (from FinalFactory's w100249, 2026-12-28):
+
+- One live run must show that a fenced FF1 player can host a Steam lobby and another can join it. So far a fenced FF1
+  player has only been seen to connect to Steam (LothDesktop, 2026-11-23).
+- The lobby is public with a password, so it may show in the game's lobby list, and friends of the two Steam accounts
+  would probably see them playing (from the code and how Steam works, not observed).
+- The night's build takes about 3.5 minutes longer (an estimate, to be measured).
+- Which Steam account BEAST uses is unchecked.
 
 ## The nightly merge review
 

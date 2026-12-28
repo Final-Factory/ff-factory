@@ -290,6 +290,8 @@ test('nightly run (w864): its worker is told to start, check and report the nigh
   const r = workerRules({ id: 'w901', brief: 'run it', source: { kind: 'nightly-run', untrusted: false, nightlyRun: { date: '2026-10-11', machine: 'lothdesktop' } } });
   assert.match(r, /bash scripts\/nightly\/nightly_worker\.sh start 2026-10-11 w901/);
   assert.match(r, /bash scripts\/nightly\/nightly_worker\.sh check 2026-10-11/);
+  // w11661: check says when to publish the night's player, which the Steam lobby test needs.
+  assert.match(r, /a line starting `next:`, do what the line says before your next wake_me; if publish_attachment refuses, say so in your report and go on/);
   assert.match(r, /RESOLVED: nightly 2026-10-11 <passed\|failed\|broken>/);
   assert.match(r, /Never post to Discord yourself/);
   assert.deepEqual(identityKeys({ kind: 'nightly-run', untrusted: false, nightlyRun: { date: '2026-10-11', machine: 'lothdesktop' } }), ['nightly-run:2026-10-11']);
