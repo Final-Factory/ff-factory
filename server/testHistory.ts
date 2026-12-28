@@ -161,11 +161,13 @@ export function pathKind(p: string): PathKind {
   return 'other';
 }
 
+const LINT = 'ffu-lint/';
+
 /**
  * The label a failure earns from the files that changed between it and the next run where the test passed. No change: the
  * same code passed, so the failure was the run's (flaky, environment, timing). Only the tests (and files outside the game):
  * the test was what got fixed. Only game code: the test caught a real problem in it. Both: nobody can say which. `test`: an
- * ffu-lint test reads the repository's own files (workflows, tools, docs), so a change there may be what fixed it (w11789).
+ * ffu-lint test reads the repository's own files (tests, workflows, tools, docs), so a change there may be what fixed it (w11789).
  */
 export function labelFromChange(paths: readonly string[] | undefined, again: string, test?: string): { label: Label; reason: string } {
   if (!paths) return { label: 'unknown', reason: `passed ${again}, but what changed in between could not be read` };
@@ -174,8 +176,8 @@ export function labelFromChange(paths: readonly string[] | undefined, again: str
   if (!paths.length) return { label: 'fp', reason: `passed ${again} with nothing changed (flaky, timing or environment)` };
   if (kinds.has('test') && kinds.has('game')) return { label: 'unknown', reason: `passed ${again} after both tests and game code changed (${shown('test')}; ${shown('game')})` };
   if (kinds.has('game')) return { label: 'detect', reason: `passed ${again} after only game code changed (${shown('game')})` };
+  if (test?.startsWith(LINT)) return { label: 'unknown', reason: `passed ${again} after files this lint test may read changed (${paths.slice(0, 3).join(', ')})` };
   if (kinds.has('test')) return { label: 'fp', reason: `passed ${again} after only the tests changed (${shown('test')}): the test was fixed, not the game` };
-  if (test?.startsWith('ffu-lint/')) return { label: 'unknown', reason: `passed ${again} after files this lint test may read changed (${shown('other')})` };
   return { label: 'fp', reason: `passed ${again} after only files outside the game changed (${shown('other')})` };
 }
 
@@ -1609,7 +1611,8 @@ export function notTheGame(f: PendingFailure, p: NextPass): { label: Label; reas
 }
 
 /**
- * w5467: recompute the labeller's own fp labels on local failures of the last `days` days with today's rules (notTheGame),
+ * w5467: recompute the labeller's own fp labels on local failures of the last `days` days with today's rules (notTheGame, and
+ * a lint test's reason that names changed files),
  * changing only those the rules now call unknown. A hand label (worker or person) is never touched. Every change is logged in
  * relabel_log with the old label, so `revertRelabel` can undo the batch. dryRun reports without writing.
  */
@@ -1620,7 +1623,8 @@ export function relabelLocalFp(h: TestHistory, o: { days?: number; dryRun: boole
   const rows = h.autoLocalFp(new Date(now - (o.days ?? 30) * DAY).toISOString());
   for (const f of rows) {
     const p = h.nextOnLine(f).pass;
-    const v = p && notTheGame(f, p);
+    const read = f.test.startsWith(LINT) && /after only (?:the tests|files outside the game) changed (\([^)]*\))/.exec(f.oldReason ?? '');
+    const v = (p && notTheGame(f, p)) ?? (read ? { label: 'unknown' as const, reason: `passed again after files this lint test may read changed ${read[1]}` } : undefined);
     if (!v || v.label === 'fp') continue;
     changed.push({ id: f.id, test: f.test, finished: f.finished, reason: v.reason });
     if (!o.dryRun) h.relabelLogged(batch, f, v.label, v.reason);

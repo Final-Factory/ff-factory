@@ -271,7 +271,7 @@ waited, filled every pass, and labels came days late.
   merged: both diffs were then empty, which read as "nothing changed", so `fp`. ffu PR #2925's 71 gate failures were called
   false though its next commit fixed them. Of the 1,273 such labels stored on 2026-12-28, 8 had truly identical files.
   Only a pass on the OS that failed counts (w11789), for ffu's runs, whose mode names the OS. An `ffu-lint` test reads the
-  repository's own files, so a changed workflow, tool or doc makes it `unknown`; so does a local run without its commit.
+  repository's own files, so a changed test file, workflow, tool or doc makes it `unknown`; so does a local run without its commit.
 - **A local line** is one machine, sandbox and branch. What changed is the difference between the two runs'
   fingerprints. Each run records every path that differs from the merge base with origin/master, with its blob hash.
 - **The master batch** labels its own failures from `verdict.json`.
