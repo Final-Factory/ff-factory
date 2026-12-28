@@ -79,6 +79,21 @@ export interface PrCreateResult {
   text: string;
   isError: boolean;
 }
+/** A call that may have opened a pull request, `gh pr create` or `ff-pr push`: when it began, and what it printed (w11750). */
+export interface PrOpenCall extends PrCreateResult {
+  from: string;
+}
+/** Where a session's scan for those calls stopped, and what it found (Store.scanPrCalls). */
+interface PrScan {
+  file: string;
+  size: number;
+  mtimeMs: number;
+  offset: number;
+  created: Set<string>;
+  results: PrCreateResult[];
+  began: Map<string, string>;
+  opens: PrOpenCall[];
+}
 /** A compressed transcript's tail file keeps its last lines up to this size (w2026). */
 export const TAIL_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -1130,6 +1145,19 @@ export class Store {
    * 2026-10-24, while the daemons' heartbeats and /api/health waited. The whole transcript is read, not its last lines.
    */
   async prCreateResults(sessionId: string): Promise<PrCreateResult[]> {
+    return (await this.scanPrCalls(sessionId))?.results ?? [];
+  }
+
+  /**
+   * w11750: the calls of a session that may have opened a pull request, `ff-pr push` included, which workers open theirs
+   * with. Apart from prCreateResults: `ff-pr push` prints an existing pull request's URL too, so its output links nothing
+   * by itself (openedInCall in server/mergeOwner.ts also asks GitHub's creation time).
+   */
+  async prOpenCalls(sessionId: string): Promise<PrOpenCall[]> {
+    return (await this.scanPrCalls(sessionId))?.opens ?? [];
+  }
+
+  private async scanPrCalls(sessionId: string): Promise<PrScan | undefined> {
     const f = this.transcriptPath(sessionId);
     await fileWrites.landed(f);
     let file = f;
@@ -1142,20 +1170,20 @@ export class Store {
         st = await fs.promises.stat(file);
       } catch {
         this.prScans.delete(sessionId);
-        return [];
+        return undefined;
       }
     }
     const gz = file !== f;
     let c = this.prScans.get(sessionId);
-    if (c && c.file === file && c.size === st.size && c.mtimeMs === st.mtimeMs) return c.results;
+    if (c && c.file === file && c.size === st.size && c.mtimeMs === st.mtimeMs) return c;
     // a new file, a compressed one (it never grows), one that shrank or was rewritten (amend): read from the start
-    if (!c || c.file !== file || gz || st.size < c.offset) c = { file, size: 0, mtimeMs: 0, offset: 0, created: new Set(), results: [] };
+    if (!c || c.file !== file || gz || st.size < c.offset) c = { file, size: 0, mtimeMs: 0, offset: 0, created: new Set(), results: [], began: new Map(), opens: [] };
     const raw = fs.createReadStream(file, { start: gz ? 0 : c.offset, highWaterMark: 1024 * 1024 });
     const stream = gz ? raw.pipe(zlib.createGunzip()) : raw;
     let offset = c.offset;
     let rest = Buffer.alloc(0);
     const line = (text: string) => {
-      const create = text.includes('"kind":"tool_use"') && text.includes('create') && text.includes('gh');
+      const create = text.includes('"kind":"tool_use"') && ((text.includes('create') && text.includes('gh')) || text.includes('ff-pr'));
       const result = !create && text.includes('"kind":"tool_result"') && text.includes('/pull/');
       if (!create && !result) return;
       let e: TranscriptEvent;
@@ -1164,6 +1192,8 @@ export class Store {
       } catch {
         return; // a torn line after a crash
       }
+      if (e.kind === 'tool_use' && /bash|powershell/i.test(e.name) && /\b(gh\s+pr\s+create|ff-pr\s+push)\b/.test(String((e.input as { command?: unknown } | null)?.command ?? ''))) c.began.set(e.toolUseId, e.t);
+      else if (e.kind === 'tool_result' && c.began.has(e.toolUseId)) c.opens.push({ from: c.began.get(e.toolUseId)!, at: e.t, text: e.text, isError: !!e.isError });
       if (e.kind === 'tool_use' && /bash/i.test(e.name) && /\bgh\s+pr\s+create\b/.test(String((e.input as { command?: unknown } | null)?.command ?? ''))) c.created.add(e.toolUseId);
       else if (e.kind === 'tool_result' && c.created.has(e.toolUseId)) c.results.push({ at: e.t, text: e.text, isError: !!e.isError });
     };
@@ -1187,7 +1217,7 @@ export class Store {
     c.size = st.size;
     c.mtimeMs = st.mtimeMs;
     this.prScans.set(sessionId, c);
-    return c.results;
+    return c;
   }
 
   /** The transcript's text, from its file or, once the data guard compressed it (server/dataGuard.ts), its .gz; undefined: none. */
@@ -1329,7 +1359,7 @@ export class Store {
   }
 
   /** Where each session's `gh pr create` scan stopped (prCreateResults). */
-  private readonly prScans = new Map<string, { file: string; size: number; mtimeMs: number; offset: number; created: Set<string>; results: PrCreateResult[] }>();
+  private readonly prScans = new Map<string, PrScan>();
 
   /**
    * Append one event line, off the event loop and in order (w11167: on BEAST one file call held a portal for 90 s). The write lane

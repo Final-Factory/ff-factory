@@ -1975,6 +1975,7 @@ export function prHealthOf(pr: {
   headRepository?: { name?: string } | null;
   headRepositoryOwner?: { login?: string } | null;
   isCrossRepository?: boolean;
+  createdAt?: string;
 }): PrHealth {
   // w5549: the head's repository, for merge on green's check that the pull request is the worker's own (server/mergeOwner.ts).
   const headRepo = pr.headRepository?.name && pr.headRepositoryOwner?.login ? `${pr.headRepositoryOwner.login}/${pr.headRepository.name}` : undefined;
@@ -1992,6 +1993,7 @@ export function prHealthOf(pr: {
     ...(requests.length ? { requests } : {}),
     ...(partOf.length ? { partOf } : {}),
     ...(pr.isDraft === true ? { draft: true as const } : {}),
+    ...(pr.createdAt ? { createdAt: pr.createdAt } : {}),
   };
 }
 
@@ -2002,7 +2004,7 @@ export function prHealthOf(pr: {
 export async function ghPrHealth(ref: string, run: Runner = runProc): Promise<PrHealth> {
   const m = CI_REF.exec(ref);
   if (!m) throw new Error(`"${ref}" is not a pull request (owner/repo#123)`);
-  const r = await run('gh', ['pr', 'view', m[2], '-R', m[1], '--json', 'state,mergeable,baseRefName,headRefOid,headRefName,body,isDraft,headRepository,headRepositoryOwner,isCrossRepository'], { timeoutMs: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
+  const r = await run('gh', ['pr', 'view', m[2], '-R', m[1], '--json', 'state,mergeable,baseRefName,headRefOid,headRefName,body,isDraft,headRepository,headRepositoryOwner,isCrossRepository,createdAt'], { timeoutMs: 30_000, env: { ...process.env, GH_PROMPT_DISABLED: '1' } });
   if (r.code !== 0) throw new Error(`gh pr view ${ref}: ${ghSaid(r)}`);
   return prHealthOf(JSON.parse(r.stdout) as Parameters<typeof prHealthOf>[0]);
 }

@@ -36,6 +36,17 @@ test('w2026: prCreateResults reads a transcript once, then only what was appende
   assert.equal((await store.prCreateResults('s1')).length, 2);
 });
 
+test('w11750: prOpenCalls also reads ff-pr push, with when the call began; prCreateResults does not', async (t) => {
+  const dir = tmpDir('pr-open-', t);
+  const store = new Store(dir);
+  const f = path.join(dir, 'transcripts', 's1.jsonl');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const text = 'ff-pr: https://github.com/o/r/pull/3 head abc';
+  fs.writeFileSync(f, [line({ kind: 'tool_use', toolUseId: 'a', name: 'Bash', input: { command: 'ff-pr push --base main --title x --body-file b' } }), line({ kind: 'tool_result', toolUseId: 'a', t: '2026-10-24T12:01:00.000Z', text })].join('\n') + '\n');
+  assert.deepEqual(await store.prOpenCalls('s1'), [{ from: T, at: '2026-10-24T12:01:00.000Z', text, isError: false }]);
+  assert.deepEqual(await store.prCreateResults('s1'), []);
+});
+
 test('w2026: a tail read of a compressed transcript comes from its tail file, not a synchronous unzip of the whole', async (t) => {
   const dir = tmpDir('gz-tail-', t);
   const store = new Store(dir);

@@ -71,7 +71,7 @@ import {
 } from './work.ts';
 import { POLICY_KINDS, autoApproveProblem, cleanBlock, cleanLine, crashFacts, crashKinship, crashPeersBlock, identityKeys, ownApprovalCount, parseMarkers, quoteUntrusted, sourceTag, titleOnly } from './intakeRules.ts';
 import { readDiscordConfig } from './discordConfig.ts';
-import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
+import { LIMIT_END, doneIdsIn, isRescueSession, malformedDoneLine, plainHandOverTo, unmarkRescue, doneProblem, reportDelivers, reportFor, legDoneIdsIn, learnedProblem, supersededIn, reportProblem, mergedMentionsIn, notDoneReason, ownerAt, pausedIn, reportVerdict, stillOpenIn, toolErrors, turnEvidence, turnTroubleOf, type TurnTrouble } from './ledgerRules.ts';
 import { findingTargets, recordFinding } from './findings.ts';
 import { aheadText, queuedNeeds, answerAfter, asksAPerson, dispatcherAskIn, HAND_UP_CARD_MS, HAND_UP_RESEND_MS, handUpCardOf, handUpPerson, handUpsPending, handUpWaitIn, holdsOf, lastOpenLine, orchestratorAskIn, standingTargetOf, personWaitIn, personWaitOn, personWaitSettled, questionShareKey, reportAt, reportWaitKey, requestWaitOf, roomShares, servedBy, UNDECIDED_BOUND_MS, unfiledFollowUpsIn } from '../shared/workState.ts';
 import { capacityBlockProblem, capacityWaitIn, noteAsksGame, macRefusedScenario, MAC_REFUSES_SCENARIO, needsOf, needsTimed, pairComputersReason, pairDidNotRun, pairReportDidNotRun, pairRoom, pairText, PAIR_MAX_LEGS, LEGACY_READ, LEGACY_INTEGRITY_CHECK, mentionsLegacyPlayer, resolveNeeds, steamShortIn, warmText } from '../shared/capacity.ts';
@@ -10397,7 +10397,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
 
   workerBlocked(
     sessionId: string,
-    a: { request?: string; requests?: string[]; reports?: string[]; prs?: string[]; deploys?: string[]; disk?: boolean; ffuSlot?: boolean; what: string; head?: string; mergeOnGreen?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined> },
+    a: { request?: string; requests?: string[]; reports?: string[]; prs?: string[]; deploys?: string[]; disk?: boolean; ffuSlot?: boolean; what: string; head?: string; mergeOnGreen?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; opened?: readonly string[] },
   ): string {
     const w = this.workerRequest(sessionId, a.request, 'blocked_on', { reopen: true });
     const what = (a.what ?? '').split(/ +/).join(' ').trim();
@@ -10467,7 +10467,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const gates = asked.map((b) => this.makeGate(b, now.toISOString(), `worker ${sessionId}`)).filter((g, i, all) => all.findIndex((x) => sameGate(x, g)) === i);
     const before = gatesOf(w);
     if (gates.length > MAX_GATES) throw new Error(`at most ${MAX_GATES} things at once`);
-    const pilot = this.mergeOnGreenAsk(w, sessionId, gates, a.head, a.mergeOnGreen, a.prHeads);
+    const pilot = this.mergeOnGreenAsk(w, sessionId, gates, a.head, a.mergeOnGreen, a.prHeads, a.opened);
     // w2153: this worker's wait replaces its own gates and the dispatcher's, never another worker's on the same request.
     const kept = othersGates(w, sessionId).filter((k) => !gates.some((g) => sameGate(g, k)));
     const all = [...kept, ...gates];
@@ -10949,6 +10949,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     head: string | undefined,
     report: string | undefined,
     prHeads?: ReadonlyMap<string, PrHealth | undefined>,
+    opened?: readonly string[],
   ): { merge?: true; rearmed?: true; note?: string } {
     const inArm = this.d.mergeOnGreenPilot?.(w.id) === true;
     const ciOnly = gates.length === 1 && gates[0].kind === 'ci';
@@ -10978,7 +10979,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     // w5549, w11343: only the worker's own pull request, by its head as GitHub reads it (Agents.declareBlocked) and FF Factory's own records, never the worker's word or an editable PR title/body.
     const ref = gates[0].ref!;
     const pr = prHeads?.get(ref);
-    const owned = mergeOwnerCheck(ref, pr, this.mergeOwnerOf(w, sessionId));
+    const owned = mergeOwnerCheck(ref, pr, this.mergeOwnerOf(w, sessionId, opened?.includes(ref.toLowerCase()) ? { ref, at: pr?.createdAt } : undefined));
     if (!owned.ok) {
       console.warn(`ledger: ${w.id}: merge_on_green refused on ${ref} for worker ${sessionId}: ${owned.problem}`);
       throw new Error(mergeOwnerRefusal(ref, owned.problem));
@@ -11090,8 +11091,15 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
   private byWorker?: { rev: number; of: Map<string, WorkItem[]> };
 
+  /** w11750: whether `sid` still has a part of `r`: on it, not done, and not stopped with a newer worker in its place. */
+  private stillLegOf(r: WorkItem, sid: string): boolean {
+    if (!onRequest(r, sid) || r.done?.[sid]) return false;
+    const s = this.store.sessions.get(sid);
+    return !!s && !((s.status === 'stopped' || s.status === 'error') && newestFirst(r)[0] !== sid);
+  }
+
   /** w5549, w11343: what FF Factory's own records say is the worker's: its sandbox's branch, its held requests' branches, and PRs owned by held requests in the ledger. */
-  private mergeOwnerOf(w: WorkItem, sessionId: string): MergeOwner {
+  private mergeOwnerOf(w: WorkItem, sessionId: string, opened?: { ref: string; at?: string }): MergeOwner {
     const i = this.store.sessions.get(sessionId);
     const sb = i?.machineId && i.machineSandbox ? this.store.machines.get(i.machineId)?.sandboxes?.find((x) => x.id === i.machineSandbox) : undefined;
     const h = holdsOf(sessionId, this.workOfWorker(sessionId), this.store.work);
@@ -11110,7 +11118,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         if (g.kind === 'ci' && g.ref && gateSetter(g) !== sessionId) ownedPrs.add(g.ref.toLowerCase());
       }
       if (r.keptMergeReport?.ref) ownedPrs.add(r.keptMergeReport.ref.toLowerCase());
-      for (const ref of priorWorkerCiPrsFromLog(r.log ?? [], sessionId)) ownedPrs.add(ref);
+      for (const ref of priorWorkerCiPrsFromLog(r.log ?? [], sessionId, r.id, (sid) => this.stillLegOf(r, sid))) ownedPrs.add(ref);
       const priorIds = new Set<string>([...Object.keys(r.movedOff ?? {}), ...r.sessionIds]);
       priorIds.delete(sessionId);
       for (const pid of priorIds) {
@@ -11118,8 +11126,21 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         if (b) priorSandboxBranches.push(b);
       }
     }
+    // w11750: the CI waits other live workers hold now, on any open request: their pull requests, never this worker's by a link.
+    const othersPrs = new Set<string>();
+    for (const r of this.store.work.values()) {
+      if (!isOpen(r)) continue;
+      for (const g of gatesOf(r)) {
+        const by = gateSetter(g);
+        if (g.kind === 'ci' && g.ref && by && by !== sessionId && this.stillLegOf(r, by)) othersPrs.add(g.ref.toLowerCase());
+      }
+    }
+    // w11750: one it opened counts for the request it was on then (ownerAt, as the ledger's own links), if it still holds it.
+    const openedFor = opened?.at ? ownerAt(this.workOfWorker(sessionId), opened.at) : undefined;
     return {
       request: w.id,
+      ...(othersPrs.size ? { othersPrs: [...othersPrs] } : {}),
+      ...(opened && openedFor && heldIds.has(openedFor.id) ? { openedPrs: [opened.ref] } : {}),
       sandboxBranches: i ? [workerBranch(i, sb), sb?.branch] : [],
       ...(repoSlug(this.d.cfg.repo.url) ? { gameRepo: repoSlug(this.d.cfg.repo.url)! } : {}),
       ...(w.source?.branch ? { sourceBranch: w.source.branch } : {}),

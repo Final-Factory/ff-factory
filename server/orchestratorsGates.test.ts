@@ -1353,6 +1353,72 @@ test('w11343: taken-over worker with a grouped branch name arms merge_on_green v
   );
 });
 
+/** w11750: two workers and a merge-on-green pilot on ffu, every pull request on the grouped branch. */
+async function grouped(t: Parameters<typeof setupOnMachine>[0], ids: string[], requests?: string[]) {
+  const env = await setupOnMachine(t);
+  agentsRoom(env.agents, ['pc']);
+  putRequests(env.store, ids.map((id) => ({ id })));
+  mergeOnGreenArm(env.o, () => true);
+  const ffu = 'Final-Factory/ffu';
+  const head = '59bbe7e4932b693f026c7f412449da93e9affb53';
+  const health: PrHealth = { state: 'open', head, headRef: 'w11297-power-links', headRepo: ffu, ...(requests ? { requests } : {}) };
+  env.agents.prHealth = async () => health;
+  const arm = (h: Awaited<ReturnType<typeof startedFor>>['h'], request: string, n: number) =>
+    h.blocked_on!({ request, prs: [`ci:${ffu}#${n}`], head, what: `CI on ffu #${n}`, merge_on_green: `DONE: ${request}\nLearned: nothing new` });
+  return { ...env, env, ffu, head, health, arm };
+}
+
+test("w11750: w10702's record: the earlier worker's wait is only its report line, its gate has cleared, and the worker that took over arms", async (t) => {
+  const { env, store, o, ffu, head, arm } = await grouped(t, ['w10702', 'w10906', 'w9999']);
+  // a4fb23aa held the group and called blocked_on for one of them only; the ledger stamped its report line on each.
+  const earlier = await startedFor(env, 'w10906');
+  o.linkWorker('w10702', earlier.info, 'already on it');
+  await earlier.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3546`], head, what: 'CI on ffu #3546' });
+  o.workerTurnEnded(earlier.info, `w10906: still open: blocked on CI on ${ffu}#3546\nw10702: still open: blocked on CI on ${ffu}#3546`);
+  const w = store.work.get('w10702')!;
+  assert.ok(w.log.some((l) => l.endsWith(`worker ${earlier.id}: w10702: still open: blocked on CI on ${ffu}#3546`)), w.log.join(' | '));
+  assert.ok(!w.log.some((l) => l.includes(`worker ${earlier.id}: blocked on`)), 'no blocked_on line of its own');
+  for (const id of ['w10702', 'w10906']) o.moveOff(store.work.get(id)!, earlier.id, 'moved: it moves to beast');
+  w.blocked = undefined;
+  w.status = 'queued';
+  const taken = await startedFor(env, 'w10702');
+  // An unrelated pull request on the same kind of branch stays refused, also after this worker's own plain wait and report on it.
+  await taken.h.blocked_on!({ request: 'w10702', prs: [`ci:${ffu}#3550`], head, what: 'CI on ffu #3550' });
+  o.workerTurnEnded(taken.info, `w10702: still open: blocked on CI on ${ffu}#3550`);
+  await assert.rejects(arm(taken.h, 'w10702', 3550), /merge_on_green refused:.*#3550 is not yours/);
+  assert.match(String(await arm(taken.h, 'w10702', 3546)), /merge on green \(w2045\)/);
+});
+
+test("w11750: a pull request another live worker waits on, or one linked only to a request the worker does not hold, stays refused", async (t) => {
+  const { env, store, o, ffu, head, arm } = await grouped(t, ['w10702', 'w10906']);
+  const other = await startedFor(env, 'w10906');
+  await other.h.blocked_on!({ request: 'w10906', prs: [`ci:${ffu}#3546`], head, what: 'CI on ffu #3546' });
+  o.workerTurnEnded(other.info, `w10906: still open: blocked on CI on ${ffu}#3546`);
+  const mine = await startedFor(env, 'w10702');
+  await assert.rejects(arm(mine.h, 'w10702', 3546), /#3546 is not yours/, 'its link is on a request this worker does not hold');
+  // Even a ledger link on its own request does not take it from the live worker that waits on its CI.
+  store.work.get('w10702')!.prs = [{ repo: ffu, number: 3546, state: 'open', via: 'worker' }];
+  await assert.rejects(arm(mine.h, 'w10702', 3546), /#3546 is not yours/);
+  o.moveOff(store.work.get('w10906')!, other.id, 'moved: m5 offline');
+  assert.match(String(await arm(mine.h, 'w10702', 3546)), /merge on green \(w2045\)/, 'its worker has left it');
+});
+
+test('w11750: a worker arms the grouped pull request it opened itself (dd82c030 on ffu#3646), by its own call and GitHub’s creation time', async (t) => {
+  const { env, store, health, ffu, arm } = await grouped(t, ['w11034', 'w9999']);
+  const a = await startedFor(env, 'w11034');
+  const from = new Date(Date.now() + 60_000).toISOString();
+  const at = new Date(Date.now() + 120_000).toISOString();
+  store.prOpenCalls = async (sid) => (sid === a.id ? [{ from, at, text: `ff-pr: https://github.com/${ffu}/pull/3646 head 59bbe7e (mergeable), base main`, isError: false }] : []);
+  health.createdAt = '2026-12-01T00:00:00Z';
+  await assert.rejects(arm(a.h, 'w11034', 3646), /#3646 is not yours/, 'ff-pr push printed one that was there already');
+  health.createdAt = new Date(Date.now() + 90_000).toISOString();
+  await assert.rejects(arm(a.h, 'w11034', 3647), /#3647 is not yours/, 'not the one it opened');
+  health.requests = ['w9999'];
+  await assert.rejects(arm(a.h, 'w11034', 3646), /#3646 is not yours/, 'for a request it does not hold');
+  health.requests = undefined;
+  assert.match(String(await arm(a.h, 'w11034', 3646)), /merge on green \(w2045\)/);
+});
+
 test('w5316: a merge-on-green gate survives a close, a reopen and the dispatcher re-blocking on the same PR merging, and still merges on green', async (t) => {
   const own = ownPrs('d4c4fa3d857e2053e3a6adf63acb8cb5db0c6bba');
   const env = await setupOnMachine(t);

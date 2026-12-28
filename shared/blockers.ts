@@ -133,6 +133,8 @@ export interface PrHealth {
   /** w5549: the repository (owner/name) its head branch is in, and whether GitHub calls it another repository's (a fork). */
   headRepo?: string;
   crossRepo?: true;
+  /** w11750: when GitHub says it was created (ISO), for merge on green's check of who opened it (server/mergeOwner.ts). */
+  createdAt?: string;
   /** Since when (ms) this portal has seen this head commit (set by the blocker watch). */
   headSeenAt?: number;
   /** w3572: the requests its description names with a `Request:` line (lower case); w5845: `Part of:` lines are `partOf`. */
