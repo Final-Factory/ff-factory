@@ -968,6 +968,8 @@ export interface OpsDeps {
   cellMachineUpdate?: (o: { project: string; machine: string; workId: string; person: Requester; flags: LinkUpdateFlags; tools: boolean; restartAfterTools: boolean; callerSessionId?: string }) => Promise<string>;
   /** Why its connected daemon does not take one (server/machines.ts linkProblem, w1918): then no ssh either; undefined otherwise. */
   linkProblem?: (machineId: string) => string | undefined;
+  /** w11776: what the rollout after a deploy still owes this machine and sends by itself (MachineRollout.due), or undefined. */
+  rolloutDue?: (machineId: string) => string | undefined;
   /** The portal's own full commit, which a machine update installs (w5516); default: this checkout's HEAD (server/version.ts). */
   portalCommit?: () => string | undefined;
   /**
@@ -1063,6 +1065,14 @@ export function linkUpdateMessage(machine: string, workId: string, r: LinkUpdate
     ? `${machine}'s update over its daemon's link was DEFERRED, not failed: ${r.note ?? 'the machine slept'}.${commits} Nothing was put back; it is not a broken update.`
     : `${machine}'s update over its daemon's link FAILED: ${r.note ?? `its job exited ${r.exit}`}.${commits}${r.rollback ? ` Put back: ${r.rollback}.` : ''}`;
   return `[machine update for ${workId}] ${head}${lines.length ? `\n${lines.join('\n')}` : ''}\nCheck with list_machines that ${machine} shows what was asked, tell the person, and close ${workId} with update_work once it is done.${r.rollback === 'failed' ? ' Its daemon needs a person (its daemon log): say so first.' : ''}`;
+}
+
+/** w11776: what happens after a machine_update that did not go through: nothing sends it again, only the rollout its own. Exported for tests. */
+export function machineUpdateNext(machine: string, named: string, rolloutDue: string | undefined): string {
+  const ask = `ask machine_update again once list_machines shows ${machine} online`;
+  return rolloutDue
+    ? `The rollout after the last deploy still updates ${machine} by itself (${rolloutDue.replace(/\.$/, '')})${named ? `, but without the settings asked for here (${named}): for those, ${ask}` : ', so nothing needs to be asked again'}.`
+    : `Nothing sends this update again by itself: ${ask} and the reason is fixed.`;
 }
 
 /** What ops_worker machine_update may change on a machine (w855 and every daemon.json switch since; docs/ops-worker.md). */
@@ -2058,7 +2068,7 @@ export class OpsWorker {
       const callerSessionId = caller.id;
       void viaLink.then(
         (r) => {
-          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r, this.devDriveWatches.get(m.id.toLowerCase())?.last), callerSessionId);
+          this.d.tellOrchestrator(person, linkUpdateMessage(m.id, id, r, this.devDriveWatches.get(m.id.toLowerCase())?.last) + (r.deferred ? `\n${machineUpdateNext(m.id, named, this.d.rolloutDue?.(m.id))}` : ''), callerSessionId);
           this.devDriveReported(m.id, r);
           if (!r.ok || !tools) return;
           const run = tools(m.id);
@@ -2082,7 +2092,7 @@ export class OpsWorker {
             (e) => this.d.tellOrchestrator(person, slotHomeToolsMessage(m.id, id, e as Error), callerSessionId),
           );
         },
-        (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was; ask again once that is fixed (a daemon offline is updated when it is back, by the next machine_update).`, callerSessionId),
+        (e) => this.d.tellOrchestrator(person, `[machine update for ${id}] ${m.id}'s update over its daemon's link did not run: ${(e as Error).message}. Nothing was changed unless the line says it was or may have been. ${machineUpdateNext(m.id, named, this.d.rolloutDue?.(m.id))}`, callerSessionId),
       );
       const toolsNote = tools
         ? o.installTools === true

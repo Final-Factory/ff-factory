@@ -122,6 +122,28 @@ test("a link a run put in the way leads no fs call out of the fence, and no plai
   fs.closeSync(fs.openSync(path.join(f.outside, 'own'), 'a'));
 });
 
+test('the fence itself does the work on a path judged by its whole way', async (t) => {
+  const f = fenced(t);
+  if ('skip' in f) return t.skip(f.skip);
+  const kept = path.join(f.outside, 'kept');
+  fs.writeFileSync(kept, 'kept');
+  const link = path.join(f.outside, 'way');
+  fs.symlinkSync(f.inside, link, 'junction');
+  fs.symlinkSync(f.outside, path.join(f.inside, 'on'), 'junction');
+  const undo = guardFiles();
+  t.after(() => (setGitLauncher(undefined), undo()));
+  setGitLauncher(() => f.launch);
+  fs.writeFileSync(path.join(link, 'a'), '1');
+  await fs.promises.appendFile(path.join(link, 'a'), '2');
+  await fs.promises.rename(path.join(link, 'a'), path.join(link, 'b'));
+  assert.equal(fs.readFileSync(path.join(f.inside, 'b'), 'utf8'), '12');
+  const to = path.join(link, 'on', 'kept');
+  assert.notEqual(code(() => fs.writeFileSync(to, 'x')), 'done');
+  assert.notEqual(await later(fs.promises.writeFile(to, 'x')), 'done');
+  assert.notEqual(await later(fs.promises.rm(to)), 'done');
+  assert.equal(fs.readFileSync(kept, 'utf8'), 'kept');
+});
+
 test('with no fence to be had nothing is changed where the runs write; without a launcher all is as ever', async (t) => {
   const root = tmpDir('w11555-guard-', t);
   const dir = path.join(root, 'sandboxes', 'a');

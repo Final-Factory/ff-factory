@@ -9,7 +9,7 @@ import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import { fileStamps } from './fileStamps.ts';
-import { UpdateNotReached, UpdateScanTimedOut } from './machineLink.ts';
+import { UpdateNotReached, UpdateScanTimedOut, UpdateUnanswered } from './machineLink.ts';
 import { tmpDir } from './testTmp.ts';
 
 /** The rollout after a verified portal deploy (w887, docs/ops-worker.md "After a verified deploy"). */
@@ -39,7 +39,7 @@ interface FakeMachine extends RolloutMachine {
   noSsh?: boolean;
   /** w10137: post-update Claude smoke session result for this machine. */
   smoke?: () => { ok: boolean; cliVersion?: string; modelId?: string; error?: string; skipped?: boolean; durationMs: number };
-  linkRun?: (form: 'update' | 'tools', commit: string) => { report?: Partial<LinkUpdateReport>; throws?: string; notReached?: boolean; scanTimedOut?: boolean; after?: { online: boolean; daemon?: string }; hang?: boolean };
+  linkRun?: (form: 'update' | 'tools', commit: string) => { report?: Partial<LinkUpdateReport>; throws?: string; notReached?: boolean; scanTimedOut?: boolean; unanswered?: { dropped: boolean; unsure: boolean }; after?: { online: boolean; daemon?: string }; hang?: boolean };
 }
 
 /** What `worker.ts tools` prints (server/agentTools.ts), shortened to the lines the rollout reads. */
@@ -60,7 +60,7 @@ const mac = (id: string, over: Partial<FakeMachine> = {}): FakeMachine => ({
   ...over,
 });
 
-function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: boolean; tools?: boolean; limits?: Record<string, number> } = {}) {
+function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: boolean; tools?: boolean; limits?: Record<string, number>; canary?: string; portal?: () => string } = {}) {
   const dir = tmpDir('rollout-');
   let clock = Date.parse('2026-10-10T18:00:00Z');
   const calls: { target: string; remote: string }[] = [];
@@ -109,7 +109,7 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
       // w5967: a job that never reports (beast's tools job 442c5638).
       if (r.hang) return new Promise<LinkUpdateReport>(() => undefined);
       if (r.after) Object.assign(find(id), r.after);
-      if (r.throws) throw r.notReached ? new UpdateNotReached(r.throws) : r.scanTimedOut ? new UpdateScanTimedOut(r.throws) : new Error(r.throws);
+      if (r.throws) throw r.unanswered ? new UpdateUnanswered(r.throws, r.unanswered) : r.notReached ? new UpdateNotReached(r.throws) : r.scanTimedOut ? new UpdateScanTimedOut(r.throws) : new Error(r.throws);
       return { id: 'j', form, commit, ok: true, exit: 0, log: '', at: '', ...r.report };
     },
     linkRollback: async (id, commit) => {
@@ -119,6 +119,7 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
       if (r.throws) throw new Error(r.throws);
       return { id: 'j', form: 'update', commit, ok: true, exit: 0, log: '', at: '', ...r.report };
     },
+    ...(o.portal ? { portalCommit: async () => o.portal!() } : {}),
     tell: (to, text) => told.push({ to, text }),
     requesterOf: () => o.requester,
     timedRun: (id) => find(id).timed,
@@ -133,7 +134,7 @@ function world(machines: FakeMachine[], o: { requester?: Requester; enabled?: bo
       : {}),
   };
   const make = () =>
-    new MachineRollout({ host, dataDir: dir, enabled: () => o.enabled !== false, tools: () => o.tools !== false, now: () => clock, sleep: async (ms) => void (clock += ms), limits: { settleMs: 10_000, graceMs: 10 * 60_000, ...o.limits } });
+    new MachineRollout({ host, dataDir: dir, ...(o.canary ? { canary: () => o.canary } : {}), enabled: () => o.enabled !== false, tools: () => o.tools !== false, now: () => clock, sleep: async (ms) => void (clock += ms), limits: { settleMs: 10_000, graceMs: 10 * 60_000, ...o.limits } });
   const verify = (sha = NEW, at = clock) => fs.writeFileSync(path.join(dir, VERIFIED_FILE), JSON.stringify({ sha, previous: OLD, at: new Date(at).toISOString() }));
   /** An earlier rollout, of `sha`, that every machine passed: the portal's own record of what each ran last (w11146). */
   const passed = (sha = OLD) => fs.writeFileSync(path.join(dir, ROLLOUT_FILE), JSON.stringify({ sha, reported: true, machines: Object.fromEntries(machines.map((m) => [m.id, { status: 'ok', smoke: { ok: true }, told: true }])) }));
@@ -1684,4 +1685,160 @@ test('w11167: the marker is retired after the rollout is on disk, off the main t
   await r.tick();
   assert.equal(r.state.sha, NEWER, 'the next tick takes it');
   assert.ok(!fs.existsSync(marker));
+});
+
+/** w11776: what each try of a machine's update over its link does, in order; after the last one it succeeds. */
+const tries = (...t: ('drop' | 'asleep' | 'silent' | 'running')[]) => {
+  let n = 0;
+  return (form: string) => {
+    if (form === 'tools') return { report: { log: toolsOut() } };
+    const step = t[n++];
+    if (step === 'drop') return { throws: 'its link dropped and came back', unanswered: { dropped: true, unsure: false } };
+    if (step === 'asleep') return { throws: 'its link dropped and stayed down', unanswered: { dropped: true, unsure: true }, after: { online: false } };
+    if (step === 'silent') return { throws: 'm5 did not answer the update over its link in 12 minute(s)', unanswered: { dropped: false, unsure: false } };
+    if (step === 'running') return { throws: 'm5 refused it: an update job of this machine is still running (job 983489a2, update, 1 min since it was made)' };
+    return { after: { online: true, daemon: NEW.slice(0, 7) } };
+  };
+};
+/** Until the ticks a hello started are over. */
+const settled = async (r: MachineRollout) => {
+  const t = r as unknown as { busy: boolean; again: boolean };
+  do await new Promise((next) => setImmediate(next));
+  while (t.busy || t.again);
+};
+const sends = (w: ReturnType<typeof world>) => w.linkCalls.filter((c) => c.form === 'update').length;
+
+test('w11776: an update whose link was lost is sent again the moment the daemon says hello, with no tick waited for', async () => {
+  const w = world([mac('m5', { linkRun: tries('asleep'), run: () => assert.fail('no ssh') }), mac('biscuit')], { requester: LOTH });
+  const r = w.make();
+  w.verify();
+  await r.tick();
+  assert.equal(r.state.machines.m5.status, 'pending');
+  assert.equal(r.state.machines.biscuit.status, 'ok', 'the others carry on');
+  assert.match(r.due('m5') ?? '', /^update to c5a93e060 still due: offline before the update reached it .*updated when it next comes online\.$/);
+  w.advance(3_600_000);
+  await r.tick();
+  assert.equal(sends(w), 1, 'nothing is sent to an offline machine');
+  w.find('m5').online = true;
+  r.linked('m5');
+  await settled(r);
+  assert.equal(sends(w), 2);
+  assert.equal(r.state.machines.m5.status, 'ok');
+  assert.equal(r.state.machines.m5.linkLost, undefined);
+  assert.equal(r.due('m5'), undefined);
+  assert.match(w.told.at(-1)!.text, /- m5: updated\./);
+});
+
+test('w11776: a link that dropped and is back while the rollout still ran is used at once after it', async () => {
+  const w = world([mac('m5', { linkRun: tries('drop') })], { tools: false });
+  const r = w.make();
+  const send = w.host.linkUpdate!;
+  w.host.linkUpdate = async (...a) => (r.linked('m5'), send(...a));
+  w.verify();
+  await r.tick();
+  await settled(r);
+  assert.equal(sends(w), 2);
+  assert.equal(r.state.machines.m5.status, 'ok');
+});
+
+test('w11776: a daemon that stays online and never answers is sent a bounded number of tries, then failed; the canary holds the others and then halts them', async () => {
+  const w = world([mac('m5', { linkRun: tries(...Array(20).fill('silent')) }), mac('biscuit')], { canary: 'm5', tools: false });
+  const r = w.make();
+  w.verify();
+  await r.tick();
+  assert.match(r.due('m5') ?? '', /sent again by itself from 18:05Z \(resend 1 of 3 to a silent daemon\)/);
+  assert.deepEqual(Object.keys(r.state.machines), ['m5'], 'the others wait for the canary');
+  await r.tick();
+  assert.equal(sends(w), 1, 'not before its wait is over');
+  for (let i = 0; i < 300; i++) {
+    w.advance(60_000);
+    await r.tick();
+  }
+  assert.equal(sends(w), 1 + ROLLOUT_LIMITS.linkSilentResends);
+  assert.equal(r.state.machines.m5.status, 'failed');
+  assert.match(r.state.machines.m5.note!, /silent through 4 sends, so it waits for the next deploy/);
+  assert.equal(r.due('m5'), undefined);
+  assert.equal(r.state.halted?.by, 'm5');
+  assert.equal(r.state.machines.biscuit.status, 'skipped');
+  assert.equal(w.calls.length, 0, 'nothing over ssh');
+});
+
+test('w11776: a laptop that sleeps through many tries keeps being tried at each return, over a portal restart too; later ones are spaced', async () => {
+  const w = world([mac('m5', { linkRun: tries(...Array(8).fill('asleep')), run: () => assert.fail('no ssh') })], { tools: false });
+  let r = w.make();
+  w.verify();
+  await r.tick();
+  for (let n = 2; n <= 9; n++) {
+    w.advance(30 * 60_000);
+    await r.tick();
+    if (n === 5) {
+      r.close();
+      r = w.make();
+      assert.equal(r.state.machines.m5.linkLost?.drops, 4, 'kept over a restart');
+    }
+    w.find('m5').online = true;
+    r.linked('m5');
+    await settled(r);
+    assert.equal(sends(w), n, `sent at return ${n - 1}`);
+  }
+  assert.equal(r.state.machines.m5.status, 'ok');
+
+  // A daemon the send itself brings down is back each time within seconds: from the fourth resend on, one per linkResendMs.
+  const loop = world([mac('m5', { linkRun: tries(...Array(50).fill('drop')) })], { tools: false });
+  const l = loop.make();
+  loop.verify();
+  await l.tick();
+  for (let i = 0; i < 60; i++) {
+    loop.advance(30_000);
+    l.linked('m5');
+    await settled(l);
+  }
+  assert.ok(sends(loop) <= 7, `${sends(loop)} sends in 30 min`);
+  assert.equal(l.state.machines.m5.status, 'pending');
+});
+
+test('w11776: an update job still running from the first try is not doubled: the resend is refused and waits, and the machine it updated gets its Claude check', async () => {
+  let checks = 0;
+  const w = world([mac('m5', { linkRun: tries('asleep', 'running', 'running'), smoke: () => (checks++, { ok: true, durationMs: 1 }) })], { tools: false });
+  const r = w.make();
+  w.verify();
+  await r.tick();
+  // Asleep for longer than a running job is waited for: that time does not count.
+  w.find('m5').online = true;
+  await r.tick();
+  assert.match(r.state.machines.m5.note!, /waiting for its running update job to finish/);
+  w.find('m5').online = false;
+  w.advance(ROLLOUT_LIMITS.inFlightWaitMs * 2);
+  await r.tick();
+  w.find('m5').online = true;
+  await r.tick();
+  assert.equal(r.state.machines.m5.status, 'pending', 'not failed for the time it slept');
+  assert.equal(sends(w), 3);
+  await r.tick();
+  assert.equal(sends(w), 3, 'the wait between two looks holds');
+  // The first try's job ends: its daemon says hello on the new commit.
+  w.find('m5').daemon = NEW.slice(0, 7);
+  await r.tick();
+  assert.equal(sends(w), 3, 'nothing more is sent');
+  assert.equal(r.state.machines.m5.status, 'ok');
+  assert.equal(checks, 1);
+});
+
+test('w11776: a newer deploy in between: the old commit is not sent any more, and the new rollout sends its own', async () => {
+  const NEWER = 'd'.repeat(40);
+  let head = NEW;
+  const m5 = mac('m5', { linkRun: tries('asleep') });
+  const w = world([m5], { tools: false, portal: () => head });
+  const r = w.make();
+  w.verify();
+  await r.tick();
+  head = NEWER;
+  m5.online = true;
+  r.linked('m5');
+  await settled(r);
+  assert.equal(sends(w), 1, 'the portal runs newer code, not verified yet');
+  assert.match(r.due('m5') ?? '', /already runs a newer deploy, which is not verified yet/);
+  w.verify(NEWER);
+  await r.tick();
+  assert.deepEqual(w.linkCalls.map((c) => c.commit), [NEW, NEWER]);
 });

@@ -48,7 +48,12 @@ if (what === 'unreachable') {
   // blink.txt: every other 300 ms there is no heartbeat file, longer than the supervisor's step, as in a swap it reads during.
   setInterval(() => {
     if (fs.existsSync(path.join(dir, 'portal-down.txt'))) at = new Date().toISOString();
-    if (fs.existsSync(path.join(dir, 'blink.txt')) && Math.floor(Date.now() / 300) % 2) return fs.rmSync(path.join(dir, 'logs', '${DAEMON_ALIVE}'), { force: true });
+    if (fs.existsSync(path.join(dir, 'blink.txt')) && Math.floor(Date.now() / 300) % 2) {
+      // w11776: Windows refuses the delete while the supervisor reads the file. Uncaught, that ended this daemon, and the
+      // supervisor rebooted beside the next one, which had written no heartbeat yet.
+      try { fs.rmSync(path.join(dir, 'logs', '${DAEMON_ALIVE}'), { force: true }); } catch { }
+      return;
+    }
     alive({ pid: process.pid, at: new Date().toISOString(), linked: false, portalUnreachable: { at, why: 'no link: test: ECONNREFUSED' } });
   }, 100);
 }

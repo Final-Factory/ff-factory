@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
-import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bundleServedLine, unwaitedAnswer, updateBundleFor, updateRefused, UpdateScanTimedOut } from './machineLink.ts';
+import { linkControlWaitMs, PendingCalls, type UpdateBundle, UpdateBundles, bundleServedLine, unwaitedAnswer, updateBundleFor, updateRefused, LINK_LOST_MS, UpdateScanTimedOut, UpdateUnanswered } from './machineLink.ts';
 import type { FromDaemon, LinkUpdateReport } from './machineProtocol.ts';
 import { Daemon, RECONNECT_MS, REOFFER_MS, type DaemonConfig, type Probes } from '../machine/daemon.ts';
 import { ANSWERS, SelfUpdater, alive, checkPublished, checkoutFromBundle, downloadBundle, fetchError, inFlightRefusal, JOB_LIMIT, jobToEnd, keepRootJson, processCommand, readJson, rootBackupOf, selfUpdateProblem, updateFiles, writeJson, type UpdateJob } from '../machine/selfUpdate.ts';
@@ -190,6 +190,29 @@ async function thinSetup(t: { after: (fn: () => unknown) => void }) {
   };
   return { s, offered, daemon, update, f };
 }
+
+test('w11776: an update lost with its link is given up seconds after the daemon is back, not after 12 minutes, and the next one runs', async (t) => {
+  const s = await setup(t);
+  await until('online, its hello read', () => s.mm.canLink('mx'));
+  s.d.selfUpdate.deps.launch = finishing(s, {});
+  s.d.selfUpdate.deps.remove = async () => undefined;
+  const was = LINK_LOST_MS.backMs;
+  LINK_LOST_MS.backMs = 100;
+  t.after(() => void (LINK_LOST_MS.backMs = was));
+  let hellos = 0;
+  s.mm.onHello = () => void hellos++;
+  // The send goes down with the link, as on a laptop that fell asleep under it.
+  const take = s.d.selfUpdate.onSelfUpdate;
+  let lost = 0;
+  s.d.selfUpdate.onSelfUpdate = async () => {
+    lost++;
+    (s.mm as unknown as { links: Map<string, { ws: { terminate(): void } }> }).links.get('mx')!.ws.terminate();
+  };
+  await assert.rejects(s.mm.linkUpdate('mx'), (e: Error) => e instanceof UpdateUnanswered && e.dropped && !e.unsure && /dropped and came back/.test(e.message));
+  assert.deepEqual([lost, hellos], [1, 1]);
+  s.d.selfUpdate.onSelfUpdate = take;
+  assert.equal((await s.mm.linkUpdate('mx')).ok, true);
+});
 
 test('w5593: a machine gets only what its checkout lacks, from the commit its daemon runs; the tools run from HEAD\'s parents', async (t) => {
   const { s, offered, daemon, update, f } = await thinSetup(t);

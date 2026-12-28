@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   backfillBudgetFor,
@@ -646,5 +647,55 @@ test('w11690: the look counts each limited repository, every page of it, and a f
     assert.deepEqual(make().openPrs(FFU_REPO), counted, 'a restarted portal reads it back');
   } finally {
     cleanup();
+  }
+});
+
+test('w11769: the open pull request count, readings and adjusting state are written once the writer thread is done, never against its lock', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-metrics-'));
+  const history = new TestHistory({ dataDir: dir, busyMs: 0 });
+  const other = new DatabaseSync(history.file);
+  let locked = false;
+  const lock = () => {
+    other.exec('BEGIN IMMEDIATE');
+    locked = true;
+  };
+  history.idle = async () => {
+    if (!locked) return;
+    await new Promise((r) => setImmediate(r));
+    if (locked) other.exec('COMMIT');
+    locked = false;
+  };
+  try {
+    const now = Date.parse('2026-12-28T07:03:00Z');
+    const logged: string[] = [];
+    const gh: CiMetricsGh = {
+      runs: async () => [],
+      jobs: async () => [],
+      prs: async () => [],
+      openPrs: async () => {
+        lock();
+        return [{ number: 3000, names: [] }];
+      },
+    };
+    const store = { work: { get: () => undefined } } as unknown as ConstructorParameters<typeof CiMetricsCollector>[0]['store'];
+    const collector = new CiMetricsCollector({ cfg: { dataDir: dir, testHistory: { enabled: true, repo: GAME_REPO, ffuRepo: FFU_REPO } }, history, store, gh, now: () => now, log: (s) => void logged.push(s) });
+    const setMeta = history.setMeta.bind(history);
+    history.setMeta = (k, v) => {
+      setMeta(k, v);
+      if (k.startsWith('open_prs:')) lock();
+    };
+    await collector.look();
+    assert.equal(collector.openPrs(FFU_REPO) !== 'off' && (collector.openPrs(FFU_REPO) as { open: number }).open, 1);
+    assert.equal(collector.openPrReadings(FFU_REPO)?.at, new Date(now).toISOString());
+    if (!locked) lock();
+    const state = { value: 25, at: new Date(now).toISOString(), why: 'starts', under: '25/log/25-60', moves: [] };
+    await collector.saveOpenPrAdjustState(FFU_REPO, state);
+    assert.deepEqual(collector.openPrAdjustState(FFU_REPO), state);
+    assert.deepEqual(logged.filter((l) => /locked/.test(l)), []);
+  } finally {
+    if (locked) other.exec('ROLLBACK');
+    other.close();
+    history.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
 });
