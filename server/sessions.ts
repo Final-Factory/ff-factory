@@ -79,6 +79,8 @@ export interface QueuedSend {
   bypassGate?: boolean;
   /** w5896: a third party's text relayed (SessionHandle.send's relay). */
   relay?: boolean;
+  /** w11755: the older messages it stands for (SessionHandle.standIn). */
+  standsFor?: string[];
   at: string;
   why: string;
   /**
@@ -510,7 +512,7 @@ export interface SessionHandle {
    */
   compact?(instructions?: string, by?: Requester, auto?: AutoCompaction): string;
   /** w9038: stop the turn at a tool boundary to compact (SessionHandle.stopToCompact); sessions in this process only. */
-  stopToCompact?(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean;
+  stopToCompact?(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; uuid?: string; requestedBy?: Requester }) => void): boolean;
   setMode(mode: PermissionMode): Promise<void>;
   /** `onPurpose` false: the server is stopping, not a person or the orchestrator; the restart marks stay. */
   stop(onPurpose?: boolean): void;
@@ -519,6 +521,8 @@ export interface SessionHandle {
   decide(requestId: string, allow: boolean, message?: string): boolean;
   /** Drop the restart marks once a restart has resumed it, or decided not to. */
   clearRestartMarks?(): void;
+  /** w11755: the message about to be sent under `uuid` carries on or repeats these older ones (uuids): its answer is theirs. */
+  standIn?(uuid: string, of: string[]): void;
   /** Called when the session is removed for good. */
   dispose?(by?: string): void;
   /** What a restart needs to know (server/restart.ts); without it, snapshotOf() works from info alone. */
@@ -739,6 +743,8 @@ function watchPid(options: Options, gen: SealGen) {
 /** w11755: what the process starting now begins a new conversation with after a move between runtimes (server/moveStart.ts), or undefined; it may put `info.sdkSessionId` back. */
 export type HandOffHook = (info: SessionInfo, comingAgain: ReadonlySet<string>) => HandOffStart | undefined;
 
+const withoutImages = ({ images: _images, ...m }: Unanswered & { images?: ImageInput[] }): Unanswered => m;
+
 type Held = { text: string; from: 'human' | 'orchestrator' | 'system'; uuid: string; images: ImageInput[]; requestedBy?: Requester; attachments: DeliveredAttachment[]; relay?: boolean; built?: { msg: SDKUserMessage; entry: Unanswered & { attachments?: DeliveredAttachment[] } } };
 
 export class AgentSession implements SessionHandle {
@@ -783,6 +789,12 @@ export class AgentSession implements SessionHandle {
    * notices (a [worker update], a [dispatch], a [ledger] line, a check-in) join without it. Cleared with turnStarter.
    */
   private relayedInTurn = false;
+  /** w11755: the hand-off this process starts from holds a third party's text nobody answered: the turn that reads it is relayed. */
+  private leadRelayed = false;
+  /** w11755: what the turn that reads the hand-off settles when it ends well (HandOffStart.open). */
+  private leadOpen: string[] = [];
+  /** w11755: the older messages a new one stands for, by the new one's uuid (standIn). */
+  private readonly standIns = new Map<string, string[]>();
   /** w11193: this process's results name the messages they answered, so one no result named was not answered. */
   private listsAnswers = false;
   /** w11193: a result came since the last idle (or the process's start). */
@@ -877,6 +889,16 @@ export class AgentSession implements SessionHandle {
     this.turnStarter = undefined;
     this.relayedInTurn = false;
     this.unkeep();
+  }
+
+  standIn(uuid: string, of: string[]) {
+    this.standIns.set(uuid, of);
+  }
+
+  private standsFor(uuid: string): { standsFor?: string[] } {
+    const of = this.standIns.get(uuid);
+    this.standIns.delete(uuid);
+    return of?.length ? { standsFor: of } : {};
   }
 
   private unkeep() {
@@ -1028,7 +1050,7 @@ export class AgentSession implements SessionHandle {
     // The message that opens a turn decides whose it is (w607); one sent while it runs joins it without changing that.
     if (opensTurn) {
       this.turnStarter = { uuid, from };
-      this.relayedInTurn = false;
+      this.relayedInTurn = this.leadRelayed;
     }
     // w5507: a third party's text relayed (an FFBox hand-over, another person's message_person) joining a turn they started
     // marks the turn relayed, so a gate reserved for their own words asks for those words (turnRelayed), and says so to
@@ -1039,6 +1061,7 @@ export class AgentSession implements SessionHandle {
       const mark = relay ? RELAYED_MARK : JOINED_MARK;
       if (this.info.kind === 'orchestrator' && text && !text.endsWith(RELAYED_MARK) && !text.endsWith(JOINED_MARK)) text = `${text}\n\n${mark}`;
     }
+    this.leadRelayed = false;
     this.lastFrom = from;
     this.lastUuid = uuid;
     this.stoppedOnPurpose = false;
@@ -1050,7 +1073,7 @@ export class AgentSession implements SessionHandle {
       this.outstanding.set(uuid, { text, from, ...(requestedBy ? { requestedBy } : {}), ...(attachments.length ? { attachments } : {}), ...(relay ? { relay } : {}), ...(images.length ? { images } : {}) });
       // Images arrive stored already (with an id) or are kept here, so the transcript can show them.
       const refs = images.map((i) => ({ id: i.id ?? this.store.saveImage(this.info.id, i.mediaType, i.data), mediaType: i.mediaType }));
-      this.store.append(this.info.id, { kind: 'user', text, from, uuid, ...(refs.length ? { images: refs } : {}), ...(attachments.length ? { attachments } : {}), ...(requestedBy ? { requestedBy } : {}) });
+      this.store.append(this.info.id, { kind: 'user', text, from, uuid, ...(refs.length ? { images: refs } : {}), ...(attachments.length ? { attachments } : {}), ...(requestedBy ? { requestedBy } : {}), ...(relay ? { relay } : {}), ...this.standsFor(uuid) });
       // A process still being launched (w3855) has not resumed its tally yet: what the message adds goes in after it does.
       if (this.launching) this.launching.userChars.push(text.length + 200 + refs.length * IMAGE_CHARS);
       else this.meter.addUser(text.length + 200 + refs.length * IMAGE_CHARS);
@@ -1186,10 +1209,13 @@ export class AgentSession implements SessionHandle {
     if (this.info.handOff) {
       this.info.sdkSessionId = undefined;
       this.meter = new ContextMeter();
+      this.leadOpen = [];
     }
     const lead = this.info.handOff ? this.handOff?.(this.info, new Set([...this.comingAgain, ...this.held.map((h) => h.uuid)])) : undefined;
     if (lead) {
       this.input.leadWith(lead);
+      this.leadRelayed = !!lead.relayed;
+      this.leadOpen = lead.open ?? [];
       // A process started fresh begins its tally after this (launching is unset: nothing is resumed).
       this.leadChars = lead.text.length + lead.images.length * IMAGE_CHARS;
     }
@@ -1353,9 +1379,10 @@ export class AgentSession implements SessionHandle {
     this.turnStarter = undefined;
     this.info.turnOpenSince = undefined;
     this.comingAgain = unread.map(([uuid]) => uuid);
-    for (const [, m] of unread) {
+    for (const [was, m] of unread) {
       const uuid = randomUUID();
       this.sentAgain.add(uuid);
+      this.standIn(uuid, [was]);
       try {
         this.send(`${m.text}${note}`, m.from, uuid, m.images ?? [], m.requestedBy, m.attachments ?? [], !!m.relay);
       } catch (e) {
@@ -1555,14 +1582,17 @@ export class AgentSession implements SessionHandle {
         // The CLI goes on with a message that waited behind the one that started this turn: the next turn is that
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).
         if (this.turnStarter && [...answered, ...passed].includes(this.turnStarter.uuid)) this.seatNext();
+        const ok = m.subtype === 'success' && !m.is_error;
+        const settles = ok && !this.info.handOff ? this.leadOpen.splice(0) : [];
         this.store.append(id, {
           kind: 'result',
-          ok: m.subtype === 'success' && !m.is_error,
+          ok,
           text: clip(text, 2000),
           costUsd: total,
           turns: m.num_turns,
           durationMs: m.duration_ms,
           answers: m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : undefined),
+          ...(settles.length ? { settles } : {}),
           usage: { ...this.turnUsage(m), ...(restarted ? { restarted: true } : {}) },
         });
         this.lastTurnText = text;
@@ -1632,16 +1662,17 @@ export class AgentSession implements SessionHandle {
    * compaction and queues the turn's continuation behind it), before the harness messages held for the turn go, and is
    * handed the message that started the turn. False, and nothing done, when no turn is open or it compacts already.
    */
-  stopToCompact(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; requestedBy?: Requester }) => void): boolean {
+  stopToCompact(why: string, then: (starter: { from: 'human' | 'orchestrator' | 'system'; text: string; uuid?: string; requestedBy?: Requester }) => void): boolean {
     if (!this.q || !this.info.turnOpenSince || this.compacting) return false;
-    const first = this.turnStarter ? this.outstanding.get(this.turnStarter.uuid) : undefined;
+    const starter = this.turnStarter?.uuid;
+    const first = starter ? this.outstanding.get(starter) : undefined;
     this.denyAllPending('stopped to compact');
     this.q.interrupt().catch((e) => console.warn(`sessions: the compaction stop of ${this.info.id} failed: ${(e as Error).message}`));
     this.clearOutstanding();
     this.store.append(this.info.id, { kind: 'system', text: `FF Factory stopped this turn ${why} to compact the conversation; it goes on after the compaction (w9038).` });
     this.update({ status: 'idle', turnOpenSince: undefined });
     try {
-      then({ from: first?.from ?? 'system', text: first?.text ?? '', ...(first?.requestedBy ? { requestedBy: first.requestedBy } : {}) });
+      then({ from: first?.from ?? 'system', text: first?.text ?? '', ...(first ? { uuid: starter } : {}), ...(first?.requestedBy ? { requestedBy: first.requestedBy } : {}) });
     } finally {
       this.store.flushSoon?.();
       this.flushHeld();
@@ -2100,7 +2131,7 @@ export class AgentSession implements SessionHandle {
       sandboxId: i.sandboxId,
       machineId: i.machineId,
       status: i.status,
-      unanswered: [...[...this.outstanding.values()].map(({ images: _images, ...m }) => m), ...this.held.map((h) => h.built?.entry ?? { text: h.text, from: h.from, ...(h.requestedBy ? { requestedBy: h.requestedBy } : {}) })],
+      unanswered: [...[...this.outstanding.values()].map(withoutImages), ...this.held.map((h) => h.built ? withoutImages(h.built.entry) : { text: h.text, from: h.from, ...(h.requestedBy ? { requestedBy: h.requestedBy } : {}) })],
       lastFrom: this.lastFrom,
       turnOpen: !!i.turnOpenSince,
       backgroundTasks: i.backgroundTasks ?? 0,
@@ -3041,6 +3072,7 @@ export class SessionManager {
     }
     try {
       this.lastResumeOf.set(q.id, q.resumeOf);
+      if (q.standsFor) s.standIn?.(q.uuid, q.standsFor);
       this.withHeld(s, q.text, (text) => s.send(text, q.from, q.uuid, q.images, q.requestedBy, q.attachments, !!q.relay));
       drop();
       return true;
@@ -3083,7 +3115,7 @@ export class SessionManager {
    * `hold` (w496: a worker's first prompt, its brief): what would refuse it now (a machine's daemon that is outdated or
    * offline, or its guard) queues it instead, and it goes as soon as it can, before any later message to the session.
    */
-  send(id: string, text: string, from: 'human' | 'orchestrator' | 'system' = 'human', images?: ImageInput[], opts: { bypassGate?: boolean; requestedBy?: Requester; attachments?: DeliveredAttachment[]; hold?: boolean; ops?: OpsPass; resumeOf?: { work: string; note: string }; relay?: boolean; joins?: boolean } = {}): string {
+  send(id: string, text: string, from: 'human' | 'orchestrator' | 'system' = 'human', images?: ImageInput[], opts: { bypassGate?: boolean; requestedBy?: Requester; attachments?: DeliveredAttachment[]; hold?: boolean; ops?: OpsPass; resumeOf?: { work: string; note: string }; relay?: boolean; joins?: boolean; standsFor?: string[] } = {}): string {
     const s = this.get(id);
     // The orchestration worker (w597, server/opsWorker.ts) hears only Lothsahn's and Ben's own orchestrators (through
     // OpsWorker.send), its own wake_me and a restart's resume: no other sender, a harness notice included, reaches it.
@@ -3105,7 +3137,7 @@ export class SessionManager {
       return '';
     }
     const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
-      this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
+      this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
     if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
     // 2026-10-12 every wake-up, gate resume and dispatcher follow-up to lothsahn's workers was refused this way for hours.
@@ -3119,7 +3151,7 @@ export class SessionManager {
     const kept = between && this.queue.some((q) => q.id === id && q.parked && q.keep);
     const poolWait = (between && !s.live ? this.poolWait?.(s) : undefined) ?? (kept ? 'its usage blocker was released without starting it: it waits for its next message (w8685)' : undefined);
     if (poolWait && from === 'system' && this.parked(id).length) {
-      return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: poolWait, on: 'pool', parked: true, ...(kept ? { keep: true } : {}) });
+      return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: poolWait, on: 'pool', parked: true, ...(kept ? { keep: true } : {}) });
     }
     if (this.unpark(id)) this.drainSoon();
     // ANOTHER PERSON'S ACCOUNT (w1076): its process restarts on its requests' person's tokens first; the message waits.
@@ -3131,7 +3163,7 @@ export class SessionManager {
     // w1749: while an orchestrator's automatic compaction runs or is retried, its messages wait in the (saved) send queue,
     // so a stop or a restart in the middle loses none, and each goes after the compaction.
     const compacting = this.compactHold?.(s, true);
-    if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
+    if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
     const move = this.moveFor(s, opts.requestedBy?.userId);
     if (move) return queue(move, 'capacity', true);
     // ALL RUNNING SLOTS BUSY (w384): the message waits and goes when a turn ends, instead of being refused. So does any
@@ -3161,7 +3193,9 @@ export class SessionManager {
     if (waits) return queue(waits, 'machine');
     try {
       this.lastResumeOf.set(id, opts.resumeOf);
-      return this.withHeld(s, text, (said) => s.send(said, from, undefined, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins));
+      const uuid = opts.standsFor && s.standIn ? randomUUID() : undefined;
+      if (uuid) s.standIn!(uuid, opts.standsFor!);
+      return this.withHeld(s, text, (said) => s.send(said, from, uuid, images, opts.requestedBy, opts.attachments, !!opts.relay, !!opts.joins));
     } catch (e) {
       if (opts.resumeOf) this.resumeRefused?.(opts.resumeOf.work, id);
       if (pooled(e)) {

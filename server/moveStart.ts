@@ -13,12 +13,18 @@ const FIRST_EVENTS = 1500;
 export const MOST_EVENTS = 12_000;
 /** The person's pictures a hand-off carries, together, in bytes. */
 const IMAGE_BYTES = 12 * 1024 * 1024;
+/** One picture at most: Claude's API refuses a message with one over 5 MB in base64. */
+const ONE_IMAGE_BYTES = 3.7 * 1024 * 1024;
 
 export const RUNTIME_NAME: Record<Runtime, string> = { claude: 'Claude Code', agy: 'Gemini (the Antigravity CLI)' };
 
 export interface HandOffStart {
   text: string;
   images: ImageInput[];
+  /** It holds a third party's text that no turn answered: the turn that reads it is relayed. */
+  relayed?: boolean;
+  /** The messages it shows as not answered, by uuid: the turn that reads it settles them. */
+  open?: string[];
 }
 
 const runtimeOf = (info: Pick<SessionInfo, 'runtime'>): Runtime => info.runtime ?? 'claude';
@@ -41,7 +47,8 @@ export function settleMove(info: SessionInfo, agy: boolean, share: boolean, now 
     info.handOff = undefined;
     return true;
   }
-  if (!leaving && !owed) {
+  // A chat whose conversation was lost still has its transcript to go on from; one that never answered has nothing.
+  if (!leaving && !owed && !(info.kind === 'orchestrator' && info.lastResultAt)) {
     info.otherRuntimeSession = undefined;
     return true;
   }
@@ -112,7 +119,7 @@ export function handOffNow(info: SessionInfo, comingAgain: ReadonlySet<string>, 
       const { events, cutShort } = eventsSince(d, info.id, Date.parse(owed.back.since));
       const missed = events.some((e) => Date.parse(e.t) >= Date.parse(owed.back!.since) && (e.kind === 'assistant' || e.kind === 'tool_use' || (e.kind === 'user' && !comingAgain.has(e.uuid ?? ''))));
       // One its runtime no longer holds would fail to resume, and the chat with it.
-      const there = runtimeOf(info) === 'claude' ? !!d.claudeFile(owed.back.id) : fs.existsSync(path.join(d.dataDir, 'agy-home', info.id));
+      const there = runtimeOf(info) === 'claude' ? !!d.claudeFile(owed.back.id) : fs.existsSync(path.join(d.dataDir, 'agy-home', info.id, '.gemini', 'antigravity-cli', 'conversations', `${owed.back.id}.db`));
       if (!missed && !cutShort && there) {
         info.sdkSessionId = owed.back.id;
         info.otherRuntimeSession = undefined;
@@ -139,7 +146,7 @@ export function handOffNow(info: SessionInfo, comingAgain: ReadonlySet<string>, 
       usable: (r) => {
         const f = d.store.imagePath(info.id, r.id);
         const size = f ? (fs.statSync(f, { throwIfNoEntry: false })?.size ?? Infinity) : Infinity;
-        if (size > room) return false;
+        if (size > room || size > ONE_IMAGE_BYTES) return false;
         room -= size;
         return true;
       },
@@ -149,7 +156,7 @@ export function handOffNow(info: SessionInfo, comingAgain: ReadonlySet<string>, 
       return undefined;
     }
     console.log(`move hand-off (w11755): ${info.id} ${owed.from} to ${runtimeOf(info)}: ${h.text.length} characters, ${h.events} events, ${h.images.length} pictures${summary ? `, summary of ${summary.at}` : ''}${h.cut ? `; ${h.cut}` : ''}`);
-    return { text: h.text, images: h.images.map((r) => ({ id: r.id, mediaType: r.mediaType, data: fs.readFileSync(d.store.imagePath(info.id, r.id)!).toString('base64') })) };
+    return { text: h.text, relayed: h.relayed, open: h.open, images: h.images.map((r) => ({ id: r.id, mediaType: r.mediaType, data: fs.readFileSync(d.store.imagePath(info.id, r.id)!).toString('base64') })) };
   } catch (e) {
     console.error(`move hand-off (w11755): ${info.id} could not be written: ${(e as Error).stack ?? e}`);
     return {

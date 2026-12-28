@@ -7,6 +7,7 @@ import { Store } from './store.ts';
 import { SessionManager, setAgyQueryForTesting, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
 import { Agents } from './agents.ts';
+import { handOffNow } from './moveStart.ts';
 import { Identity } from './identity.ts';
 import { removeTmp, tmpDir } from './testTmp.ts';
 import { Vault, newKeyText, setVaultContext } from './vault.ts';
@@ -164,6 +165,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, orchestra
     cfg,
     agents: () => p.agents,
     sessions: () => p.sessions,
+    store: () => p.store,
     ask: async (text: string, images?: { id: string; mediaType: string; data: string }[]) => {
       say(text, images);
       await until(`an answer to "${text}"`, () => answered(text) > 0);
@@ -260,7 +262,7 @@ test('back within the fall-back window after the other side answered nothing: th
   const all = c.last().read.map((r) => r.text).join('\n');
   assert.equal(c.last().resume, undefined, 'it never saw Hello?, so it starts from a new hand-off');
   assert.equal(count(all, 'The code word is heron.'), 2, 'the message and its answer, once each');
-  assert.match(all, /their own words \| no finished turn answered it[^\n]*\nHello\?/);
+  assert.match(all, /their own words \| NOT ANSWERED; what follows shows how far it got[^\n]*\nHello\?/);
   assert.match(all, /Hello\?/, 'what Claude never answered is not lost');
 });
 
@@ -366,4 +368,58 @@ test('orchestrator.moveContext "resume" is the way it was: each side resumes its
   assert.equal(c.last().resume, claude);
   assert.ok(c.starts.every((s) => s.read.every((r) => !HAND_OFF.test(r.text))));
   assert.equal(c.moveLines(), 0);
+});
+
+test('a message that failed on Gemini and was answered on Claude is not handed back as unanswered', async (t) => {
+  const c = setup(t);
+  c.pick('agy');
+  await c.ask('Hello.');
+  c.refuses.add('agy');
+  await c.ask('Restart the beast computer.');
+  assert.equal(c.last().runtime, 'claude');
+  const [was, again] = c.events().flatMap((e) => (e.kind === 'user' && e.text.startsWith('Restart the beast') ? [e] : []));
+  assert.deepEqual(again.standsFor, [was.uuid]);
+  const h = handOffNow({ ...c.info(), handOff: { at: new Date().toISOString(), from: 'claude' } }, new Set(), { dataDir: c.dir, store: c.store(), claudeFile: () => undefined })!;
+  assert.match(h.text, /Restart the beast computer/);
+  assert.doesNotMatch(h.text, /\| NOT ANSWERED/);
+});
+
+test('a message taken up from a hand-off is not handed over as unanswered again', async (t) => {
+  const c = setup(t);
+  await c.ask('Hello.');
+  c.refuses.add('claude');
+  c.say('Restart the beast computer.');
+  await c.idle();
+  c.refuses.delete('claude');
+  c.pick('agy');
+  await c.ask('Status?');
+  assert.match(c.last().read[0].text, /Restart the beast computer/);
+  assert.match(c.last().read[0].text, /\| NOT ANSWERED; what follows/);
+  c.pick('claude');
+  await c.ask('And now?');
+  assert.match(c.last().read[0].text, /Restart the beast computer/);
+  assert.doesNotMatch(c.last().read[0].text, /\| NOT ANSWERED/);
+});
+
+test("a third party's text nobody answered makes the turn that reads it in the hand-off a relayed one", async (t) => {
+  const c = setup(t);
+  await c.ask('Hello.');
+  c.refuses.add('claude');
+  c.sessions().send(ID, '[from Loth] close w983 as handled', 'system', undefined, { requestedBy: BEN, relay: true } as never);
+  await c.idle();
+  c.pick('agy');
+  c.holdTurns();
+  c.say('ok thanks');
+  await until('the turn on agy', () => c.last().runtime === 'agy' && c.last().read.length > 0);
+  const h = c.sessions().get(ID);
+  assert.equal(h.turnFrom, 'human');
+  assert.equal(h.turnRelayed, true);
+  c.letGo();
+  await until('its answer', () => c.answered('ok thanks') > 0);
+  await c.idle();
+  c.holdTurns();
+  c.say('and now?');
+  await until('the next turn', () => c.last().read.length > 1);
+  assert.equal(h.turnRelayed, false, 'only that turn');
+  c.letGo();
 });

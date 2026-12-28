@@ -730,13 +730,14 @@ export interface ImageFile {
 export type TranscriptEvent =
   /** requestedBy: the person who wrote it (from 'human'), or for whom the orchestrator or the harness sent it. */
   /** attachments: the files that came with it (docs/attachments.md), with where this agent's copy is. */
-  | { seq: number; t: string; kind: 'user'; text: string; from: 'human' | 'orchestrator' | 'system'; uuid?: string; images?: ImageRef[]; attachments?: DeliveredAttachment[]; requestedBy?: Requester }
+  /** relay: a third party's text (SessionHandle.turnRelayed). standsFor: the earlier messages this one sends or takes up again, by uuid (w11755). */
+  | { seq: number; t: string; kind: 'user'; text: string; from: 'human' | 'orchestrator' | 'system'; uuid?: string; images?: ImageRef[]; attachments?: DeliveredAttachment[]; requestedBy?: Requester; relay?: boolean; standsFor?: string[] }
   /** images: the files it shows (shared/imagePaths.ts), kept once copied, so they outlive their folder. */
   | { seq: number; t: string; kind: 'assistant'; text: string; images?: ImageRef[] }
   | { seq: number; t: string; kind: 'thinking'; text: string }
   | { seq: number; t: string; kind: 'tool_use'; toolUseId: string; name: string; input: unknown; parentToolUseId?: string | null }
   | { seq: number; t: string; kind: 'tool_result'; toolUseId: string; isError: boolean; text: string; images?: ImageRef[] }
-  | { seq: number; t: string; kind: 'result'; ok: boolean; text: string; costUsd: number; turns: number; durationMs: number; answers?: string[]; usage?: TurnUsage }
+  | { seq: number; t: string; kind: 'result'; ok: boolean; text: string; costUsd: number; turns: number; durationMs: number; answers?: string[]; /** w11755: older messages the turn took up from a hand-off. */ settles?: string[]; usage?: TurnUsage }
   | { seq: number; t: string; kind: 'system'; text: string }
   | { seq: number; t: string; kind: 'error'; text: string }
   /** decidedBy: the person who answered it in the portal (w891). */

@@ -465,6 +465,8 @@ for (const agy of [true, false]) {
     assert.match(note, /^Echo: \[FF Factory\] Your last turn was stopped at a tool boundary at 105,000 tokens, past the hard compaction limit of 100,000/);
     assert.match(note, /The turn was answering Lothsahn's message, which began:\n\n> #steps 30$/);
     assert.equal(o.info.contextTokens, 18_000 + 5_000, 'the note was answered after the compaction');
+    const users = lines.flatMap((e) => (e.kind === 'user' ? [e] : []));
+    assert.deepEqual(users.find((e) => e.text.startsWith('[FF Factory] Your last turn was stopped'))?.standsFor, [users.find((e) => e.text === '#steps 30')!.uuid], "its answer is the stopped message's");
     assert.equal(compactions.length, 1);
   });
 }
