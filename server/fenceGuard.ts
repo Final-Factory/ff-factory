@@ -254,7 +254,7 @@ async function realPlaceLater(p: string): Promise<string> {
   }
 }
 /** reached() for a call that has its answer later (w11743): on a busy disk the realpath of one held the daemon for seconds. */
-const reachedLater = async (p: string): Promise<boolean> => workersReach(p) || workersReach(await realPlaceLater(p));
+const reachedLater = async (p: string, l = gitLauncherNow()): Promise<boolean> => workersReach(p, l) || workersReach(await realPlaceLater(p), l);
 
 /** One argument as the helper can read it; throws for what JSON cannot carry. */
 function carried(v: unknown): unknown {
@@ -445,15 +445,18 @@ function passed(fn: string, args: unknown[], reach = reached, isDir = isDirNow):
 
 const isDirNow = (p: string): boolean => fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false;
 
-/** The paths of a call whose real place must be asked: those a run reaches by name need none, and a call with none is passed on at once. */
-const unsure = (fn: string, args: unknown[]): string[] =>
-  [...new Set([...CHANGES[fn]!, ...(fn === 'copyFile' || fn === 'cp' ? [0] : [])].map((i) => pathOf(args[i])).filter((p): p is string => p !== undefined && !workersReach(p)))];
-
-/** passed() for a call that has its answer later (w11743): the same answer, what it asks the disk asked off the event loop. */
-async function passedLater(fn: string, args: unknown[], ask: string[]): Promise<Passed | undefined> {
-  const far = new Map<string, boolean>();
-  for (const p of ask) far.set(p, await reachedLater(p));
-  const c = passed(fn, args, (p) => far.get(p) ?? workersReach(p), () => false);
+/**
+ * passed() for a call that has its answer later (w11743): the same answer, what it asks the disk asked off the event loop. All its
+ * paths are judged by the folders as they were when it was made: where the runs write can change between two of them.
+ */
+async function passedLater(fn: string, args: unknown[]): Promise<Passed | undefined> {
+  const l = gitLauncherNow();
+  const reach = new Map<string, boolean>();
+  for (const i of [...CHANGES[fn]!, ...(fn === 'copyFile' || fn === 'cp' ? [0] : [])]) {
+    const p = pathOf(args[i]);
+    if (p !== undefined && !reach.has(p)) reach.set(p, await reachedLater(p, l));
+  }
+  const c = passed(fn, args, (p) => reach.get(p) ?? workersReach(p, l), () => false);
   if (c?.fn !== 'mkdir' || !(args[1] as { recursive?: boolean } | undefined)?.recursive) return c;
   const there = await fs.promises.lstat(c.at).then((s) => s.isDirectory(), () => false);
   return there ? { fn: '', at: c.at, args: [] } : c;
@@ -731,7 +734,7 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
 
   for (const fn of Object.keys(CHANGES)) {
     const start = async (args: unknown[]): Promise<unknown> => {
-      const c = await checkedLater(fn, passedLater(fn, args, unsure(fn, args)));
+      const c = await checkedLater(fn, passedLater(fn, args));
       return c ? pass(c) : PLAIN;
     };
     wrap(sync, `${fn}Sync`, (plain) => (...args) => {

@@ -139,6 +139,7 @@ function setup(t: { after: (fn: () => void | Promise<void>) => void }, bt: NonNu
     orchestrators: o,
     discord: reader ? reader(discord) : discord,
     judge: fixtureJudge(calls),
+    helper: agents.helperDeps,
     fixPrs: async () => (prsKnown ? prs : undefined),
     conversations: () => convs,
     log: (l) => lines.push(l),

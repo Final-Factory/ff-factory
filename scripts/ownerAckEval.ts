@@ -11,10 +11,11 @@
 import os from 'node:os';
 import { sdkJudge } from '../server/bugThreads.ts';
 import { ACK_CASES } from '../server/bugThreads.fixtures.ts';
-import { evalSpent, evalTotal, tokensOf } from './evalSpend.ts';
+import { sumTok } from '../shared/spend.ts';
+import { evalSpent, evalTotal } from './evalSpend.ts';
 
 const model = process.argv[2] ?? 'haiku';
-const judge = sdkJudge({ dataDir: os.tmpdir() }, () => model, () => ({ ...process.env }), (usd, u, m) => evalSpent(usd, tokensOf(u), m));
+const judge = sdkJudge({ dataDir: os.tmpdir() }, { pick: (_login, claudeModel) => ({ env: { ...process.env }, model: claudeModel }), log: () => {} }, () => model, (usd, models) => evalSpent(usd, sumTok(Object.values(models)), model));
 let wrong = 0;
 for (const [i, c] of ACK_CASES.entries()) {
   const v = await judge({ title: c.title, report: c.report, earlier: [], owner: 'Ben', message: c.reply }, 'ben');

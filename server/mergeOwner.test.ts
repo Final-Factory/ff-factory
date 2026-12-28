@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { branchCarriesRequest, mergeOwnerCheck, mergeOwnerProblem, mergeTimeProblem, priorWorkerCiPrsFromLog, type MergeOwner } from './mergeOwner.ts';
+import { openedAt, branchCarriesRequest, mergeOwnerCheck, mergeOwnerProblem, mergeTimeProblem, priorWorkerCiPrsFromLog, type MergeOwner } from './mergeOwner.ts';
 import { prHealthOf } from './blockerWatch.ts';
 
 /** w5549 (w5451 item 17): merge on green merges only the calling worker's own pull request, by its head as GitHub reads it. */
@@ -93,4 +93,30 @@ test('w11343: priorWorkerCiPrsFromLog reads only earlier workers CI waits before
   assert.deepEqual(priorWorkerCiPrsFromLog(log, '67d68639'), ['final-factory/ffu#3546', 'final-factory/ff-factory#2688']);
   // The worker that set #3546 itself cannot use its own log entry.
   assert.deepEqual(priorWorkerCiPrsFromLog(log, 'a4fb23aa'), ['final-factory/ffu#9999', 'final-factory/ff-factory#2688']);
+});
+
+test("w11750: priorWorkerCiPrsFromLog reads w10702's own lines of 2026-12-25", () => {
+  const ref = 'Final-Factory/ffu#3546';
+  const log = [
+    '01:18 dispatcher: sent to worker a4fb23aa "w10731: Group 1: FFU power links and grid figures (5 fixes)" in m5/agent11, already on it',
+    `03:00 worker a4fb23aa: w10702: still open: blocked on CI on ${ref}`,
+    '04:28 taken off worker a4fb23aa: moved: it moves to beast',
+    `04:29 dispatcher: blocked on CI on ${ref} (its CI); it starts by itself when that clears`,
+    `11:48 unblocked: CI on ${ref} cleared (PR #3546 conflicts with main)`,
+    '11:57 dispatcher: started worker 40112b53 "w10702: Finish Group 1 FFU PR #3546" in m5/agent17',
+  ];
+  assert.deepEqual(priorWorkerCiPrsFromLog(log, '40112b53', 'w10702'), [ref.toLowerCase()]);
+  assert.deepEqual(priorWorkerCiPrsFromLog(log, 'a4fb23aa', 'w10702'), [], 'never its own report');
+  assert.deepEqual(priorWorkerCiPrsFromLog(log, '40112b53', 'w9999'), [], "another request's line");
+  assert.deepEqual(priorWorkerCiPrsFromLog(log, '40112b53', 'w10702', (sid) => sid === 'a4fb23aa'), [], 'its worker is still on it');
+  assert.deepEqual(priorWorkerCiPrsFromLog(log.filter((l) => !l.startsWith('03:00')), '40112b53', 'w10702'), [], "a dispatcher's wait names no worker");
+  assert.deepEqual(priorWorkerCiPrsFromLog(['03:00 worker a4fb23aa: w10702: still open: waits; o/r#9 is blocked on CI on o/r#9'], '40112b53', 'w10702'), []);
+});
+
+test('w11750: openedAt takes only a call that opened the pull request', () => {
+  const r = { at: '2026-12-25T11:07:10Z', text: 'ff-pr: opened https://github.com/Final-Factory/ffu/pull/3646', isError: false };
+  assert.equal(openedAt('final-factory/ffu#3646', [r]), r.at);
+  assert.equal(openedAt('Final-Factory/ffu#364', [r]), undefined);
+  assert.equal(openedAt('Final-Factory/ffu#3646', [{ ...r, isError: true }]), undefined);
+  assert.equal(openedAt('Final-Factory/ffu#3646', []), undefined);
 });

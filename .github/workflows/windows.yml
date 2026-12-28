@@ -269,6 +269,7 @@ on:
       - 'server/w11567FolderLock.test.ts'
       - 'server/w11567InsideRecord.test.ts'
       - 'server/w11567LeftHosts.test.ts'
+      - 'server/w11567DoorRecord.test.ts'
       - 'server/w11567OwnerRecord.test.ts'
       - 'server/w11567ScopeLabels.test.ts'
       - 'server/agyQuery.ts'

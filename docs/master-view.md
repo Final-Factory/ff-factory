@@ -54,8 +54,8 @@ In order, the first that applies:
    project's id or name) picks that project for this message; the `@word` is taken off the text.
 3. **The router.** `POST /api/master/route` at the hub, `{text, projects: [{id, recent: [titles]}], last?}`. The hub
    drops every project id the login holds no grant to (`projects.tabsFor`), then asks a small model (`haiku` by default,
-   `master.routerModel` in config) once, with no tools, on the person's own vault pool (the `sdkJudge` pattern of
-   server/bugThreads.ts): the project names, the titles of the person's recent requests in each (which the page already
+   `master.routerModel` in config) once, with no tools, on the person's own Chat models and Account pool, so on Claude or
+   Gemini (server/helperRun.ts, [agy-runtime.md](agy-runtime.md#helper-roles-w11737)): the project names, the titles of the person's recent requests in each (which the page already
    read under its grants, §4), the project of the last message, and the message. It answers `{projects: [ids],
    sure: boolean, why}`. Its prompt asks it to pick from what the text says, to keep the last project for a follow-up,
    and to answer `sure: false` only when two or more projects fit equally.

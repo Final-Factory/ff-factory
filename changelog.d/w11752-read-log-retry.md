@@ -1,0 +1,1 @@
+- **The macOS and Linux read log retries a lost or unopened helper socket in a minute, with a warning (w11752).** It could stay off for an hour with no `WARNING` in daemon.log. The line starts `WARNING: read log: off for now,` and the same reason is written once an hour while it lasts.

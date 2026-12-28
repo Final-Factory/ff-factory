@@ -177,7 +177,7 @@ import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
 import { ComputerFiles } from './computerFiles.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
-import { cargoFloorGB } from '../shared/capacity.ts';
+import { cargoFloorGB, steadyFloorGB } from '../shared/capacity.ts';
 import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCache, RepoVerdictCache, cleanupHoldFloorGB, appendCleanupLogOffLoop, staleAtOffLoop, passMarkerOffLoop, cutOffEntry, biggestConsumers, fenceToRoot, freeableBytes, sizePlan, cleanupRules, hostCleanupEnv, neverDelete, planCleanup, rulesOnInstallDrive, runCleanup, sessionTempDir, sessionTempEnv, staleUnityLibraries, volumeStat, type CleanupGuard, type CleanupItem, type CleanupRun, sceneArchiveBusyNow, passLineBytes, putBackInto, within as pathIn } from '../server/cleanup.ts';
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
@@ -259,7 +259,8 @@ import { TerminalWindowsPass } from './terminalWindows.ts';
 import { daemonTempDir } from './daemonTemp.ts';
 import { FolderLock, folderLockMode } from './folderLock.ts';
 import { labelTempFolder, scopeOf } from './scopeLabel.ts';
-import { doorHolds, doorMode, doorRefusal, type DoorLink, type Owners } from './door.ts';
+import { DoorRecord } from './doorRecord.ts';
+import { doorHolds, doorMode, doorRefusal, namesOwn, type DoorLink, type Gone, type Owners } from './door.ts';
 import { RunnerEnv, runnerEnvOps, runnerEnvTempDir, sameRoot, wantedEnv, withEnv } from './runnerEnv.ts';
 import { moveOps, placeStateFileOf, placeStateStore } from './runnerMove.ts';
 import { RunnerStart, fsStartIo, hostFolderOf, runnerStartMode } from './runnerStart.ts';
@@ -345,7 +346,7 @@ import { ChildDaemons, type HostRun } from './childDaemons.ts';
 import { ChildFenceFile } from './childFence.ts';
 import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolLooks } from './projectTools.ts';
 import { bringMovedNotes } from './movedNotes.ts';
-import { sharedBench, type BenchSent, type BenchWord } from './sharedBench.ts';
+import { sharedBench, type BenchWord } from './sharedBench.ts';
 import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, forgetLightFolder, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
 import { saveCellSecret } from './cellSecrets.ts';
 
@@ -1345,8 +1346,8 @@ for (const d of w.open) if (!may(d)) bad.push('could not write ' + d);
 if (bad.length) { console.error(bad.join(', ')); process.exit(1); }`;
 
 /** w11743: every fs call by path and every git asks for these: on a busy disk each look held the daemon, for up to 66 s. */
-const runPlacesKept = new Remembered((f: PlacesInput, look) => runPlaces(f, look));
-const gitDirKept = new Remembered((f: { root?: string; parentRoot?: string }, look) => agentGitPathDir(f.root, process.platform, look.exists, f.parentRoot));
+const runPlacesKept = new Remembered((f: PlacesInput, look) => runPlaces(f, look), { say: log });
+const gitDirKept = new Remembered((f: { root?: string; parentRoot?: string }, look) => agentGitPathDir(f.root, process.platform, look.exists, f.parentRoot), { say: log });
 
 export class Daemon {
   private readonly cfg: DaemonConfig;
@@ -1491,7 +1492,9 @@ export class Daemon {
   /** w1894: the leftovers' look the person's watch was fed last (its `at`). */
   private personLookAt?: string;
   /** w1860: the portal's bench marks per session (its last bench_priorities): an exempt worker's builds are never stopped. */
-  private benchMarks: Record<string, BenchPriority> = {};
+  private get benchMarks(): Record<string, BenchPriority> {
+    return this.portals.bench?.sessions ?? {};
+  }
   /** The worker sessions placed in sandbox `id` now (w6850: the bench turn ranks what runs there by them). */
   private placedIn(id: string): string[] {
     return [...this.entries].filter(([, e]) => e.spec?.sandbox === id).map(([sid]) => sid);
@@ -1524,8 +1527,7 @@ export class Daemon {
       allowSession: (sandbox, session) => liveInSandbox.has(`${sandbox}\0${session}`) || this.shellGroupTracker.hasVerified(sandbox, session),
     });
   }
-  /** w1962: the portal's last bench_priorities (its marks as sent), the passed shared tickets, and what was written last. */
-  private benchSent?: BenchSent;
+  /** w1962: the passed shared tickets, and what was written last. */
   private benchPassed?: Record<string, PassedMark>;
   private benchWritten = '';
   private benchRaised = '';
@@ -4280,7 +4282,7 @@ export class Daemon {
     return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'off' ? 'machines.cleanup.staleOutput is off' : undefined;
   }
 
-  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low or refused a take, dry-run or not. */
+  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low, refused a take or is too short for a new FFU start, dry-run or not. */
   private makeSteadySlotTrim(): SteadySlotTrim | undefined {
     const root = this.cfg.root;
     if (!root) return undefined;
@@ -4297,6 +4299,13 @@ export class Daemon {
         const free = await this.sandboxFree();
         const warn = this.currentPool()?.diskWarnGB;
         return free !== undefined && warn !== undefined && free < cargoFloorGB(warn) * 1024 ** 3;
+      },
+      startShort: async () => {
+        const free = await this.sandboxFree();
+        const warn = this.currentPool()?.diskWarnGB;
+        if (free === undefined || warn === undefined || !this.ffuReport) return undefined;
+        const floor = steadyFloorGB(warn, this.ffuReport);
+        return free < floor * 1024 ** 3 ? `${(free / 1024 ** 3).toFixed(1)} GB free is under the ${floor} GB a new FFU worker needs here` : undefined;
       },
       busyNow: (it) => this.cleanupBusyNow()(it),
       low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',
@@ -4380,7 +4389,7 @@ export class Daemon {
         procs,
         places: async () => seen,
         timedSent: this.timedSent,
-        timedBusy: () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
+        timedBusy: this.rootShared() ? undefined : () => (this.timed?.busy() ? 'a timed run is in flight here' : undefined),
       };
     });
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.
@@ -5133,7 +5142,10 @@ export class Daemon {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
     const dir = there !== false || !text.startsWith('Made ') ? undefined : this.light.list().find((l) => l.id === id)?.path;
-    if (dir) this.workersOf.made(dir);
+    if (dir) {
+      this.workersOf.made(dir);
+      this.ownerRecord.madeLight(dir, scopeOf(this.cfg));
+    }
     return text;
   }
 
@@ -7961,10 +7973,10 @@ export class Daemon {
   }
 
   /** w11267: which of the portal's workers take no new build slot here (noNewHeavyWork): kept in its file, which every ffu-slot run and the Unity slots read. */
-  private keepHeavyBar(bar: HeavyBar | undefined): void {
+  private keepHeavyBar(scope: string, bar: HeavyBar | undefined): void {
     if (!this.cfg.root) return;
     try {
-      if (writeHeavyBar(this.cfg.root, this.cfg.project ?? 'hub', bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
+      if (writeHeavyBar(this.cfg.root, scope, bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
     } catch (e) {
       log(`no new heavy work: could not keep it: ${(e as Error).message}; the portal still places no heavy work here (w11267)`);
     }
@@ -8073,12 +8085,13 @@ export class Daemon {
 
   /** This daemon's part of priorities.json, once its portal has sent its marks. */
   private benchWord(): BenchWord | undefined {
-    if (!this.benchSent) return undefined;
+    const said = this.portals.bench;
+    if (!said) return undefined;
     const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
     return {
-      sessions: { ...editorSessions(placed, this.benchMarks), ...this.benchMarks },
+      sessions: { ...editorSessions(placed, said.sessions), ...said.sessions },
       placed: Object.fromEntries(placed.filter((p) => p.sandbox).map((p) => [p.session, p.sandbox!])),
-      sent: this.benchSent,
+      sent: said.sent,
     };
   }
 
@@ -8101,7 +8114,7 @@ export class Daemon {
 
   private async writePriorities(): Promise<void> {
     const root = this.cfg.root;
-    if (!root || !this.benchSent) return;
+    if (!root || !this.portals.bench) return;
     try {
       // Its own read: before the first ticketLook answer that one reads on the main loop.
       const tickets = await startCheck('notes', 'benchTickets', root);
@@ -11649,7 +11662,7 @@ export class Daemon {
       ...input,
       platform: process.platform,
       places,
-      held: this.socketGap(),
+      held: this.socketGap() ?? runPlacesKept.tooOld(input),
       mac: run ? run.fence : this.workerFence && (enforced ? this.workerFence : { ...this.workerFence, readOff: true }),
       linux: run ? run.writeLock : this.writeLock && [...this.writeLock, ...(enforced ? this.readLock : [])],
       ...(run?.env?.TMPDIR || run?.env?.TMP ? { tmp: run.env.TMPDIR || run.env.TMP } : {}),
@@ -12726,22 +12739,38 @@ export class Daemon {
 
   private readonly labels: Owners = {
     session: (id) => hostPlace(path.join(this.hostsRoot, id))?.scope ?? this.ownerRecord.agentOf(id),
-    sandbox: (id) => this.pool.scopeOf(id),
-    file: (file) => this.pool.scopeAt(file),
+    sandbox: (id) => {
+      const light = this.light.pathOf(id);
+      return light ? this.ownerRecord.lightOf(light) : this.pool.scopeOf(id);
+    },
+    file: (file) => this.pool.scopeAt(file) ?? this.ownerRecord.lightAt(file),
     call: (id) => {
       const session = this.calls.sessionOf(id);
       return session && this.labels.session(session);
     },
   };
+  private readonly gone: Gone = (id, files) =>
+    // sync-ok: two looks, only for the removal of an agent nobody has a label for
+    !this.entries.has(id) && !(files && [path.join(this.hostsRoot, id), ...this.sessionTemps(id)].some((p) => fs.existsSync(p)));
   private readonly doorSaid = new Set<string>();
+  private doorRecordMemo?: DoorRecord;
+  /** Only a project's daemon keeps one: the main daemon moves nowhere. */
+  private get doorRecord(): DoorRecord | undefined {
+    if (!isChild(this.cfg)) return undefined;
+    return (this.doorRecordMemo ??= new DoorRecord(appDirOfConfig(this.cfg), scopeOf(this.cfg), (line) => log(`door: ${line} (w11567)`)));
+  }
 
   /** w11567 step 2: whether what this portal asks is its own to ask (machine/door.ts); what it is not is logged, and refused once FF_LINK_DOOR says so. */
   private throughDoor(msg: ToDaemon): boolean {
     const mode = doorMode(process.env.FF_LINK_DOOR);
     if (mode === 'off') return true;
     const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: true };
-    const no = doorRefusal(msg, link, this.labels);
-    if (!no) return true;
+    const no = doorRefusal(msg, link, this.labels, this.gone);
+    if (!no) {
+      if (this.doorRecord?.wants(msg) && namesOwn(msg, link.scope, this.labels)) this.doorRecord.own(msg);
+      return true;
+    }
+    this.doorRecord?.refused(msg, no);
     if (doorHolds(mode, no, link)) {
       log(`${shown(msg.type)}: refused: ${no.why}`);
       const reply = refusalReply(msg, no.why);
@@ -12956,15 +12985,15 @@ export class Daemon {
         // w2218: the portal no longer waits for this run; its ticket goes back with it
         if (!this.timed?.cancel(msg.id, msg.why)) log(`timed run ${msg.id}: cancel (${msg.why}): not here`);
         return;
-      case 'bench_priorities':
+      case 'bench_priorities': {
+        const portal = this.portals.only;
         // Each worker's request priority (w1628): the game repo's bench_queue.py orders tickets by it first.
-        this.benchMarks = msg.sessions;
-        this.benchSent = { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars };
+        portal.bench = { sessions: msg.sessions, sent: { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars } };
         this.writeSharedRootFacts();
         this.benchPriorities();
-        this.keepHeavyBar(msg.heavyBar);
-        // w1894: this machine's machines.personPlay, kept for a restart before the portal answers
-        if (msg.personPlay && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
+        this.keepHeavyBar(portal.scope(), msg.heavyBar);
+        // w1894: this machine's machines.personPlay, kept for a restart before the portal answers; of this daemon's own portal only (w11567)
+        if (msg.personPlay && portal.scope() === scopeOf(this.cfg) && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
           this.personSettings = { enabled: !!msg.personPlay.enabled, graceMinutes: Number(msg.personPlay.graceMinutes) || GRACE_MIN, ...(msg.personPlay.who ? { who: String(msg.personPlay.who).slice(0, 40) } : {}) };
           log(`person play: ${this.personSettings.enabled ? `on (${this.personSettings.who ?? 'someone'}, ${this.personSettings.graceMinutes} min of grace)` : 'off'} on this machine (machines.personPlay)`);
           try {
@@ -12974,6 +13003,7 @@ export class Daemon {
           }
         }
         return;
+      }
       case 'test_history_ack':
         void this.testHistory.ack(msg.sandbox, msg.file, msg.ok, msg.error).catch((e: Error) => log(`test history: ${e.message}`));
         return;

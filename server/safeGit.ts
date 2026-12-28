@@ -1082,9 +1082,8 @@ export function setGitLauncher(launcher: (() => GitLaunch | GitRefusal) | undefi
 /** The launcher's answer now, to hand to a thread of this process (checkLane.ts laneFence). */
 export const gitLauncherNow = (): GitLaunch | GitRefusal | undefined => projectNow().gitLauncher?.();
 
-/** w11555: whether `p` is where a fenced run can write, so that this process works on it only inside the fence. False with no launcher. */
-export function workersReach(p: string): boolean {
-  const l = gitLauncherNow();
+/** w11555: whether `p` is where a fenced run can write, so that this process works on it only inside the fence. False with no launcher. `l`: the launcher's answer of a moment ago, for several paths judged alike. */
+export function workersReach(p: string, l = gitLauncherNow()): boolean {
   if (!l) return false;
   const at = spelled(p);
   const within = (d: string, self: boolean) => (at === d ? self : at.startsWith(d + path.sep));

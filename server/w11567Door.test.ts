@@ -55,6 +55,19 @@ test("no portal acts on another project's worker, sandbox, file or call, the mai
   assert.ok(ask({ type: 'sandbox', op: 'delete', sandbox: 'fresh' }));
 });
 
+test('a late word about an agent that has ended is no refusal, unless files of it are left to remove', () => {
+  const late = (type: string, files: boolean, running = false) => doorRefusal({ type, sessionId: 'unlabelled' } as unknown as ToDaemon, project, owners, (_id, asked) => !running && !(asked && files));
+  for (const type of ['stop', 'interrupt', 'compact', 'mode', 'decide']) {
+    assert.equal(late(type, true), undefined, type);
+    assert.ok(late(type, true, true), type);
+  }
+  assert.equal(late('remove', false), undefined);
+  assert.ok(late('remove', true));
+  assert.ok(doorRefusal({ type: 'stop', sessionId: 'hubs' } as unknown as ToDaemon, project, owners, () => true)?.foreign, 'a label still says whose it was');
+  assert.ok(doorRefusal({ type: 'stop', sessionId: '../x' } as unknown as ToDaemon, project, owners, () => true));
+  assert.ok(doorRefusal({ type: 'unity', session: 'unlabelled', sandbox: 'alpha' } as unknown as ToDaemon, project, owners, () => true));
+});
+
 test('refused class by class, and never what a daemon with one portal does to itself', () => {
   const alone = { ...project, alone: true };
   const computer = ask({ type: 'relocate' })!;
@@ -94,6 +107,10 @@ test('a real daemon: log only leaves everything as it was, "on" spares a worker 
   process.env.FF_LINK_DOOR = 'on';
   assert.deepEqual(stopAll(), ['ours', 'old']);
   x.onMessage({ type: 'interrupt', sessionId: 'theirs', id: 'i1' });
+  const gone = (d as unknown as { gone(id: string, files: boolean): boolean }).gone;
+  assert.deepEqual([gone('old', false), gone('never', false), gone('never', true)], [false, true, true]);
+  x.entries.delete('old');
+  assert.deepEqual([gone('old', false), gone('old', true)], [true, false], 'its host folder is still there');
   const said = sent.find((m) => m.type === 'interrupt_result');
   assert.equal(said?.id, 'i1');
   assert.match(String(said?.text), /project demo's/);

@@ -69,8 +69,26 @@ export class OwnerRecord {
     return this.all().agents.get(id.toLowerCase())?.scope || undefined;
   }
 
+  /** `scope` just made light folder `dir`: what an earlier folder of that name was is over. */
+  madeLight(dir: string, scope: string): void {
+    const { lights } = this.all();
+    const p = path.resolve(dir);
+    if (lights.get(p) === scope) return;
+    lights.set(p, scope);
+    this.save();
+  }
+
   lightOf(dir: string): string | undefined {
     return this.all().lights.get(path.resolve(dir));
+  }
+
+  /** Whose the light folder is that `file` lies in. */
+  lightAt(file: string): string | undefined {
+    const at = path.resolve(file);
+    return [...this.all().lights].find(([p]) => {
+      const r = path.relative(p, at);
+      return !path.isAbsolute(r) && r !== '..' && !r.startsWith(`..${path.sep}`);
+    })?.[1];
   }
 
   /** The light folders on record as `scope`'s. */

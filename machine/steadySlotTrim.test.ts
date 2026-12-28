@@ -46,6 +46,7 @@ function rig(root: string, o: Partial<SteadySlotTrimDeps> = {}) {
     waits: async () => false,
     low: () => false,
     short: async () => false,
+    startShort: async () => undefined,
     busyNow: async () => undefined,
     plan: async (slots) => (await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard, procs: [ME], places: [], self: [process.pid], scope: 'ffu-busy-retry', slots, low: true })).items,
     remove: (items, busy) => runCleanup(items, guard, busy),
@@ -131,6 +132,53 @@ test('an old refusal asks only while the disk is still short', async (t) => {
   assert.ok(stale(root, 'slot1'));
   await rig(root, { short: async () => true }).trim.maybeTick();
   assert.ok(!stale(root, 'slot1'));
+});
+
+test('nobody in line: trimmed once the disk is under what a new start needs, and only a released slot', async (t) => {
+  const startShort = async () => '16.0 GB free is under the 19 GB a new FFU worker needs here';
+  const root = rootOf(t, undefined, []);
+  assert.equal(await rig(root).trim.maybeTick(), undefined, 'enough for a start: kept');
+  assert.ok(stale(root, 'slot1'));
+  const r = rig(root, { startShort });
+  await r.trim.maybeTick();
+  assert.ok(!stale(root, 'slot1') && hashes(target(root, 'slot1')).includes(NEW));
+  assert.match(r.said.join('\n'), /removed, because 16\.0 GB free is under the 19 GB/);
+  for (const s of [{ holder: 'aaaa1111', takenAt: '2026-12-01T00:00:00Z' }, { freedContended: true, freedFrom: 'aaaa1111' }]) {
+    const kept = rootOf(t, [{ id: 'slot1', ...s }], []);
+    await rig(kept, { startShort }).trim.maybeTick();
+    assert.ok(stale(kept, 'slot1'), JSON.stringify(s));
+  }
+});
+
+test('a look for a start that found nothing waits 15 minutes, but never holds up a take the disk refuses', async (t) => {
+  const root = rootOf(t, undefined, []);
+  let at = Date.now();
+  let plans = 0;
+  const r = rig(root, { now: () => at, startShort: async () => 'short', plan: async () => (plans++, []) });
+  await r.trim.maybeTick();
+  at += STEADY_TRIM_IDLE_MS - 1;
+  await r.trim.maybeTick();
+  assert.equal(plans, 1);
+  setSlots(root, [{ id: 'slot1' }], [{ ...ASK, seen: new Date(at).toISOString() }]);
+  await r.trim.maybeTick();
+  assert.equal(plans, 2, 'the refused take is looked at at once');
+});
+
+test('the daemon asks for a start by what the slot needs: under it a released slot is trimmed, at it or unknown it is kept', async (t) => {
+  const GB = 1024 ** 3;
+  const slot = { id: 'slot1', free: true, stale: false, why: '', targetBytes: 23 * GB };
+  for (const [name, free, report, gone] of [['under', 18.9, true, true], ['enough', 19, true, false], ['no report', 18.9, false, false], ['free unknown', undefined, true, false]] as const) {
+    const root = rootOf(t, undefined, []);
+    const d = daemon(t, root, path.join(root, 'daemon'));
+    Object.assign(d.pool, { diskWarnGB: 10 });
+    Object.assign(d.i, {
+      sandboxFree: async () => (free === undefined ? undefined : free * GB),
+      ffuReport: report ? { at: new Date().toISOString(), max: 1, slots: [slot], warmGB: 9 } : undefined,
+    });
+    (d.i as unknown as { pool: { diskState(): object } }).pool.diskState = () => ({ level: 'ok' });
+    const run = await d.i.steadySlotTrim.maybeTick();
+    assert.equal(!stale(root, 'slot1'), gone, `${name}: ${JSON.stringify(run)}`);
+  }
 });
 
 test("busy by the daemon's checks: kept without the lock; a take that comes while it removes ends it", async (t) => {

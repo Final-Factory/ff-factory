@@ -2612,6 +2612,23 @@ test("w11742: a worker's own PR in the other ledger's repo still counts", async 
   assert.deepEqual(get('w11540').prs!.map((p) => p.number), [2912]);
 });
 
+test("w11746: a worker's own PR opened with ff-pr push in the other ledger's repo counts too", async (t) => {
+  const { store, dir, sweep, world, request, worker, pr, get, cfg } = setup(t);
+  asCell(cfg);
+  takeCellNumbers(store, FF_NUMBERS, true);
+  worker('s1', { lastResult: 'Merged.\n\nDONE: w11540', lastResultAt: ago(39) });
+  request('w11540', { sessionIds: ['s1'] });
+  world.prs = [pr(2912, PR2912)];
+  const lines = [
+    { seq: 1, t: ago(50), kind: 'tool_use', toolUseId: 'a', name: 'Bash', input: { command: 'ff-pr push --base main --title x --body-file b.md' } },
+    { seq: 2, t: ago(50), kind: 'tool_result', toolUseId: 'a', isError: false, text: `ff-pr: opened ${PR2912.url}` },
+  ];
+  fs.mkdirSync(path.join(dir, 'transcripts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcripts', 's1.jsonl'), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+  assert.deepEqual(await sweep.checkPrs(), ['w11540']);
+  assert.deepEqual(get('w11540').prs!.map((p) => p.number), [2912]);
+});
+
 test("w11742: the main portal's w11540 is not closed by a game PR that names Final Factory's", async (t) => {
   const { store, sweep, world, request, pr, get, cfg } = setup(t);
   asHub(cfg, store);

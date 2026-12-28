@@ -1,69 +1,24 @@
 // The master view's router at the hub (w8925, docs/master-view.md §3): `POST /api/master/route`. The projects come from the
 // caller's own grants (projects.tabsFor), never from the body, so it can name only projects they hold; the body gives only
 // the message and the recent titles the page read from each project's /api/for-me. A name in the message decides without
-// the model; otherwise one tool-less Agent SDK turn on the caller's own vault pool, as bugThreads.ts sdkJudge.
-import { query } from '@anthropic-ai/claude-agent-sdk';
+// the model; otherwise one tool-less turn on the caller's own runtime and vault pool (server/helperRun.ts).
 import type { Config } from './config.ts';
-import { poolRunEnv } from './secrets.ts';
-import { agentProcessOptions } from './agentAccount.ts';
+import { helperTurn, type HelperDeps, type HelperSpend } from './helperRun.ts';
 import { isProbeLogin } from './probeChat.ts';
 import { parseRoute, quickRoute, routePrompt, ROUTE_SYSTEM, type RouteAnswer, type RouteProject } from '../shared/masterRoute.ts';
-import type { ModelTok } from '../shared/spend.ts';
 
 /** The model's call: the prompt to its text. `login` pays for it. */
 export type RouteModel = (prompt: string, login: string) => Promise<string>;
-/** w9226: optional hook to record each router turn's real Claude usage in SpendStore. */
-export type RouteSpendHook = (usd: number, models: ModelTok, login: string, account?: string) => void;
 
-/** The model the router runs on (a small fast one: it answers one JSON line). */
+/** The model the router runs on when that is Claude (a small fast one: it answers one JSON line). */
 export const ROUTER_MODEL = 'haiku';
 /** w8939: the router's answer to a probe login past the rules: no model asked, so the panel asks (and leans to the portal). */
 export const PROBE_WHY = 'A probe login asks no model (it never takes a vault token): pick the portal or a project.';
 /** A person's router calls a minute; past it the view asks with buttons instead. */
 export const ROUTES_PER_MINUTE = 20;
 
-export function sdkRouteModel(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>, model = ROUTER_MODEL, onSpend?: RouteSpendHook): RouteModel {
-  return async (prompt, login) => {
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 60_000);
-    timer.unref();
-    try {
-      const run = poolRunEnv({ role: 'orchestrator', personId: login });
-      const q = query({
-        prompt,
-        options: {
-          cwd: cfg.dataDir,
-          model,
-          systemPrompt: ROUTE_SYSTEM,
-          tools: [],
-          allowedTools: [],
-          settingSources: [],
-          persistSession: false,
-          maxTurns: 1,
-          env: run.env,
-          abortController: abort,
-          ...agentProcessOptions(),
-          ...(cfg.claudeExecutable ? { pathToClaudeCodeExecutable: cfg.claudeExecutable } : {}),
-        },
-      });
-      for await (const m of q) {
-        if (m.type !== 'result') continue;
-        if (onSpend) {
-          const models: ModelTok = {};
-          for (const [k, u] of Object.entries(m.modelUsage ?? {})) {
-            if (!u) continue;
-            models[k] = { in: u.inputTokens ?? 0, out: u.outputTokens ?? 0, cr: u.cacheReadInputTokens ?? 0, cw: u.cacheCreationInputTokens ?? 0, usd: u.costUSD ?? 0 };
-          }
-          onSpend(m.total_cost_usd ?? 0, models, login, run.account);
-        }
-        if (m.subtype !== 'success') throw new Error(`the router's turn ended ${m.subtype}`);
-        return m.result;
-      }
-      throw new Error('the router gave no result');
-    } finally {
-      clearTimeout(timer);
-    }
-  };
+export function sdkRouteModel(cfg: Pick<Config, 'dataDir' | 'claudeExecutable'>, deps: HelperDeps, onSpend?: HelperSpend, claudeModel = ROUTER_MODEL): RouteModel {
+  return (prompt, login) => helperTurn(cfg, deps, { role: 'master-router', login, claudeModel, system: ROUTE_SYSTEM, prompt, timeoutMs: 60_000, onSpend });
 }
 
 export class MasterRouter {

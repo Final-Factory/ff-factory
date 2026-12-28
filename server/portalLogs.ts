@@ -749,7 +749,7 @@ ${await journalHealth(d)}`;
   const facts = [
     `${page.length} line(s) of ${matching.length} matching, ${raw.order}, offset ${p.offset}`,
     i < matching.length ? `more: offset ${i} for the next page` : 'no more in this window',
-    `${raw.lines.length} line(s) read${raw.capped ? ' (the window holds more: narrow it with since, until, grep)' : ''}`,
+    `${raw.lines.length} line(s) read${raw.capped ? ' (the window holds more: narrow it with since, until; grep and regex search only the lines read)' : ''}`,
     ...(withheld ? [`${withheld} line(s) left out: they still looked like a secret after redaction`] : []),
     ...(raw.note ? [raw.note] : []),
   ];

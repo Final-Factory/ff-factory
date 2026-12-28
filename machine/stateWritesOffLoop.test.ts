@@ -2,6 +2,7 @@
  * w11748: the daemon's own state files are written with no look at the disk on the event loop, and each write still refuses a
  * link or a junction in the way. No time is measured here: the synchronous calls are counted.
  */
+import { syncLooks } from './syncLooksTestKit.ts'; // first: it counts from its import on
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,7 +17,6 @@ import { loadGateFile, writeLoadGateFileLater, type LoadGateState } from './load
 import { runnerEnvOps } from './runnerEnv.ts';
 import { readListenerHealState, writeListenerHealState } from './runnerListenerHeal.ts';
 import { writeUnitHealsLater } from './runnerUnits.ts';
-import { syncLooks } from './syncLooksTestKit.ts';
 
 const rootOf = (t: TestContext) => {
   const dir = fs.realpathSync.native(tmpDir('w11748-', t));
@@ -43,13 +43,22 @@ for (const [what, write] of Object.entries(writers))
     fs.mkdirSync(far);
     const seen = syncLooks(t);
     const said: string[] = [];
+    /** One write, and no look on the loop from its call to its end (the test's own looks around it are not counted). */
+    const once = async () => {
+      const from = seen.length;
+      try {
+        await write(root, said);
+      } finally {
+        assert.deepEqual(seen.slice(from), [], 'nothing was looked at on the loop');
+      }
+    };
     const refused = async () => {
       const before = said.length;
-      const threw = await Promise.resolve(write(root, said)).then(() => '', (e: Error) => e.message);
+      const threw = await once().then(() => '', (e: Error) => e.message);
       assert.match(threw || said.slice(before).join(), /is a link or a junction/);
       assert.deepEqual(fs.readdirSync(far), [], 'nothing written where it leads');
     };
-    await write(root, said);
+    await once();
     assert.deepEqual(said, []);
     assert.ok(fs.readdirSync(own).some((n) => n.endsWith('.json')));
     // The folder was a real one a write ago: nothing of that answer is kept.
@@ -60,9 +69,8 @@ for (const [what, write] of Object.entries(writers))
     fs.renameSync(own, path.join(dir, 'link'));
     fs.renameSync(path.join(dir, 'was'), own);
     said.length = 0;
-    await write(root, said);
+    await once();
     assert.deepEqual(said, []);
-    assert.deepEqual(seen, [], 'nothing was looked at on the loop');
   });
 
 test("the listeners' restarts are read with no look on the loop, and a lost thread is not taken for none kept", async (t) => {
@@ -71,10 +79,10 @@ test("the listeners' restarts are read with no look on the loop, and a lost thre
   const seen = syncLooks(t);
   assert.deepEqual(await readListenerHealState(root, () => {}), { restarts: { r: [1, 2] } });
   assert.deepEqual(seen, []);
-  // Asked of a thread that is only just being started, and stopped in the same turn: it cannot have answered.
-  await stopFsChecksForTests();
+  // Stopped first, asked at once after it: a quick thread could answer an ask made before the stop (as in w10397's test).
+  const stopped = stopFsChecksForTests();
   const read = assert.rejects(readListenerHealState(root, () => {}), /the file-check thread stopped/);
-  await stopFsChecksForTests();
+  await stopped;
   await read;
 });
 

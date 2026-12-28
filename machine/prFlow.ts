@@ -568,6 +568,7 @@ export function push(d: PrDeps, o: Opts): number {
     return 1;
   }
   const sha = git(d, ['rev-parse', 'HEAD']).out.trim();
+  let opened = false;
   if (!pr || pr.state !== 'OPEN') {
     if (pr && pr.state === 'MERGED') {
       d.write(`ff-pr: ${pr.url} is already merged; open a new PR for these commits (--title/--body-file)\n`);
@@ -587,6 +588,7 @@ export function push(d: PrDeps, o: Opts): number {
       return 1;
     }
     pr = undefined;
+    opened = true;
   }
   // w907: the push must show as the PR's head, and the PR must not conflict, before a CI wait means anything. GitHub
   // takes a few seconds to move the head and work out mergeable (UNKNOWN until then).
@@ -600,6 +602,8 @@ export function push(d: PrDeps, o: Opts): number {
     d.write(`ff-pr: pushed, but gh pr view finds no PR for this branch: ${viewErr ?? 'no answer'}\n`);
     return 1;
   }
+  // w11746: the portal reads this line to know the PR as this worker's own (server/store.ts prCreateResults).
+  if (opened) d.write(`ff-pr: opened ${pr.url}\n`);
   if (pr.headRefOid !== sha) {
     d.write(`ff-pr: the push did not land: ${pr.url} is at ${pr.headRefOid.slice(0, 10)}, HEAD is ${sha.slice(0, 10)} (w907)\n`);
     return 1;

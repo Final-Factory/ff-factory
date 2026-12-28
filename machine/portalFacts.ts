@@ -11,6 +11,8 @@ import type { ToDaemon } from '../server/machineProtocol.ts';
 import type { SessionOwner } from '../server/resumable.ts';
 import { Delivery } from './delivery.ts';
 import { PortalCalls, type PortalLink } from './portalCalls.ts';
+import type { BenchPriority } from '../shared/types.ts';
+import { sharedBench, type BenchSent } from './sharedBench.ts';
 
 type Welcome = Extract<ToDaemon, { type: 'welcome' }>;
 type Resumable = Extract<ToDaemon, { type: 'resumable' }>;
@@ -60,6 +62,9 @@ export class PortalFacts {
   lightLimit?: number;
   /** The pool settings it last sent. */
   poolSettings?: SandboxPoolSettings | null;
+
+  /** w1628: its workers' priorities and what it says of the computer, as its last bench_priorities had them; undefined: none came yet. */
+  bench?: { sessions: Record<string, BenchPriority>; sent: BenchSent };
 
   /** What is not sent to it yet. */
   outbox: string[] = [];
@@ -224,6 +229,11 @@ export class Portals {
   }
   get ffuQueued(): number[] {
     return this.all.length === 1 ? this.all[0].ffuQueued : this.all.flatMap((p) => p.ffuQueued);
+  }
+  /** What they said together, as two daemons on one root have it (machine/sharedBench.ts): the first portal is the main one. */
+  get bench(): PortalFacts['bench'] {
+    const said = this.all.flatMap((p) => p.bench ?? []);
+    return said.length < 2 ? said[0] : said.map((b) => ({ ...b, placed: {} })).reduce(sharedBench);
   }
   get timedSent(): ReadonlySet<string> | undefined {
     if (this.all.length === 1) return this.all[0].timedSent;
