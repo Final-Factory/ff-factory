@@ -33,10 +33,11 @@ const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
 const anon = ['-c', 'credential.helper=', '-c', 'credential.interactive=never'];
 /**
  * w11376: abort a stalled GitHub transfer after 30 s instead of hanging until the 5-minute command timeout. The floor is
- * 100 KB/s (w11720): the clone is about 80 MB, so one slower than some 280 KB/s cannot end in 5 minutes, and at the old floor
- * of 1 KB/s a slow one ran into that timeout, which is not retried (run 52144317649, Windows tests (1/6)).
+ * 400 KB/s: the clone is 84 MB (2026-12-28), so one slower than some 280 KB/s cannot end in 5 minutes, and that timeout is not
+ * retried. Below the floor it is given up and tried again; at it, it ends in 3.5 minutes. At 1 KB/s (run 52144317649, w11720) and
+ * at 100 KB/s (run 52207988987, w11567) a clone could be too fast to give up and too slow to end.
  */
-const lowSpeed = ['-c', 'http.lowSpeedLimit=100000', '-c', 'http.lowSpeedTime=30'];
+const lowSpeed = ['-c', 'http.lowSpeedLimit=400000', '-c', 'http.lowSpeedTime=30'];
 const cleanDir = (dir: string) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 
 /** Target directory of a `git [...opts] clone [...flags] <url> <dir>` invocation, or undefined for other git commands. */
@@ -280,11 +281,11 @@ test('w11376: low-speed stall / early EOF is retried and cleans up a partial clo
 test('w11720: a clone too slow to end in its 5 minutes is given up early, with an answer the retry takes', async () => {
   const dir = scratch();
   const timers: NodeJS.Timeout[] = [];
-  // 10 KB/s: ten times the old floor, a tenth of the new one.
+  // 200 KB/s: over the floors that were too low, and 7 minutes for the clone.
   const server = http.createServer((_q, res) => {
     res.writeHead(200, { 'content-type': 'application/x-git-upload-pack-advertisement' });
     res.write('001e# service=git-upload-pack\n0000');
-    timers.push(setInterval(() => res.write('fff0' + 'a'.repeat(1020)), 100));
+    timers.push(setInterval(() => res.write('a'.repeat(20_000)), 100));
   });
   try {
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
