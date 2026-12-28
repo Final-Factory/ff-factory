@@ -14,7 +14,8 @@
 // The model: a request needs what it waited on closed first, then one place for as long as it took, first start to close.
 // Places: --places, else the median number at work at once. Computers, holds and pauses are not modelled.
 import fs from 'node:fs';
-import { blockerRaises, effectivePriority } from '../shared/effectivePriority.ts';
+import { effectivePriority } from '../shared/effectivePriority.ts';
+import { blockerRaises } from '../server/blockerRaises.ts';
 import { priorityRank, WORK_OPEN, type WorkBlocker, type WorkItem, type WorkPriority } from '../shared/types.ts';
 import { datedLog } from '../server/workTiming.ts';
 

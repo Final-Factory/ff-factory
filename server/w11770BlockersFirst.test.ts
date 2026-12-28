@@ -2,7 +2,8 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type { WorkBlocker, WorkItem, WorkPriority } from '../shared/types.ts';
-import { blockerRaises, effectivePriority, priorityText } from '../shared/effectivePriority.ts';
+import { effectivePriority, priorityText } from '../shared/effectivePriority.ts';
+import { blockerRaises } from './blockerRaises.ts';
 import { ledgerOrder as pageOrder } from '../shared/workOrder.ts';
 import { benchTopPriority } from './agents.ts';
 import { normalizeSetting } from './appConfig.ts';
