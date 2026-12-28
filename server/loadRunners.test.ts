@@ -80,6 +80,31 @@ test('w3305: a minute at or over 70% suspends the idle ffu listeners; another ru
   assert.deepEqual(g.state().suspended.map((x) => x.pid), [4101, 4102]);
 });
 
+test('w11748: a listener is suspended only once the file that says so is written', async () => {
+  const { s, g, run, d } = harness();
+  s.procs = [L1];
+  await run(55_000, 90);
+  let written = () => {};
+  let asked = 0;
+  // Only the write that names it is held: that one must be on disk before the suspend.
+  d.write = (st) => (st.suspended.length ? (asked++, new Promise<void>((r) => (written = r))) : undefined);
+  s.cpu = 90;
+  let ticking = true;
+  const tick = (async () => {
+    for (let i = 0; i < 3; i++, s.now += 5_000) await g.tick();
+  })().finally(() => (ticking = false));
+  while (ticking && !asked) await new Promise((r) => setImmediate(r));
+  assert.equal(asked, 1);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(s.calls, [], 'the write is still under way');
+  written();
+  while (ticking && !s.calls.length) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(s.calls, ['suspend 4101']);
+  d.write = () => {};
+  written();
+  await tick;
+});
+
 test('w3305: a short spike does not close the gate; a mean under 70% keeps it open', async () => {
   const { s, run } = harness();
   await run(60_000, 40);

@@ -9,7 +9,7 @@ import { keepSlotWord, slotsBase } from '../machine/ffuSlots.ts';
 import { readClaims, writeClaim } from '../machine/memClaims.ts';
 import { ensureOwnDir } from '../machine/ownDir.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry } from '../machine/compileCachePorts.ts';
-import { removeDaemonState, writeDaemonState } from '../machine/daemonState.ts';
+import { readDaemonState, removeDaemonState, writeDaemonState, writeOwnFile } from '../machine/daemonState.ts';
 import { slotPortsText } from '../machine/compileCache.ts';
 import { pidAlive } from '../machine/pids.ts';
 import { writeInPlace } from '../machine/readFence.ts';
@@ -22,11 +22,17 @@ import { makeSessionGit } from './sessionGit.ts';
 const CHECKS = {
   areLinks: (paths: string[]) => paths.map((p) => isLink(p)),
   readRegularText: (file: string) => readRegularText(file),
-  ownFolder: (root: string, folder: string) => void ownFolderUnder(root, folder),
+  ownFolder: (root: string, folder: string, opts?: { make?: boolean }) => void ownFolderUnder(root, folder, opts),
   readRunnerEnv: (file: string) => readRunnerEnv(file),
   readHookEnv: (root: string) => readHookEnv(root),
   writeInPlace: (file: string, data: string) => writeInPlace(file, data),
   writeDaemonState: (root: string, name: string, text: string) => writeDaemonState(root, name, text),
+  writeOwnFile: (root: string, file: string, text: string) => writeOwnFile(root, file, text),
+  /** `lines`: what it would have logged. */
+  readDaemonState: (root: string, name: string) => {
+    const lines: string[] = [];
+    return { ...readDaemonState(root, name, (l) => lines.push(l)), lines };
+  },
   removeDaemonState: (root: string, name: string) => removeDaemonState(root, name),
   registryPort: (file: string, key: string) => portRegistry(file, { lockWaitMs: DAEMON_LOCK_WAIT_MS }).port(key),
   ensureOwnDir: (dir: string) => ensureOwnDir(dir),

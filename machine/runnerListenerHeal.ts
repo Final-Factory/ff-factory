@@ -25,7 +25,9 @@ import { twinRuns } from './runnerPlace.ts';
 import path from 'node:path';
 import type { CiRunnerHealth } from '../shared/ciRunnerCounts.ts';
 import type { RunnerCensus } from './benchRunners.ts';
-import { readDaemonState, writeDaemonState } from './daemonState.ts';
+import { LaneLost } from '../server/checkLane.ts';
+import { offLoop } from '../server/fsChecks.ts';
+import { writeDaemonStateLater } from './daemonState.ts';
 import { startedText } from './hostGuard.ts';
 import { HEAL_WINDOW_MS, LISTENER_HEAL_WARN_TAIL, type RunnerHealMode } from './runnerHeal.ts';
 import { scriptableRoot } from './runnerPriority.ts';
@@ -251,8 +253,8 @@ export interface RunnerListenerHealDeps {
   restart(r: ListenerHealRunner, pid: number): Promise<void>;
   /** Optional Windows scheduled task restart-on-exit check/fix (for existing tasks). */
   checkTaskRestart?(roots: string[], fix: boolean): Promise<TaskRestartRow[]>;
-  readState(): ListenerHealState | undefined;
-  writeState(s: ListenerHealState): void;
+  readState(): ListenerHealState | undefined | Promise<ListenerHealState | undefined>;
+  writeState(s: ListenerHealState): void | Promise<void>;
   log(line: string): void;
   now(): number;
 }
@@ -300,14 +302,14 @@ export class RunnerListenerHeal {
     this.d.log(line);
   }
 
-  private state(): ListenerHealState {
-    const s = this.d.readState();
+  private async state(): Promise<ListenerHealState> {
+    const s = await this.d.readState();
     return { restarts: s?.restarts && typeof s.restarts === 'object' ? s.restarts : {} };
   }
 
-  private save(s: ListenerHealState) {
+  private async save(s: ListenerHealState) {
     try {
-      this.d.writeState(s);
+      await this.d.writeState(s);
     } catch (e) {
       this.sayOnce('state', `runner listener heal: could not write state (${(e as Error).message}) (w9597)`);
     }
@@ -339,7 +341,7 @@ export class RunnerListenerHeal {
     const census = await this.d.census();
     const runners = await this.d.runners(census);
     const paused = this.d.paused();
-    const s = this.state();
+    const s = await this.state();
     let stateChanged = false;
 
     // Track paused listeners so we apply STALL_RESUME_GRACE_MS right after unpause
@@ -426,7 +428,7 @@ export class RunnerListenerHeal {
         }
         const nextMarks = [...marks, now];
         s.restarts[r.name] = nextMarks;
-        this.save(s);
+        await this.save(s);
         stateChanged = false;
         this.deadLooks.delete(r.name);
         this.said.delete(`${r.name}/dead-warn`);
@@ -533,7 +535,7 @@ export class RunnerListenerHeal {
 
       const nextMarks = [...marks, now];
       s.restarts[r.name] = nextMarks;
-      this.save(s);
+      await this.save(s);
       stateChanged = false;
       this.stallLooks.delete(r.name);
       try {
@@ -545,7 +547,7 @@ export class RunnerListenerHeal {
     }
 
     this.health = nextHealth;
-    if (stateChanged) this.save(s);
+    if (stateChanged) await this.save(s);
 
     // Log a concise summary when the runner health picture changes (so warn mode on BEAST clearly logs all healthy)
     if (summaryParts.length) {
@@ -579,18 +581,22 @@ export class RunnerListenerHeal {
   }
 }
 
-export function readListenerHealState(root: string, log: (line: string) => void): ListenerHealState | undefined {
+/** Off the event loop, as each look asks for it (w11748). A lost thread is no empty state (the restarts' cap would start again): it rejects. */
+export async function readListenerHealState(root: string, log: (line: string) => void): Promise<ListenerHealState | undefined> {
   try {
-    const r = readDaemonState(root, LISTENER_HEAL_STATE_FILE, log);
+    const r = await offLoop('readDaemonState', root, LISTENER_HEAL_STATE_FILE);
+    for (const l of r.lines) log(l);
     if (!r.text || r.old) return undefined;
     const j = JSON.parse(r.text) as { restarts?: unknown };
     if (!j || typeof j !== 'object' || !j.restarts || typeof j.restarts !== 'object') return undefined;
     return { restarts: j.restarts as Record<string, number[]> };
-  } catch {
+  } catch (e) {
+    if (e instanceof LaneLost) throw e;
     return undefined;
   }
 }
 
-export function writeListenerHealState(root: string, s: ListenerHealState): void {
-  writeDaemonState(root, LISTENER_HEAL_STATE_FILE, JSON.stringify(s));
+/** Off the event loop (w11748). */
+export function writeListenerHealState(root: string, s: ListenerHealState): Promise<void> {
+  return writeDaemonStateLater(root, LISTENER_HEAL_STATE_FILE, JSON.stringify(s));
 }

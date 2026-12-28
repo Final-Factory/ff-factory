@@ -252,7 +252,7 @@ import { applyDaemonTmpdir, systemTempDir } from './daemonTemp.ts';
 import { COMPILE_CACHE_CARGO_ENV_VAR, FFU_CACHE_SHARE_VAR, compileCacheCargoEnv, compileCacheEnv, compileCacheReach, fencesWorkers, ffuSharedCargoHome, runnerCacheSafe, runnerPairs, slotPortsText, slotServerAddr, stampedHolder, withRunnerFence, withRunnerPort } from './compileCache.ts';
 import { BREAKER_EVERY_MS, CacheBreaker, daemonOwnSccache, listening, realBreakerDeps, runDaemonSccache } from './compileCacheBreaker.ts';
 import { DAEMON_LOCK_WAIT_MS, portRegistry, portRegistryFile, runnerPortKey, slotPortKey, slotSocketRoot, type PortRegistry } from './compileCachePorts.ts';
-import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, unitCpuWeight, writeUnitHeals } from './runnerUnits.ts';
+import { DROPIN_NAME, RunnerUnits, findRunnerUnits, readUnitHeals, runnerTempDir, unitCpuWeight, writeUnitHealsLater } from './runnerUnits.ts';
 import { runnerCpuMode } from './runnerCpu.ts';
 import { RunnerConsoleHook } from './runnerConsoleHook.ts';
 import { TerminalWindowsPass } from './terminalWindows.ts';
@@ -287,7 +287,7 @@ import { WinCiFirst, machineBusyMs, readLowered, winCiFirstSettings, writeLowere
 import { formatThrottleNote, type ProcessThrottleEvent } from '../shared/processThrottle.ts';
 import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, runnerPriorityMode, runnerTaskScript } from './runnerPriority.ts';
 import { followListenerLog, WinSuspender } from './runnerDrain.ts';
-import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFile, type MemSnapshot } from './loadRunners.ts';
+import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, MEM_GATES, readLoadGateFile, winSuspendScript, writeLoadGateFileLater, type MemSnapshot } from './loadRunners.ts';
 import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
@@ -318,6 +318,7 @@ import { claudeDirNow, inProject, projectNow, setProjectToken } from '../server/
 import { READ_EVERY_MS as STEAM_READ_EVERY_MS, SteamClientWatch, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import { SteamStarter, realSteamStartDeps, steamStartMsgProblem, type SteamStartDeps } from './steamStart.ts';
 import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProblem } from './runnerAdopt.ts';
+import { stateWritesDone } from './daemonState.ts';
 import { CiRunnerScale, readPlanFile, writePlanFile } from './ciRunnerScale.ts';
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
 import { DaemonRpc, RpcKeys, RpcRefused, legacyRpcInfoFile, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
@@ -2458,9 +2459,9 @@ export class Daemon {
     return true;
   }
 
-  /** After shutdown(): at least 500 ms as before, and until the hosts' commands are written (capped). */
+  /** After shutdown(): at least 500 ms as before, and until the hosts' commands and the daemon's own state files (w11748) are written (capped). */
   exitWhenWritten(): Promise<void> {
-    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => undefined);
+    return Promise.all([this.hostCommandsWritten(), new Promise((r) => setTimeout(r, 500)), this.quietResumed()]).then(() => stateWritesDone());
   }
 
   /** w8095: until what an exclusive bench turn paused is resumed (capped: a daemon that cannot leaves it in quiet.json). */
@@ -3208,7 +3209,7 @@ export class Daemon {
           }
         : {}),
       read: () => (runnerStateRoot ? readLoadGateFile(runnerStateRoot, log) : undefined),
-      write: (st) => runnerStateRoot && writeLoadGateFile(runnerStateRoot, st, log),
+      write: (st) => (runnerStateRoot ? writeLoadGateFileLater(runnerStateRoot, st, log) : undefined),
       log: (line) => log(line),
       now: () => Date.now(),
     });
@@ -3328,7 +3329,7 @@ export class Daemon {
         removeDropin: (unit, name) => fs.rmSync(path.join(userUnits, `${unit}.d`, name), { force: true }),
         cgroupWeight: linuxReads.cgroupWeight,
       },
-      ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHeals(cfg.root!, h) } : {}),
+      ...(machineReal && cfg.root ? { readHeals: () => readUnitHeals(cfg.root!, log), writeHeals: (h: Record<string, HealMark[]>) => writeUnitHealsLater(cfg.root!, h) } : {}),
       systemctl: (args) =>
         new Promise((resolve, reject) =>
           execFileOffThread('systemctl', ['--user', ...args], { timeout: 60_000 }, (err, stdout, stderr) => (err ? reject(new Error(`systemctl --user ${args.join(' ')}: ${(stderr || err.message).trim()}`)) : resolve(stdout))),
