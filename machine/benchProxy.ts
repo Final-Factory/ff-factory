@@ -32,6 +32,10 @@ export const RESTORE_RETRY_MS = [5_000, 10 * 60_000] as const;
  * bench/take timed out before the answer came. Every client asks at once, then every second or faster.
  */
 export const UNASKED_MS = 60_000;
+/** w11787: before such a ticket goes, asks that waited while the daemon's loop was held get this long to be heard. */
+export const UNASKED_GRACE_MS = 10_000;
+/** w11787: looks (restoreAll) are a minute apart; a longer gap than this means the computer slept or the loop stood still. */
+export const LOOK_GAP_MS = 90_000;
 /** bench_queue.py EXIT_NO_RESUME: the queue has nothing to hold again (revoked, asked back, its owner ended). */
 const EXIT_NO_RESUME = 80;
 /** A helper starts within this long of its record's `pidAt`; a process that started later has a reused pid. */
@@ -68,6 +72,8 @@ export interface BenchProxyDeps {
   /** w10523: when processes started (machine/processStart.ts), to tell a helper from a process that got its pid. */
   startedAt?: (pids: number[]) => Promise<Map<number, number>>;
   now?: () => number;
+  /** Tests: UNASKED_GRACE_MS. */
+  unaskedGraceMs?: number;
   log?: (line: string) => void;
   /** w5572: run the game repo's master copy the daemon fetched, never a sandbox's (the daemon passes it; tests may not). */
   trusted?: TrustedBench;
@@ -87,13 +93,16 @@ export class BenchProxy {
   /** Helpers whose pid another process has now ("<handle> <pid>", w10523). */
   private readonly reused = new Set<string>();
   private readonly restoring = new Set<string>();
-  /** Handles whose caller has asked about them since this daemon started (w100208). */
-  private readonly asked = new Set<string>();
-  /** When this daemon started. */
-  private readonly since: number;
+  /** Handles whose caller has asked about them since this daemon started (w100208); true once the marker is gone too. */
+  private readonly asked = new Map<string, boolean>();
+  /** Handles let go unasked: a late ask hears so, never "granted" (w11787). */
+  private readonly dropped = new Set<string>();
+  /** Callers could ask without a break since then: this daemon's start, or the end of its last sleep or stall (w11787). */
+  private since: number;
+  private lastLook: number;
   constructor(d: BenchProxyDeps) {
     this.d = d;
-    this.since = this.now();
+    this.since = this.lastLook = this.now();
   }
 
   private rec = (h: string) => path.join(this.d.dir, `${h}.json`);
@@ -177,14 +186,18 @@ export class BenchProxy {
       const of = await this.d.sessionOf(winpidGiven ? ownerWinpid : ownerPid).catch(() => undefined);
       if (of !== c.session) ownerKind = 'service';
     }
-    // w100208: the caller hung up (its call timed out) while the script was fetched: a ticket now would be nobody's.
-    if (signal?.aborted) {
-      this.d.log?.(`bench proxy: no ${mode} ticket "${str(b.what, 200)}" for ${c.session}: its caller hung up before it was taken (w100208)`);
-      throw new RpcRefused('the caller hung up before the ticket was taken');
-    }
     this.sweep();
     fs.mkdirSync(this.d.dir, { recursive: true });
     const handle = `h${randomBytes(8).toString('hex')}`;
+    // Before the helper starts, so a daemon that dies before it answers leaves the marker too (w11787). A failed write must
+    // not cost the caller its ticket: it is then only as safe as before w100208.
+    await fs.promises.writeFile(this.unasked(handle), '').catch((e: Error) => this.d.log?.(`bench proxy: ${handle}: ${e.message}`));
+    // w100208: the caller hung up (its call timed out) while the script was fetched: a ticket now would be nobody's.
+    if (signal?.aborted) {
+      await fs.promises.rm(this.unasked(handle), { force: true }).catch(() => undefined);
+      this.d.log?.(`bench proxy: no ${mode} ticket "${str(b.what, 200)}" for ${c.session}: its caller hung up before it was taken (w100208)`);
+      throw new RpcRefused('the caller hung up before the ticket was taken');
+    }
     const args = ['--lock', lock, 'hold', '--mode', mode, '--what', str(b.what, 200) || `${c.session}`, '--owner-pid', String(ownerPid), '--status', this.status(handle)];
     if (winpidGiven) args.push('--owner-winpid', String(ownerWinpid));
     const start = str(b.ownerStart, 60);
@@ -223,8 +236,6 @@ export class BenchProxy {
       void this.restore(rec.handle);
     });
     this.d.log?.(`bench proxy: ${handle} ${mode} "${rec.what}" for ${c.session}${c.sandbox ? ` (${c.sandbox})` : ''}, owner ${ownerPid} (${ownerKind}), helper ${child.pid}`);
-    // A failed write must not lose the caller its handle: the ticket is then only as safe as before w100208.
-    await fs.promises.writeFile(this.unasked(handle), '').catch((e: Error) => this.d.log?.(`bench proxy: ${handle}: ${e.message}`));
     return { handle, ownerKind };
   }
 
@@ -335,13 +346,15 @@ export class BenchProxy {
    * that was started for it, since a pid is given out again.
    */
   async restoreAll(checkPids = false): Promise<number> {
+    const look = this.now();
+    if (look - this.lastLook > LOOK_GAP_MS || look < this.lastLook) this.since = look;
+    this.lastLook = look;
     let names: string[] = [];
     try {
       names = fs.readdirSync(this.d.dir);
     } catch {
       return 0;
     }
-    await this.dropUnasked(names);
     const recs = names.flatMap((n) => {
       const r = /^h[0-9a-f]{16}\.json$/.test(n) ? this.read(n.slice(0, -5)) : undefined;
       return r?.keep ? [r] : [];
@@ -353,6 +366,7 @@ export class BenchProxy {
     }
     let n = 0;
     for (const r of recs) if (await this.restore(r.handle)) n++;
+    await this.dropUnasked(names);
     return n;
   }
 
@@ -360,36 +374,74 @@ export class BenchProxy {
    * w100208: let go of every ticket nobody has asked about since it was taken. On 2026-12-28 the nightly's bench/take timed
    * out, the daemon took the ticket all the same, and the night, not knowing of it, held it for hours: every exclusive
    * ticket waited. The hang-up alone does not show it: a busy loop can send its answer before it reads that the caller left.
-   * A restart starts the time anew: nobody could ask while the daemon was down.
+   * No client works under a ticket before bench/state has told it "granted", so one never asked about is in no use. A restart,
+   * a sleep or a stall starts the time anew: nobody could ask meanwhile (w11787).
    */
   private async dropUnasked(names: string[]) {
+    const due: BenchHandleRecord[] = [];
     for (const n of names) {
       const h = /^(h[0-9a-f]{16})\.unasked$/.exec(n)?.[1];
-      if (!h || this.asked.has(h)) continue;
-      const r = await this.readAsync(h);
-      if (r && this.now() - Math.max(Date.parse(r.createdAt), this.since) < UNASKED_MS) continue;
-      try {
-        if (this.asked.has(h)) continue; // it asked while its record was read
-        if (r) await fs.promises.writeFile(`${this.status(h)}.release`, '');
-        await fs.promises.rm(this.unasked(h), { force: true });
-      } catch {
-        continue; // tried again in a minute
+      if (!h) continue;
+      if (this.asked.has(h)) {
+        await this.noteAsked(h); // its marker could not be removed at the ask
+        continue;
       }
-      if (r) this.d.log?.(`bench proxy: ${h} ${r.mode} "${r.what}" for ${r.session} let go: its caller never asked about it, so its bench/take had timed out (w100208)`);
+      const r = await this.readAsync(h);
+      if (!r) {
+        // Being taken right now, or left by a take that failed.
+        const st = await fs.promises.stat(this.unasked(h)).catch(() => undefined);
+        if (st && this.now() - st.mtimeMs > DONE_KEEP_MS) await this.unmark(h);
+        continue;
+      }
+      if (this.now() - Math.max(Date.parse(r.createdAt), this.since) < UNASKED_MS) continue;
+      if (this.helperRuns(r)) due.push(r);
+      // With no helper nobody would read the release: a kept ticket waits for restore()'s new one, any other has ended.
+      else if (!this.keptTicket(r)?.held) await this.unmark(h);
+    }
+    if (!due.length) return;
+    await new Promise((done) => setTimeout(done, this.d.unaskedGraceMs ?? UNASKED_GRACE_MS));
+    for (const r of due) {
+      const h = r.handle;
+      // No await between the check and the add: an ask is either before both (the ticket stays) or hears that it is gone.
+      if (this.asked.has(h) || this.dropped.has(h)) continue;
+      this.dropped.add(h);
+      try {
+        await fs.promises.writeFile(`${this.status(h)}.release`, '');
+      } catch {
+        this.dropped.delete(h); // tried again in a minute
+        continue;
+      }
+      await this.unmark(h);
+      this.d.log?.(`bench proxy: ${h} ${r.mode} "${r.what}" for ${r.session} let go: its caller never asked about it, so its bench/take had timed out (w100208)`);
     }
   }
 
-  /** The caller knows its handle (w100208). */
-  private async noteAsked(h: string) {
-    if (this.asked.has(h)) return;
-    this.asked.add(h);
-    await fs.promises.rm(this.unasked(h), { force: true }).catch(() => undefined);
+  private async unmark(h: string): Promise<boolean> {
+    try {
+      await fs.promises.rm(this.unasked(h), { force: true });
+      return true;
+    } catch (e) {
+      this.d.log?.(`bench proxy: ${h}: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  /** The caller knows its handle (w100208). False while its marker is still there. */
+  private async noteAsked(h: string): Promise<boolean> {
+    if (this.asked.get(h)) return true;
+    this.asked.set(h, false);
+    if (!(await this.unmark(h))) return false;
+    this.asked.set(h, true);
+    return true;
   }
 
   /** What the helper says now (the lines BenchTicket.state reads), and its warning line. */
   async state(c: Caller, b: Record<string, unknown>): Promise<ProxyState> {
     const r = await this.ownAsync(c, b);
-    await this.noteAsked(r.handle);
+    if (this.dropped.has(r.handle)) throw new RpcRefused(`bench handle ${r.handle} was let go: its caller had not asked about it for ${UNASKED_MS / 1000} s`, 404);
+    // w11787: bench_queue.py hold() asks no more once it is granted, so "granted" is said only when no marker is left that a
+    // later daemon would take for a caller that never asked. The caller asks again in a second.
+    if (!(await this.noteAsked(r.handle))) return { kind: 'waiting', line: 'taking a ticket' };
     return this.stateOf(r);
   }
 
@@ -515,6 +567,7 @@ export class BenchProxy {
       if (!done || !st || now - st.mtimeMs < DONE_KEEP_MS) continue;
       for (const f of [this.rec(m[1]), this.status(m[1]), `${this.status(m[1])}.warn`, `${this.status(m[1])}.release`, `${this.status(m[1])}.exit`, `${this.status(m[1])}.tmp`, this.unasked(m[1])]) fs.rmSync(f, { force: true });
       this.asked.delete(m[1]);
+      this.dropped.delete(m[1]);
     }
   }
 

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { rpcCall, RpcRefused } from './daemonRpc.ts';
+import { rpcCall, RpcRefused, RpcUnavailable } from './daemonRpc.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from './pids.ts';
 import { trustedGh, trustedPython } from './evidenceGate.ts';
 import { ghAppPaths, readGhAppTokens } from './ghApp.ts';
@@ -462,6 +462,11 @@ export class RpcBenchTicket implements TicketLike {
       this.last = { kind: 'failed', line: `the daemon took no ticket: ${(e as Error).message}` };
       return this;
     }
+    if (this.released) {
+      // Released while the daemon was still at the take: only now is there a handle to let go (w11787).
+      void this.letGo(this.handle);
+      return this;
+    }
     const poll = async () => {
       if (!this.handle || this.released) return;
       try {
@@ -499,7 +504,22 @@ export class RpcBenchTicket implements TicketLike {
     if (this.released) return;
     this.released = true;
     if (this.timer) clearInterval(this.timer);
-    if (this.handle) void rpcCall('bench/release', { handle: this.handle }, this.o.env).catch(() => undefined);
+    if (this.handle) void this.letGo(this.handle);
+  }
+
+  /**
+   * w11787: a release the daemon did not hear (it was restarting) is asked again until it answers: the ticket follows this
+   * process, which may run on for hours. The waits do not keep the process alive; once it ends, the queue frees the ticket.
+   */
+  private async letGo(handle: string): Promise<void> {
+    for (let wait = this.o.pollMs ?? 1000; ; wait = Math.min(wait * 2, 30_000)) {
+      try {
+        if ((await rpcCall<{ released?: boolean }>('bench/release', { handle }, this.o.env)).released !== false) return;
+      } catch (e) {
+        if (!(e instanceof RpcUnavailable) && !(e instanceof RpcRefused && e.status >= 500)) return;
+      }
+      await new Promise<void>((r) => setTimeout(r, wait).unref());
+    }
   }
 }
 

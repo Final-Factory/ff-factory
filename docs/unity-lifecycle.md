@@ -319,7 +319,10 @@ session and priority it wrote. Now:
   `bench_queue.py hold` itself with the token's `FF_SESSION_ID` and `FF_SANDBOX_ID`. A revoked turn stops the owner process
   (`--owner-kind script`) only when that process runs under the caller's own session; else the ticket is a service one.
   A `bench/take` that times out on the client leaves no ticket (w100208): none is taken once the caller has hung up, and one
-  whose caller has not asked `bench/state` within 60 s is let go at the next minute's look (`dropUnasked`).
+  whose caller has not asked `bench/state` within 60 s is let go at the next minute's look (`dropUnasked`), about 2 minutes
+  after the take at most. A daemon restart, a sleep or a stall starts the 60 s anew, and a client starts its work only once
+  `bench/state` says granted (w11787): a new client of `bench/take` must do so too. `unity-slot` asks a release the daemon
+  did not hear again until it answers.
   `timing.jsonl` is in the daemon's `<root>/daemon/bench.queue` too (w5616): the timing gate's lines go to `bench/timing`; an
   older daemon's workers still append to `<root>/tmp/bench.queue`, and the bench state reads both. A ticket or `priorities.json` left or
   written in `<root>/tmp/bench.queue` counts for nothing; a timing from an old branch's `bench_queue.py` there is refused
