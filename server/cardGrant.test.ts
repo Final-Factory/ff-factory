@@ -767,6 +767,9 @@ const HOLD_ASKED = [
   'Should I do it on Monday?', 'Should I do it next week?', 'Should it be held?', 'Should the deploy stay parked?', 'How about parking it?', 'Do you want it shelved?', 'Park it?', 'Park it until Monday. OK?',
   'I will park it for now.', 'I suggest we hold it.', "Let's shelve it.", "I won't deploy today.", 'I will do it on Monday.', 'Should I give it another day?', 'Should I kill it?', 'Should I roll it back?',
   'Should I reconsider it?', 'Should I decline w5?', 'w5 is in the deploy and it is broken. **Should I park it?**', 'Did you want it on Monday?',
+  'Should the deploy be called off?', 'Should it be frozen?', 'Should w5 be declined?', 'Should w5 be scrapped?', "I'm holding the deploy for now. OK?", "I'm parking it.", 'Parking it. OK?', 'Should I leave the portal as it is?',
+  'I recommend against deploying.', 'Should I ask Ben first?', 'Should I test it first?', 'Should I revoke your approval?', 'Have you changed your mind?', 'Shall I not deploy?', 'It should stay parked.', 'Should I leave w5?', 'I will drop it.',
+  'I will deploy it in 3 hours.', `Should I deploy ${'x '.repeat(6000)}?`,
 ];
 const NOT_HOLD_ASKED = [
   'Should the map be blue?', 'Should I go ahead?', 'Should I deploy it now?', 'Should I start w9 now?', 'Shall I make w9 urgent?', 'Should I leave a note on w9?', 'Should I keep you posted?', 'Should I keep an eye on it?',
@@ -774,6 +777,8 @@ const NOT_HOLD_ASKED = [
   'Did Ben test it on Monday?', 'Did Ben park w9?', 'Is w9 still paused?', 'Is Ben still waiting for the map?', 'Has the freeze in the map been fixed?', 'Want a picture of the car park map?', 'Was the deploy held on Monday?',
   'I will deploy it now. If it fails, I can roll it back.', 'I will leave a note on w9.', 'I will keep you posted.', 'w5 is waiting for your approval.', 'I will tell you once it is live.', 'The portal went live on Monday.',
   'I will show you the new map on Monday.', 'I will look at the crash that Ben reported on Friday.', 'I will wait until the ops worker is free, then deploy.', 'I found the freeze in the map and fixed it.',
+  'The ops worker is busy with another job. I will deploy it in 10 minutes.', "Sent to the ops worker. I'll check the deploy in 10 minutes.", "Deploying now. I won't restart anything else.", "I'll deploy it now, so Ben can test it on Monday.",
+  'Should I keep it in the changelog?', 'I am waiting for the clip from Ben.', 'It is waiting for your approval, is that ok?', 'The playtest is on Monday and it is long.',
 ];
 
 test('w11806: a yes to any wording of "should I hold it?" is a no to the action; a yes to an ordinary message is not', () => {
@@ -796,7 +801,8 @@ test('w11806: on a real transcript, a thumbs up or a typed yes takes the card an
 
 test('w11806: "park it" in their own words does what "hold it" does; ordinary words do not', (t) => {
   const click = (s: string) => unsays(s, 'w7', 'Which project is it?');
-  for (const s of ['Hold it', 'Park it', 'Shelve it', 'Put it off', 'Put it off until Monday', 'Defer it', 'Suspend it', 'Call it off', 'Push it to Monday', 'Let it sit', 'Postpone it']) {
+  for (const s of ['Hold it', 'Park it', 'Shelve it', 'Put it off', 'Put it off until Monday', 'Defer it', 'Suspend it', 'Call it off', 'Push it to Monday', 'Let it sit', 'Postpone it', "I'm parking it", 'Put it on ice', 'I revoke my yes', 'I withdraw my approval', 'Disregard my last answer']) {
+    // In the same chat any unclear words did so before; this keeps it.
     assert.equal(standsAfter(t, 'deploy', (x) => void x.says(s)), false, `typed: ${s}`);
     assert.equal(cardRevokes('', s, DEPLOY), true, `other chat: ${s}`);
     assert.equal(cardRevokes('Go on anyway?', s, DEPLOY), true, `card: ${s}`);
@@ -808,11 +814,13 @@ test('w11806: "park it" in their own words does what "hold it" does; ordinary wo
     assert.equal(click(s), true, `after a click: ${s}`);
     assert.equal(cardRevokes('What about the map colours of w9?', s, DEPLOY), false, `another card: ${s}`);
   }
-  for (const s of ['The map is slow', 'Make w9 urgent', 'Park w9', 'Shelve w9 for the moment', 'Put w9 off', 'Move w9 to the top', 'Drop the old column', 'Leave a note on w9', 'Ben tested the map on Monday', 'What is w9 waiting for?', 'I am waiting for Ben', 'Keep me posted', 'The car park map is nice', 'Nice work', 'Yes']) {
+  for (const s of ['The map is slow', 'Make w9 urgent', 'Park w9', 'Shelve w9 for the moment', 'Put w9 off', 'Move w9 to the top', 'Drop the old column', 'Leave a note on w9', 'Ben tested the map on Monday', 'What is w9 waiting for?', 'I am waiting for Ben', 'Keep me posted', 'The car park map is nice', 'Nice work', 'Yes', 'Keep it short', 'Send me the list next week', 'Monday is a holiday']) {
     assert.equal(cardRevokes('', s, DEPLOY), false, `other chat: ${s}`);
     assert.equal(click(s), false, `after a click: ${s}`);
   }
   for (const s of ['Park w9', 'Shelve w9 for the moment', 'Make w9 urgent']) assert.equal(standsAfter(t, 'deploy', (x) => void x.says(s)), true, `typed: ${s}`);
+  // The one change to `revokes`: a hold of something else that also names another request.
+  assert.equal(revokes('Put the map off, w9 is more urgent', DEPLOY), true);
   assert.equal(revokes('Park w5', need('approve', 'w5')), true);
   assert.equal(cardRevokes('', 'Shelve w5', need('approve', 'w5')), true);
 });

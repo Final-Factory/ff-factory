@@ -189,16 +189,18 @@ export function cardCovers(ask: Card, said: string, need: GateNeed): boolean {
 /** Words that take something back, or put it off. */
 const TAKES_BACK = /\b(?:no|nope|nah|nein|not|wait|hang\s+on|hold|stop|cancel|abort|undo|revert|never\s?mind|don['’]?t|instead|actually|chang\w+|rethink|think|second\s+thoughts|take\b.*\bback|sorry|oops|hmm+|rather|first|later|tomorrow|tonight|postpone|delay|pause|skip|forget|scratch|misclick|wrong|mistake|leave\s+it|if|unless|until|before|after|once|everything|anything)\b|👎|❌/i;
 /** Whether typed words take something back or put it off, in those words or the ones a question to hold is read by (w11806). */
-export const takesBack = (s: string): boolean => TAKES_BACK.test(s) || putsOff(s);
+export const takesBack = (s: string): boolean => TAKES_BACK.test(s) || TAKES_ANSWER.test(s) || putsOff(s);
 /** A sentence that offers to do it without asking, except to wait only until the ops worker is free. */
 const OFFERS = /\b(?:i(?:['’]ll| will| would| can| could)|let me|then i|say yes)\b/i;
 /** A wait for the ops worker to be free and for nothing else. */
 const OPS_FREE = /\b(?:wait|hold)\b[^.,;:]{0,30}\b(?:until|till)\s+(?:the ops worker (?:is|has) (?:free|done|finished)|it is free)(?=\W*(?:$|(?:and )?then (?:i(?:['’]ll| will) )?(?:deploy|start|send|do|run|put)\b))/i;
+/** Words that take back the answer itself, wherever they are said. */
+const TAKES_ANSWER = /\b(?:revoke|rescind|retract|withdraw|disregard|cancel)\s+(?:my|the|that|this)\s+(?:(?:last|previous|earlier)\s+)?(?:yes|ok|okay|answer|approval|click|go-ahead)\b/i;
 /** An answer that takes the person's last answer back. */
 export const TAKES_WHOLE = /\btake\b.*\bback\b|\b(?:undo|forget|scratch|ignore)\b/i;
 /** Whether `said` is a yes to a message or card that asks whether to hold something back. */
 export function holdsBack(asked: string, said: string): boolean {
-  if (TAKES_WHOLE.test(said)) return true;
+  if (TAKES_WHOLE.test(said) || TAKES_ANSWER.test(said)) return true;
   const first = tokensOf(typedOf(said).replace(/👍\p{Emoji_Modifier}?|✅/gu, ' yes '))[0] ?? '';
   if (!YES.has(first) && !YES_PHRASE.test(typedOf(said)) && !PRAISE.test(typedOf(said))) return false;
   return asksToHold(asked) || asked.split(/(?<=[.!?])[*_)"'”’`]*\s+|\n/).some((x) => x.includes('?') ? HOLDS_BACK.test(x) : OFFERS.test(x) && HOLDS_BACK.test(x.replace(OPS_FREE, '')));
@@ -258,7 +260,7 @@ export function cardRevokes(asked: string, answer: string, need: GateNeed, given
   if (gives && needKey(gives) === needKey(need)) return false;
   // "portal" alone is what half of all cards are about.
   if (takesBack(answer) && POINTS.test(asked.split('\n')[0]!)) return true;
-  return STOPS.test(answer) || setsAside(answer) || could.some((c) => needKey(c) === needKey(need)) || touches(`${asked}\n${answer}`, need) || shares(`${asked}\n${answer}`, need, given, ['porta']);
+  return TAKES_ANSWER.test(answer) || STOPS.test(answer) || setsAside(answer) || could.some((c) => needKey(c) === needKey(need)) || touches(`${asked}\n${answer}`, need) || shares(`${asked}\n${answer}`, need, given, ['porta']);
 }
 
 /** Whether words written after a click on a card that asked `asked` for request `id` may take that click back. */

@@ -295,9 +295,10 @@ function askedIn(text: string): string[] {
 // verb with other everyday meanings counts only with the action, a request or a word that points at it right behind it.
 
 const ACT_NOUN = "(?:the|this|that|your|today['’]s)\\s+(?:[\\w-]+\\s+){0,2}?(?:(?:re-?)?(?:deploy(?:ment)?|start)|release|roll-?out|launch|job|build|approval|answer|yes|go-ahead)";
-const POINTED = `(?:(?:all|both)\\s+(?:of\\s+)?)?(?:it|this|that|them|these|those|everything|${ACT_NOUN})\\b(?!\\s+(?:up\\s+to\\s+date|posted|informed)\\b)`;
+const POINTED = `(?:(?:all|both)\\s+(?:of\\s+)?)?(?:it|this|that|them|these|those|everything|${ACT_NOUN})\\b(?!\\s+(?:up\\s+to\\s+date|posted|informed|short|brief|simple|clear|coming|in\\s+(?:the\\s+)?(?:changelog|notes?|list|docs?))\\b)`;
+const TAKES_AWAY = 'revok(?:e|ing)|rescind(?:ing)?|disregard(?:ing)?|ditch(?:ing)?';
 const objectOf = (thing: string) =>
-  `(?:${GIVE_UP}|${LEAVES}|${PUTS_AWAY}|${TURN_DOWN})\\s+${thing}|(?:tak(?:e|ing)|send(?:ing)?|turn(?:ing)?)\\s+${thing}\\s+(?:back|out|off|down)\\b|giv(?:e|ing)\\s+${thing}\\s+(?:another|more|some|a)\\s+(?:\\w+\\s+)?(?:time|while|minutes?|hours?|days?|weeks?)\\b`;
+  `(?:${GIVE_UP}|${LEAVES}|${PUTS_AWAY}|${TURN_DOWN}|${TAKES_AWAY})\\s+${thing}|(?:tak(?:e|ing)|send(?:ing)?|turn(?:ing)?)\\s+${thing}\\s+(?:back|out|off|down)\\b|giv(?:e|ing)\\s+${thing}\\s+(?:another|more|some|a)\\s+(?:\\w+\\s+)?(?:time|while|minutes?|hours?|days?|weeks?)\\b`;
 /** "The freeze", "a delay": a thing, no order. */
 const NO_NOUN = "(?<!\\b(?:the|an?|your|my|its|any|no|car|theme)\\s)";
 /** Verbs in the form of an order: "I am waiting for Ben" puts nothing off. */
@@ -305,7 +306,13 @@ const ORDER = '(?!\\w+ing\\b)';
 const WILLING = `(?:${OFFER}|want|prefer|rather|mind|ok|okay|fine|happy|sense)`;
 const ASIDE = re(`${NO_NOUN}\\b${ORDER}(?:${SETS_ASIDE})\\b`);
 const ASIDE_OBJECT = re(`\\b(?:${objectOf(`(?:${POINTED}|w\\d+\\b)`)})`);
-const ASIDE_WILLING = re(`\\b${WILLING}\\b.*(?:${NO_NOUN}\\b(?:${SETS_ASIDE})|\\b(?:${PAST}))\\b`);
+const ASIDE_PAST = `${PAST}|called\\s+off|frozen|declined|rejected|refused|scrapped|killed|binned|ditched|revoked|reversed|pulled|rescheduled|rolled\\s+back|(?:pushed|moved)\\s+(?:back|to\\s+(?:next|later|tomorrow|\\w+day))|(?:put|kept)\\s+on\\s+ice`;
+const ASIDE_WILLING = re(`\\b${WILLING}\\b.*(?:${NO_NOUN}\\b(?:${SETS_ASIDE})|\\b(?:${ASIDE_PAST}))\\b`);
+const ASIDE_PASSIVE = re(`\\b(?:shall|should|may|can|could|must|let|better|best)\\b(?!['’]t)[^,;.?!]{0,60}\\b(?:be|stay|remain|get)\\s+(?:${ASIDE_PAST})\\b`);
+/** "I'm parking it", "Parking it. OK?": told as going on, not "I am waiting for Ben's clip". */
+const ASIDE_NOW = re(`(?:^\\W*|\\b(?:i['’]m|i\\s+am|we['’]re|we\\s+are)\\s+(?:(?:now|just|still)\\s+)?)(?=\\w+ing\\b)(?!waiting\\s+(?:for|on)\\b)(?:${SETS_ASIDE}|${objectOf(`(?:${POINTED}|w\\d+\\b)`)})\\b`);
+/** Other ways to say no to it: left as it is, advised against, something else first, the answer itself in doubt. */
+const ASIDE_ELSE = re(`\\b(?:leav(?:e|ing)|keep(?:ing)?)\\s+[^,;?!]{1,60}\\bas(?:\\s+(?:it|they)\\s+(?:is|are)|-is|\\s+is)\\b|\\b(?:advise|recommend|decide|vote)\\s+against\\b|\\b${OFFER}\\b.*\\b(?:ask|check|test|try|verify|confirm|fix|finish|look)\\b[^,;]*\\bfirst\\b|\\bchanged?\\s+your\\s+mind\\b`);
 const ASIDE_LEAD = asksTo(`${SETS_ASIDE}|${BACKS_OUT}|${objectOf(`(?:${POINTED}|w\\d+\\b)`)}`);
 /** Asks what was, or who and why: a yes to it decides nothing. */
 const ASKS_WHAT_WAS = re(`^(?:did|was|were|has|had|who|why)\\b(?!\\s+(?:you|we|i)\\b)(?!.*\\b${OFFER}\\b)`);
@@ -314,13 +321,19 @@ const ASKS_WHAT_WAS = re(`^(?:did|was|were|has|had|who|why)\\b(?!\\s+(?:you|we|i
 const AN_OFFER = re(`\\b${OFFER}\\b`);
 const ON_THE_ACT = /\b(?:it|this|them|these|those)\b|\bthat\b(?!\s+[a-z])|\b(?:do|start|send|run) that\b|\b(?:re-?)?(?:deploy|start)|\brelease\b|\bapprov|\bclos(?:e|ing)\b/i;
 
+/** What a statement says beside when it acts: a few minutes, what others do later, what it leaves alone. */
+const NO_DELAY = /\bin\s+(?:\d+|an?|one|two|three|a\s+few|a\s+couple\s+of|some)\s+minutes?\b|,?\s+so\s+(?:that\s+)?(?!i\b|we\b)[^,;]*|\b(?:i|we)\s+(?:won['’]?t|will\s+not)\s+[^,;]*\b(?:anything|any|nothing)\s+(?:else|other)\b/gi;
+/** Longer than any sentence people write: not read, and taken for a hold. */
+const SENTENCE_CHARS = 10_000;
+
 /** Whether a message asks or offers, in any sentence, to hold something back, put it off or give it up, so that a yes to it is a no. */
 export function asksToHold(text: string): boolean {
   return askedIn(text).some((x) => {
+    if (x.length > SENTENCE_CHARS) return true;
     const s = x.replace(NOT_LATER, ' ').replace(WAITS_FOR_YOU, ' ');
-    if (s.includes('?')) return !ASKS_WHAT_WAS.test(s) && (ASIDE.test(s) || ASIDE_OBJECT.test(s) || ASIDE_WILLING.test(s) || ASIDE_LEAD.test(s) || LEAD_PASSIVE.test(s) || LEAD_NOT.test(s) || ON_A_DAY.test(s));
-    const rest = harmless(s);
-    return ASIDE_LEAD.test(rest) || LEAD_PASSIVE.test(rest) || (ON_THE_ACT.test(rest) && (LEAD_NOT.test(rest) || (ON_A_DAY.test(rest) && AN_OFFER.test(rest))));
+    if (s.includes('?')) return !ASKS_WHAT_WAS.test(s) && [ASIDE, ASIDE_OBJECT, ASIDE_WILLING, ASIDE_LEAD, ASIDE_PASSIVE, ASIDE_NOW, ASIDE_ELSE, LEAD_NOT, ON_A_DAY].some((p) => p.test(s));
+    const rest = harmless(s).replace(NO_DELAY, ' ');
+    return [ASIDE_LEAD, ASIDE_PASSIVE, ASIDE_NOW, ASIDE_ELSE].some((p) => p.test(rest)) || (ON_THE_ACT.test(rest) && (LEAD_NOT.test(rest) || (ON_A_DAY.test(rest) && AN_OFFER.test(rest))));
   });
 }
 
@@ -329,10 +342,11 @@ const NAMED_DAY = `(?:${WEEKDAY}|next\\s+(?:week|month|sprint)|(?:the\\s+|this\\
 /** Their own order to put off what the message names or points at; one that names just another request ("park w9") is about that. */
 const SAYS_ASIDE = re(`${NO_NOUN}\\b${ORDER}(?:${SETS_ASIDE.replaceAll("[\\w'’-]+\\s+", NOT_W)})\\b(?!\\s+(?:off\\s+)?(?:on\\s+|with\\s+)?w\\d)`);
 const SAYS_OBJECT = re(`\\b${ORDER}(?:${objectOf(POINTED)})`);
-const SAYS_DAY = re(`^\\W*(?:(?:ok(?:ay)?|yes|please|maybe|better|but|only|not\\s+(?:before|until))[\\s,]+)*(?:(?:on|over|at)\\s+)?${NAMED_DAY}\\b|\\b(?:do|put|push|move|make|deploy|restart|start|ship|send|run|leave)\\s+(?:${NOT_W}){0,4}?(?:(?:on|to|for|at|over|by)\\s+)?${NAMED_DAY}\\b`);
+const SAYS_DAY = re(`^\\W*(?:(?:ok(?:ay)?|yes|please|maybe|better|but|only|not\\s+(?:before|until))[\\s,]+)*(?:(?:on|over|at)\\s+)?${NAMED_DAY}\\b(?!\\s+(?:is\\s+an?|was)\\b)|\\b(?:do|put|push|move|make|deploy|restart|start|ship|send(?!\\s+(?:me|us)\\b)|run|leave)\\s+(?:${NOT_W}){0,4}?(?:(?:on|to|for|at|over|by)\\s+)?${NAMED_DAY}\\b`);
 
+const SAYS_NOW = re(`\\b(?:i['’]m|i\\s+am|we['’]re|we\\s+are)\\s+(?=\\w+ing\\b)(?!waiting\\s+(?:for|on)\\b)(?:${SETS_ASIDE.replaceAll("[\\w'’-]+\\s+", NOT_W)})\\b(?!\\s+(?:off\\s+)?(?:on\\s+|with\\s+)?w\\d)|\\bput\\s+(?:${NOT_W}){1,4}on\\s+ice\\b`);
 /** Whether typed words put off, whatever they are about ("shelve it", "put it off"). */
-export const setsAside = (said: string): boolean => SAYS_ASIDE.test(said);
+export const setsAside = (said: string): boolean => SAYS_ASIDE.test(said) || SAYS_NOW.test(said);
 /** The same, and "drop it", "leave it", "do it on Monday": about what they answer, so for a reader that knows what that is. */
 export const putsOff = (said: string): boolean => setsAside(said) || SAYS_OBJECT.test(said) || SAYS_DAY.test(said);
 
