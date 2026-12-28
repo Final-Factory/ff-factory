@@ -1,3 +1,6 @@
+// First, before `quiet` and the like copy the environment: a worker's shell sets GIT_SSH_COMMAND, which beats the planted
+// core.sshCommand, so without this the control below ran no plant when the file was run without `npm test` (w11758).
+import '../scripts/testEnv.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';

@@ -382,7 +382,18 @@ export async function memoryOf(platform: UnityPlatform, pids: number[]): Promise
   return new Map([...r.stdout.matchAll(/^\s*(\d+)\s+(\d+)(?:\s+(\d+))?\s*$/gm)].map((m) => [Number(m[1]), `${mb(m[2]!)} MB in RAM${m[3] ? ` (${mb(m[3])} MB private)` : ''}`]));
 }
 
-export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Promise<Map<number, string>> {
+/** What endGits reads of a process right before it signals it, off Windows. */
+export interface EndReads {
+  /** Its command line; empty when it is gone or not readable. */
+  command: (pid: number) => Promise<string>;
+  inspect: (pids: number[]) => Promise<ProcFacts[]>;
+}
+export const endReads = (platform: UnityPlatform): EndReads => ({
+  command: async (pid) => (await run('ps', ['-ww', '-o', 'command=', '-p', String(Math.trunc(pid))], { timeoutMs: 15_000 })).stdout,
+  inspect: (pids) => inspectProcs(platform, pids),
+});
+
+export async function endGits(platform: UnityPlatform, gits: AbandonedGit[], read: EndReads = endReads(platform)): Promise<Map<number, string>> {
   const out = new Map<number, string>();
   if (platform === 'win32') {
     const r = await run('powershell.exe', LIST_ARGS, { timeoutMs: 60_000, env: { ...process.env, FF_END_LIST: gits.map((g) => `${Math.trunc(g.pid)}:${Math.trunc(g.startedAt)}`).join(',') } });
@@ -392,13 +403,13 @@ export async function endGits(platform: UnityPlatform, gits: AbandonedGit[]): Pr
   }
   const words = (s: string): string => s.replace(/\s+/g, ' ').trim();
   for (const g of gits) {
-    const now = await run('ps', ['-ww', '-o', 'command=', '-p', String(Math.trunc(g.pid))], { timeoutMs: 15_000 });
-    if (words(now.stdout) !== words(g.cmd)) {
-      out.set(g.pid, words(now.stdout) ? 'kept: another process has its pid now' : 'gone already, or not readable');
+    const now = words(await read.command(g.pid));
+    if (now !== words(g.cmd)) {
+      out.set(g.pid, now ? 'kept: another process has its pid now' : 'gone already, or not readable');
       continue;
     }
     // ps counts whole seconds, one way or the other at each of the two reads.
-    const born = (await inspectProcs(platform, [g.pid]))[0]?.startedAt;
+    const born = (await read.inspect([g.pid]))[0]?.startedAt;
     if (typeof born !== 'number' || Math.abs(born - g.startedAt) > 3_000) {
       out.set(g.pid, 'kept: another process has its pid now, or its start could not be read');
       continue;
