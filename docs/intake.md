@@ -1063,6 +1063,63 @@ shouldn't assume silence means a successful (or failed) run." The Windows tasks 
   status, counts, cause and requests (`summary().nightly.nights`, kept in `intake.json`, 60 nights); `list_work` with
   `source: "nightly"` lists the run requests with the regressions.
 
+## The nightly Steam lobby test
+
+**Off, and nothing can start it yet** (w11661; report r461). lothsahn, 2026-12-28: "Can you have the portal orchestrate
+starting two workers so we don't have workers talking to each other?" The night's scenario `MP-W3087-steam-lobby-pair`
+needs two computers with two Steam accounts, and the nightly worker may not reach BEAST (`workerSsh` stays `"refuse"`).
+So FF Factory runs it itself, after the night's report (`server/steamPair.ts`): the host on LothDesktop, the client on
+BEAST, both names fixed in the code. No worker reaches another worker or another computer.
+
+1. The night's report names the Windows player it built: `steamPair: { "player": "att_..." }`, a `publish_attachment`
+   player of the night's own commit. Without it the test is skipped ("the night has no finished build"). The night's
+   worker publishes it while the battery plays: `nightly_worker.sh check <date>` prints a `next: publish tonight's
+   player` line, the worker calls `publish_attachment` with the night's full commit as `player`, and
+   `nightly_worker.sh player <date> <att id>` records the id for the report (FinalFactory #4991). A refused publish
+   goes in the worker's report and never fails the night.
+2. Once a minute FF Factory looks for a free sandbox on both computers, with the checks every pair run gets (online, not
+   paused, room, two different Steam accounts signed in). It waits up to 3 hours and never pushes other work aside.
+3. It files one request (`pair.portalRun`) and starts both workers together, or neither. Each gets a fixed brief from
+   the code. Only the commit, a random lobby tag and FF Factory's own ids go into it.
+4. Each worker calls `steam_test` with `ready`. When both have, FF Factory says "go" to both. Not ready in 20 minutes: it
+   did not run.
+5. Each worker calls `steam_test` with one outcome of a fixed list, and the ids of its checksum file and log. FF Factory
+   reads both checksum files and compares them heartbeat by heartbeat. No answer 35 minutes after the go ends it.
+
+`message_pair`, `start_agent` and the pair-run retries refuse a `portalRun` request, so nobody else starts, joins or repeats it.
+
+| Result | When |
+|---|---|
+| Passed | both sides clean, and 960 or more heartbeats compared with no difference |
+| Failed | a checksum difference, a desync, or a client that could not join while the host's lobby was up and Steam was connected on both |
+| Skipped | switched off, only watching, no finished build, or no room, a computer offline or paused, or Steam out for 3 hours |
+| Did not run | a worker did not start or get ready, Steam out on a side, or FF Factory restarted before the go |
+| Did not finish | no result, a player that died or ran out of time, unreadable or too few checksums, or switched off or closed while it ran |
+
+Only "Failed" is filed, like a failing scenario of the night (with `intake.nightly.enabled` off the nightly's person is
+told instead). The others never count as a pass or as a bug of the game. Nothing is repeated the same night. After 3
+nights in a row with no pass and no fail the nightly's person is told once. The state shows in the nights list of the
+Intake tab and on the run request's log.
+
+**The lobby's password** is random for each test. It is kept in the portal's memory only and given to the two workers in
+their launch environment (`FF_STEAM_PAIR_PASSWORD`), like the night's key. It is in no brief, request, report or file,
+and it is masked in transcripts and logs by value, by the variable's name and by its shape (`ffsp_...`). A restart
+before the go loses it, so that night's test does not run.
+
+**The switch**: `intake.nightly.steamPair`, `"off"` (default), `"warn"` (only records when and where it would have
+started) or `"on"`. Only an owner sets it, with `set_app_config`; it is live. Back to `"off"` ends a running test within a
+minute and stops its workers. Before `"on"`: the game repo's part (`steam_pair_leg.py`, the lobby tag and the
+report's player id), Steam signed in on LothDesktop, and lothsahn's yes with the measured cost of a night.
+
+Still to prove or to tell lothsahn before that yes (from FinalFactory's w100249, 2026-12-28):
+
+- One live run must show that a fenced FF1 player can host a Steam lobby and another can join it. So far a fenced FF1
+  player has only been seen to connect to Steam (LothDesktop, 2026-11-23).
+- The lobby is public with a password, so it may show in the game's lobby list, and friends of the two Steam accounts
+  would probably see them playing (from the code and how Steam works, not observed).
+- The night's build takes about 3.5 minutes longer (an estimate, to be measured).
+- Which Steam account BEAST uses is unchecked.
+
 ## The nightly merge review
 
 Lothsahn, 2026-10-10 (w905): "We had a thing where we wanted this to be a standard job sent to a worker on LothDesktop

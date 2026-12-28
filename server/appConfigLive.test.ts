@@ -118,6 +118,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'intake.nightly.run': { enabled: true },
   'intake.nightly.review': { enabled: true },
   'intake.nightly.autoApprove': { enabled: true, maxPerDay: 2 },
+  'intake.nightly.steamPair': 'warn',
   'masterBatch.enabled': true,
   'masterBatch.autoApprove': { enabled: true, maxPerDay: 2 },
   gameReview: { 'Final-Factory/FinalFactory': { mode: 'on', exempt: { desync: false } } },

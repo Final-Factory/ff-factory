@@ -366,6 +366,13 @@ export const CATALOG = {
   message_pair: {
     text: z.string().min(1).max(4000).describe('What the other legs need to know: "host listens at 100.74.97.12:7890 on commit 1a2b3c4", "client joined at heartbeat 812", "my leg failed: <why>".'),
   },
+  /** w11661: a side of the nightly Steam lobby test says it is ready, or how it ended (server/steamPair.ts). */
+  steam_test: {
+    state: z.enum(['ready', 'result']).describe('ready: prepared, waiting for the go. result: how your side ended (once).'),
+    outcome: z.enum(['clean', 'steam-not-connected', 'build-failed', 'lobby-not-created', 'lobby-not-found', 'lobby-not-joined', 'no-client', 'desync', 'player-died', 'timed-out', 'stopped']).optional().describe('With result: the outcome the script printed.'),
+    checksums: z.string().max(60).optional().describe('With result: the checksum file, published with publish_attachment ("att_...").'),
+    log: z.string().max(60).optional().describe('With result: the log, published the same way.'),
+  },
   /** docs/orchestrators.md, "Waiting, Queued, Blocked" (w691): the worker says only a person can move it on. */
   waiting_on_person: {
     withdraw: z.string().min(1).max(300).optional().describe('Only to take back your own open question, because you no longer need the answer: the reason in one plain line (what settled it). Fill who as on the question, and what with the exact words of the question: only that one closes. Never because the person is slow.'),

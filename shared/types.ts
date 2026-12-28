@@ -2943,6 +2943,8 @@ export interface PairPlayer {
 }
 
 export interface WorkPair {
+  /** w11661: FF Factory runs this one itself (server/steamPair.ts): only it starts the legs, and they never talk to each other. */
+  portalRun?: true;
   /** Computers at once, one worker on each (1 to PAIR_MAX_LEGS; 1: one computer runs host and client side by side). */
   legs: number;
   /** The request whose worker asked for it with request_pair, and that worker: Blocked on this one's report meanwhile. */
@@ -4563,6 +4565,35 @@ export interface NightlyNight {
   keyGivenAt?: string;
   /** w11425: whether FF Factory posted this night's TL;DR to #dev-chat as Max. */
   devChatPosted?: boolean;
+  /** w11661: the night's Steam lobby test between two computers, which FF Factory runs itself (server/steamPair.ts). */
+  steamPair?: NightSteamPair;
+}
+
+export type SteamPairSide = 'host' | 'client';
+/** How one side of the Steam lobby test ended, as its script says it: fixed words, no free text. */
+export type SteamPairOutcome = 'clean' | 'steam-not-connected' | 'build-failed' | 'lobby-not-created' | 'lobby-not-found' | 'lobby-not-joined' | 'no-client' | 'desync' | 'player-died' | 'timed-out' | 'stopped';
+
+/** One night's Steam lobby test (w11661). The lobby's password is never in it. */
+export interface NightSteamPair {
+  /** intake.nightly.steamPair as it was: warn only says when it would have started. */
+  mode: 'off' | 'warn' | 'on';
+  /** Only passed and failed are an answer about the game; skipped, did-not-run and did-not-finish never count as either. */
+  state: 'waiting' | 'starting' | 'preparing' | 'running' | 'skipped' | 'did-not-run' | 'did-not-finish' | 'failed' | 'passed';
+  reason?: string;
+  since: string;
+  /** The night's packed Windows player (an attachment id). */
+  player?: string;
+  /** The random tag the client finds the lobby by; no secret. */
+  tag?: string;
+  workId?: string;
+  sessions?: Record<SteamPairSide, string>;
+  startedAt?: string;
+  ready?: SteamPairSide[];
+  goAt?: string;
+  results?: Partial<Record<SteamPairSide, { outcome: SteamPairOutcome; at: string; checksums?: string; log?: string }>>;
+  /** Heartbeats both sides reported, compared. */
+  shared?: number;
+  endedAt?: string;
 }
 
 /** One file of an FFBox diagnosis (w361): a report's zip or manifest (by report id) or the diagnosis summary (by conversation). */

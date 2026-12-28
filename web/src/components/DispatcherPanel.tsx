@@ -660,6 +660,7 @@ function IntakeTab({ app, intake: s, work, live, now }: { app: AppState; intake:
                   {x.sha ? ` (master ${x.sha.slice(0, 9)})` : ''}
                   {x.workId ? ` run ${x.workId}` : ''}
                   {x.work?.length ? `; filed on ${x.work.join(', ')}` : ''}
+                  {x.steamPair ? `; Steam lobby test: ${x.steamPair.state.replaceAll('-', ' ')}${x.steamPair.reason ? ` (${x.steamPair.reason})` : ''}${x.steamPair.workId ? ` ${x.steamPair.workId}` : ''}` : ''}
                 </span>
               </li>
             ))}

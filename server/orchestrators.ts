@@ -9803,7 +9803,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * (not under way, or re-queued PAIR_REQUEUE_MAX times already: then its log says so once, and it stays for a person).
    */
   requeuePair(p: WorkItem, why: string, avoid: readonly string[] = []): string | undefined {
-    if (!livePair(p)) return undefined;
+    // w11661: FF Factory's own run ends as "did not finish" and is never started again the same night.
+    if (!livePair(p) || p.pair!.portalRun) return undefined;
     const pair = p.pair!;
     const count = (pair.requeued?.count ?? 0) + 1;
     if (count > PAIR_REQUEUE_MAX) {
@@ -10486,6 +10487,55 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.raiseBlockers({ ping: false });
     this.gatherForDispatcher(w.requestedBy, requestNotice(p, this.blockingOverlaps(p)));
     return p;
+  }
+
+  /**
+   * w11661: the request of the nightly Steam lobby test, which server/steamPair.ts starts at once: billed to the system
+   * payer, told to no dispatcher (nobody else may start it, Agents.startPairLegs), and closed by steamPairClosed.
+   */
+  fileSteamPair(x: { night: string; player: PairPlayer; steam: string; relatedTo?: string }): WorkItem {
+    const now = this.now().toISOString();
+    const commit = x.player.key.slice(0, 40);
+    const pair: WorkPair = { legs: 2, legsSaid: true, portalRun: true, steam: x.steam, noMenus: 'its script starts the game by launch arguments', commit, player: x.player };
+    const title = `Nightly Steam lobby test ${x.night} on ${commit.slice(0, 9)}`;
+    const payer = this.d.identity.systemPayer();
+    const w: WorkItem = {
+      id: this.store.takeWorkId(),
+      title,
+      brief: `The night of ${x.night}'s Steam lobby test between two computers, run by FF Factory itself (docs/intake.md, "The nightly Steam lobby test"). It starts both workers, says when to go, compares their results and closes this request: nobody else starts, retries or messages its workers.`,
+      constraints: pairText(pair),
+      priority: 'normal',
+      relatedIds: x.relatedTo ? [x.relatedTo] : [],
+      keys: textKeys(title, this.knownBranches()),
+      requestedBy: payer,
+      requesters: [payer],
+      humanAsked: false,
+      status: 'new',
+      createdAt: now,
+      updatedAt: now,
+      sessionIds: [],
+      needs: 'game',
+      pair,
+      overlaps: [],
+      asks: 0,
+      log: [],
+    };
+    this.stamp(w, 'filed by FF Factory for the nightly Steam lobby test (w11661)');
+    this.store.putWork(w);
+    return w;
+  }
+
+  /** w11661: FF Factory's own Steam lobby test ended; `ran`: with a pass or a fail. */
+  steamPairClosed(id: string, outcome: string, ran: boolean): void {
+    const w = this.store.work.get(id);
+    if (!w || !isOpen(w)) return;
+    settleByHand(w);
+    w.status = 'done';
+    w.stalled = undefined;
+    w.outcome = outcome;
+    if (!ran) w.pair = { ...w.pair!, didNotRun: true };
+    this.stamp(w, `closed by FF Factory, which ran it: ${outcome}`);
+    this.store.putWork(w);
   }
 
   /** A pair run's legs started together (w1945, start_agent with pair_sandboxes), leg 1 (the host) first: recorded on it. */
@@ -12218,7 +12268,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   private tellLegsRunOver(w: WorkItem, host: string, others: readonly string[]) {
     const legs = w.pair?.started?.legs;
-    if (!legs || legs[0]?.session !== host) return;
+    if (!legs || legs[0]?.session !== host || w.pair!.portalRun) return;
     const after = { ...(w.pair!.afterHost ?? {}) };
     const at = this.now().toISOString();
     const told: string[] = [];
@@ -12242,7 +12292,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   private pairLegLingers(w: WorkItem, sid: string, state: string, fromEnd: boolean): boolean {
     const legs = w.pair?.started?.legs;
-    if (!isOpen(w) || !legs || legs.length < 2) return false;
+    if (!isOpen(w) || !legs || legs.length < 2 || w.pair!.portalRun) return false;
     const host = legs[0].session;
     const done = doneOf(w);
     const hostDone = done[host];
@@ -12289,7 +12339,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   pairLegsOverdue(id: string): boolean {
     const w = this.store.work.get(id);
     const legs = w?.pair?.started?.legs;
-    if (!w || !isOpen(w) || !legs || legs.length < 2) return false;
+    if (!w || !isOpen(w) || !legs || legs.length < 2 || w.pair!.portalRun) return false;
     const hostDone = doneOf(w)[legs[0].session];
     if (!hostDone || hostDone.leg) return false;
     const now = this.now().getTime();

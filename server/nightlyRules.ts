@@ -68,6 +68,8 @@ export interface NightlyReport {
   counts?: NonNullable<NightlyNight['counts']>;
   /** The portal's run request that started the night ("w901"), when a worker did. */
   request?: string;
+  /** w11661: the night's Windows player, published for the Steam lobby test that FF Factory runs after the report. */
+  steamPair?: { player: string };
 }
 
 const SCENARIO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -192,6 +194,7 @@ export function parseNightlyReport(body: unknown): { report: NightlyReport } | {
       ...(/^w\d{1,7}$/.test(request) ? { request } : {}),
       ...(rel ? { release: rel } : {}),
       ...(markdown ? { markdown } : {}),
+      ...(/^att_[a-z0-9]{6,40}$/.test(str(obj(b.steamPair)?.player, 60)) ? { steamPair: { player: str(obj(b.steamPair)?.player, 60) } } : {}),
       ...(b.recordOnly === true ? { recordOnly: true } : {}),
       ...(rep
         ? {

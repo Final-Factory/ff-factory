@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { redactTokenShapes } from '../shared/secretShapes.ts';
+import { redactTokenShapes, SECRET_ENV } from '../shared/secretShapes.ts';
 import { redactSecrets, redactValue } from './secrets.ts';
 import { redactFileText } from './scrubSecrets.ts';
 
@@ -103,4 +103,10 @@ test('w5526: the data-folder scrub masks the new shapes in a transcript line, JS
   assert.ok(n >= 5, `masked ${n}`);
   for (const [, secret] of POSITIVE) assert.ok(!text.includes(secret), `scrub left ${secret.slice(-4)}`);
   assert.deepEqual(redactValue(event).message.content.includes(JWT), false);
+});
+
+test('w11661: the nightly Steam test\'s lobby password is masked by its shape and by its variable\'s name', () => {
+  const pw = `ffsp_${'aB3-_x9Z'.repeat(3)}`;
+  assert.equal(redactTokenShapes(`joined with ${pw}.`), 'joined with ffsp_[redacted].');
+  assert.match('FF_STEAM_PAIR_PASSWORD', SECRET_ENV);
 });

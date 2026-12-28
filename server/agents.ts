@@ -1,4 +1,6 @@
 import { movedChatBrief } from '../shared/movedChat.ts';
+import { STEAM_PAIR_MACHINES, STEAM_PAIR_SIDES, type SteamPairHost, type SteamPairs } from './steamPair.ts';
+import type { SteamPairSide } from '../shared/types.ts';
 import { DECLARABLE } from './gameReview.ts';
 import { effectivePriority } from '../shared/effectivePriority.ts';
 import { PORTAL_REPO } from '../shared/portalWork.ts';
@@ -473,6 +475,14 @@ const REQUEST_PAIR_TOOL = `Request a multi-machine check (host + clients started
 export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE taking an exclusive bench ticket. Timing classes by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (never a machine that takes no timed runs or no players). On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and bench scripts until you asked; a small or medium one needs no ask. Answers "here" (holds 12 h) or "elsewhere": for Windows player A/B (via "timed_run"), build both players here under shared tickets and call timed_run on the named computer; for anything else timed (via "leg": editor snippet, Performance test, profiler, Mac player), FF Factory files a queued leg on small computers and Blocks your request on its report (commit, push, end turn). Fields: what (one line), brief (branches/commits, save, script, what to report), platform (windows|mac), machine (hardware-pinned machine; lothlaptop: dedicated GPU only), same_machine (only when one A/B side already ran here, with why), via (timed_run|leg), cancel (tr_... id + what reason), status (tr_... id to check queue wait).`;
 
 const MESSAGE_PAIR_TOOL = `For a leg of a pair run: send a message to the other legs' workers (host address/commit, client joined, failure). Resumes a leg that ended its turn; their messages arrive the same way.`;
+
+/** w11661: FF Factory's own start of a pair run: each leg's whole brief, host first, and who has started so far. */
+interface PortalLegs {
+  briefs: readonly [string, string];
+  started: (sessions: string[]) => void;
+}
+
+const STEAM_TEST_TOOL = `Only for the two workers of the nightly Steam lobby test that FF Factory runs: say your side is ready (it answers with a go once both are), or give its outcome, once. No other worker needs it.`;
 
 const BLOCKED_ON_TOOL = `Declare your request waits ONLY for other requests, PRs, reports, deploys, or disk (prs: "owner/repo#123" or URL; requests: ids; reports: request ids whose worker must report "For <your request>:" or DONE; deploys: "portal" or machine id; disk: true; ffu_slot: true; what: one line). Cancels any wake_me and resumes you when all clear. End with "wNNN: still open: blocked on <them>". Never poll with wake_me; not for a person (waiting_on_person) or a timer (wake_me). For CI on your PR, pass head (git rev-parse HEAD) and prs ["ci:owner/repo#n"]: waits for checks to finish (green or red), refuses on conflict or stale head, and frees your sandbox if editor is stopped and work is pushed. After a merged PR waiting only on a portal deploy, pass deploys ["portal"].`;
 
@@ -1878,6 +1888,10 @@ export class Agents {
             machine_cleanup: async (a) => this.workerCleanup(info, m, a.dry_run === true, ffuSlotsAsked(a.ffu_slots)),
             firewall_remove_gone: async () => this.workerRemoveGone(info, m),
             message_pair: async (a) => this.messagePair(info, a),
+            steam_test: async (a) => {
+              if (!this.steamPairs) throw new Error('the nightly Steam lobby test is not wired into this server');
+              return this.steamPairs.report(info.id, a);
+            },
             unity: async (a) => {
               // w8420: no editor starts on a computer that takes no build or test work (a compile, a window).
               const nbU = a.action === 'start' || a.action === 'restart' ? this.editorBarOf(info, m.id, a.action === 'restart' && this.editorUp(m, sb)) : undefined;
@@ -4885,6 +4899,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return githubTokens()?.forMachine(machineId, this.githubUserOf(sessionId) ?? this.store.sessions.get(sessionId)?.requestedBy?.userId, what);
   }
 
+  /** Set by server/index.ts: the nightly Steam lobby test (w11661), for its workers' password and their steam_test answers. */
+  steamPairs?: Pick<SteamPairs, 'env' | 'report'>;
   /** Set by server/index.ts: the night's key for a worker of the nightly run (IntakeManager.nightlyRunEnv). */
   nightlyKeyFor?: (workIds: readonly string[], portalUrl: string) => Record<string, string> | undefined;
   /** Set by server/index.ts: a worker's final message, for the nightly merge review's jobs (IntakeManager.onNightlyWorkerTurn, w905). */
@@ -4947,6 +4963,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
    * title names ("w901: ..."), because the first process starts before the request is linked to the session.
    */
   private nightlyRunEnv(info: SessionInfo, m: Machine): Record<string, string> {
+    if (this.steamPairs) {
+      const pw = this.steamPairs.env(this.workIdsOf(info));
+      if (Object.keys(pw).length) return pw;
+    }
     if (!this.nightlyKeyFor) return {};
     const runs = this.workIdsOf(info).filter((id) => this.store.work.get(id)?.source?.kind === 'nightly-run');
     return runs.length ? (this.nightlyKeyFor(runs, m.portalUrl) ?? {}) : {};
@@ -10472,11 +10492,13 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
 
   /**
    * A worker's machine tools: the manifest's worker tools in its order (server/toolManifest.ts), each with its text, its
-   * group as ToolSearch hint and whether it loads in every call (w1163). An older daemon ignores the last two.
+   * group as ToolSearch hint and whether it loads in every call (w1163). An older daemon ignores the last two. A null text
+   * leaves a tool out for this worker.
    */
-  private workerTools(texts: Record<string, string>): NonNullable<LaunchSpec['mcp']>['tools'] {
-    return toolsOf('worker').map((name) => {
+  private workerTools(texts: Record<string, string | null>): NonNullable<LaunchSpec['mcp']>['tools'] {
+    return toolsOf('worker').flatMap((name) => {
       const description = texts[name];
+      if (description === null) return [];
       if (description === undefined) throw new Error(`no description for the worker tool ${name}`);
       return { name: name as CatalogTool, description: branded(description, this.cfg), ...sdkExtras('worker', name) };
     });
@@ -10678,6 +10700,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           machine_cleanup: WORKER_CLEANUP_TOOL,
           firewall_remove_gone: WORKER_REMOVE_GONE_TOOL,
           message_pair: MESSAGE_PAIR_TOOL,
+          // Only the test's two workers get it, so it costs no other worker's context (w8978).
+          steam_test: this.workIdsOf(info).some((id) => this.store.work.get(id)?.pair?.portalRun) ? STEAM_TEST_TOOL : null,
           cancel_wake: "Cancel your own pending wake_me check-in (you have at most one). Use it when you no longer need it: when you go Blocked on other requests (blocked_on cancels it for you), or when what it was for is done. A check-in you leave behind wakes you later for nothing.",
           unity: `This sandbox's own Unity editor (${sb.path}) on this ${platformNoun(m.platform)}. action: status | start | stop | restart | clear_batch. clear_batch: when a start is refused because a \`-batchmode\` build (yours, another worker's, a nightly's) has held a slot for a long time, ask for this check: it ends the sandboxes' batch builds whose owner is gone, or that have made no log or CPU progress for 30 minutes after running an hour, and your own (started by your unity-slot run, or of your sandbox when its run recorded no session) once its log has been silent for 20 minutes, or log and CPU for 10, whatever its age; it removes the stale Temp/UnityLockfile, leaves every other build alone and says why, so do not wait hours for a stuck one. A unity-slot run ends with the shell or task that started it. Restart it whenever it is hung, crashed or misbehaving: stop asks it to quit and kills it (and what it started) after 30 s; force: true kills at once. Starting returns once the process is up; the MCP bridge follows once the project has loaded (poll status until "running"). A start takes one of the machine's Unity slots: it is refused while every Unity process there fills max_unity or other launches wait ahead (the reason says which); a restart keeps its slot. status lists every Unity editor on the machine, who holds a slot and who waits.`,
           build_plan: BUILD_PLAN_DOC,
@@ -10975,40 +10999,15 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return fetchPlayerNote(w.pair?.commit, w.pair?.player, platform ? { platform } : undefined);
   }
 
-  private async startPairLegs(
-    w: WorkItem,
-    a: { sandbox?: string; machine?: string; pair_sandboxes?: string[]; prompt: string; title?: string; model?: string; model_reason?: string; effort?: EffortLevel; permission_mode?: PermissionMode; attachments?: string[]; extra_agent?: boolean; override_gate?: string },
-    from: 'human' | 'orchestrator',
-    requestedBy: Requester,
-    why: string,
-  ): Promise<string> {
-    const small = Agents.smallStart(a.model_reason);
-    const legPerson = this.modelPersonFor(w.id, requestedBy.userId);
-    const legForced = this.workerForcedModel(legPerson, small);
-    const picked = workerModelChoice(this.cfg, a, from, legForced);
+  /**
+   * The legs of pair run `w` in sandboxes `refs`, leg 1 the host, each checked as a single start is and by the pair's own
+   * rules, with nothing started; throws the first problem. Synchronous: startPairLegs and the nightly Steam test's room
+   * (steamPairRoom, w11661) ask the same question.
+   */
+  private checkedPairLegs(w: WorkItem, refs: readonly string[], prompt: string, fitNow: () => string, machine?: string): { ref: string; machine: string; sandbox: string; label: string }[] {
     const crossOs = w.pair?.crossOs;
-    const want = w.pair?.legs;
-    const refs = [a.sandbox, ...(a.pair_sandboxes ?? [])].filter((x): x is string => !!x?.trim());
-    const fitNow = () => {
-      const r = this.roomFacts();
-      const f = roomForWork(r, { ...w, pair: { legs: want ?? 2, ...(crossOs ? { crossOs } : {}), ...(w.pair?.timed ? { timed: true } : {}), ...(w.pair?.steam ? { steam: w.pair.steam } : {}) } });
-      return f.short ? f.short : `computers with room it fits now: ${f.ids.join(', ')}`;
-    };
-    if (!a.pair_sandboxes?.length && (want ?? 2) > 1) throw new Error(`${w.id} is ${pairText(w.pair!)}: start every leg together, sandbox for leg 1 (the host) and pair_sandboxes for the others, each a FREE sandbox on another computer (${fitNow()}). When fewer computers than that have room, queue it (decide_work queue): it is never started one leg at a time.`);
-    if (want && refs.length !== want) throw new Error(`${w.id} is ${pairText(w.pair!)}: give ${want} sandboxes (sandbox and ${want - 1} in pair_sandboxes), not ${refs.length}`);
-    if (refs.length < 1 || refs.length > PAIR_MAX_LEGS) throw new Error(`a pair run has 1 to ${PAIR_MAX_LEGS} legs, one per computer`);
-    if (a.extra_agent) throw new Error('a pair run\'s legs are game work: each goes into a FREE sandbox, never beside another agent (extra_agent)');
-    // w6206: a pair run whose commit GitHub does not have is not started (one filed before the check, or by hand); a published
-    // player's own commit came from a build, and is not asked.
-    const pc = w.pair?.commit?.trim().toLowerCase();
-    const commitWarning = pc && !w.pair?.player?.key.toLowerCase().startsWith(pc) ? await this.pairCommitCheck(pc, (why) => `${w.id}'s ${why}. Nothing was started.`) : undefined;
-    // w6189: a pair run marked pre-w5297 whose commit reads FF_GAME_DATA_DIR (one filed before this check, or by hand) is
-    // decided per commit here too, so start_agent and request_pair agree; a commit that does not, or that cannot be checked,
-    // keeps the refusal below.
-    await this.clearLegacyByCommit(w, 'start_agent');
-    // Every leg checked before any starts.
     const legs = refs.map((ref, i) => {
-      const t = this.target(ref, i ? undefined : a.machine);
+      const t = this.target(ref, i ? undefined : machine);
       if (!t.machineSandbox) throw new Error(`leg ${i + 1} (${ref}) names no sandbox: give "<computer>/<sandbox>"`);
       return { ref, machine: placeId(t.machine), sandbox: t.machineSandbox, label: `${placeId(t.machine)}/${t.machineSandbox}` };
     });
@@ -11036,10 +11035,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       if (noSeat) throw new Error(`${leg}: ${noSeat}. Leave ${w.id} Queued until an agent slot frees there (w11131). Nothing was started.`);
       const reserved = this.reservedProblem(l.machine, w);
       if (reserved) throw new Error(`${leg}: ${reserved} Nothing was started.`);
-      const timedPin = this.timedPinProblem(l.machine, w.pair?.timed ? 'timed' : timedKind(needsTimed(w, a.prompt)));
+      const timedPin = this.timedPinProblem(l.machine, w.pair?.timed ? 'timed' : timedKind(needsTimed(w, prompt)));
       if (timedPin) throw new Error(`${leg}: ${timedPin} Nothing was started.`);
       // w1995: a small computer's last free sandbox goes to the timed work Queued for it, while other computers hold the pair.
-      const timedHold = this.timedHoldProblem(l.machine, w, !!w.pair?.timed || !!timedKind(needsTimed(w, a.prompt)));
+      const timedHold = this.timedHoldProblem(l.machine, w, !!w.pair?.timed || !!timedKind(needsTimed(w, prompt)));
       if (timedHold) throw new Error(`${leg}: ${timedHold} Nothing was started.`);
       // w3530: a computer held for an older pair run of its priority (or a higher one) is that pair's, not a younger pair's.
       const pairHold = this.pairHoldProblem(l.machine, w);
@@ -11082,6 +11081,45 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       }
     }
     if (crossOs && new Set(legs.map((l) => this.store.machines.get(l.machine)?.platform ?? l.machine)).size < 2) throw new Error(`a cross-OS pair run (${crossOs}) needs its legs on two operating systems; ${legs.map((l) => `${l.machine} is ${this.store.machines.get(l.machine)?.platform ?? 'unknown'}`).join(', ')}. Nothing was started.`);
+    return legs;
+  }
+
+  private async startPairLegs(
+    w: WorkItem,
+    a: { sandbox?: string; machine?: string; pair_sandboxes?: string[]; prompt: string; title?: string; model?: string; model_reason?: string; effort?: EffortLevel; permission_mode?: PermissionMode; attachments?: string[]; extra_agent?: boolean; override_gate?: string },
+    from: 'human' | 'orchestrator',
+    requestedBy: Requester,
+    why: string,
+    portal?: PortalLegs,
+  ): Promise<string> {
+    // w11661: FF Factory starts its own test's legs itself; a dispatcher's or a person's start would give them no fixed brief.
+    if (w.pair?.portalRun && !portal) throw new Error(`${w.id} is FF Factory's own Steam lobby test: it starts, runs and closes it itself. Nothing was started.`);
+    const small = Agents.smallStart(a.model_reason);
+    const legPerson = this.modelPersonFor(w.id, requestedBy.userId);
+    const legForced = this.workerForcedModel(legPerson, small);
+    const picked = workerModelChoice(this.cfg, a, from, legForced);
+    const crossOs = w.pair?.crossOs;
+    const want = w.pair?.legs;
+    const refs = [a.sandbox, ...(a.pair_sandboxes ?? [])].filter((x): x is string => !!x?.trim());
+    const fitNow = () => {
+      const r = this.roomFacts();
+      const f = roomForWork(r, { ...w, pair: { legs: want ?? 2, ...(crossOs ? { crossOs } : {}), ...(w.pair?.timed ? { timed: true } : {}), ...(w.pair?.steam ? { steam: w.pair.steam } : {}) } });
+      return f.short ? f.short : `computers with room it fits now: ${f.ids.join(', ')}`;
+    };
+    if (!a.pair_sandboxes?.length && (want ?? 2) > 1) throw new Error(`${w.id} is ${pairText(w.pair!)}: start every leg together, sandbox for leg 1 (the host) and pair_sandboxes for the others, each a FREE sandbox on another computer (${fitNow()}). When fewer computers than that have room, queue it (decide_work queue): it is never started one leg at a time.`);
+    if (want && refs.length !== want) throw new Error(`${w.id} is ${pairText(w.pair!)}: give ${want} sandboxes (sandbox and ${want - 1} in pair_sandboxes), not ${refs.length}`);
+    if (refs.length < 1 || refs.length > PAIR_MAX_LEGS) throw new Error(`a pair run has 1 to ${PAIR_MAX_LEGS} legs, one per computer`);
+    if (a.extra_agent) throw new Error('a pair run\'s legs are game work: each goes into a FREE sandbox, never beside another agent (extra_agent)');
+    // w6206: a pair run whose commit GitHub does not have is not started (one filed before the check, or by hand); a published
+    // player's own commit came from a build, and is not asked.
+    const pc = w.pair?.commit?.trim().toLowerCase();
+    const commitWarning = pc && !w.pair?.player?.key.toLowerCase().startsWith(pc) ? await this.pairCommitCheck(pc, (why) => `${w.id}'s ${why}. Nothing was started.`) : undefined;
+    // w6189: a pair run marked pre-w5297 whose commit reads FF_GAME_DATA_DIR (one filed before this check, or by hand) is
+    // decided per commit here too, so start_agent and request_pair agree; a commit that does not, or that cannot be checked,
+    // keeps the refusal below.
+    await this.clearLegacyByCommit(w, 'start_agent');
+    // Every leg checked before any starts.
+    const legs = this.checkedPairLegs(w, refs, a.prompt, fitNow, a.machine);
     if (!a.title?.trim()) throw new Error(TITLE_HELP);
     jobTitle(w.id, a.title);
     const files = this.attachmentsFor(a.attachments, w);
@@ -11091,7 +11129,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       const handed = await this.prepareForNewWork(l.ref, undefined, legs.length > 1 ? `${w.id}-leg${i + 1}` : w.id, w.source, false);
       const others = legs.map((x, k) => `leg ${k + 1}${k ? '' : ' (host)'} ${x.label}`).join(', ');
       const role = `\n\n## Your leg of this pair run (w1945)\n${legs.length === 1 ? `You are the only leg of this pair run, in ${l.label}: run the host and the client on this computer, side by side (an ffnightly.py MP scenario on the default lab starts both), the host held at 20 fps with --slow-host 20 (w4596). No other leg or worker is waiting for you, so there is nobody to message_pair.` : `You are leg ${i + 1} of ${legs.length}${i ? ', a client: join the host once it says it listens' : ', the host: start the run and say where it listens'}, in ${l.label}. The legs, all started together just now: ${others}. Talk to the other legs with \`mcp__machine__message_pair\` (each message reaches every other leg's worker; theirs come back to you as messages, and a message resumes a leg that ended its turn): the host says its address and port once it listens, a client says when it has joined. Wait for each other in one call (an until loop) or end your turn; never poll with short check-ins. Build and run the same commit on every leg.`} ${PLAYERS_IN_SANDBOX}${w.pair?.for ? `. The host leg ends with the result in a line "For ${w.pair.for}:" (what ran, the commit every leg ran, what the check compared and found, any desync report files), which resumes ${w.pair.for}'s worker` : ''}. ${legs.length > 1 ? 'A leg that fails says so to the others with message_pair before it ends. ' : ''}Every leg ends with DONE: ${w.id} once the run is over (Learned: as the request rules say).${this.cachedPlayerLine(w, l.machine) || this.fetchPlayerLine(w, l.machine)}`;
-      const prompt = `${a.prompt}${role}${requestAsFiled(w, a.prompt)}${this.handoverFor(w, this.target(l.ref), handed.branch)}${w.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(l.ref))) : ''}${requestLineRule(w)}`;
+      const prompt = portal ? `${portal.briefs[i]}${this.cachedPlayerLine(w, l.machine) || this.fetchPlayerLine(w, l.machine)}` : `${a.prompt}${role}${requestAsFiled(w, a.prompt)}${this.handoverFor(w, this.target(l.ref), handed.branch)}${w.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(l.ref))) : ''}${requestLineRule(w)}`;
       const legModel = this.startModel(picked, legForced, legPerson, small, l.machine);
       const s = this.startWorker({ sandbox: l.ref, prompt, title: jobTitle(w.id, `${a.title} (leg ${i + 1}/${legs.length})`, { clip: true }), model: legModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: files, workId: w.id });
       if (s.info.status === 'error') {
@@ -11100,6 +11138,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       }
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
+      portal?.started(started.map((x) => x.session));
       const legNote = movedAtStartNote(s.info.model, legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason));
       this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${legNote} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
@@ -11107,6 +11146,84 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     this.orchestrators.pairStarted(w.id, started, crossOs ? { crossOs } : {});
     const withFiles = files.length ? ` Each gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
     return `Started ${w.id}'s ${legs.length === 1 ? 'one leg' : `${legs.length} legs together`}, requested by ${requestedBy.displayName}: ${lines.join('; ')}. ${names(w.requesters)}'s orchestrator is told.${withFiles}${Agents.goneLine(files)}${commitWarning ? ` ${commitWarning}` : ''}`;
+  }
+
+  /** What the nightly Steam lobby test (server/steamPair.ts, w11661) asks of the workers, the computers and the ledger. */
+  steamPairHost(on: Record<SteamPairSide, string> = STEAM_PAIR_MACHINES): SteamPairHost {
+    const needs = 'two Steam accounts in one lobby (the nightly Steam lobby test)';
+    const machines = STEAM_PAIR_SIDES.map((s) => on[s]);
+    const steamDown = () => {
+      for (const id of machines) {
+        const lacks = steamLacks(id, this.store.machines.get(id)?.steam);
+        if (lacks) return `Steam on ${id} is not connected: ${lacks}`;
+      }
+      return undefined;
+    };
+    const owned = (session: string, id: string) => this.attachments?.publishedBy([session]).find((r) => r.id === id);
+    return {
+      steamDown,
+      player: (id) => this.pairPlayer(id),
+      room: (player) => {
+        for (const id of machines) {
+          const m = this.store.machines.get(id);
+          if (!m || !this.machines.isOnline(id)) return { why: `${id} was offline` };
+          if (m.pause?.paused) return { why: `${id} was paused` };
+        }
+        const down = steamDown();
+        if (down) return { why: down };
+        const now = this.orchestrators.now().toISOString();
+        const draft: WorkItem = { id: 'w0', title: 'Nightly Steam lobby test', brief: '', priority: 'normal', relatedIds: [], keys: [], requestedBy: this.identity.systemPayer(), requesters: [], humanAsked: false, status: 'new', createdAt: now, updatedAt: now, sessionIds: [], needs: 'game', pair: { legs: 2, legsSaid: true, portalRun: true, steam: needs, noMenus: 'launch arguments', commit: player.key.slice(0, 40), player }, overlaps: [], asks: 0, log: [] };
+        const refs: string[] = [];
+        for (const id of machines) {
+          const sb = pickFreeGameSandbox(gameSandboxes(this.store.machines.get(id)?.sandboxes), (x) => this.free(x, id));
+          if (!sb) return { why: `${id} had no room` };
+          refs.push(`${id}/${sb.id}`);
+        }
+        try {
+          this.checkedPairLegs(draft, refs, '', () => machines.join(', '));
+        } catch (e) {
+          return { why: (e as Error).message.replace(/ Nothing was started\.$/, '') };
+        }
+        return { refs: refs as [string, string] };
+      },
+      file: (x) => this.orchestrators.fileSteamPair({ ...x, steam: needs }).id,
+      start: async (id, refs, briefs) => {
+        const w = this.orchestrators.requireWork(id);
+        const release = this.claimStart(id, refs[0]);
+        let sessions: string[] = [];
+        try {
+          const a = { sandbox: refs[0], pair_sandboxes: [refs[1]], prompt: briefs[0], title: 'nightly Steam lobby test', model_reason: 'small: fixed steps of a script' };
+          await this.startPairLegs(w, a, 'orchestrator', this.identity.systemPayer(), ' (FF Factory itself, w11661)', { briefs, started: (s) => (sessions = s) });
+          return [sessions[0], sessions[1]];
+        } catch (e) {
+          for (const s of sessions) this.sessions.get(s)?.stop();
+          throw e;
+        } finally {
+          release();
+        }
+      },
+      send: (session, text) => void this.sessions.send(session, text, 'system'),
+      stop: (session) => this.sessions.get(session)?.stop(),
+      gone: (session) => {
+        const s = this.store.sessions.get(session);
+        return !s || s.status === 'error';
+      },
+      open: (id) => {
+        const w = this.store.work.get(id);
+        return !!w && isOpen(w);
+      },
+      close: (id, outcome, ran) => this.orchestrators.steamPairClosed(id, outcome, ran),
+      owns: (session, id) => !!owned(session, id),
+      published: (session, id, maxBytes) => {
+        const r = owned(session, id);
+        if (!r || r.size > maxBytes) return undefined;
+        try {
+          return fs.readFileSync(this.attachments!.pathOf(r), 'utf8');
+        } catch {
+          return undefined;
+        }
+      },
+    };
   }
 
   /**
@@ -11305,6 +11422,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     if (!text) throw new Error('give text: what the other legs need to know ("host listens at 100.74.97.12:7890 on commit 1a2b3c4")');
     const pairs = [...this.store.work.values()].filter((w) => isOpen(w) && w.pair?.started?.legs.some((l) => l.session === info.id));
     if (!pairs.length) throw new Error('you are no leg of an open pair run: message_pair reaches the other legs of a pair run the dispatcher started together (w1945). To ask for one, request_pair.');
+    if (pairs.some((w) => w.pair!.portalRun)) throw new Error('FF Factory runs this test: its workers never message each other. Answer FF Factory with steam_test.');
     const sent: string[] = [];
     for (const w of pairs) {
       const legs = w.pair!.started!.legs;
