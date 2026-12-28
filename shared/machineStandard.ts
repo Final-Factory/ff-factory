@@ -103,15 +103,23 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   // w10361: unset reads on (runnerFirstSettings, server/installLeftovers.ts).
   runnerTempMode: '"on"',
   oldToolsMode: '"on"',
-  // w11176: unset reads warn (runnerFirstSettings, server/installLeftovers.ts).
-  playerCacheMode: '"warn"',
-  // w11175: the same.
-  smallLeavingsMode: '"warn"',
+  // w11366: unset reads on (runnerFirstSettings, server/installLeftovers.ts), except on m5 (MACHINE_FLAG_DEFAULTS).
+  playerCacheMode: '"on"',
+  smallLeavingsMode: '"on"',
   // w11317: unset reads end (reap proven orphaned OpenConsole.exe -Embedding, machine/leftovers.ts).
   openConsoleMode: '"end"',
   // w11484: unset reads log (say which windows a runner left open, close none, machine/terminalWindows.ts).
   terminalWindowsMode: '"log"',
   machineStandard: '"heal"',
+};
+
+/**
+ * w11780: the defaults one machine runs by instead of FLAG_DEFAULTS, by machine id in lower case. The daemon decides them
+ * by its own id (runnerFirstSettings, server/installLeftovers.ts); a test there compares both tables with it.
+ */
+export const MACHINE_FLAG_DEFAULTS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  // w11366: Ben's hold.
+  m5: { playerCacheMode: '"warn"', smallLeavingsMode: '"warn"' },
 };
 
 /** Switches that act on some OSes only: not compared, and no standard, elsewhere. */
@@ -210,10 +218,15 @@ function applies(key: string, os: Os): boolean {
   return !ROLE_KEYS.has(key) && (OS_KEYS[key] ?? ALL).includes(os);
 }
 
-/** The value a daemon runs by: its own, else the default (so "unset" and the default are one value). */
-export function effectiveFlag(os: Os | undefined, key: string, value: string): string {
+/** What the daemon of this machine runs by when the key is unset. */
+function defaultOf(os: Os, key: string, id: string | undefined): string | undefined {
+  return MACHINE_FLAG_DEFAULTS[id?.trim().toLowerCase() ?? '']?.[key] ?? forOs(FLAG_DEFAULTS[key], os);
+}
+
+/** The value a daemon runs by: its own, else its machine's default (so "unset" and the default are one value). */
+export function effectiveFlag(os: Os | undefined, key: string, value: string, id: string | undefined): string {
   if (value !== 'unset' || !os) return value;
-  return forOs(FLAG_DEFAULTS[key], os) ?? value;
+  return defaultOf(os, key, id) ?? value;
 }
 
 /** Whether a reported key takes part in the cross-machine comparison (w6603) on this OS. */
@@ -224,12 +237,12 @@ export function comparedOn(os: Os | undefined, key: string, value: string): bool
   return !(ROLE_KEYS.has(bare) || (OS_KEYS[bare] && !OS_KEYS[bare].includes(os)));
 }
 
-/** The standard value of a key on an OS, or undefined where the key does not apply there. */
-export function standardOf(os: Os, key: string): string | undefined {
+/** The standard value of a key on an OS (on machine `id`, where its default is its own), or undefined where the key does not apply there. */
+export function standardOf(os: Os, key: string, id?: string): string | undefined {
   const bare = key.replace(/^portal\./, '');
   if (key.startsWith('portal.')) return forOs(STANDARD[key], os);
   if (!applies(bare, os)) return undefined;
-  return forOs(STANDARD[key], os) ?? forOs(FLAG_DEFAULTS[key], os);
+  return forOs(STANDARD[key], os) ?? defaultOf(os, key, id);
 }
 
 export interface StandardGap {
@@ -244,14 +257,14 @@ export interface StandardGap {
  * Where one machine is off its OS's standard: its daemon flags (`featureFlags`, as reported) and the portal's settings
  * (`portalSettings`). A key the daemon does not report (an older daemon) is left out, never guessed.
  */
-export function standardGaps(os: Os | undefined, flags: Record<string, string> | undefined, portal?: Record<string, string>): StandardGap[] {
+export function standardGaps(os: Os | undefined, flags: Record<string, string> | undefined, portal?: Record<string, string>, id?: string): StandardGap[] {
   if (!os) return [];
   const out: StandardGap[] = [];
   const check = (key: string, raw: string | undefined) => {
     if (raw === undefined || UNREAD.has(raw)) return;
-    const std = standardOf(os, key);
+    const std = standardOf(os, key, id);
     if (std === undefined) return;
-    const value = key.startsWith('portal.') ? raw : effectiveFlag(os, key, raw);
+    const value = key.startsWith('portal.') ? raw : effectiveFlag(os, key, raw, id);
     if (value === std) return;
     out.push({ key, value, standard: std, needsGo: !NO_GO.has(key) && !approved(key) && !WEAK.has(std) });
   };

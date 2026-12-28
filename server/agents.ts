@@ -13327,7 +13327,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   private standardText(m: Machine): string | undefined {
     const b = this.ownBaseline(m);
     if (!b) return undefined;
-    return standardLine(standardGaps(m.platform, b.flags, portalSettings(poolSettingsOf(m))));
+    return standardLine(standardGaps(m.platform, b.flags, portalSettings(poolSettingsOf(m)), m.id));
   }
 
   /** "  placement: reserved for urgent work only (placement.minPriority urgent) ..." for list_machines (w1643), or undefined. */

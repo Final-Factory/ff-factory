@@ -165,7 +165,7 @@ test('the clean-up line names each hold and its GB, with or without the list of 
 });
 
 test("a project's page gets the main daemon's last pass and switches from the census, without a path", () => {
-  const facts = mainDaemonFacts({ platform: 'win32', lastCleanup: SUMMARY, info: { baseline: { flags: { deadSlotCacheMode: '"on"', playerCacheMode: '"warn"', repoPath: '"x"' } } } });
+  const facts = mainDaemonFacts({ id: 'lothdesktop', platform: 'win32', lastCleanup: SUMMARY, info: { baseline: { flags: { deadSlotCacheMode: '"on"', playerCacheMode: '"warn"', repoPath: '"x"' } } } });
   assert.equal(facts.cleanup?.by, 'main-daemon');
   assert.ok(!JSON.stringify(facts).includes('secret-project'));
   assert.deepEqual(Object.keys(facts.modes).sort(), ['deadSlotCacheMode', 'playerCacheMode']);

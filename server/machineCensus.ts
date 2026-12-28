@@ -149,10 +149,10 @@ export interface MainDaemonFacts {
 }
 
 /** The main daemon's facts, from what the hub last heard of it. */
-export function mainDaemonFacts(m: { platform?: MachinePlatform; lastCleanup?: CleanupSummary; info?: { baseline?: { flags: Record<string, string> } } }): MainDaemonFacts {
+export function mainDaemonFacts(m: { id: string; platform?: MachinePlatform; lastCleanup?: CleanupSummary; info?: { baseline?: { flags: Record<string, string> } } }): MainDaemonFacts {
   const flags = m.info?.baseline?.flags ?? {};
   const modes: Record<string, string> = {};
-  for (const k of PARENT_RUN_KEYS) if (Object.hasOwn(flags, k)) modes[k] = effectiveFlag(m.platform, k, flags[k]!);
+  for (const k of PARENT_RUN_KEYS) if (Object.hasOwn(flags, k)) modes[k] = effectiveFlag(m.platform, k, flags[k]!, m.id);
   const c = m.lastCleanup && cleanupFacts(m.lastCleanup);
   return { ...(c ? { cleanup: c } : {}), modes };
 }

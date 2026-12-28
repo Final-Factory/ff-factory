@@ -5198,7 +5198,7 @@ function standardSay(l: Layout) {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(l.daemon, 'daemon.json'), 'utf8')) as Record<string, unknown>;
     const os_ = process.platform as MachinePlatform;
-    const line = standardLine(standardGaps(os_, featureFlags(cfg, { root: l.root, home: os.homedir() })));
+    const line = standardLine(standardGaps(os_, featureFlags(cfg, { root: l.root, home: os.homedir() }), undefined, typeof cfg.id === 'string' ? cfg.id : undefined));
     say(line ? `WARNING: machine standard (w7745): off the ${os_} standard: ${line}. Only the switches lothsahn approved are healed (machineStandard heal); the rest are reported.` : 'Machine standard (w7745): daemon.json is on the standard.');
   } catch (e) {
     say(`Machine standard (w7745): not read (${(e as Error).message}); nothing was changed.`);
