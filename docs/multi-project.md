@@ -1031,9 +1031,12 @@ the page used to show a login form for it, a second sign-in that could not work.
   - **A project inside the main daemon** (w11567, `machine/childInside.ts`). `inside` in a project's record in children.json means its
     work runs in the main daemon. **Nothing writes it yet**; this release only obeys it: no daemon is started for the project, an
     assign or unassign of it is refused, its files and sandboxes are left alone, and its portal is told. Code without that file would
-    start a second daemon, so no update, install or put-back goes to such code while the mark is there (`machine/handoverCode.ts`).
+    start a second daemon beside the main one's work in the same folders, so no update, install or put-back goes to such code while the mark is there (`machine/handoverCode.ts`).
     A failed update then keeps the new code, waits for its daemon and says `NOT put back: ...` with the reason. The same check now
     also stops a put-back to code from before #2827 once a project holds the game sandboxes.
+    A light project's mark can be `{ "ownDaemon": true }`: inside or not, its work is in its own root and files, so a release that
+    cannot run it inside starts its own daemon as before, the project keeps working after a put-back, and no code is refused for it.
+    The mark stays through an assign, for the next release that can. On a full project (it shares the root) that form counts as any other.
   - **What a portal may ask** (w11567, `machine/door.ts`). Every message type is in one of five classes: `computer` (acts on the
     whole computer: the main portal's), `game` (the main portal's and a full project's), `owned` (names a worker, a sandbox, a file
     or a call: its project's portal's, by the labels above), `project` (the sender's own facts and settings) and `harmless`. A
