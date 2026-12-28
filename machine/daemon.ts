@@ -49,7 +49,7 @@ import { startHandling, type Handling } from './handling.ts';
 import { DAEMON_ALIVE_EVERY_MS, portalUnreachableBy, readSelfRebootAsync, writeAliveAsync, type PortalUnreachable } from './selfReboot.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
 import { execFileOffThread, useSpawnThread } from '../server/spawnThread.ts';
-import { guardFiles, readFencedLater, readPlain, readsPlain } from '../server/fenceGuard.ts';
+import { fenceCold, guardFiles, readFencedLater, readPlain, readsPlain, warmFence } from '../server/fenceGuard.ts';
 import { gitExecFile, type GitLaunch, gitOffThread, type GitRefusal, gitSpawnSync, setGitLauncher, setOwnGitEnv, workersReach } from '../server/safeGit.ts';
 import { useProbeGuard } from '../server/probeGuard.ts';
 import { gitDays } from '../server/gitRetention.ts';
@@ -153,7 +153,7 @@ import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
-import { PINNED_TOOLS, PROJECT_TOOLS_FLAG, PROJECT_TOOLS_READY, type MachineBaseline } from '../shared/machineBaseline.ts';
+import { PINNED_TOOLS, PROJECT_TOOLS_FLAG, PROJECT_TOOLS_READY, TOOL_UNREAD, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -7489,6 +7489,7 @@ export class Daemon {
       await this.lookAtPinnedTools();
       const baseline = await probeBaseline({ run, agentGitStart: await this.agentGitStart(), env: process.env, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       await this.addProjectTools(baseline);
+      this.readToolsAgain(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
       this.resentBaseline = { at: Date.now(), baseline };
@@ -7498,6 +7499,16 @@ export class Daemon {
     } finally {
       this.baselineRereading = false;
     }
+  }
+
+  private toolsUnread = 0;
+  /** w11567: a tool whose version check had no answer in time (a busy start) is asked again in minutes, not at the hourly read. */
+  private readToolsAgain(b: MachineBaseline | undefined): void {
+    const unread = Object.entries(b?.tools ?? {}).filter(([, v]) => v === TOOL_UNREAD).map(([name]) => name);
+    if (!unread.length) return void (this.toolsUnread = 0);
+    if (++this.toolsUnread > TOOL_REREADS) return;
+    log(`machine baseline: no answer in time from ${unread.join(', ')}; asked again in ${TOOL_REREAD_MS / 60_000} min (w11567)`);
+    this.timers.push(setTimeout(this.timerFn('readToolsAgain', () => void this.resendBaseline()), TOOL_REREAD_MS).unref());
   }
 
   private send(msg: FromDaemon) {
@@ -7755,7 +7766,7 @@ export class Daemon {
       let probedBaseline = false;
       const probing = this.lookAtPinnedTools()
         .then(async () => probeBaseline({ run, agentGitStart: await this.agentGitStart(), env: process.env, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
-        .then((b) => this.addProjectTools(b))
+        .then((b) => (this.readToolsAgain(b), this.addProjectTools(b)))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);
           return undefined;
@@ -13446,10 +13457,14 @@ export class Daemon {
             leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
           });
         }
-        if (!files.length && !before) return deliver();
+        // w11567: delivering writes in its folder with *Sync calls (its note, its files), which must not wait for the fence to start.
+        const cwd = msg.spec.cwd;
+        if (!files.length && !before && !(cwd && fenceCold(cwd))) return deliver();
+        const warm = async () => void (cwd && !stopped() && (await warmFence(cwd)));
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
         // message sent meanwhile waits its turn behind this one.
         const job = (before ?? Promise.resolve()).then(async () => {
+          await warm();
           if (!files.length || stopped()) return deliver();
           const why = refusal();
           if (why) return deliver();
@@ -13465,6 +13480,7 @@ export class Daemon {
             this.out({ type: 'failed', sessionId: id, error: `could not fetch its attachments: ${(err as Error).message}` });
             return;
           }
+          await warm();
           deliver(fetched);
         });
         this.sending.set(id, job);
@@ -13936,6 +13952,9 @@ const HELLO_BASELINE_MS = 25_000;
 const HELLO_PROBE_TTL_MS = 60 * 60_000;
 /** w7093: how often the daemon reads its baseline again and sends it, beside the hello's. */
 const BASELINE_RESEND_MS = 60 * 60_000;
+/** A tool that did not answer in time: asked again after this long, this many times, then with the hourly read. */
+const TOOL_REREAD_MS = 3 * 60_000;
+const TOOL_REREADS = 3;
 /** How long a worker's start waits for its clones' files (w10337); a slower one goes on beside the worker. */
 const RESTORE_WAIT_MS = 120_000;
 

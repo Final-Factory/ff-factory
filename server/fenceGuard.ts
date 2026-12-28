@@ -160,6 +160,8 @@ interface Lane {
   /** [the id of the last answer to a call that waits, 1 once the helper is gone]. */
   flag: Int32Array;
   waiting: Map<number, (a: Answer) => void>;
+  /** Its helper runs: it answered a call. */
+  up?: boolean;
   idle?: NodeJS.Timeout;
   /** Files it holds open for this process. */
   held: number;
@@ -175,9 +177,12 @@ let nextId = 0;
 
 const eperm = (what: string, p: string, why: string): Error => Object.assign(new Error(`EPERM: ${what} '${p}': ${why} (w11555)`), { code: 'EPERM', syscall: what, path: p });
 
+const helperNow = () => launchedProgram(process.execPath, ['-e', HELPER]);
+const keyOf = (p: { cmd: string; args: readonly string[] }): string => JSON.stringify([p.cmd, p.args]);
+
 function laneNow(): Lane {
-  const p = launchedProgram(process.execPath, ['-e', HELPER])!;
-  const key = JSON.stringify([p.cmd, p.args]);
+  const p = helperNow()!;
+  const key = keyOf(p);
   const project = projectNow();
   const lane = lanes.get(project);
   if (lane && Atomics.load(lane.flag, 1)) lane.gone = true; // its end is told to the loop, which a run of *Sync calls holds
@@ -520,6 +525,7 @@ function passSync(c: Passed): unknown {
     throw Object.assign(new Error(`${c.fn} '${c.at}': ${ended ? 'the node inside the worker fence ended' : `no answer from the worker fence in ${SYNC_MS / 1000} s`} (w11555)`), { code: ended ? 'EIO' : 'ETIMEDOUT' });
   }
   const a = receiveMessageOnPort(l.port)?.message as Answer | undefined;
+  if (a?.i === m.i && !Atomics.load(l.flag, 1)) l.up = true;
   rest(l);
   if (a?.i !== m.i) throw eperm(c.fn, c.at, 'the worker fence answered another call');
   return settle(c.fn, c.at, a);
@@ -550,7 +556,40 @@ async function ask(l: Lane, c: Passed): Promise<Answer> {
     l.worker.postMessage(m);
   });
   l.waiting.delete(m.i);
+  if (!l.ended) l.up = true;
   return a;
+}
+
+/** Whether the next *Sync call on `at` would first wait for the fence's helper to start. */
+export function fenceCold(at: string): boolean {
+  if (!undo || !wayReached(at, true)) return false;
+  const l = lanes.get(projectNow());
+  if (!l?.up || l.gone || Atomics.load(l.flag, 1)) return true;
+  try {
+    const p = helperNow();
+    return !!p && keyOf(p) !== l.key; // the fence's rules changed: the next call starts another helper
+  } catch {
+    return false; // refused: the call says so without a wait
+  }
+}
+
+/**
+ * w11567: the fence's helper started, off the event loop, for the *Sync calls on `at` that follow. It ends after IDLE_MS without a call,
+ * and on a busy LothDesktop the one that started it again held the daemon for 6 s. Never throws, and waits no longer than such a call
+ * would: the call that follows then says what is wrong.
+ */
+export async function warmFence(at: string): Promise<void> {
+  if (!fenceCold(at)) return;
+  let late: NodeJS.Timeout | undefined;
+  try {
+    const l = laneNow();
+    const asked = ask(l, { fn: '$read', at, args: ['exists', at] }).then(() => rest(l));
+    await Promise.race([asked, new Promise<void>((r) => (late = setTimeout(r, SYNC_MS)))]);
+  } catch {
+    // said by the call that follows
+  } finally {
+    clearTimeout(late);
+  }
 }
 
 const isOptions = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !ArrayBuffer.isView(v);

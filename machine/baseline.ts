@@ -8,7 +8,7 @@ import path from 'node:path';
 import { agentGitPathDir, agentGitProblem, gitBashPath, gitExePath } from '../server/agentGit.ts';
 import { agentNodePathDir } from '../server/agentNode.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from './sharedCaches.ts';
-import { featureFlags, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
+import { featureFlags, TOOL_UNREAD, versionOf, type MachineBaseline, type ToolSource } from '../shared/machineBaseline.ts';
 import { pythonExe } from './benchQueue.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { perProject } from '../server/projectRun.ts';
@@ -21,7 +21,7 @@ import { bareEnv } from './maxEventsFence.ts';
 import { readJson } from './selfUpdate.ts';
 import { LOCAL, failureDetail, scriptCommand, stdinOf } from '../server/machineDeployWin.ts';
 
-export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number; env?: NodeJS.ProcessEnv }) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type ProbeRun = (cmd: string, args: string[], o: { timeoutMs: number; env?: NodeJS.ProcessEnv }) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
 
 /**
  * The claude its agents run: the daemon's configured one, else the Agent SDK's own binary for this OS (what the sessions
@@ -377,7 +377,8 @@ export async function probeBaseline(o: PinnedToolParents & { run: ProbeRun; agen
       // w11616: and they start as `agentGitStart` says, so never above the workers' own level.
       const start = bare.env && o.agentGitStart ? o.agentGitStart([cmd, ...args]) : [cmd, ...args];
       if (!start) return [name, AGENT_GIT_NO_NODE] as const;
-      const r = await o.run(start[0], start.slice(1), { timeoutMs: 15000, ...bare }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
+      const r: Awaited<ReturnType<ProbeRun>> = await o.run(start[0], start.slice(1), { timeoutMs: 15000, ...bare }).catch((e: Error) => ({ code: -1, stdout: '', stderr: e.message }));
+      if (r.timedOut) return [name, TOOL_UNREAD] as const;
       if (r.code === 0) return [name, versionOf(`${r.stdout}\n${r.stderr}`)] as const;
       const why = `${r.stderr || r.stdout}`.trim().split(/\r?\n/)[0] ?? '';
       return [name, /ENOENT|not found|not recognized/i.test(why) || (r.code === -1 && !why) ? 'missing' : `failed (exit ${r.code})`] as const;

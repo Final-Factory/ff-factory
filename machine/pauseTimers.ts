@@ -47,6 +47,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   // ---- Skip immediately while paused: background maintenance, disk walks, CI/runner watches ----
   'steamClient.tick': 'skip-when-paused',
   resendBaseline: 'skip-when-paused',
+  readToolsAgain: 'skip-when-paused',
   recheckProjectTools: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
   ownTempRemake: 'skip-when-paused-quiet', // a worker may still run while the machine is paused
