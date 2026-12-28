@@ -221,16 +221,38 @@ export function needsUnreasoned(w: Subject, needs: readonly string[], facts: Exc
  * w11648: whether FFU work queued for other computers may go to `id`, whose ffu slots stand empty (Computer.emptyFfuSlot). The
  * `needs` of a queue entry are the computers the dispatcher said can take it, not the only ones that can: on 2026-12-28 m3's
  * slot stood empty for 45 to 83 minutes, four times, while such work waited for LothDesktop or started elsewhere. They bind
- * where anything says so: a pin, words that name one of them, a worker that began it there (w2049), a leg, timing, GPU or load
- * work, or a live reason that keeps it off `id` (exclusionReason).
+ * where anything says so: `needs_only`, a pin, words that name one of them, rule `id` out or speak of another system, a worker
+ * that began it there (w2049) or a move to one of them, a leg, timing, GPU or load work, or a live reason that keeps it off `id`
+ * (exclusionReason; but placement.avoid, which an empty slot passes as in emptySlotFirst).
  */
 export function needsLetEmptySlot(w: WorkItem, id: string, needs: readonly string[], facts: ExclusionFacts): boolean {
   if (w.needs !== 'agent' || w.pair || w.legs?.length || w.timedLeg || w.timedMark?.timed || w.sessionIds?.length || w.resumeOn || w.machinePin) return false;
+  const queue = [w.queuedFor, w.openPrHeld, w.groupHeld];
+  const at = placeId(id);
+  if (queue.some((q) => q?.only) || (w.handedBack?.to && placeId(w.handedBack.to) !== at)) return false;
   if (!isFfuCargoWork(w) || gpuWorkOf(w) || loadWorkOf(w)) return false;
   const known = facts.computers.map((c) => c.id);
   const words = [w.title, w.brief, w.constraints, ...(w.notes ?? []).map((n) => n.text)];
   if (needs.some((n) => words.some((t) => namesMachine(t, n, known)))) return false;
-  return !exclusionReason(id, w, facts);
+  const why = queue.map((q) => q?.why).filter(Boolean).join('\n');
+  if (textExclusions({ ...w, brief: `${w.title}\n${w.brief}\n${why}` }, undefined, known)[at]) return false;
+  if ([...words, why].some((t) => otherSystem(t, facts.computers.find((c) => placeId(c.id) === at)?.platform))) return false;
+  const { [at]: _avoided, ...avoid } = facts.prefs.avoid ?? {};
+  return !exclusionReason(id, w, { ...facts, prefs: { ...facts.prefs, avoid } });
+}
+
+/** `windows` in small letters is also what a game's panels are called: it counts beside another word only. */
+const SYSTEM_WORDS: Record<string, RegExp> = {
+  win32: /\b(?:Windows|WINDOWS|on windows|windows[- ](?:only|pc|computer|build|machine)|[Ww]in(?:32|64)|[Mm][Ss][Vv][Cc]|[Dd]irect ?[Xx]|[Dd]3[Dd]1[12]|[Dd][Xx]1[12])\b/,
+  linux: /\b(?:linux|ubuntu|wsl)\b/i,
+  darwin: /\b(?:mac|macs|macos|os ?x|darwin)\b/i,
+};
+const NOT_HERE = String.raw`\b(?:not|never|no|cannot|can't|won't|doesn't|except|without)\b[^.\n]{0,40}`;
+/** Whether `text` speaks of a system other than `platform`, or rules `platform` out: too much for an offer nobody asked for (w11648). */
+function otherSystem(text: string | undefined, platform: string | undefined): boolean {
+  if (!text) return false;
+  if (!platform) return Object.values(SYSTEM_WORDS).some((re) => re.test(text));
+  return Object.entries(SYSTEM_WORDS).some(([p, re]) => (p === platform ? new RegExp(NOT_HERE + re.source, 'i').test(text) : re.test(text)));
 }
 
 /** w6754: config placement.exclusions as the audit reads it (the settings in force); unset is warn. */

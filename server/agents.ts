@@ -14680,7 +14680,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           no_previews: z.string().max(300).optional().describe('ask: only for a question about nothing visual on a request with review stills or clips: why no preview applies (w2478); never for a design pick.'),
           into: z.string().optional().describe('merge: the open request it repeats.'),
           session_ids: z.array(z.string()).optional().describe('link: the workers already doing it. block, on a request with several workers: the workers the blocker is about; only their check-ins are held, the others keep theirs (a check-in for their own long job, w3120).'),
-          needs: z.array(z.string()).max(12).optional().describe('queue: the computers (machine ids) that can take it, when only some can (a Mac, BEAST); queue is refused while any of them (any computer, without needs) has room. On an active request with a worker: a leg there, kept until a worker starts for it there (w1863).'),
+          needs: z.array(z.string()).max(12).optional().describe('queue: the computers (machine ids) that can take it, when only some can (a Mac, BEAST); queue is refused while any of them (any computer, without needs) has room, or a computer whose ffu slot stands empty can take FFU work (w11648). On an active request with a worker: a leg there, kept until a worker starts for it there (w1863).'),
+          needs_only: z.boolean().optional().describe('queue: no other computer can take it, not even one whose ffu slot stands empty (say why in note).'),
           drop_leg: z.boolean().optional().describe('queue: drop its leg for needs.'),
           pair_legs: z.number().optional(),
           pair_menus: z.string().max(300).optional().describe('unstarted pair run: menus its legs click, or "none"'),
@@ -15049,7 +15050,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   /** w11648: RoomNow.emptySlotLets, its facts read once, on the first request that asks. */
   private emptySlotLets(): NonNullable<RoomNow['emptySlotLets']> {
     let facts: ExclusionFacts | undefined;
-    return (id, w, needs) => !this.pinOf(w) && needsLetEmptySlot(w, id, needs, (facts ??= this.exclusionFacts()));
+    const lets = (w: WorkItem, id: string, needs: readonly string[]) => !this.pinOf(w) && needsLetEmptySlot(w, id, needs, (facts ??= this.exclusionFacts()));
+    return (id, w, needs) => {
+      // The members of its group start with it, on one computer: each must be free to go there.
+      const mates = w.group && w.group.state !== 'proposed' ? w.group.members.filter((m) => m !== w.id) : [];
+      return lets(w, id, needs) && mates.every((m) => { const x = this.store.work.get(m); return !x || !isOpen(x) || lets(x, id, needs); });
+    };
   }
 
   /** What the page and the live state read besides `room`: the agent-slot room and the held computers (w1089, w1098). */
@@ -16027,7 +16033,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // w2168: timed work is placed by the timing order when it starts too: an idle small computer first, never a busy big one.
     const timedOrder = a.extra_agent ? undefined : computers.once(() => this.timedOrderProblem(this.machineOf(a.sandbox, a.machine), w, a.prompt));
     if (timedOrder) throw new Error(this.keepTimedBrief(w, a.prompt, timedOrder));
-    if (opts.auto === undefined && role === 'dispatcher' && w && !a.extra_agent && !a.pair_sandboxes?.length) {
+    if (!opts.auto && opts.from !== 'human' && role === 'dispatcher' && w && !a.extra_agent && !a.pair_sandboxes?.length) {
       const passed = computers.once(() => this.emptySlotPassed(w, a.prompt, pinTarget));
       if (passed) throw new Error(passed);
     }
@@ -16273,7 +16279,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const left = this.emptySlotFor(w, prompt);
     if (!left || left.id === placeId(on)) return undefined;
     const why = left.why
-      ?? (this.pinOf(w) || !needsLetEmptySlot({ ...w, brief: `${w.brief}\n${prompt}` }, left.id, [placeId(on)], this.exclusionFacts()) ? `its words, a pin or what it needs keep it on ${on}` : undefined)
+      ?? (!this.emptySlotLets()(left.id, { ...w, brief: `${w.brief}\n${prompt}` }, [placeId(on)]) ? `its words, a pin or what it needs keep it on ${on}` : undefined)
       ?? (this.emptySlotTold.has(w.id) ? 'the dispatcher asked again' : undefined);
     if (why) {
       console.log(`[placement] ${w.id} goes to ${on}, not to ${left.id}, whose ffu slot stands empty: ${why} (w11648)`);

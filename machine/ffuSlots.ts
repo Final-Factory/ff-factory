@@ -2617,7 +2617,8 @@ function sizeFree(d: FfuSlotDeps, st: FfuSlotState): void {
     const mtime = targetMtime(d.root, s.id);
     if (s.holder || mtime < 0 || s.sized?.mtime === mtime || judgeLate(d)) continue;
     const m = (d.admission?.sizeOf ?? ((x: string) => targetSizeGB(x, { budgetMs: GROWTH_WALK_MS })))(slotTarget(d.root, s.id));
-    if (!m.whole) continue;
+    // A walk cut short still proves a warm target once it counted that much; less says nothing.
+    if (!m.whole && m.gb < FFU_WARM_TARGET_MIN_GB) continue;
     const sized = sizedAs(m, d.now(), mtime);
     try {
       withLock({ ...d, lockUntil: d.now() + SIZE_KEEP_WAIT_MS }, () => {
@@ -2628,7 +2629,7 @@ function sizeFree(d: FfuSlotDeps, st: FfuSlotState): void {
         writeSlotState(d.root, now);
       });
     } catch (e) {
-      if (!(e instanceof LockBusy)) throw e; // the next look measures it again
+      if (!(e instanceof LockBusy)) d.say(`ffu-slot: ${s.id}'s size not kept: ${(e as Error).message}\n`); // the next look measures it again
     }
     s.sized = sized;
   }

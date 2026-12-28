@@ -143,7 +143,7 @@ import { handoffQuote, handoffReport, isHandoff } from './handoffReport.ts';
 import { dataDirClearedText, otherPlayerInWords, PAIR_FILED_BY, type PairDataDirVerdict } from './gameDataDir.ts';
 import { commitsIn, normPr, pairCommitsOf, pairPrOf, pairRanCommit, prIn, resultFor, sameCommit, samePr } from './pairRuns.ts';
 import { SLOT_GRANT_MS, promisesSlot, withoutSlotPromise } from './ffuSlotWait.ts';
-import type { FfuSlotsReport, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, WorkGroup, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
+import type { FfuSlotsReport, QueueNeeds, AttachmentRef, PairPlayer, BenchGrant, CiHold, CiQueueState, ConditionalDecision, CrashHold, ForYouMark, OpenAsk, RecentAsk, WorkNeedsYou, GateResume, HeldCheckIn, GitStatus, HoldScope, Machine, WorkAutoClosed, WorkBlocker, WorkDigest, ProviderConversation, Requester, Sandbox, SessionInfo, TranscriptEvent, TrunkBreak, WorkFfbox, WorkFfboxDev, WorkGroup, HandUpItem, WorkHandedUp, WorkItem, WorkOverlap, WorkPair, WorkPriority, WorkRaise, WorkScope, WorkSource, WorkSourceKind, WorkTriage } from '../shared/types.ts';
 import { designGoAsk } from './designGo.ts';
 import { AreaIndex, GROUP_CORPUS_MS, GROUP_MAX, GROUP_MIN, GROUP_PLAN_MS, GROUP_TELL_MS, GROUPS_PER_NOTICE, groupBucket, groupNeeds, groupExcluded, groupingMode, groupRepoOf, membersOf, planGroups, ungroupLines, type GroupFacts, type GroupingMode, type PlannedGroup } from './requestGroups.ts';
 import { adjustOpenPrLimit, endOpenPrAdjust, openPrAdjusts, openPrLimitNow, type OpenPrAdjustState, type OpenPrReadings } from './openPrAdjust.ts';
@@ -1095,6 +1095,9 @@ function checkInNote(id: string, h: HeldCheckIn, lead: string): string {
 }
 
 const keptLine = (sid: string, why: string) => `worker ${sid}'s check-in is kept, not handed back: ${why}; it goes when its computer takes work again (w11607)`;
+
+/** w11648: a queue entry's needs with what binds them, as a hold keeps and gives them back; empty without needs. */
+const queueNeedsOf = (q: QueueNeeds | undefined): QueueNeeds => (q?.needs?.length ? { needs: q.needs, ...(q.only ? { only: true } : {}), ...(q.why ? { why: q.why } : {}) } : {});
 
 export class Orchestrators {
   private readonly d: OrchestratorsDeps;
@@ -6953,7 +6956,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; ffu_build?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; needs_only?: boolean; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; ffu_build?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -7166,7 +7169,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // w2459: a pair run filed by hand whose words say it needs Steam (a lobby, a Steam join) gets the Steam mark too.
       const steamed = marked && !marked.steam && !marked.noSteam && !marked.started && input.pair_legs && mentionsSteam(w.title, w.brief) ? { ...marked, steam: STEAM_READ } : marked;
       const pair = steamed && !steamed.menus && !steamed.noMenus && !steamed.steam && !steamed.started && input.pair_legs && mentionsMenus(w.title, w.brief) ? { ...steamed, menus: MENUS_READ } : steamed;
-      const overPrs = this.openPrStart(w, { starting: true, needs: [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))] });
+      const overPrs = this.openPrStart(w, { starting: true, needs: [...new Set((input.needs ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean))], ...(input.needs_only ? { only: true as const } : {}), why: clip(note, 300) });
       if (overPrs && pair) {
         w.pair = pair;
         this.store.putWork(w);
@@ -7203,10 +7206,13 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // lothdesktop or beast, was never started on biscuit, which had room.
       if (pair && !pair.started && !pin) needs.splice(0);
       // w1944: room that queued work ahead of it takes (one free sandbox, older requests that fit it) is not its: it queues.
-      const share = roomShares([...this.store.work.values()], this.liveRoom(facts), { w: { ...w, pair }, wanted: needs })?.get(w.id);
+      // w11648: judged as it would be queued: with needs_only no other computer's empty ffu slot counts as room for it.
+      const tie: QueueNeeds = queueNeedsOf({ needs, only: input.needs_only ? true : undefined, why: clip(note, 300) });
+      const asked = { ...w, pair, queuedFor: { at: w.queuedFor?.at ?? w.createdAt, ...tie } };
+      const share = roomShares([...this.store.work.values()], this.liveRoom(facts), { w: asked, wanted: needs })?.get(w.id);
       // w1944: room on a computer it cannot run on (a Mac for an MP scenario) does not refuse the queue. w7548: with the ffu
       // pass its share made, so the refusal names the computer the share gives it, first.
-      const fitting = roomForWork(facts, { ...w, pair }, needs, share);
+      const fitting = roomForWork(facts, asked, needs, share);
       if (share?.gets) fitting.ids.sort((x, y) => Number(y === share.gets) - Number(x === share.gets));
       const ahead = fitting.ids.length && share && !share.gets ? fitting.ids : [];
       // w2358: a sandbox start_agent would refuse it (held for an older pair run or for timed work) is no room for it either:
@@ -7215,7 +7221,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const room = ahead.length ? [] : fitting.ids.filter((id) => !holds.some((h) => h.id === id));
       if (room.length) {
         throw new Error(
-          `queue is for capacity only, and ${room.join(', ')} ${room.length > 1 ? 'have' : 'has'} ${kind === 'agent' ? 'an agent slot (it needs no editor and no game sandbox, w1098)' : 'room'} for ${w.id} now: ${pair ? (pair.legs === 1 ? `start its one leg (start_agent with work_id "${w.id}" and sandbox alone, no pair_sandboxes: one computer runs the host and the client)` : `start its ${pair.legs} legs together (start_agent with work_id "${w.id}", sandbox for leg 1, the host, and pair_sandboxes for the others, each a FREE sandbox on another computer)`) : `start it there (start_agent with work_id "${w.id}")`}, or, if it waits for something else, decide_work block with what it waits for${needs.length ? '' : ' (or queue with needs: the computers that can take it, when only busy ones can)'}`,
+          `queue is for capacity only, and ${room.join(', ')} ${room.length > 1 ? 'have' : 'has'} ${kind === 'agent' ? 'an agent slot (it needs no editor and no game sandbox, w1098)' : 'room'} for ${w.id} now: ${pair ? (pair.legs === 1 ? `start its one leg (start_agent with work_id "${w.id}" and sandbox alone, no pair_sandboxes: one computer runs the host and the client)` : `start its ${pair.legs} legs together (start_agent with work_id "${w.id}", sandbox for leg 1, the host, and pair_sandboxes for the others, each a FREE sandbox on another computer)`) : `start it there (start_agent with work_id "${w.id}")`}, or, if it waits for something else, decide_work block with what it waits for${needs.length ? '' : ' (or queue with needs: the computers that can take it, when only busy ones can)'}${needs.length && !pin && room.some((id) => !needs.includes(id)) ? `. ${room.filter((id) => !needs.includes(id)).join(', ')} is offered past its needs because its ffu slot stands empty (w11648): if only ${needs.join(' or ')} can take ${w.id}, queue it again with needs_only true and say why in the note` : ''}`,
         );
       }
       // Held computers, and those placement.minPriority reserves above its priority (w1643), with room it may not use.
@@ -7243,7 +7249,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
           const bad = needsUnreasoned(w, needs, exFacts!);
           if (bad.length) throw new Error(`needs ${needs.join(', ')} leave out ${bad.map((v) => v.machine).join(', ')}, and nothing live keeps ${w.id} off ${bad.length > 1 ? 'them' : 'it'} (w6754, config placement.exclusions is enforce): no crash hold of ${w.id}, machine hold or pause, config placement rule, capability or person's words names ${bad.length > 1 ? 'them' : 'it'}. A hold an earlier brief names is no hold unless list_sandboxes shows it. Queue it with needs that add ${bad.map((v) => v.machine).join(', ')}, or with no needs.`);
         }
-        w.queuedFor = { at: this.now().toISOString(), ...(needs.length ? { needs } : {}) };
+        w.queuedFor = { at: this.now().toISOString(), ...tie };
         if (pair) w.pair = pair;
         what = `queued for capacity${input.pair_legs && pair ? ` (marked ${pairText(pair)})` : ''}${needs.length ? ` on ${needs.join(' or ')}` : ''}${held ? `; ${held}` : ''}${repeat ? `; note: pair run ${repeat.twin.id} of the same pull request already finished (on ${pairCommitsOf(repeat.twin).map((c) => c.slice(0, 10)).join(', ') || 'a commit it does not record'}): if this runs the same commit it is a repeat, so reject it (w2057)` : ''}`;
       }
@@ -12884,7 +12890,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * `tell`: say so to the people who asked, for a request just filed. `starting`: a start whose check of its other gates
    * passed (each cleared, or overridden), so those neither excuse it nor stay on it. `needs`: the computers to queue it for.
    */
-  openPrStart(w: WorkItem, opts: { tell?: boolean; starting?: boolean; needs?: string[] } = {}): string | undefined {
+  openPrStart(w: WorkItem, opts: { tell?: boolean; starting?: boolean; needs?: string[]; only?: true; why?: string } = {}): string | undefined {
     if (hadWorker(w)) return undefined;
     const at = this.openPrPlans(opts.starting ? w.id : undefined)?.of(w);
     if (!at || at.exempt) return undefined;
@@ -12894,7 +12900,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const before = gatesOf(w).length;
     const what = this.holdOnOpenPrs(w, at.plan);
     if (opts.needs) {
-      w.openPrHeld = { queued: true, ...(opts.needs.length ? { needs: opts.needs } : {}) };
+      w.openPrHeld = { queued: true, ...queueNeedsOf({ needs: opts.needs, only: opts.only, why: opts.why }) };
       this.store.putWork(w);
     }
     if (opts.tell && !before) this.toPeople(w.requesters, dispatchNotice(w, `it waits: ${what}. It starts by itself when there is room, by priority then age; say to start ${w.id} now, and it starts anyway`));
@@ -12908,7 +12914,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.blocked = gate;
     w.alsoBlocked = undefined;
     if (!had) {
-      w.openPrHeld = w.status === 'queued' ? { queued: true, ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs } : {}) } : undefined;
+      w.openPrHeld = w.status === 'queued' ? { queued: true, ...queueNeedsOf(w.queuedFor) } : undefined;
       w.queuedFor = undefined;
       w.stalled = undefined;
       w.status = 'blocked';
@@ -12933,7 +12939,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       w.status = held?.queued ? 'queued' : 'new';
       // Undecided from now: the store would count from updatedAt, which a turn leaves alone, and call it stalled.
       if (!held?.queued) w.undecided = { since: this.now().toISOString() };
-      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
+      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...queueNeedsOf(held) };
       w.gateEndedAt = this.now().getTime();
     }
     // Its log keeps 40 lines: only the first hold and the first turn are written, not each time the count crosses the limit.
@@ -13081,7 +13087,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (had?.ref === g.lead) return;
     const gate = this.makeGate({ kind: 'group', ref: g.lead, what: `${g.lead} starts, and its worker does ${w.id} with it as one job (group ${g.id}: ${g.why})` }, had?.at ?? this.now().toISOString(), 'FF Factory');
     if (!had) {
-      const queued = w.status === 'queued' ? { queued: true as const, ...(w.queuedFor?.needs?.length ? { needs: w.queuedFor.needs } : {}) } : w.openPrHeld;
+      const queued = w.status === 'queued' ? { queued: true as const, ...queueNeedsOf(w.queuedFor) } : w.openPrHeld;
       w.groupHeld = queued;
       w.openPrHeld = undefined;
       w.queuedFor = undefined;
@@ -13106,7 +13112,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.alsoBlocked = rest.length > 1 ? rest.slice(1) : undefined;
     if (!rest.length && w.status === 'blocked') {
       w.status = held?.queued ? 'queued' : 'new';
-      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...(held.needs ? { needs: held.needs } : {}) };
+      if (held?.queued) w.queuedFor = { at: this.now().toISOString(), ...queueNeedsOf(held) };
       else w.undecided = { since: this.now().toISOString() };
       w.gateEndedAt = this.now().getTime();
     }

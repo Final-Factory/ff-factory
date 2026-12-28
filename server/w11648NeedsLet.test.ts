@@ -6,7 +6,7 @@ import { roomForWork, roomNow, type Computer } from './placement.ts';
 import type { WorkItem } from '../shared/types.ts';
 
 const pc = (id: string, over: Partial<Computer> = {}) => ({ id, online: true, live: 0, midTurn: 0, maxAgents: 4, sandboxes: 1, maxSandboxes: 2, freeSandboxes: 1, agentSeats: 5, platform: 'darwin', cpuPct: 5, ffuSlotFree: true, ffuSlotsFree: 1, ...over }) as Computer;
-const facts = (over: Partial<ExclusionFacts> = {}): ExclusionFacts => ({ crashHolds: liveCrashHoldList([]), prefs: {}, config: {}, computers: [pc('m3'), pc('lothdesktop'), pc('beast')], ...over });
+const facts = (over: Partial<ExclusionFacts> = {}): ExclusionFacts => ({ crashHolds: liveCrashHoldList([]), prefs: {}, config: {}, computers: [pc('m3'), pc('lothdesktop', { platform: 'win32' }), pc('beast', { platform: 'win32' })], ...over });
 const T = '2026-12-28T01:00:00.000Z';
 const work = (over: Partial<WorkItem> = {}) =>
   ({ id: 'w1', repo: 'Final-Factory/ffu', title: 'Fix a hash', brief: 'The hash of a belt differs.', status: 'queued', priority: 'normal', needs: 'agent', sessionIds: [], log: [], createdAt: T, updatedAt: T, requestedBy: { userId: 'lothsahn', displayName: 'Lothsahn' }, queuedFor: { at: T, needs: ['lothdesktop'] }, ...over }) as WorkItem;
@@ -15,6 +15,11 @@ const lets = (over: Partial<WorkItem> = {}, f = facts()) => needsLetEmptySlot(wo
 test('w11648: work queued for LothDesktop may go to an empty m3, unless something ties it there', () => {
   assert.equal(lets(), true);
   assert.equal(lets({ brief: 'The hash of a belt differs. BEAST showed it first.' }), true, 'another computer named: it does not tie it to LothDesktop');
+  assert.equal(lets({ brief: 'Two windows overlap in the inventory panel.' }), true, "a game's windows are no Windows");
+  assert.equal(lets({ brief: 'The Mac shows a wrong hash.' }), true, 'm3 is a Mac');
+  assert.equal(lets({ queuedFor: { at: T, needs: ['lothdesktop'], why: 'no room on lothdesktop now' } }), true, 'a note of who is full ties nothing');
+  assert.equal(lets({}, facts({ prefs: { avoid: { m3: 'small' } } })), true, 'avoided for other work: its empty slot still comes first');
+  assert.equal(lets({}, facts({ prefs: { hold: { m3: 'a repair' } } } as Partial<ExclusionFacts>)), false, 'held');
   const no: [string, Partial<WorkItem>][] = [
     ['a pin', { machinePin: { ids: ['lothdesktop'], why: 'the dispatcher: its GPU' } }],
     ['its brief names it', { brief: 'Run it on LothDesktop.' }],
@@ -25,6 +30,13 @@ test('w11648: work queued for LothDesktop may go to an empty m3, unless somethin
     ['a pair', { pair: { legs: 2 } } as Partial<WorkItem>],
     ['timed', { timedLeg: { for: 'w2' } } as unknown as Partial<WorkItem>],
     ['no FFU work', { repo: 'Final-Factory/ff-factory' }],
+    ['needs_only', { queuedFor: { at: T, needs: ['lothdesktop'], only: true } }],
+    ['needs_only, kept by the open pull request limit', { queuedFor: undefined, openPrHeld: { queued: true, needs: ['lothdesktop'], only: true } }],
+    ['moved to LothDesktop off m3', { handedBack: { at: T, from: 'm3/slot1', session: 'aaaa1111', why: 'more disk', note: '', how: 'move_to', to: 'lothdesktop' } }],
+    ['Windows work', { brief: 'Windows only: the MSVC link error of ffu.dll.' }],
+    ['not for a Mac', { brief: 'The link error. It cannot run on a Mac.' }],
+    ['a queue note that says so', { queuedFor: { at: T, needs: ['lothdesktop'], why: 'needs Windows, no room on LothDesktop' } }],
+    ['its brief keeps it off m3', { brief: 'Fix the hash. Do not run this on m3.' }],
     ['its words keep it off m3', { constraints: 'not on m3' }],
   ];
   for (const [what, over] of no) assert.equal(lets(over), false, what);

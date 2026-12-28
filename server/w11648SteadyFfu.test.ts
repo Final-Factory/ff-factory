@@ -299,7 +299,7 @@ test('w11648: the daemon measures a free slot released unmeasured, once, and kee
     const d = at(root, session, NOW + min * MIN, { live, max: 1, owners: { aaaa1111: own('active') } });
     Object.assign(d.facts!, { warnFreeGB: 5, ...(steady ? { steadyFfu: true } : {}) });
     d.freeGB = () => 100;
-    d.admission = { mode: () => 'on', sizeOf: () => (walks++, { gb: 9, whole }), log: () => undefined };
+    d.admission = { mode: () => 'on', sizeOf: () => (walks++, { gb: whole ? 9 : 2, whole }), log: () => undefined };
     return d;
   };
   takeSlot(as('aaaa1111', 0, false), { remote });

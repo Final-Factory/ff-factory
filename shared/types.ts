@@ -3050,6 +3050,16 @@ export interface WorkPair {
   afterHost?: Record<string, { told?: string; prompted?: string; escalated?: string }>;
 }
 
+/**
+ * Where a queued request may go. `only`: the dispatcher said no other computer can take it (decide_work queue `needs_only`), else FFU
+ * work may also go to a computer whose ffu slots stand empty (w11648). `why`: its note then, read for a system or computer it rules out.
+ */
+export interface QueueNeeds {
+  needs?: string[];
+  only?: true;
+  why?: string;
+}
+
 /** A request for work that a person's orchestrator filed with the dispatcher, and what became of it. */
 export interface WorkItem {
   id: string;
@@ -3429,7 +3439,7 @@ export interface WorkItem {
    */
   undecided?: { since: string; reofferedAt?: string; lastOfferAt?: string; offers?: number };
   /** The computers the dispatcher said can take it when it queued it for capacity (decide_work queue `needs`, w643). */
-  queuedFor?: { at: string; needs?: string[] };
+  queuedFor?: { at: string } & QueueNeeds;
   /**
    * w3507: what FF Factory's priority reclaim (server/priorityReclaim.ts) last did for it while Queued: the sandbox it freed
    * for it and from whom, or why no sandbox qualified. Its Queued line says it (shared/workState.ts queuedLive).
@@ -3518,11 +3528,11 @@ export interface WorkItem {
   /** w11690: when its first worker started; unlike `links`, a later message to that worker leaves it alone. */
   firstStartAt?: string;
   /** w11690: what the open pull request limit took it from, given back at its release: Queued, and the computers it was queued for. */
-  openPrHeld?: { queued?: true; needs?: string[] };
+  openPrHeld?: { queued?: true } & QueueNeeds;
   /** w11771: the small related requests it shares one worker and one pull request with (server/requestGroups.ts). Every member carries it. */
   group?: WorkGroup;
   /** w11771: what its group's gate took it from, given back when it leaves the group unstarted (as openPrHeld). */
-  groupHeld?: { queued?: true; needs?: string[] };
+  groupHeld?: { queued?: true } & QueueNeeds;
   /** w11771: the requests it was split from: never grouped with them again by FF Factory. */
   groupApart?: string[];
   /** w11771: split off a started group: the worker it left and that group's pull requests, which are no longer its own. */
