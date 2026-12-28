@@ -54,7 +54,7 @@ import { appDirOf } from '../shared/types.ts';
 import { agentCap } from './machines.ts';
 import { pauseHold } from './machinePause.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
-import { pluginsOff, taskConnectorEnv, wantsConnectors } from './sessionTools.ts';
+import { connectorEnv, mcpAllowOf, pluginsOff, wantsConnectors } from './sessionTools.ts';
 
 /**
  * w510: standing agents run on a machine's daemon; the portal itself runs only the orchestrators and the dispatcher.
@@ -976,6 +976,7 @@ ${a.charter}
     const shell = a.tools.includes('shell_read') || a.tools.includes('github_comment');
     const place = this.place(a);
     if (act) act.agy = place.agy;
+    const connectors = wantsConnectors(this.cfg, 'standing', [a.name, a.charter]);
     return {
       cwd: a.folder,
       model: place.model,
@@ -985,6 +986,7 @@ ${a.charter}
       append: this.brief(a, place),
       tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Skill', 'TodoWrite', ...(shell ? ['Bash'] : [])],
       strictMcp: true,
+      ...mcpAllowOf(this.cfg, connectors),
       // w11747: ff-discord, ff-speckit and ff-marketing only when its name or charter names that work (server/sessionTools.ts).
       settings: { enabledPlugins: Object.fromEntries(pluginsOff([a.name, a.charter], this.cfg.sessionTools).map((p) => [p, false])) },
       mcp: a.tools.includes('delegate')
@@ -1007,8 +1009,8 @@ ${a.charter}
       // w3093: it commits as the noreply identity in every clone, as a sandbox worker does (server/publicGit.ts gitIdentityEnv).
       publicGit: workerGitIdentity(publicIdentityOf(this.cfg), this.cfg.repo.url),
       // What the agent does as Max is tagged with its session (docs/max.md); a machine's daemon sets its own FF_MAX_EVENTS.
-      // Its claude.ai connectors: config claudeAiConnectors.standing (w516; on by default), when its charter names their work (w11747).
-      env: { ...place.env, FF_STANDING_AGENT: a.id, FF_SESSION_ID: a.sessionId, ...taskConnectorEnv(this.cfg, 'standing', wantsConnectors(this.cfg, 'standing', [a.name, a.charter])) },
+      // Its claude.ai connectors: only when its name or charter names their work, and never with config claudeAiConnectors.standing false (w516, w11747).
+      env: { ...place.env, FF_STANDING_AGENT: a.id, FF_SESSION_ID: a.sessionId, ...connectorEnv(connectors) },
       login: place.login,
       secretEnv: place.secretEnv,
       init: { files: { [NOTES]: this.notesSeed(a) } },

@@ -14,6 +14,7 @@
  * thread, 112 ms from a worker thread, 0 from a small helper process. So the portal runs the same code in a helper process
  * (mode 'process'): starting it is one fork, and every later one is of the small helper.
  */
+import { AsyncResource } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -291,6 +292,7 @@ const DEATH_WINDOW_MS = 60_000;
 let enabled: SpawnMode = false;
 let worker: Carrier | undefined;
 let nextId = 1;
+/** w11567: each callback here is bound to its caller's project (projectRun.ts): the thread's answers come in the project's that made it. */
 const pending = new Map<number, ExecCallback>();
 /** The pids of pending programs, by call id: a thread that dies leaves them running, with no timeout left to end them. */
 const pids = new Map<number, number>();
@@ -453,10 +455,10 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
   const { signal, ...rest } = execOpts;
   const id = nextId++;
   let settled = false;
-  starts.set(id, (pid) => {
+  starts.set(id, AsyncResource.bind((pid: number) => {
     ticket.pid(pid);
     onPid?.(pid);
-  });
+  }));
   const finish: ExecCallback = (err, stdout, stderr) => {
     ticket.done();
     starts.delete(id);
@@ -468,7 +470,7 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
     cb(err, stdout, stderr);
   };
   const abort = () => w.postMessage({ kill: id });
-  pending.set(id, finish);
+  pending.set(id, AsyncResource.bind(finish));
   w.ref();
   countSpawn(cmd);
   try {

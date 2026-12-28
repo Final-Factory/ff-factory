@@ -2,7 +2,7 @@ import { run } from './proc.ts';
 import { ghRunner } from './githubTokens.ts';
 import type { GitStatus } from '../shared/types.ts';
 
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GH_PROMPT_DISABLED: '1' };
+const gitEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GH_PROMPT_DISABLED: '1' });
 
 /** Parse `git status --porcelain=v2 --branch`: branch, upstream, ahead/behind, changed files. Exported for tests. */
 export function parseStatus(out: string): Pick<GitStatus, 'branch' | 'upstream' | 'ahead' | 'behind' | 'dirty' | 'untracked'> {
@@ -24,8 +24,8 @@ export function parseStatus(out: string): Pick<GitStatus, 'branch' | 'upstream' 
 /** The real state of a working tree, read from git (not the branch it was created on). */
 export async function readGitStatus(dir: string): Promise<GitStatus | undefined> {
   const [st, log] = await Promise.all([
-    run('git', ['-C', dir, 'status', '--porcelain=v2', '--branch'], { timeoutMs: 30_000, env: ENV }),
-    run('git', ['-C', dir, 'log', '-1', '--format=%h%x1f%s%x1f%cI'], { timeoutMs: 15_000, env: ENV }),
+    run('git', ['-C', dir, 'status', '--porcelain=v2', '--branch'], { timeoutMs: 30_000, env: gitEnv() }),
+    run('git', ['-C', dir, 'log', '-1', '--format=%h%x1f%s%x1f%cI'], { timeoutMs: 15_000, env: gitEnv() }),
   ]);
   if (st.code !== 0) return undefined;
   const [sha, subject, date] = log.stdout.trim().split('\x1f');
@@ -40,12 +40,12 @@ const prCache = new Map<string, { at: number; pr: GitStatus['pr'] | null }>();
  */
 export async function openPr(where: { cwd?: string; repo?: string }, branch: string): Promise<GitStatus['pr']> {
   if (!branch || /^(develop|master|main|detached HEAD|\?)$/.test(branch)) return undefined;
-  const repo = where.repo ?? (where.cwd ? (await run('git', ['-C', where.cwd, 'remote', 'get-url', 'origin'], { timeoutMs: 10_000, env: ENV })).stdout.trim() : '');
+  const repo = where.repo ?? (where.cwd ? (await run('git', ['-C', where.cwd, 'remote', 'get-url', 'origin'], { timeoutMs: 10_000, env: gitEnv() })).stdout.trim() : '');
   if (!repo) return undefined;
   const key = `${repo}#${branch}`;
   const hit = prCache.get(key);
   if (hit && Date.now() - hit.at < 5 * 60_000) return hit.pr ?? undefined;
-  const r = await ghRunner(undefined, 'a sandbox\'s pull request')('gh', ['pr', 'list', '-R', repo.replace(/\.git$/, ''), '--head', branch, '--state', 'open', '--json', 'number,url,title,isDraft', '--limit', '1'], { timeoutMs: 20_000, env: ENV });
+  const r = await ghRunner(undefined, 'a sandbox\'s pull request')('gh', ['pr', 'list', '-R', repo.replace(/\.git$/, ''), '--head', branch, '--state', 'open', '--json', 'number,url,title,isDraft', '--limit', '1'], { timeoutMs: 20_000, env: gitEnv() });
   let pr: GitStatus['pr'] | null = null;
   if (r.code === 0) {
     try {
@@ -71,7 +71,7 @@ export interface PrView {
 }
 
 export async function prView(repo: string, number: number): Promise<PrView | undefined> {
-  const r = await ghRunner(undefined, 'a pull request for FFBox')('gh', ['pr', 'view', String(number), '-R', repo.replace(/\.git$/, ''), '--json', 'number,url,title,body,isDraft,autoMergeRequest'], { timeoutMs: 20_000, env: ENV });
+  const r = await ghRunner(undefined, 'a pull request for FFBox')('gh', ['pr', 'view', String(number), '-R', repo.replace(/\.git$/, ''), '--json', 'number,url,title,body,isDraft,autoMergeRequest'], { timeoutMs: 20_000, env: gitEnv() });
   if (r.code !== 0) return undefined;
   try {
     const p = JSON.parse(r.stdout) as { number: number; url: string; title: string; body?: string; isDraft: boolean; autoMergeRequest?: unknown };

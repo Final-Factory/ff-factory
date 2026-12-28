@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT, SENDER_RULE, VOICE_DEFAULTS, VOICE_RULE, checkConnectorConfig, claudeAiConnectorsFor, connectorEnv, loadConfig, ownerLine, pruneRetiredConfig, retiredBaseLine, retiredConfigKeys, retiredKeysLine, trunkBase, windowsPathsOffWindows, withoutRetiredKeys } from './config.ts';
+import { ROOT, SENDER_RULE, VOICE_DEFAULTS, VOICE_RULE, checkConnectorConfig, claudeAiConnectorsFor, loadConfig, ownerLine, pruneRetiredConfig, retiredBaseLine, retiredConfigKeys, retiredKeysLine, trunkBase, windowsPathsOffWindows, withoutRetiredKeys } from './config.ts';
 import { gitRemotes } from './guard.ts';
 import { appVersion, formatVersion, readSha, readVersion } from './version.ts';
 
@@ -267,8 +267,6 @@ test('w516: claude.ai connectors are off for the orchestrators and the dispatche
   assert.deepEqual(['orchestrator', 'dispatcher', 'workers', 'standing'].map((r) => claudeAiConnectorsFor({}, r as 'workers')), [false, false, true, true]);
   const cfg = { claudeAiConnectors: { dispatcher: true, workers: false } };
   assert.deepEqual(['orchestrator', 'dispatcher', 'workers', 'standing'].map((r) => claudeAiConnectorsFor(cfg, r as 'workers')), [false, true, false, true]);
-  assert.deepEqual(connectorEnv(cfg, 'workers'), { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
-  assert.deepEqual(connectorEnv(cfg, 'standing'), {});
   assert.doesNotThrow(() => checkConnectorConfig(cfg));
   assert.throws(() => checkConnectorConfig({ claudeAiConnectors: { worker: false } as never }), /claudeAiConnectors\.worker: no such role/);
   assert.throws(() => checkConnectorConfig({ claudeAiConnectors: { dispatcher: 'off' } as never }), /claudeAiConnectors\.dispatcher is true or false/);

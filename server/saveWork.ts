@@ -61,7 +61,7 @@ async function skipSpecs(dir: string): Promise<string[]> {
   return specs;
 }
 
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+const gitEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
 const SHARED = /^(master|main|develop)$/;
 
 /**
@@ -119,11 +119,11 @@ export function withCheckoutPin<T>(dir: string, layout: SaveLayout, fn: (pin: Ch
   return PIN.run({ dir, pin }, () => fn(pin));
 }
 
-/** `net`: the environment of a push or fetch (w868: a person's GitHub token from the vault), over ENV. */
+/** `net`: the environment of a push or fetch (w868: a person's GitHub token from the vault), over gitEnv(). */
 async function git(dir: string, args: string[], timeoutMs = 120_000, net?: NodeJS.ProcessEnv) {
   const p = PIN.getStore();
   const pin = p && p.dir === dir ? p.pin.env : undefined;
-  return run('git', ['-C', dir, ...args], { timeoutMs, env: { ...ENV, ...pin, ...net } });
+  return run('git', ['-C', dir, ...args], { timeoutMs, env: { ...gitEnv(), ...pin, ...net } });
 }
 
 async function must(dir: string, args: string[], what: string, timeoutMs?: number, net?: NodeJS.ProcessEnv) {

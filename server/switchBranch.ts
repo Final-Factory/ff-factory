@@ -6,7 +6,7 @@ import { savedBranch } from './saveWork.ts';
 import { guardedNetEnv, guardRemote } from './remoteGuard.ts';
 import { NO_GIT_REWRITES } from './safeGit.ts';
 
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES };
+const gitEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...NO_GIT_REWRITES });
 const SHARED = /^(master|main|develop)$/;
 /** git's refusal of a push that is not a fast-forward of the remote branch ("fetch first", "non-fast-forward"). */
 const REJECTED = /\[rejected\][^\n]*\((fetch first|non-fast-forward)\)|Updates were rejected because/;
@@ -21,9 +21,9 @@ export interface SwitchResult {
   notes: string[];
 }
 
-/** `net`: the environment of a push or fetch (w868: a person's GitHub token from the vault), over ENV. */
+/** `net`: the environment of a push or fetch (w868: a person's GitHub token from the vault), over gitEnv(). */
 async function git(dir: string, args: string[], timeoutMs = 120_000, net?: NodeJS.ProcessEnv) {
-  return run('git', ['-C', dir, ...args], { timeoutMs, env: net ? { ...ENV, ...net } : ENV });
+  return run('git', ['-C', dir, ...args], { timeoutMs, env: net ? { ...gitEnv(), ...net } : gitEnv() });
 }
 
 async function must(dir: string, args: string[], what: string, timeoutMs?: number, net?: NodeJS.ProcessEnv) {

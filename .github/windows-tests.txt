@@ -195,6 +195,7 @@ server/w11620BuildTemp.test.ts | server/buildTemp.ts, server/saveWork.ts | a bui
 server/w11567LeftHosts.test.ts | machine/leftHosts.ts, machine/daemon.ts | a starting host's folder kept and taken back, and a host of another protocol left alone mid-turn, with real processes and Windows' folder rules (w11567)
 server/w11567Door.test.ts | machine/door.ts, machine/portalCalls.ts | whose worker, sandbox and file a portal's message names, read from the labels under Windows' paths (w11567)
 server/w11567PortalFacts.test.ts | machine/portalFacts.ts | what each portal said is kept per project, and read across them it fails closed (w11567)
+server/w11567ProjectEnv.test.ts | server/projectProcessEnv.ts, server/projectEnvProbe.fixtures.ts, server/projectRun.ts, server/spawnThread.ts | two projects in one process each with its own process.env, whose names are the same in any case on Windows (w11567)
 server/w11567ProjectRun.test.ts | server/projectRun.ts, server/safeGit.ts, server/fenceGuard.ts | two projects' git and file calls side by side in one process, each through its own real fence (w11567)
 server/w11567ProjectSecrets.test.ts | machine/daemonRpc.ts, server/secrets.ts | each project's call key, made, kept and refused on Windows' files, and its masked values (w11567)
 server/w11567Handling.test.ts | machine/handling.ts | whose message a killed daemon was handling, read from its file by the next one, and the file gone after an exit in order, with real processes (w11567)

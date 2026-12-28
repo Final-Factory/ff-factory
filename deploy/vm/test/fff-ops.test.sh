@@ -82,7 +82,7 @@ printf '%s\n' "$out" | head -n 1 | matches -x OK || fail "launch agy: no OK firs
 printf '%s\n' "$out" | matches -xF "ARGS: [acp] [--gemini-dir] [$root/home/.gemini]" || fail "launch agy: other arguments: $out"
 printf '%s\n' "$out" | matches -xF 'STDIN:{"id":1}' || fail "launch agy: the stream after the header did not reach agy"
 printf '%s\n' "$out" | matches -xF "PWD:$root/scratch" || fail "launch agy: it does not start in its scratch folder"
-for bad in HTTPS_PROXY NO_PROXY AGY_CA_CERT BASH_ENV FFSB_CONFIG SECRET_X OPS_LIB; do
+for bad in HTTPS_PROXY NO_PROXY AGY_CA_CERT SSL_CERT_FILE BASH_ENV FFSB_CONFIG SECRET_X OPS_LIB; do
   if printf '%s\n' "$out" | matches -E "^ENV:$bad="; then fail "launch agy: a bash it starts has $bad"; fi
 done
 g=$root/home/.gemini/antigravity-cli
@@ -94,6 +94,7 @@ for d in "$root/home/.gemini/config" "$root/home/.agents" "$root/scratch/.agents
 printf '#!/bin/sh\nexec /usr/bin/env\n' >"$lib/agy"
 out=$(printf '%s\n' "$header" | agylaunch)
 printf '%s\n' "$out" | matches -xF "HTTPS_PROXY=$proxy" || fail "launch agy: agy does not have the portal's proxy: $out"
+for v in AGY_CA_CERT SSL_CERT_FILE; do printf '%s\n' "$out" | matches -xF "$v=$g/ca.pem" || fail "launch agy: $v is not the run's certificate: $out"; done
 printf '%s\n' "$out" | matches -xF 'PATH=/usr/local/lib/fff/ops-bin:/usr/bin:/bin' || fail "launch agy: PATH is not its own"
 if printf '%s\n' "$out" | matches -E '^(FFSB_CONFIG|SECRET_X|OPS_LIB|OPS_ROOT|FFF_LIB)='; then fail "launch agy: the environment is not built from nothing: $out"; fi
 echo "ok: fff-ops-launch starts agy with every tool asking, its own environment, and no proxy in the shells it starts"
