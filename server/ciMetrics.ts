@@ -449,12 +449,15 @@ export async function deriveWindowSnapshot(
   const byCause: Record<MainBreakCause, { breaks: number; runnerHours: number }> = {
     'gate-missed': { breaks: 0, runnerHours: 0 },
     'merge-clash': { breaks: 0, runnerHours: 0 },
+    'other-os': { breaks: 0, runnerHours: 0 },
     infrastructure: { breaks: 0, runnerHours: 0 },
     flaky: { breaks: 0, runnerHours: 0 },
     'timed-out': { breaks: 0, runnerHours: 0 },
   };
   // w10304: a break that began before the window costs hours here, but it was counted in the window it began in.
-  const begun = breaks.filter((b) => !b.carriedIn);
+  // w11782: a flake that blocked nothing did not make main red; only the flaky figure has it.
+  const begun = breaks.filter((b) => !b.carriedIn && !b.nonBlocking);
+  const nonBlockingFlakes = breaks.filter((b) => !b.carriedIn && b.nonBlocking).length;
   for (const b of breaks) {
     if (!b.carriedIn) byCause[b.cause].breaks++;
     byCause[b.cause].runnerHours = round2(byCause[b.cause].runnerHours + b.runnerHours);
@@ -537,6 +540,7 @@ export async function deriveWindowSnapshot(
         breakToFixMinP50,
         breakToFixMinP90,
         byCause,
+        nonBlockingFlakes,
       },
       cost: {
         totalRunnerHours,
@@ -769,7 +773,7 @@ export function formatScoreboardText(s: CiScoreboardReply): string {
     lines.push(`${def.label} | ${formatMetricValue(def, cur)} | ${formatMetricValue(def, prev)} | ${delta === null ? '—' : `${delta >= 0 ? '+' : ''}${delta} (${pct})`} | ${state} | ${def.decision}`);
   }
   const breakCounts = (w: CiWindowSnapshot) =>
-    `${w.mainHealth.breaks} red for any cause, ${w.mainHealth.mergeBreaks} caused by a merge (${MAIN_BREAK_CAUSES.map((c) => `${MAIN_BREAK_CAUSE_LABEL[c]} ${w.mainHealth.byCause[c].breaks}`).join(', ')}) of ${w.mergedPrs} merged PRs`;
+    `${w.mainHealth.breaks} red for any cause, ${w.mainHealth.mergeBreaks} caused by a merge (${MAIN_BREAK_CAUSES.map((c) => `${MAIN_BREAK_CAUSE_LABEL[c]} ${w.mainHealth.byCause[c].breaks}`).join(', ')}) of ${w.mergedPrs} merged PRs${w.mainHealth.nonBlockingFlakes ? `; ${w.mainHealth.nonBlockingFlakes} of the flaky blocked nothing and are not in the first figure` : ''}`;
   lines.push(`Main breaks, today: ${breakCounts(s.today)} | prev 7d: ${breakCounts(s.prev7d)}`);
   if (s.today.mainHealth.coverage && s.prev7d.mainHealth.coverage) {
     lines.push('Over covered merges only (held by a full main run that finished green or red):');

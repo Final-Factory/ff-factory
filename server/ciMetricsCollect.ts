@@ -1003,9 +1003,11 @@ export class CiMetricsCollector {
           const log = (await jobLog(repo, id)) ?? '';
           if (log.trim()) unread.delete(id);
           if (!error) error = compileErrorIn(causeLines(log).join('\n'));
-          if (error) break;
-          leak ??= tempLeakOf(log);
+          // A compile error decides the run's cause, but not whether a test that failed beside it was a flake that blocked nothing (w11782).
+          if (error && repo !== FFU_REPO) break;
           reruns.push(rerunVerdictsIn(log));
+          if (error) continue;
+          leak ??= tempLeakOf(log);
           const env = jobEnvironmentIn(log);
           const mf = classifyMachineFailure({ conclusion: 'failure' }, log);
           envs.push({ env, excused: !!mf && !REAL_FAILURE.test(log) });
@@ -1023,7 +1025,7 @@ export class CiMetricsCollector {
           if (!machineKill && mf && !env.only) machineKill = `${mf.kind}: ${mf.reason}`;
         }
         // w10822: on main a test that passes alone does not fail its job, so its verdict is in a green job's log.
-        const green = repo === FFU_REPO && !error ? run.greenJobs.filter((j) => FFU_TEST_JOB_RE.test(j.name)) : [];
+        const green = repo === FFU_REPO ? run.greenJobs.filter((j) => FFU_TEST_JOB_RE.test(j.name)) : [];
         const marked = envs.some((e) => e.env.reason);
         if (marked) for (const j of green) unread.add(j.id);
         for (const j of green) {
@@ -1048,7 +1050,8 @@ export class CiMetricsCollector {
       const environment = error ? null : joinEnvironment(envs, [...unread]);
       await h.noteEnvironmentApart(repo, run.runId, run.attempt, environment ? JSON.stringify(environment) : '');
       const joined = joinReruns(reruns);
-      await h.noteRerunsApart(repo, run.runId, run.attempt, joined.failed.length || Object.keys(joined.passed).length ? JSON.stringify(joined) : '');
+      // ffu's are noted even when empty: that tells unreadRedMainRuns they were read beside a compile error too (w11782).
+      await h.noteRerunsApart(repo, run.runId, run.attempt, repo === FFU_REPO || joined.failed.length || Object.keys(joined.passed).length ? JSON.stringify(joined) : '');
     }
   }
 

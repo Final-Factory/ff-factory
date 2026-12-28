@@ -227,7 +227,10 @@ test('w11419: consecutive 2700s suite timeouts (with a passed-alone flake on run
       timeoutLog: LOG_RUN_2,
     });
 
-    const { breaks } = await deriveMainBreaks(h, FFU_REPO, SINCE, UNTIL);
+    const { breaks: rows } = await deriveMainBreaks(h, FFU_REPO, SINCE, UNTIL);
+    // The flake that blocked nothing has a row of its own and is no break (w11782).
+    assert.deepEqual(rows.filter((b) => b.nonBlocking).map((b) => [b.test, b.cause]), [['ffu-lint/tools::limited_checks', 'flaky']]);
+    const breaks = rows.filter((b) => !b.nonBlocking);
     assert.equal(breaks.length, 1, 'consecutive identical step timeouts collapse into one break');
     assert.equal(breaks[0]!.cause, 'timed-out');
     assert.equal(breaks[0]!.pr, null);

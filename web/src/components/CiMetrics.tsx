@@ -362,7 +362,7 @@ export function CiMetricsTab() {
             </div>
 
             <div style={{ flex: '1 1 380px' }}>
-              <p className="small" style={{ marginBottom: 4 }}><strong>Recent main breaks ({breaks.length} in last {Math.min(30, days)}d)</strong></p>
+              <p className="small" style={{ marginBottom: 4 }}><strong>Recent main breaks ({breaks.filter((b) => !b.nonBlocking).length} in last {Math.min(30, days)}d, flakes that blocked nothing not counted)</strong></p>
               <table className="spend-table small" style={{ width: '100%' }}>
                 <thead>
                   <tr>
@@ -377,7 +377,7 @@ export function CiMetricsTab() {
                   {breaks.slice(-10).reverse().map((b) => (
                     <tr key={b.id}>
                       <td className="mono dim">{b.startedAt.slice(5, 16)}</td>
-                      <td>{MAIN_BREAK_CAUSE_LABEL[b.cause]}</td>
+                      <td>{MAIN_BREAK_CAUSE_LABEL[b.cause]}{b.nonBlocking ? ' (blocked nothing)' : ''}</td>
                       <td className="mono">{b.pr ? `#${b.pr}` : NO_CULPRIT_LABEL}</td>
                       <td className="mono">{b.redHours.toFixed(1)}h</td>
                       <td className="mono dim" style={{ maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={b.test ?? ''}>{b.test ?? '—'}{b.logUnreadable ? ' (log not readable)' : ''}</td>

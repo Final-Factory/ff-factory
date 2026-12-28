@@ -97,6 +97,11 @@ export function compileErrorIn(log: string): string | null {
 export interface RerunVerdicts {
   /** Test name -> on how many jobs' legs it failed and then passed alone. */
   passed: Record<string, number>;
+  /**
+   * Test name -> on how many jobs' legs the runner's own FFU-FLAKY item says the failure did not block (`blocks: false`, w11782).
+   * A leg that only has the "rerun alone" line, or an item that cannot be read, is not counted. Absent: noted before w11782.
+   */
+  nonBlocking?: Record<string, number>;
   /** Tests that failed again alone on any leg. */
   failed: string[];
 }
@@ -111,8 +116,9 @@ const FLAKY_ITEM_RE = /\bFFU-FLAKY (\{.*\})/;
 export function rerunVerdictsIn(log: string): RerunVerdicts {
   const lines: Record<string, number> = {};
   const items: Record<string, number> = {};
+  const nonBlocking: Record<string, number> = {};
   const failed = new Set<string>();
-  if (!log.includes('rerun alone: ') && !log.includes('FFU-FLAKY ')) return { passed: {}, failed: [] };
+  if (!log.includes('rerun alone: ') && !log.includes('FFU-FLAKY ')) return { passed: {}, nonBlocking, failed: [] };
   const add = (to: Record<string, number>, test: string, passed: boolean) => {
     if (passed) to[test] = (to[test] ?? 0) + 1;
     else failed.add(test);
@@ -123,15 +129,17 @@ export function rerunVerdictsIn(log: string): RerunVerdicts {
     const json = FLAKY_ITEM_RE.exec(raw)?.[1];
     if (!json) continue;
     try {
-      const item = JSON.parse(json) as { test?: unknown; verdict?: unknown };
-      if (typeof item.test === 'string' && typeof item.verdict === 'string') add(items, item.test, item.verdict !== 'broken');
+      const item = JSON.parse(json) as { test?: unknown; verdict?: unknown; blocks?: unknown };
+      if (typeof item.test !== 'string' || typeof item.verdict !== 'string') continue;
+      add(items, item.test, item.verdict !== 'broken');
+      if (item.blocks === false && item.verdict !== 'broken') nonBlocking[item.test] = (nonBlocking[item.test] ?? 0) + 1;
     } catch {
       /* a cut line says nothing */
     }
   }
   const passed: Record<string, number> = {};
   for (const test of new Set([...Object.keys(lines), ...Object.keys(items)])) passed[test] = Math.max(lines[test] ?? 0, items[test] ?? 0);
-  return { passed, failed: [...failed] };
+  return { passed, nonBlocking, failed: [...failed] };
 }
 
 /** ffu's inherited.py ran a failed test again at the first parent of the pull request's merge, which it always calls "main's tip". */
@@ -148,9 +156,21 @@ export function tipVerdictsIn(log: string): { test: string; passes: boolean; bas
 
 /** The verdicts of a run's jobs together. */
 export function joinReruns(all: readonly RerunVerdicts[]): RerunVerdicts {
-  const passed: Record<string, number> = {};
-  for (const v of all) for (const [test, n] of Object.entries(v.passed)) passed[test] = (passed[test] ?? 0) + n;
-  return { passed, failed: [...new Set(all.flatMap((v) => v.failed))] };
+  const sum = (of: (v: RerunVerdicts) => Record<string, number>) => {
+    const total: Record<string, number> = {};
+    for (const v of all) for (const [test, n] of Object.entries(of(v))) total[test] = (total[test] ?? 0) + n;
+    return total;
+  };
+  return { passed: sum((v) => v.passed), nonBlocking: sum((v) => v.nonBlocking ?? {}), failed: [...new Set(all.flatMap((v) => v.failed))] };
+}
+
+/**
+ * Whether the run's own runner says `test`, failed on `legsFailed` legs, was flaky and blocked nothing on every one of them (w11782).
+ * A verdict missing on one leg leaves it a real failure. Verdicts noted before w11782 kept no `blocks`: on main every test that
+ * passed alone is non-blocking (ffu tools/ci-runners/flaky.py), so for those the pass alone stands in for it.
+ */
+export function isNonBlockingFlake(v: RerunVerdicts | null, test: string, legsFailed: number): boolean {
+  return !!v && legsFailed > 0 && !v.failed.includes(test) && ((v.nonBlocking ?? v.passed)[test] ?? 0) >= legsFailed;
 }
 
 /** ci_runs.reruns as noted, or null when the run's logs have not been read or named no rerun. */
