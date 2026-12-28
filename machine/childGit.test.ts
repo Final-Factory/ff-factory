@@ -15,6 +15,7 @@ import { fencedCopy, fencedFiles, fencedFilesSync, fencedRead, safeRename, safeU
 import { guardFiles } from '../server/fenceGuard.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { removeTree as removeAway, renameAway } from '../server/renameAway.ts';
+import { LightFolders } from './lightFolders.ts';
 import { gitExecFile, gitExecFileSync, gitOffThread, gitSpawn, gitSpawnSync, launchedProgram, setGitLauncher, workersReach, type GitLaunch } from '../server/safeGit.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import { SANDBOX_EXEC, type WorkerFence } from '../server/workerFence.ts';
@@ -404,4 +405,26 @@ test('a link at the name of a tool Windows keeps Medium takes no run folder out 
   fs.renameSync(path.join(root, 'tools'), path.join(root, 'old'));
   fs.symlinkSync(runs, path.join(root, 'tools'), 'junction');
   assert.ok(!shut().some((p) => p.startsWith(runs) || p.startsWith(path.join(root, 'tools') + path.sep)), shut().join());
+});
+
+test("w11567: a project's light folder is made inside the fence while the daemon's loop goes on", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'w11567-light-')));
+  t.after(() => (setGitLauncher(undefined), fs.rmSync(root, { recursive: true, force: true })));
+  const slow = path.join(root, 'slow.cjs');
+  fs.writeFileSync(slow, `const { spawn } = require('node:child_process'); setTimeout(() => spawn(process.argv[2], process.argv.slice(3), { stdio: 'inherit' }).on('exit', (c) => process.exit(c ?? 1)), 300);`);
+  setGitLauncher(() => ({ cmd: process.execPath, pre: [slow] }));
+  const lf = new LightFolders({ root: () => root, fenced: true });
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 20);
+  const text = await lf.make('agent1');
+  clearInterval(timer);
+  assert.match(text, /^Made light folder agent1 /);
+  assert.ok(ticks >= 3, `the loop ran ${ticks} times meanwhile`);
+  assert.deepEqual(lf.list().map((l) => l.id), ['agent1']);
+  assert.match(await lf.make('agent1'), /is there already/);
+  setGitLauncher(() => ({ refuse: 'no fence here' }));
+  await assert.rejects(lf.make('agent2'), /no fence here/);
+  assert.equal(fs.existsSync(path.join(root, 'agent-work', 'agent2')), false, 'never made outside the fence instead');
+  setGitLauncher(undefined);
+  assert.match(await lf.make('agent2'), /^Made /);
 });

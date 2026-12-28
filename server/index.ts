@@ -45,6 +45,7 @@ import { run as runProc } from './proc.ts';
 import { CiRunnersGithub, READ_EVERY_MS as CI_RUNNERS_READ_EVERY_MS } from './ciRunners.ts';
 import { portalPrEvidence } from '../machine/evidenceGate.ts';
 import { GithubStatus } from './githubStatus.ts';
+import { readGamePr } from './gameReviewMerge.ts';
 import { BlockerWatch, ghCompileVerdict, ghEvidenceRefusal, ghPrHealth } from './blockerWatch.ts';
 import { MasterBatchWatch } from './masterBatch.ts';
 import { withOtherLedgers } from './otherLedger.ts';
@@ -2262,6 +2263,8 @@ const ciQueue = new CiQueueWatch({
 agents.orchestrators.ciQueueListing = () => agents.orchestrators.ciElsewhere ?? ciQueue.listing();
 // w10234: persist the deploy timestamp of the broken-test trunk hold rule once so pre-deploy test failures are never counted.
 if (!store.settings.trunkTestWatchSince) store.putSettings({ trunkTestWatchSince: new Date().toISOString() });
+// w11793: what the game review's merge check reads.
+agents.orchestrators.readGamePr = (repo, pr, userId) => readGamePr(ghRunner(userId, `the files of ${repo}#${pr}`), repo, pr);
 const blockerWatch = new BlockerWatch({
   store,
   otherLedgers: (ref, h) => withOtherLedgers({ cfg, store }, ref, h),
@@ -4435,7 +4438,7 @@ route('POST', '/api/sessions', async (req) => {
   if (s.info.status !== 'error') {
     const by = requesterOf(req);
     const where = s.info.machineSandbox ? `in ${s.info.machineId}/${s.info.machineSandbox}` : s.info.machineId ? `on ${s.info.machineId}` : `in ${s.info.sandboxId}`;
-    agents.orchestrators.recordStart(s.info, b.prompt, by, `started by ${by.displayName} from the dashboard: worker ${s.info.id} ${where}`, true);
+    agents.orchestrators.recordStart(s.info, b.prompt, by, `started by ${by.displayName} from the dashboard: worker ${s.info.id} ${where}`, true, true);
   }
   return s.info;
 });

@@ -3330,6 +3330,8 @@ export interface WorkItem {
    * refuses them until then. Absent on requests people filed.
    */
   approval?: WorkApproval;
+  /** w11793: what it asks of the game, and why it waits for a reviewer or need not (server/gameReview.ts). */
+  gameReview?: WorkGameReview;
   /** The fix's way to players: the commit that landed it, the Discord reply and close, the release it shipped in. */
   delivery?: WorkDelivery;
   /** The pull requests of its workers (the ledger links them, docs/orchestrators.md "Pull requests"), oldest first. */
@@ -4634,6 +4636,28 @@ export interface WorkTriage {
   class: WorkTriageClass;
   /** Why, in one line: the signals the rules saw ("a crash on 0.50.0.46, no design ask") or what was missing. */
   reason: string;
+}
+
+/** w11793: whether functional changes to a repository's game wait for a reviewer: not looked at, logged only (warn) or held (on). */
+export type GameReviewMode = 'off' | 'warn' | 'on';
+/** What a request asks of the game (server/gameReview.ts). `game` and `unclear` wait for a reviewer. */
+export type GameChangeKind = 'game' | 'unclear' | 'crash' | 'hang' | 'stall' | 'desync' | 'trunk' | 'tests' | 'tooling' | 'docs' | 'stills' | 'diagnosis';
+
+/** w11793: a game request's review record, written by the server at filing; no tool of a worker's changes it. */
+export interface WorkGameReview {
+  kind: GameChangeKind;
+  why: string;
+  /** The rule's mode then: one filed in warn is never held, at the merge either. */
+  mode: 'warn' | 'on';
+  /** It waited for a reviewer (on), or would have (warn). */
+  held: boolean;
+  at: string;
+  /** A person's own words that ask for the change, found in a message of theirs. */
+  asked?: { by: string; words: string; at: string };
+  /** Filed as approved on a relayed word, so that approval lets no pull request through; a reviewer's later one does. */
+  relayed?: boolean;
+  /** Its pull request changes the game without an approval: refused at the merge, and waiting for a reviewer since. */
+  merge?: { ref: string; head: string; at: string; files: string[] };
 }
 
 export interface WorkApproval {

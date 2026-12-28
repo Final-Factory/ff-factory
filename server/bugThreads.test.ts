@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readGameReview } from './gameReview.ts';
 import { Store } from './store.ts';
 import { SessionManager, setQueryForTesting } from './sessions.ts';
 import { MachineManager } from './machines.ts';
@@ -598,4 +599,20 @@ test('through FFBox: a pass sends at most FFBOX_QUERIES_PER_PASS queries and rea
   }
   assert.ok(lines.some((l) => /queries are spent/.test(l)), 'the first pass ran out and said so');
   assert.deepEqual(threads.map((th) => forThread(th).length), threads.map(() => 1), 'every acknowledged thread filed once, over the passes');
+});
+
+test("w11793: an owner's \"Will fix\" approves no request the game review holds; words of theirs that ask for the change do", async (t) => {
+  const { cfg, o, discord, watch, work } = setup(t);
+  (watch as unknown as { d: { judge: () => Promise<{ acknowledged: boolean; reason: string }> } }).d.judge = async () => ({ acknowledged: true, reason: 'promises work' });
+  cfg.gameReview = readGameReview({ 'Final-Factory/FinalFactory': { mode: 'on' } });
+  const reply = async (title: string, words: string, at = -30) => {
+    const th = discord.thread(at - 30, title, 'It would be nicer.');
+    o.fileIntake({ title, brief: 'As reported.', source: { kind: 'discord-bug', threadId: th, untrusted: true }, requestedBy: BEN, triage: { class: 'needs-a-person', reason: 'x' }, autoApprove: { enabled: false, maxPerDay: 0 }, kinds: ['discord-bug'], lookbackDays: 14 } as never);
+    discord.say(th, BEN_ID, words, at);
+    await watch.sweep({ coverage: false });
+    return work().at(-1)!.approval?.state;
+  };
+  assert.equal(await reply('Add a new mining ship', 'Will fix'), 'pending');
+  assert.match(watch.summary().acks[0].why, /still waits for a reviewer/);
+  assert.equal(await reply('Make the turrets turn faster', 'Will fix: make the turrets turn faster', -10), 'approved');
 });

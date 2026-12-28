@@ -15,6 +15,7 @@
 //   once and approved under the crash or desync policy's daily cap (stopPolicy), unless FFBox is working on the thread
 //   (ffboxOnThread) or a person must read it first (stopWaits). Every other one is left for lothsahn, who reads them by hand (lothsahn,
 //   2026-12-26, w11574: "don't auto process bug reports. I review those manually"): no request, no card.
+import { wordsAskFor } from './gameReview.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Config } from './config.ts';
@@ -527,6 +528,9 @@ export class BugThreadWatch {
     );
     if (!verdict.acknowledged) return this.note({ ...base, outcome: 'not-acknowledged', why: verdict.reason });
     if (pending) {
+      // The intake may hold it for a reason of its own too: the game review's hold counts either way.
+      if (pending.gameReview?.mode === 'on' && pending.gameReview.held && !wordsAskFor(m.content ?? '', pending.title))
+        return this.note({ ...base, outcome: 'owned', workId: pending.id, why: `acknowledged (${verdict.reason}); ${pending.id} changes the game, so it still waits for a reviewer's own approval (w11793)` });
       try {
         o.approveIntake(pending.id, who);
         return this.note({ ...base, outcome: 'approved', workId: pending.id, why: `their reply acknowledges it (${verdict.reason}): approved in their name` });
@@ -555,6 +559,9 @@ export class BugThreadWatch {
       person: true,
       approved: true,
       approvedBy: who,
+      // w11793: a judge read this reply as an acknowledgement. It asks for a change of the game only when its own words do.
+      relayed: true,
+      words: m.content ?? '',
       uncapped: true,
       triage: { class: 'person', reason: `${who.displayName} acknowledged it in the thread: ${verdict.reason}` },
       autoApprove: { enabled: false, maxPerDay: 0 },

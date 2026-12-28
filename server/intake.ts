@@ -705,7 +705,7 @@ export class IntakeManager {
       triage,
       requestedBy: operator ?? this.d.identity.systemPayer(),
       // An operator's request is the approval, whatever autoApprove says (w11574): "or when an operator tells you to".
-      ...(operator ? { person: true, approved: true, approvedBy: operator } : {}),
+      ...(operator ? { person: true, approved: true, approvedBy: operator, relayed: true } : {}),
       autoApprove: this.ffboxRule(route, { key: m.key, title: m.title, text: m.brief, opener: m.opener }),
       kinds: FFBOX_KINDS,
       lookbackDays: this.settings.lookbackDays,

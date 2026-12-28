@@ -92,6 +92,8 @@ export interface GroupFacts {
   underWay?: (id: string) => boolean;
   /** Started, running or gathered elsewhere: another open request waits on it, or it on another. */
   waitedOn?: (w: WorkItem) => boolean;
+  /** Why the computer `w` or its group must run on keeps it out. Absent: any pin does. */
+  pinProblem?: (w: WorkItem) => string | undefined;
 }
 
 /**
@@ -134,7 +136,8 @@ export function groupExcluded(w: WorkItem, facts: GroupFacts = {}): string | und
   if (w.pair || w.timedLeg || w.legs?.length || w.fanOut) return 'it runs in legs';
   if (w.report) return 'it is a report';
   if (w.diskCleanup) return 'it is a disk clean-up';
-  if (w.machinePin) return 'it is pinned to a computer';
+  const pinned = facts.pinProblem ? facts.pinProblem(w) : w.machinePin && 'it is pinned to a computer';
+  if (pinned) return pinned;
   if (w.handedBack || w.reopenedAt || w.handoff) return 'it carries on earlier work';
   if (needsLive(w) || needsBuild(w) || needsTimed(w)) return 'it needs a place of its own (a Live view, a build or a timed run)';
   if (facts.waitedOn?.(w)) return 'another request waits on it';
@@ -291,8 +294,8 @@ export function planGroups(candidates: readonly WorkItem[], index: AreaIndex, st
   return out;
 }
 
-/** The computers a request was queued for, in one order; empty when any will do. A confirmed member's are kept in groupHeld. */
-export const groupNeeds = (w: WorkItem): string => [...(w.groupHeld?.needs ?? w.queuedFor?.needs ?? [])].map((n) => n.toLowerCase()).sort().join('+');
+/** The computers a request is pinned to or was queued for, in one order; empty when any will do. A confirmed member's are kept in groupHeld. */
+export const groupNeeds = (w: WorkItem): string => [...(w.machinePin?.ids ?? w.groupHeld?.needs ?? w.queuedFor?.needs ?? [])].map((n) => n.toLowerCase()).sort().join('+');
 
 /** The members of `w`'s group, its lead first, that `find` still has in it. */
 export function membersOf(w: Pick<WorkItem, 'group'>, find: (id: string) => WorkItem | undefined): WorkItem[] {

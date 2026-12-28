@@ -513,9 +513,20 @@ test("w6672: the shims' node stays readable when the daemon's code folder is not
   }
 });
 
+test("w11567: a project's daemon, which places no node of its own, gives its shims the main install's agent node", () => {
+  const [main, child] = ['V:\\ffw', 'V:\\ff-shared-worker-test'];
+  const daemonNode = path.win32.join(main, 'daemon', DAEMON_NODE_FOLDER, 'node.exe');
+  const node = (r: string) => path.win32.join(r, 'tools', 'node', 'node.exe');
+  const pick = (there: string[], parent?: string) => shimNode(child, 'win32', (p) => there.includes(p), daemonNode, parent);
+  assert.equal(pick([node(main)], main), node(main));
+  assert.equal(pick([node(main), node(child)], main), node(child), 'its own comes first');
+  assert.equal(pick([], main), daemonNode);
+  assert.equal(pick([node(main)]), daemonNode, 'a daemon with no main install beside it is as before');
+});
+
 test('w6672: every shim the daemon writes is given shimNode, never the default process.execPath', () => {
   const d = src('machine/daemon.ts');
   const calls = d.split('\n').filter((l) => /\b(installLeftoversShim|installPrShim|installFfuSlotShim|installGhAppShims|writeShims|installShims)\(/.test(l));
   assert.ok(calls.length >= 6, `found ${calls.length} shim writes`);
-  for (const l of calls) assert.ok(/[(,] ?node\)|, node,|shimNode\(this\.cfg\.root\)/.test(l), `${l.trim()} passes the shims' node`);
+  for (const l of calls) assert.ok(/[(,] ?node\)|, node,|this\.shimNode\(\)/.test(l), `${l.trim()} passes the shims' node`);
 });

@@ -227,7 +227,6 @@ import { FfuSlotAutoSweep, slotGivenBack } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
 import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
-import { CLASH_OP } from './clashGate.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, sessionTokensDir, type GhAppSetup } from './ghApp.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
@@ -326,7 +325,7 @@ import { RunnerAdopt, adoptRefusedLine, realRunnerAdoptDeps, runnerAdoptMsgProbl
 import { stateWritesDone } from './daemonState.ts';
 import { CiRunnerScale, readPlanFile, writePlanFile } from './ciRunnerScale.ts';
 import { FIRST_LOOK_MS as NO_CI_FIRST_MS, NoCiRunners, lookEveryMs as noCiLookEveryMs, noCiRunnersWhy } from './noCiRunners.ts';
-import { DaemonRpc, RpcKeys, RpcRefused, legacyRpcInfoFile, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
+import { CLASH_OP, DaemonRpc, RpcKeys, RpcRefused, legacyRpcInfoFile, rpcInfoFile, rpcKeyFile, RPC_ENV, TOKEN_ENV, type RpcHandler } from './daemonRpc.ts';
 import { BenchProxy } from './benchProxy.ts';
 import { ffuSlotCountIn } from '../shared/ffuSlotCount.ts';
 import { writeHeavyBar } from './heavyBar.ts';
@@ -5252,7 +5251,7 @@ export class Daemon {
 
   private async createLight(id: string): Promise<string> {
     const there = this.light.onDisk(id);
-    const text = await this.light.create(id);
+    const text = await this.light.make(id);
     const dir = there !== false || !text.startsWith('Made ') ? undefined : this.light.list().find((l) => l.id === id)?.path;
     if (dir) {
       this.workersOf.made(dir);
@@ -6584,7 +6583,7 @@ export class Daemon {
     const shims = (bin: string) => {
       // ff-leftovers (w1197): a worker lists and ends what it started before DONE or a stop.
       // w6672: each shim starts shimNode, a node Low workers can read, never the daemon's own copy in its closed folder.
-      const node = shimNode(this.cfg.root);
+      const node = this.shimNode();
       installLeftoversShim(bin, node, undefined, undefined, cleanupFactsFile(appDirOfConfig(this.cfg)));
       // ff-pr (w1478): a worker's push, PR, landed check and merge on green, one command each.
       installPrShim(bin, node);
@@ -6620,7 +6619,7 @@ export class Daemon {
       if (process.platform === 'win32' && this.cfg.root) {
         const root = this.cfg.root;
         const waits = () => (this.hosted ? hostsWithPathDir(this.hostsRoot, toolsShimsDir(root)) : []);
-        const w = windowsShims(root, { write: (d) => void shims(writeShims(d, shimNode(this.cfg.root))), waits, log });
+        const w = windowsShims(root, { write: (d) => void shims(writeShims(d, this.shimNode())), waits, log });
         this.slotBin = w.bin;
         // w6101: once no agent started before the move runs it, <root>/tools/shims goes; files in the new folder the
         // daemon does not write are moved out, now and again once the fence has labelled tools-medium Medium.
@@ -6631,7 +6630,7 @@ export class Daemon {
           quarantineStrayShims(root, { log });
           void this.fenceReady?.then(() => quarantineStrayShims(root, { log })).catch(() => undefined);
         }
-      } else this.slotBin = shims(writeShims(shimDirFor(pf, this.slotMailbox, this.cfg.root), shimNode(this.cfg.root)));
+      } else this.slotBin = shims(writeShims(shimDirFor(pf, this.slotMailbox, this.cfg.root), this.shimNode()));
     } catch (e) {
       log(`unity slots: could not write the unity-slot commands: ${(e as Error).message}`);
       if (pf === 'on' && process.platform !== 'win32' && this.cfg.root) {
@@ -6642,7 +6641,7 @@ export class Daemon {
         this.slotBin = dir;
         log(`path fence: could not write the shims in ${dir} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); agents run what is there until a write succeeds, tried again each minute. Not put in ${oldBin}, which fenced workers can write. Recovery: path_fence off`);
         // w6144 (w6103 note 1): once a retry writes them, the mode guard (started below with nothing to guard) learns them.
-        this.timers.push(retryShimWrite(dir, { write: (d) => void shims(writeShims(d, shimNode(this.cfg.root))), wrote: () => shimModes?.learn(), log }));
+        this.timers.push(retryShimWrite(dir, { write: (d) => void shims(writeShims(d, this.shimNode())), wrote: () => shimModes?.learn(), log }));
       }
     }
     if (process.platform === 'win32') {
@@ -6666,7 +6665,7 @@ export class Daemon {
     // GitHub Apps (w1519): the gh shim and git helper a run the portal named apps for gets (machine/ghApp.ts).
     try {
       const p = ghAppPaths(appDirOfConfig(this.cfg));
-      this.ghApp = { bin: p.bin, file: p.file, helper: installGhAppShims(p.bin, shimNode(this.cfg.root)) };
+      this.ghApp = { bin: p.bin, file: p.file, helper: installGhAppShims(p.bin, this.shimNode()) };
     } catch (e) {
       log(`github apps: could not write the gh shim: ${(e as Error).message}`);
     }
@@ -9981,6 +9980,10 @@ export class Daemon {
   private pinnedNodeMemo?: string | null;
   private pinnedNodeMissAt = 0;
   private pinnedNodeWhy = 'not looked for yet';
+  /** The node this daemon's worker shims start. */
+  private shimNode(): string {
+    return shimNode(this.cfg.root, process.platform, fs.existsSync, process.execPath, this.cfg.parentRoot);
+  }
   /** The main install's tool locations, for a project's daemon (light w10802, full w11595), which places none of its own; empty for a main daemon. */
   private pinnedToolParents(): { parentRoot?: string; parentAppDir?: string } {
     const parentRoot = this.cfg.parentRoot;

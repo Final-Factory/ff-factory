@@ -12,11 +12,9 @@ import { spawnSync } from 'node:child_process';
 import { clashTypes, clashesOf, filesToRead, parseRustDiff, sideOf, type Clash, type SideDiff } from '../server/clashCheck.ts';
 import { repoCi } from '../server/repoCi.ts';
 import { STALE_MIN_MERGES, staleFilesOf, type StaleFiles } from '../server/staleFiles.ts';
-import { rpcCall } from './daemonRpc.ts';
+import { CLASH_OP, rpcCall } from './daemonRpc.ts';
 import { isMainModule } from './isMain.ts';
 import type { PrDeps, WorkflowRun } from './prFlow.ts';
-
-export const CLASH_OP = 'pr/clash';
 
 export interface ClashAnswer {
   on?: boolean;
