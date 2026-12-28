@@ -297,6 +297,16 @@ test('w11175: a folder whose parent is a link out of the root is left alone', as
   // By the root's own home and the link's target, not any "/home/" in the path: on Linux the temp folder itself may be under /home (w11366).
   const linked = [path.join(root, 'home'), out].map((d) => d + path.sep);
   assert.deepEqual((await smallLeavings(ask(root))).filter((l) => linked.some((d) => l.path.startsWith(d))), []);
+  // The timed runs' folder: none of its runs goes, and the pass says why, whether it is the link or its parent is.
+  put(path.join(out, 'runs/tr_0a1b2c/x.txt'));
+  age(out, 10 * 24 * HOUR);
+  const timing = async () => (await smallLeavings(ask(root))).filter((l) => rel(root, l.path).startsWith('timing')).map((l) => [rel(root, l.path), l.held]);
+  fs.renameSync(path.join(root, 'timing', 'runs'), path.join(root, 'runs-was'));
+  link(path.join(out, 'runs'), path.join(root, 'timing', 'runs'));
+  assert.deepEqual(await timing(), [['timing/runs', 'the folder is a link, which is never followed']]);
+  fs.renameSync(path.join(root, 'timing'), path.join(root, 'timing-was'));
+  link(out, path.join(root, 'timing'));
+  assert.deepEqual(await timing(), [['timing/runs', 'the folder leads out of the install folder']]);
 });
 
 test('w11175: an interrupted removal is taken up again after an hour, whoever has the name now', async (t) => {

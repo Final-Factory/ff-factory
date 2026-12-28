@@ -2802,6 +2802,7 @@ export class Daemon {
         timingDir: timingDirOf({ root: cfg.root, sharedRoot: cfg.sharedRoot, project: cfg.project }),
         portalUrl: cfg.portalUrl,
         token: cfg.token,
+        busyChanged: () => this.writeSharedRootFacts(true),
         send: (m) => this.send(m),
         // w9066: a run's end and its logs' outcome wait out a dropped link (a portal restart) and go after the next hello
         sendKept: (m) => this.out(m),
@@ -4460,12 +4461,12 @@ export class Daemon {
         alive: pidAlive,
       }),
     );
-    const small = smallLeavingBusyNow(async () => {
+    const small = smallLeavingBusyNow(async (it) => {
       // The slow looks first: the sandboxes are read last, as one may be made meanwhile.
       const procs = await (this.freshProcs ?? this.procs)().catch(() => undefined);
       const seen = await procPlaces();
-      // w11175: the other daemon's word on its timed runs, read anew; the view after it is of this read.
-      await this.rootPeers.readForDelete();
+      // w11175: for a timed run's results, the other daemon's word on its own runs, read anew.
+      const peerRun = path.basename(path.dirname(it.path)) === 'runs' ? (this.peerTimed() ?? (await this.rootPeers.timedHoldForDelete())) : undefined;
       return {
         root: this.cfg.root!,
         now: Date.now(),
@@ -4475,7 +4476,7 @@ export class Daemon {
         procs,
         places: async () => seen,
         timedSent: this.timedSent,
-        timedBusy: () => timingHeld(this.cfg.root!, this.timed?.busy() ? 'a timed run is in flight here' : undefined) ?? this.peerTimed(),
+        timedBusy: () => timingHeld(this.cfg.root!, this.timed?.busy() ? 'a timed run is in flight here' : undefined) ?? peerRun,
       };
     });
     // w10378: superseded scene archives go one by one, only while the sandboxes' volume is still short.

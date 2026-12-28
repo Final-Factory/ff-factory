@@ -408,7 +408,18 @@ export class SharedRootPeers {
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), SHARED_ROOT.DELETE_READ_MS)));
     const got = await Promise.race([read, late]).finally(() => clearTimeout(timer));
-    return got === 'late' ? "the other daemon's word on this root could not be read in time" : this.tooOld();
+    return got === 'late' ? LATE : this.tooOld();
+  }
+
+  /**
+   * w11175: before an old timed run's results go: PeerView.timedHold by a read that began now and a word as young as any delete
+   * needs. Unlike readForDelete it does not ask for a link to the other's portal: that daemon knows its own runs without one.
+   */
+  async timedHoldForDelete(): Promise<string | undefined> {
+    const why = await this.readForDelete();
+    if (why === LATE) return why;
+    const v = this.view();
+    return v?.timedHold ?? (v?.at !== undefined && this.now() - v.at > SHARED_ROOT.DELETE_AGE_MS ? `the other daemon on this root last said whether it plays a timed run ${Math.round((this.now() - v.at) / 1000)} s ago` : undefined);
   }
 
   /** The same for a caller that cannot wait: the files are read here. */
@@ -456,4 +467,5 @@ export class SharedRootPeers {
   }
 }
 
+const LATE = "the other daemon's word on this root could not be read in time";
 const keyOf = (peers: SharedRootPeer[]) => peers.map((p) => `${p.file}|${!!p.retired}`).join('\n');

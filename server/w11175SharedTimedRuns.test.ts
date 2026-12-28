@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { Daemon } from '../machine/daemon.ts';
-import { SHARED_ROOT, peerView, sharedRootFactsFile, type SharedRootFacts } from '../machine/sharedRoot.ts';
+import { TimedRunner } from '../machine/timedRunner.ts';
+import { SHARED_ROOT, SharedRootPeers, peerView, sharedRootFactsFile, sharedRootFactsSettled, writeSharedRootFacts, type SharedRootFacts } from '../machine/sharedRoot.ts';
 import { SMALL_LEAVING_RULE } from './smallLeavings.ts';
 
 const NOW = Date.now();
@@ -25,6 +26,25 @@ test('w11175: a peer holds the timed runs while it plays one, is silent, too old
   // One of two is enough.
   const two = peerView([{ file: 'a' }, { file: 'b' }], NOW, (f) => facts({ timedRun: f === 'b' }));
   assert.match(two.timedHold ?? '', /plays a timed run/);
+});
+
+test('w11175: before a delete the word must be as young as any delete needs, and a link to its portal is not asked for', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11175-word-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'f.json');
+  const hold = async (o: Partial<SharedRootFacts>) => {
+    writeSharedRootFacts(file, facts(o));
+    return new SharedRootPeers(() => [{ file }], () => NOW).timedHoldForDelete();
+  };
+  assert.equal(await hold({ timedRun: false, connected: false }), undefined);
+  assert.match((await hold({ timedRun: true })) ?? '', /plays a timed run/);
+  assert.match((await hold({ timedRun: false, at: new Date(NOW - SHARED_ROOT.DELETE_AGE_MS - 5000).toISOString() })) ?? '', /last said whether it plays a timed run 35 s ago/);
+  assert.equal(await new SharedRootPeers(() => []).timedHoldForDelete(), undefined);
+});
+
+test("w11175: the daemon's plan asks for the other's timed runs, and its runner tells the other when one begins and ends", () => {
+  const src = fs.readFileSync(new URL('../machine/daemon.ts', import.meta.url), 'utf8');
+  for (const x of ['peerTimed: () => this.peerTimed(),', 'busyChanged: () => this.writeSharedRootFacts(true),']) assert.ok(src.includes(x), x);
 });
 
 interface Inner {
@@ -67,6 +87,7 @@ function daemons(t: TestContext) {
 
 test('w11175: right before the delete the parent asks for the child\'s word anew, and the child never judges the folder', async (t) => {
   const { root, parent, child, share } = daemons(t);
+  const childFacts = sharedRootFactsFile(path.join(root, 'child-daemon'));
   const run = path.join(root, 'timing', 'runs', 'tr_0a1b2c');
   fs.mkdirSync(run, { recursive: true });
   const old = new Date(Date.now() - 10 * 86_400_000);
@@ -77,15 +98,19 @@ test('w11175: right before the delete the parent asks for the child\'s word anew
   assert.equal(await why(), undefined, 'alone on its root');
   share();
   assert.match((await why()) ?? '', /has not said/);
-  let plays = false;
-  child.timed = timed(() => plays);
+  // The child's own runner, its run held open: it says so by itself when the run begins and ends.
+  let end = () => {};
+  const runner = child.timed as unknown as { run(o: unknown): Promise<void>; enqueue(o: unknown): void };
+  assert.ok(child.timed instanceof TimedRunner);
+  runner.run = () => new Promise<void>((r) => (end = r));
   child.writeSharedRootFacts();
   assert.equal(await why(), undefined, 'the child plays none');
-  plays = true;
-  child.writeSharedRootFacts();
+  runner.enqueue({ id: 'tr_child', requests: ['w1'] });
+  await sharedRootFactsSettled(childFacts);
   assert.match((await why()) ?? '', /made-up's daemon plays a timed run/);
-  plays = false;
-  child.writeSharedRootFacts();
+  end();
+  await new Promise((r) => setTimeout(r, 50));
+  await sharedRootFactsSettled(childFacts);
   parent.timed = timed(() => true);
   assert.match((await why()) ?? '', /in flight here/);
   parent.timed = timed(() => false);
