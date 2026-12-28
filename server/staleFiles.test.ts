@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import type { Runner } from './githubTokens.ts';
@@ -208,7 +209,7 @@ test('w11697: no stale-files check below the cap, switched off, with rechecks of
 // ---------------------------------------------------------------- ff-pr merge, on a real clone
 
 /** A clone whose origin's main took `merges` merges after the pull request's gate, with gh and the portal faked. */
-function clone(t: { after: (f: () => void) => void }, o: { merges?: number; mainFiles?: string[]; block?: number; portal?: PrDeps['clashPortal']; repo?: string } = {}) {
+function clone(t: { after: (f: () => void) => void }, o: { merges?: number; mainFiles?: string[]; block?: number; portal?: PrDeps['clashPortal']; repo?: string; depth?: number; gate?: string } = {}) {
   const { merges = 3, mainFiles = [A, B], block = 40, portal = () => ({ on: true, stale: { on: true } }), repo = FFU } = o;
   const dir = tmpDir('stale-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -239,18 +240,27 @@ function clone(t: { after: (f: () => void) => void }, o: { merges?: number; main
   spawnSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
   const made = spawnSync('git', ['-C', origin, 'fast-import', '--quiet'], { input: history, encoding: 'utf8' });
   assert.equal(made.status, 0, made.stderr);
-  const cloned = spawnSync('git', ['clone', '-q', '-b', 'pr', origin, work], { encoding: 'utf8' });
+  // As GitHub does: a clone may leave file contents out and ask for them by id later.
+  for (const k of ['uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant']) spawnSync('git', ['-C', origin, 'config', k, 'true']);
+  const from = o.depth ? ['--depth', String(o.depth), '-b', 'main', pathToFileURL(origin).href] : ['-b', 'pr', origin];
+  const cloned = spawnSync('git', ['clone', '-q', ...from, work], { encoding: 'utf8' });
   assert.equal(cloned.status, 0, cloned.stderr);
+  if (o.depth) {
+    must(['fetch', '-q', '--depth', String(o.depth), 'origin', 'pr:pr']);
+    must(['checkout', '-q', 'pr']);
+  }
 
   const asked: Record<string, unknown>[] = [];
   const ghCalls: string[] = [];
   let said = '';
   let merged = 0;
   let broken = '';
-  let since: string | undefined = '2026-12-27T10:04:15Z';
+  let since: string | undefined = o.gate ?? '2026-12-27T10:04:15Z';
+  const copies: string[] = [];
   const d: PrDeps = {
     run: (cmd, args) => {
       if (cmd === 'py') return { code: 0, out: 'PASS', err: '' };
+      if (args[0] === 'clone') copies.push(args.at(-1)!);
       if (cmd !== 'gh') return broken && args.includes(broken) ? { code: 128, out: '', err: 'fatal: broken' } : git(args);
       const line = args.join(' ');
       ghCalls.push(line);
@@ -270,7 +280,7 @@ function clone(t: { after: (f: () => void) => void }, o: { merges?: number; main
     said = '';
     return { code: prMain(['merge'], d), said, merged };
   };
-  return { merge, asked, ghCalls, must, break: (at: string) => void (broken = at), noRunTime: () => void (since = undefined) };
+  return { merge, asked, ghCalls, copies, must, break: (at: string) => void (broken = at), noRunTime: () => void (since = undefined) };
 }
 
 test('w11697: ff-pr merge holds a stale pull request until its head moves, once, from local git, and tells the portal', (t) => {
@@ -291,6 +301,32 @@ test('w11697: ff-pr merge holds a stale pull request until its head moves, once,
   const last = c.merge();
   assert.deepEqual([last.code, last.merged], [0, 1], last.said);
   assert.match(last.said, /stale files check: its one extra gate run is used/);
+});
+
+test('w11697: ff-pr merge checks a shallow clone from a history copy without file contents, and removes it', (t) => {
+  // What a shallow clone of ffu said on 2026-12-27 and 28, six merges unchecked: no commit at the green gate, or no common commit.
+  for (const o of [{ depth: 1 }, { depth: 4, merges: 5, gate: '2026-12-27T10:11:30Z' }]) {
+    const c = clone(t, o);
+    assert.equal(c.must(['rev-parse', '--is-shallow-repository']), 'true');
+    const r = c.merge();
+    assert.deepEqual([r.code, r.merged], [3, 0], r.said);
+    assert.deepEqual(c.asked.map((a) => a.op), ['ask', 'stale']);
+    assert.deepEqual([c.asked[1].merges, c.asked[1].files, c.asked[1].lines], [3, [A, B], 160], 'the same answer as a full clone');
+    assert.deepEqual([c.copies.length, fs.existsSync(path.dirname(c.copies[0]))], [1, false]);
+    assert.equal(c.must(['rev-parse', '--is-shallow-repository']), 'true', 'the clone keeps its own history and settings');
+    assert.doesNotMatch(c.must(['config', '--local', '--list']), /promisor|partialclone/i);
+  }
+  const quiet = clone(t, { depth: 1, merges: 2 }).merge();
+  assert.deepEqual([quiet.code, quiet.merged], [0, 1], quiet.said);
+  assert.doesNotMatch(quiet.said, /not checked/);
+  assert.equal(clone(t).copies.length, 0);
+
+  const failed = clone(t, { depth: 1 });
+  failed.break('clone');
+  assert.equal(failed.merge().merged, 1);
+  assert.deepEqual(failed.asked.map((a) => a.op), ['ask', 'open', 'stale-open']);
+  assert.match(String(failed.asked[2].why), /^shallow clone \(no commit of main before .*\), and its history copy failed: git clone: fatal: broken/);
+  assert.deepEqual([failed.copies.length, fs.existsSync(path.dirname(failed.copies[0]))], [1, false], 'tried once for both checks');
 });
 
 test('w11697: ff-pr merge merges when not stale, switched off, on an older portal, outside ffu, and on any error', (t) => {

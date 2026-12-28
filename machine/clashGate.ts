@@ -9,6 +9,9 @@
  * Anything that goes wrong merges, with a line.
  */
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { clashTypes, clashesOf, filesToRead, parseRustDiff, sideOf, type Clash, type SideDiff } from '../server/clashCheck.ts';
 import { repoCi } from '../server/repoCi.ts';
 import { STALE_MIN_MERGES, staleFilesOf, type StaleFiles } from '../server/staleFiles.ts';
@@ -50,21 +53,20 @@ export interface TrunkMove {
   base: string;
   tip: string;
   forkPoint: string;
+  /** The bare repository to read them from, where the clone's own history is too short (historyCopy). Absent: the clone. */
+  dir?: string;
 }
 
 const gitOf =
-  (d: Pick<PrDeps, 'run'>) =>
+  (d: Pick<PrDeps, 'run'>, dir?: string) =>
   (...args: string[]): string => {
-    const r = d.run('git', args);
+    const r = d.run('git', dir ? ['-C', dir, ...args] : args);
     if (r.code !== 0) throw new Error(`git ${args[0]}: ${(r.err || r.out).trim().slice(0, 200) || `exit ${r.code}`}`);
     return r.out;
   };
 
-/** What the trunk did since `since`, from local git after one fetch; undefined: it has not moved. Throws when git cannot answer. */
-export function trunkMove(d: Pick<PrDeps, 'run'>, pr: ClashPr, since: string): TrunkMove | undefined {
-  const git = gitOf(d);
-  const trunk = `refs/remotes/origin/${pr.base}`;
-  git('fetch', '-q', 'origin', `+refs/heads/${pr.base}:${trunk}`, `refs/pull/${pr.number}/head`);
+/** `tip` and where the trunk stood at `since`; undefined: it has not moved. Throws when this history does not reach back that far. */
+function moveIn(git: ReturnType<typeof gitOf>, pr: ClashPr, trunk: string, since: string): TrunkMove | undefined {
   const tip = git('rev-parse', trunk).trim();
   const base = git('rev-list', '--first-parent', `--before=${since}`, '-1', trunk).trim();
   if (!base) throw new Error(`no commit of ${pr.base} before ${since}`);
@@ -72,9 +74,44 @@ export function trunkMove(d: Pick<PrDeps, 'run'>, pr: ClashPr, since: string): T
   return { base, tip, forkPoint: git('merge-base', tip, pr.head).trim() };
 }
 
+/**
+ * The trunk's whole history and the pull request's head in a new bare repository at `dir`, without file contents: git
+ * fetches those of the files a diff names when it reads them. Measured on ffu: 11 s and 30 MB with both checks' diffs, where
+ * deepening a shallow clone by 100 commits took 100 s and 435 MB, which stay in the worker's clone.
+ */
+function historyCopy(d: Pick<PrDeps, 'run'>, pr: ClashPr, dir: string): void {
+  const url = gitOf(d)('remote', 'get-url', 'origin').trim();
+  gitOf(d)('clone', '-q', '--bare', '--filter=blob:none', '--single-branch', '--no-tags', '-b', pr.base, url, dir);
+  gitOf(d, dir)('fetch', '-q', 'origin', `refs/pull/${pr.number}/head`);
+}
+
+/**
+ * What the trunk did since `since`, from local git after one fetch; undefined: it has not moved. A shallow clone
+ * (`--depth`) can lack the trunk's commit at the green gate or the one the pull request left it at: both are then read from
+ * a history copy at `copyDir()`. Throws when git cannot answer.
+ */
+export function trunkMove(d: Pick<PrDeps, 'run'>, pr: ClashPr, since: string, copyDir: () => string): TrunkMove | undefined {
+  const git = gitOf(d);
+  const trunk = `refs/remotes/origin/${pr.base}`;
+  git('fetch', '-q', 'origin', `+refs/heads/${pr.base}:${trunk}`, `refs/pull/${pr.number}/head`);
+  try {
+    return moveIn(git, pr, trunk, since);
+  } catch (e) {
+    if (git('rev-parse', '--is-shallow-repository').trim() !== 'true') throw e;
+    const dir = copyDir();
+    try {
+      historyCopy(d, pr, dir);
+      const m = moveIn(gitOf(d, dir), pr, `refs/heads/${pr.base}`, since);
+      return m && { ...m, dir };
+    } catch (e2) {
+      throw new Error(`shallow clone (${(e as Error).message}), and its history copy failed: ${(e2 as Error).message}`);
+    }
+  }
+}
+
 /** The clashes of `pr` with its base branch (w11479), from local git. */
 export function localClashes(d: Pick<PrDeps, 'run'>, pr: ClashPr, m: TrunkMove): Clash[] {
-  const git = gitOf(d);
+  const git = gitOf(d, m.dir);
   const side = (from: string, to: string): SideDiff => {
     const files = parseRustDiff(git(...DIFF, from, to, '--', 'crates'));
     const texts = new Map(filesToRead(files).map((f) => [`${f.side}:${f.path}`, git('show', `${f.side === 'new' ? to : from}:${f.path}`)]));
@@ -85,7 +122,7 @@ export function localClashes(d: Pick<PrDeps, 'run'>, pr: ClashPr, m: TrunkMove):
 
 /** Whether the base branch moved on in the pull request's own source files (w11697), from local git. */
 export function localStale(d: Pick<PrDeps, 'run'>, head: string, m: TrunkMove): StaleFiles | undefined {
-  const git = gitOf(d);
+  const git = gitOf(d, m.dir);
   const merges = Number(git('rev-list', '--first-parent', '--merges', '--count', `${m.base}..${m.tip}`).trim());
   if (merges < STALE_MIN_MERGES) return undefined;
   const changed = (from: string, to: string) =>
@@ -126,14 +163,20 @@ export function heldBeforeMerge(d: PrDeps, pr: ClashPr, runs: readonly WorkflowR
     return open('clash and stale files checks', (e as Error).message);
   }
 
-  // One fetch for both checks: read at the first look, and a failure is each check's own.
-  let read: { m?: TrunkMove } | undefined;
+  // One fetch for both checks: read at the first look, and a failure is each check's to log.
+  let read: { m?: TrunkMove; failed?: Error } | undefined;
+  let copy: string | undefined;
   const move = () => {
     if (!read) {
-      const since = greenSince(runs);
-      if (!since) throw new Error('no creation time of its green gate run');
-      read = { m: trunkMove(d, pr, since) };
+      try {
+        const since = greenSince(runs);
+        if (!since) throw new Error('no creation time of its green gate run');
+        read = { m: trunkMove(d, pr, since, () => (copy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-pr-history-')), 'copy.git'))) };
+      } catch (e) {
+        read = { failed: e as Error };
+      }
     }
+    if (read.failed) throw read.failed;
     return read.m;
   };
 
@@ -195,7 +238,17 @@ export function heldBeforeMerge(d: PrDeps, pr: ClashPr, runs: readonly WorkflowR
       s.files.slice(0, 10).map((f) => `  - ${f}\n`).join('') +
       (s.files.length > 10 ? `  - and ${s.files.length - 10} more\n` : ''),
   };
-  return holds(clash, answer) || holds(stale, answer.stale ?? { on: false, why: 'the portal does not know this check yet' });
+  try {
+    return holds(clash, answer) || holds(stale, answer.stale ?? { on: false, why: 'the portal does not know this check yet' });
+  } finally {
+    if (copy) {
+      try {
+        fs.rmSync(path.dirname(copy), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      } catch {
+        /* the temp folder's own clean-up takes it */
+      }
+    }
+  }
 }
 
 /** The portal through this machine's daemon, for ff-pr's synchronous CLI: this module run as a child makes the call. */

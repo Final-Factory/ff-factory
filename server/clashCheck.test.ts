@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { greenSince } from '../machine/clashGate.ts';
 import { prMain, type PrDeps, type Ran } from '../machine/prFlow.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
@@ -240,7 +241,7 @@ test('w11479: greenSince is the earliest of the newest green run of each workflo
 });
 
 /** A clone whose origin's main moved after the pull request's gate, with gh and the portal faked. */
-function clone(t: { after: (f: () => void) => void }, main: Change, portal: PrDeps['clashPortal'] = () => ({ on: true }), repo = 'Final-Factory/ffu') {
+function clone(t: { after: (f: () => void) => void }, main: Change, portal: PrDeps['clashPortal'] = () => ({ on: true }), repo = 'Final-Factory/ffu', shallow = false) {
   const dir = tmpDir('clash-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const origin = path.join(dir, 'origin.git');
@@ -277,6 +278,11 @@ function clone(t: { after: (f: () => void) => void }, main: Change, portal: PrDe
   must(['commit', '-q', '-m', 'main moved'], '2026-12-25T15:35:00Z');
   must(['push', '-q', 'origin', 'main']);
   must(['checkout', '-q', 'pr']);
+  if (shallow) {
+    spawnSync('git', ['-C', origin, 'config', 'uploadpack.allowFilter', 'true']);
+    must(['remote', 'set-url', 'origin', pathToFileURL(origin).href]);
+    must(['fetch', '-q', '--depth', '1', 'origin', 'main']);
+  }
 
   const asked: Record<string, unknown>[] = [];
   let said = '';
@@ -318,6 +324,15 @@ test('w11479: ff-pr merge holds a clash until the head moves, once, and tells th
   const last = c.merge();
   assert.deepEqual([last.code, last.merged], [0, 1], last.said);
   assert.match(last.said, /its one extra gate run is used/);
+});
+
+test('w11697: ff-pr merge finds the clash from a shallow clone', (t) => {
+  const c = clone(t, MATCH, undefined, undefined, true);
+  assert.equal(c.must(['rev-parse', '--is-shallow-repository']), 'true');
+  const r = c.merge();
+  assert.deepEqual([r.code, r.merged], [3, 0], r.said);
+  assert.deepEqual(c.asked.map((a) => a.op), ['ask', 'flag']);
+  assert.deepEqual(c.asked[1].types, ['Shown']);
 });
 
 test('w11479: ff-pr merge merges without a clash, off, outside ffu, and on any error', (t) => {
