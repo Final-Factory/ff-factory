@@ -217,6 +217,7 @@ on:
       - 'server/lowStart.ts'
       - 'server/safeGit.ts'
       - 'server/fenceGuard.ts'
+      - 'server/fenceWay.ts'
       - 'server/fencedFiles.ts'
       - 'server/saveWork.ts'
       - 'server/switchBranch.ts'

@@ -320,7 +320,7 @@ attachment is written, always hold. The table is what `on` gives:
   Windows. An agent's host gets the launcher of its own run's fence, so on macOS and Linux its `git` reaches no
   other run's folder. With no fence set up, the call is refused, never run outside it.
   - *Its file calls* are wrapped at one place, server/fenceGuard.ts: each `node:fs` call that changes a path a run can write
-    (`workersReach`) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
+    (`wayReached`, server/fenceWay.ts) is made, with the same arguments and answer, by one small node inside the fence, which stays for a
     minute after its last call. New code needs nothing for it, except to open files for writing with `fs.promises.open`:
     `openSync` and `createWriteStream` are refused there, and said once in the log. Where the runs write is remembered and
     looked at again every ten seconds off the event loop (machine/diskLook.ts, w11743). A question that meets an error keeps
@@ -328,6 +328,11 @@ attachment is written, always hold. The table is what `on` gives:
     nothing more is started in the fence until the disk answers, and the log says `disk look:`. Where the call's own path really
     leads is asked anew each time, off the loop too for a call that answers later (`fs.promises`, a callback). A `*Sync`
     call and `createWriteStream` still ask in place, so on a slow disk prefer the others.
+  - *Every step of the way counts* (w11777), not only where a path ends: one step in a folder open to runs, and the call is
+    made inside the fence or refused. The same look decides for a tree the daemon deletes with a program and for its pinned
+    writes. A path whose folder has no link in it, and is spelled as the disk has it, costs one look more at most; one with a
+    link is walked name by name, some ten looks. So give a worker root by its real path, not through a link. What the look
+    cannot see is said at the top of server/fenceWay.ts.
   - *What such a program is given:* a node gets a short list of plain variables and nothing else. `git` loses every variable
     whose name looks like a credential's, the daemon's own token first, since a program planted in a clone inherits them. It
     keeps the GitHub login it fetches with, which a run that is lent one has itself.

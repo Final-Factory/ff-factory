@@ -250,6 +250,8 @@ jobs:
           node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceGuard.test.ts machine/childGit.test.ts machine/childFenceStart.test.ts machine/fenceOffLoop.test.ts machine/closedFenced.test.ts machine/closedFencedPush.test.ts 2>&1 | tee fence-tests.txt
           # green only when every live test ran (a skipped one passes unseen otherwise)
           grep -E '^ℹ skipped 0$' fence-tests.txt >/dev/null || { echo "::error::a live fence test was skipped on macOS"; exit 1; }
+          # by itself: one of its tests is for Windows' paths and skips here (w11777)
+          node --import ./scripts/testEnv.ts --test --test-reporter=spec machine/fenceWay.test.ts
 
       # w11147: the daemon ends git processes it proves abandoned. Proven with real git on Linux and macOS here (as this
       # job already has both), on Windows in windows.yml.

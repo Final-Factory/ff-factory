@@ -5,7 +5,7 @@
  * A project's light child daemon and its agent hosts stand outside the fence and work on folders the runs write: a run that puts
  * a link there while one of them checks and then writes has it write anywhere this computer's account can. Asking at each place
  * that writes would miss the next one, so the calls of `node:fs` themselves are wrapped: one that changes a path the runs reach
- * (safeGit.ts workersReach) is made, with the same arguments and the same answer, by a small node inside the fence. A file that
+ * (fenceWay.ts) is made, with the same arguments and the same answer, by a small node inside the fence. A file that
  * `fs.promises.open` opens for writing is held open there, and its handle's calls are passed on one by one; every other way to
  * open one for writing (openSync, createWriteStream) is refused with EPERM. Paths elsewhere, and every process without a
  * launcher, are untouched. A worker thread has an `fs` of its own: the check threads (checkLane.ts) are handed the fence with each
@@ -27,7 +27,8 @@ import { fileURLToPath } from 'node:url';
 import { MessageChannel, type MessagePort, receiveMessageOnPort, Worker } from 'node:worker_threads';
 import { laneFence } from './checkLane.ts';
 import { projectNow, type ProjectRun } from './projectRun.ts';
-import { type GitLaunch, gitLauncherNow, type GitRefusal, launchedProgram, setGitLauncher, workersReach } from './safeGit.ts';
+import { wayReached, wayReachedLater } from './fenceWay.ts';
+import { type GitLaunch, gitLauncherNow, type GitRefusal, launchedProgram, setGitLauncher } from './safeGit.ts';
 
 /** The calls that change something by path, and which of their arguments name what they change. */
 const CHANGES: Record<string, number[]> = {
@@ -225,36 +226,20 @@ function rest(l: Lane): void {
 /** The path a call was given, absolute; undefined: a descriptor or a handle, opened already. */
 function pathOf(v: unknown): string | undefined {
   const p = typeof v === 'string' ? v : Buffer.isBuffer(v) ? v.toString() : v instanceof URL ? fileURLToPath(v) : v instanceof Uint8Array ? Buffer.from(v).toString() : undefined;
-  return p === undefined || path.isAbsolute(p) ? p : path.join(process.cwd(), p);
+  if (p === undefined || path.isAbsolute(p)) return p;
+  // Joined, `..` would go before a link in front of it is followed; Windows takes it away so itself.
+  if (process.platform !== 'win32') return `${process.cwd()}/${p}`;
+  // `D:name` is below the folder that drive is at, which path.resolve() knows; it drops a separator at the end.
+  const at = path.resolve(p);
+  return /[\\/]\.?$/.test(p) && !at.endsWith('\\') ? `${at}\\` : at;
 }
 
-const realNow = fs.realpathSync.native;
-/** The folder `p` is in as the disk has it now: a path from elsewhere can lead into a run's folder through a link of the person's own. */
-function realPlace(p: string): string {
-  for (let d = path.dirname(p); ; d = path.dirname(d)) {
-    try {
-      return path.join(realNow(d), path.relative(d, p));
-    } catch {
-      if (path.dirname(d) === d) return p;
-    }
-  }
-}
-
-const reached = (p: string): boolean => workersReach(p) || workersReach(realPlace(p));
-
-const realSoon = fs.promises.realpath;
-/** realPlace() off the event loop: libuv's realpath, as `native` is. */
-async function realPlaceLater(p: string): Promise<string> {
-  for (let d = path.dirname(p); ; d = path.dirname(d)) {
-    try {
-      return path.join(await realSoon(d), path.relative(d, p));
-    } catch {
-      if (path.dirname(d) === d) return p;
-    }
-  }
-}
-/** reached() for a call that has its answer later (w11743): on a busy disk the realpath of one held the daemon for seconds. */
-const reachedLater = async (p: string, l = gitLauncherNow()): Promise<boolean> => workersReach(p, l) || workersReach(await realPlaceLater(p), l);
+/** Which of a call's paths the system follows through a link at their last name; the other calls change the link itself. */
+const FOLLOWED: Record<string, number[]> = {
+  writeFile: [0], appendFile: [0], truncate: [0], chmod: [0], chown: [0], utimes: [0],
+  copyFile: [0, 1], cp: [0, 1], link: [0],
+};
+const follows = (fn: string, i: number): boolean => FOLLOWED[fn]?.includes(i) ?? false;
 
 /** One argument as the helper can read it; throws for what JSON cannot carry. */
 function carried(v: unknown): unknown {
@@ -297,7 +282,7 @@ const reading = new AsyncLocalStorage<readonly string[] | undefined>();
  * `work` awaits on this thread; the check threads (startChecks.ts) and other programs read as before. With no launcher: plain.
  */
 export function readFenced<T>(own: readonly string[], work: () => T): T {
-  const reach = gitLauncherNow() && own.find((d) => reached(path.join(d, 'x')));
+  const reach = gitLauncherNow() && own.find((d) => wayReached(path.join(d, 'x')));
   if (reach !== undefined) throw runsWriteIn(reach);
   return fencedReads(own, work);
 }
@@ -310,7 +295,7 @@ function fencedReads<T>(own: readonly string[], work: () => T): T {
 
 /** readFenced() for work that answers later: the look at `own` too is off the event loop (w11743). */
 export async function readFencedLater<T>(own: readonly string[], work: () => Promise<T>): Promise<T> {
-  if (gitLauncherNow()) for (const d of own) if (await reachedLater(path.join(d, 'x'))) throw runsWriteIn(d);
+  if (gitLauncherNow()) for (const d of own) if (await wayReachedLater(path.join(d, 'x'))) throw runsWriteIn(d);
   return fencedReads(own, work);
 }
 
@@ -426,16 +411,16 @@ interface Passed {
 }
 
 /** The call to pass on, or undefined when it changes nothing a run reaches. Throws when it may not be made at all. */
-function passed(fn: string, args: unknown[], reach = reached, isDir = isDirNow): Passed | undefined {
+function passed(fn: string, args: unknown[], reach = wayReached, isDir = isDirNow): Passed | undefined {
   const spots = CHANGES[fn];
   // What a run may have put at the source would be read with this account's rights, into a place of the daemon's own.
-  if ((fn === 'copyFile' || fn === 'cp') && fencedPath(args[0]) !== undefined && !reach(pathOf(args[1]) ?? '')) throw eperm(fn, String(args[0]), 'a copy out of the worker fence is not made here (w11561)');
-  const at = spots.map((i) => pathOf(args[i])).find((p) => p !== undefined && reach(p));
+  if ((fn === 'copyFile' || fn === 'cp') && fencedPath(args[0]) !== undefined && !reach(pathOf(args[1]) ?? '', true)) throw eperm(fn, String(args[0]), 'a copy out of the worker fence is not made here (w11561)');
+  const at = spots.map((i) => ({ p: pathOf(args[i]), i })).find(({ p, i }) => p !== undefined && reach(p, follows(fn, i)))?.p;
   if (at === undefined) return undefined;
   // Made already: most mkdirs are, and looking changes nothing.
   if (fn === 'mkdir' && (args[1] as { recursive?: boolean } | undefined)?.recursive && isDir(at)) return { fn: '', at, args: [] };
   const given = args.map((v, i) => (spots.includes(i) || (i === 0 && ['copyFile', 'cp', 'link'].includes(fn)) ? (pathOf(v) ?? v) : v));
-  if (fn === 'copyFile' && !reach(given[0] as string)) return { fn, at, args: given, from: given[0] as string };
+  if (fn === 'copyFile' && !reach(given[0] as string, true)) return { fn, at, args: given, from: given[0] as string };
   try {
     return { fn, at, args: given.map(carried) };
   } catch (e) {
@@ -454,9 +439,10 @@ async function passedLater(fn: string, args: unknown[]): Promise<Passed | undefi
   const reach = new Map<string, boolean>();
   for (const i of [...CHANGES[fn]!, ...(fn === 'copyFile' || fn === 'cp' ? [0] : [])]) {
     const p = pathOf(args[i]);
-    if (p !== undefined && !reach.has(p)) reach.set(p, await reachedLater(p, l));
+    const key = `${follows(fn, i)} ${p}`;
+    if (p !== undefined && !reach.has(key)) reach.set(key, await wayReachedLater(p, follows(fn, i), l));
   }
-  const c = passed(fn, args, (p) => reach.get(p) ?? workersReach(p, l), () => false);
+  const c = passed(fn, args, (p, follow) => reach.get(`${follow} ${p}`) ?? p !== '', () => false);
   if (c?.fn !== 'mkdir' || !(args[1] as { recursive?: boolean } | undefined)?.recursive) return c;
   const there = await fs.promises.lstat(c.at).then((s) => s.isDirectory(), () => false);
   return there ? { fn: '', at: c.at, args: [] } : c;
@@ -793,20 +779,20 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
   };
   for (const [on, name] of [[sync, 'opendirSync'], [sync, 'opendir'], [later, 'opendir'], [sync, 'openAsBlob']] as const) wrap(on, name, (plain) => (...args) => (noRead(name, args[0]), plain(...args)));
   const noWrite = (what: string, p: string) => checked(what, () => { throw eperm(what, p, "a project's daemon opens no file for writing where its runs can write"); });
-  const refuse = (what: string, v: unknown) => {
+  const refuse = (what: string, v: unknown, follow = true) => {
     const p = pathOf(v);
-    if (p !== undefined && reached(p)) noWrite(what, p);
+    if (p !== undefined && wayReached(p, follow)) noWrite(what, p);
   };
-  const refuseLater = async (what: string, v: unknown): Promise<typeof PLAIN> => {
+  const refuseLater = async (what: string, v: unknown, follow = true): Promise<typeof PLAIN> => {
     const p = pathOf(v);
-    if (p !== undefined && (await reachedLater(p))) noWrite(what, p);
+    if (p !== undefined && (await wayReachedLater(p, follow))) noWrite(what, p);
     return PLAIN;
   };
   for (const [on, name] of [[sync, 'openSync'], [sync, 'open'], [later, 'open']] as const) {
     wrap(on, name, (plain) => on === later
       ? async (...args) => {
           const p = writes(args[1]) ? pathOf(args[0]) : undefined;
-          if (p !== undefined && gitLauncherNow() && (await reachedLater(p))) return openThere(p, args[1], args[2]);
+          if (p !== undefined && gitLauncherNow() && (await wayReachedLater(p, true))) return openThere(p, args[1], args[2]);
           const from = writes(args[1]) ? undefined : fencedPath(args[0]);
           return from !== undefined ? openThere(from, READ_FLAGS, undefined) : plain(...args);
         }
@@ -826,7 +812,7 @@ export function guardFiles(say: (line: string) => void = () => undefined): () =>
     if ((args[1] as { fd?: unknown } | undefined)?.fd == null) refuse('open', args[0]);
     return plain(...args);
   });
-  for (const fn of REFUSED) for (const [on, name] of [[sync, `${fn}Sync`], [later, fn]] as const) wrap(on, name, (plain) => (on === later ? async (...args) => (await refuseLater(fn, args[0]), plain(...args)) : (...args) => (refuse(fn, args[0]), plain(...args))));
+  for (const fn of REFUSED) for (const [on, name] of [[sync, `${fn}Sync`], [later, fn]] as const) wrap(on, name, (plain) => (on === later ? async (...args) => (await refuseLater(fn, args[0], false), plain(...args)) : (...args) => (refuse(fn, args[0], false), plain(...args))));
   syncBuiltinESMExports();
   laneFence(gitLauncherNow);
   return (undo = () => {
