@@ -37,6 +37,10 @@
  *     can give it is a cap.
  *   - One check does a bounded amount of work (MAX_COMMANDS, MAX_LOOKUPS), and a command past the bound is refused.
  *
+ * w11757 (2026-12-28): m3 refused `<shims>/ff-leftovers list`: the scan follows the shim into machine/leftovers.ts and took a
+ * player's path in a comment for a launch. Comments in Python and Node code are no longer read, and `ffu-slot` by its path or
+ * as `ffu-slot.cmd` is no client. What `ff-leftovers launch` and `unity-slot run --` start is judged as a command of its own. server/w11757WorkerCommands.test.ts judges the real shims and the programs they start.
+ *
  * Normal CPU builds and unit tests (`cargo build`, `cargo test`, `ffu-slot`, `git`, `grep`) pass unaffected.
  */
 import fs from 'node:fs';
@@ -57,6 +61,8 @@ const PLAYER_SLOTS_LAUNCH = /player_slots\.py["']?\s+(?:\S+\s+)*?launch\b/i;
 /** Non-GPU FFU helper/headless CLI binaries that are not the windowed FFU client. */
 const NON_GPU_FFU_NAMES = new Set([
   'ffu-slot',
+  // The name ffu-slot gives its time limit's shell (machine/ffuSlots.ts armRunWatchdog, w11757).
+  'ffu-slot-watchdog',
   'ffu-headless',
   'ffu-server',
   'ffu-build-test',
@@ -84,7 +90,8 @@ export function isFfuClientBinary(word: string): boolean {
   // A variable (`ffu_test_jobs`), a mktemp template (`ffu-frame-times-XXXXXX`) or a build's side file (`ffu.d`, `ffu.pdb`).
   if (/^ffu_[^.]*$|x{6}$|\.(?:d|pdb|rs|toml|json|txt|log|zip|sha256)$/i.test(base)) return false;
   // A crate's test program is the crate's name and a hash (`ffu_headless-e37112dce51240f5.exe`).
-  const stem = base.replace(/\.exe$/i, '').toLowerCase().replace(/^(ffu_\w+)-[0-9a-f]{16}$/, (_, crate: string) => crate.replace(/_/g, '-'));
+  // On Windows a tool is started through its .cmd (`ffu-slot.cmd`, w11757); what that script runs is read as any script's.
+  const stem = base.replace(/\.(?:exe|cmd)$/i, '').toLowerCase().replace(/^(ffu_\w+)-[0-9a-f]{16}$/, (_, crate: string) => crate.replace(/_/g, '-'));
   return !NON_GPU_FFU_NAMES.has(stem);
 }
 
@@ -242,6 +249,12 @@ const UNITY_EDITOR = /^unity(?:\.exe)?$/i;
 const SLOT_UPKEEP = /^(?:release|status|prune|root|fixed-root|paths|mine|guard|firewall)$/;
 /** The game repo's scripts that name the player's file and start none: a build in the Unity editor, a release's status, slot upkeep. */
 const startsNoPlayer = (base: string, args: string[]) => /^(?:build_player\.sh|release-status\.py)$/.test(base) || (base === 'player_slots.py' && SLOT_UPKEEP.test(args.find((w) => !w.startsWith('-')) ?? ''));
+/** The command FF Factory's own launchers start (w11757): `ff-leftovers launch <cmd>` and `unity-slot run ... -- <cmd>`, or the program behind each. */
+function commandGivenTo(tool: string, args: string[]): string[] {
+  if (/^(?:ff-leftovers(?:\.cmd)?|leftovers\.ts)$/.test(tool)) return args[0] === 'launch' ? args.slice(1) : [];
+  if (/^(?:unity-slot(?:\.cmd)?|unityslots\.ts)$/.test(tool)) return args[0] === 'run' && args.includes('--') ? args.slice(args.indexOf('--') + 1) : [];
+  return [];
+}
 /** A path that ends in a folder named like the game (`~/FinalFactory`): a checkout, not a player. */
 const isCheckoutPath = (w: string) => /[\\/]finalfactory[\\/]*$/i.test(w) && !isClientExePath(w);
 
@@ -383,6 +396,27 @@ function withoutComments(text: string): string {
       const at = line.search(/\s#\s/);
       const before = line.slice(0, Math.max(at, 0));
       return at > 0 && count(before, /"/g) % 2 === 0 && count(before, /'/g) % 2 === 0 ? before : line;
+    })
+    .join('\n');
+}
+
+/**
+ * w11757: Python or Node code without the comments that fill whole lines: machine/leftovers.ts, which `ff-leftovers` runs, tells
+ * in one of a player at `V:/ffw/players/slot1-1/player/finalfactory.exe`, and m3 refused `ff-leftovers list` for it. Only what
+ * cannot be code goes, since a line taken out wrongly would hide a launch: `//` and `#` before a word stay (`//host/share/ffu.exe`
+ * in a script's text, `#exe = ...` in a class), and a block ends at the first line that does not start with `*`.
+ */
+function withoutCodeComments(code: string): string {
+  let block = false;
+  return code
+    .split('\n')
+    .map((line) => {
+      block = block ? /^\s*(?:\*|$)/.test(line) : /^\s*\/\*(?:[\s*!]|$)/.test(line);
+      if (!block) return /^\s*(?:\/\/|#)(?![\w$.])/.test(line) ? '' : line;
+      const end = line.indexOf('*/');
+      if (end < 0) return '';
+      block = false;
+      return line.slice(end + 2);
     })
     .join('\n');
 }
@@ -847,7 +881,8 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
   }
 
   /** Python or Node code: the client it names, and what it hands to a shell. */
-  function judgeCode(code: string, c: ScannedCommand, dirs: string[] = []): void {
+  function judgeCode(text: string, c: ScannedCommand, dirs: string[] = []): void {
+    const code = withoutCodeComments(text);
     if (!CODE_START.test(code)) return;
     const exe = clientExeIn(code);
     if (exe) {
@@ -1051,6 +1086,8 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
         return;
       }
     } else if (SCRIPT_EXT.test(prog) || ((/[\\/]/.test(prog) || (inCmd && !READERS.test(progBase) && findScript(prog, c.dirs, o))) && !/\.exe$/i.test(prog) && !/^(?:\/usr)?\/s?bin\//.test(prog) && !copied && !isFfuClientBinary(prog) && !PLAYER_BINARY.test(prog))) script = prog;
+    const given = commandGivenTo(baseOf(script ?? prog).toLowerCase(), scriptArgs);
+    if (given.length) judge({ ...c, words: given, seg: given.join(' ') }, i);
     // A terminal multiplexer runs the command it is given as one word.
     if (/^(?:tmux|screen|su)$/.test(progBase)) for (const w of rest) if (/\s/.test(w)) inline(w);
 
