@@ -379,14 +379,14 @@ const HERE = '(?:now|again|today|please|too|as\\s+well)';
 const plainNoun = (stem: string) => (stem === 'deploy' ? '(?:re-?)?deploy(?:ment)?' : 'restart');
 
 /** "Shall I drop the hold (w5)?", "close the PR (w5)": what is acted on is not the request. */
-const NOT_THE_REQUEST = '(?:hold|block|decline|objection|freeze|ban|stop|close|teardown|burial|loss|clean-?up|prs?|branch|plan|merge|review|runs?|deploy|restart|timer|priority|volume|conflict|tests?|clone|time|end|answer|veto)';
+const NOT_THE_REQUEST = '(?:hold|block|decline|objection|freeze|ban|stop|close|teardown|burial|loss|clean-?up|prs?|branch|plan|merge|review|runs?|deploy|restart|timer|priority|volume|conflict|tests?|clone|time|end|answer|veto|approval|acceptance|go-ahead|closing|postponement|abandonment|offer|issue|session|terminal|chat|worker|reminder|label|question|limit|invitation)';
 /** The requests an action is on: "w5", "both w5 and w6 (belts)", "Ben's request w5", "the belt fix (w5)". */
 function onRef(ref: string): string {
   const id = esc(ref.replace(/[*_`~]+/g, ''));
   const kind = "(?:(?:the|both|all|also|now|this|that|your|new|pending|open|intake|work|item|items|requests?|delegations?|[\\w-]+['’]s)\\s+){0,5}";
   const aside = '(?:\\s*\\([^()]{0,200}\\)|\\s*["“][^"“”]{0,200}["”])?';
   const sep = '(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+|\\s*[&+]\\s*|\\s+plus\\s+)';
-  const title = `(?:(?!(?:and|or|then|but|not|no|instead|of|for|to|by|on|about|with|without|against|besides|except|excluding|minus|that|which|who|everything|every|all|plan|w\\d+|\\w*(?:cancell|delet|remov|revo[ck]|scrap|withdraw|rejection|refus)\\w*|(?:merg|remov|delet|bin|clos|dropp|kill)ing)\\s)[\\w'’"“”./&-]+\\s+){0,11}(?!(?:and|or|then|but|not|no|instead|of|for|to|by|on|about|with|without|that|which|who|everything|every|all|w\\d+|\\w*(?:cancell|delet|remov|revo[ck]|scrap|withdraw|rejection|refus)\\w*|${NOT_THE_REQUEST})\\s)[\\w'’"“”./&-]+\\s+\\((?:request\\s+)?`;
+  const title = `(?:(?!(?:and|or|then|but|not|no|instead|of|for|to|by|on|about|with|without|against|besides|except|excluding|minus|that|which|who|everything|every|all|plan|pull|w\\d+|\\w*(?:cancell|delet|remov|revo[ck]|scrap|withdraw|rejection|refus)\\w*|(?:merg|remov|delet|bin|clos|dropp|kill)ing)\\s)[\\w'’"“”./&-]+\\s+){0,11}(?!(?:and|or|then|but|not|no|instead|of|for|to|by|on|about|with|without|that|which|who|everything|every|all|w\\d+|\\w*(?:cancell|delet|remov|revo[ck]|scrap|withdraw|rejection|refus)\\w*|${NOT_THE_REQUEST})\\s)[\\w'’"“”./&-]+\\s+\\((?:request\\s+)?`;
   return `(?:${kind}(?:["'“‘(]*w\\d+["'”’)]*${aside}${sep}(?:requests?\\s+)?){0,12}["'“‘(]*|${title})${id}(?![\\w-])(?!['’]s\\b)["'”’)]*${aside}`;
 }
 
@@ -448,7 +448,7 @@ function shapes(verb: GateVerb, ref: string | undefined): Shapes {
 // approve w5 for deletion?", "I would deploy, but CI is red" and "Shall I deploy if the tests pass?" go on in another way.
 
 const TAIL_WORDS =
-  "now|again|today|please|too|then(?=\\s*[?.!,])|as\\s+well|both|together|right\\s+(?:now|away)|straight\\s+away|immediately|at\\s+once|here|already|for\\s+(?:you|me|us)|on\\s+your\\s+behalf|in\\s+your\\s+name|as\\s+(?:is|planned|proposed|usual)|(?:in|with)\\s+(?:it|this|that|them)|to\\s+(?:the\\s+)?(?:portal|live|prod|production|main)|to\\s+the\\s+ops\\s+worker|(?:from|on|of)\\s+(?:the\\s+)?(?:main|master|portal)|without\\s+(?:waiting\\b[^,;?]*|asking\\s+again)|whenever\\s+you\\s+(?:want|like)";
+  "now(?!\\s+that\\b)|again|today|please|too|then(?=\\s*[?.!,])|as\\s+well|both|together|right\\s+(?:now|away)|straight\\s+away|immediately|at\\s+once|here|already|for\\s+(?:you|me|us)|on\\s+your\\s+behalf|in\\s+your\\s+name|as\\s+(?:is|planned|proposed|usual)|(?:in|with)\\s+(?:it|this|that|them)|to\\s+(?:the\\s+)?(?:portal|live|prod|production|main)|to\\s+the\\s+ops\\s+worker|(?:from|on|of)\\s+(?:the\\s+)?(?:main|master|portal)|without\\s+(?:waiting\\b[^,;?]*|asking\\s+again)|whenever\\s+you\\s+(?:want|like)";
 const REF_WORD = "(?:(?:the|requests?|prs?|pull\\s+requests?|delegations?|with|for|of|by|commit|fixes|changes|both|also)\\s+){0,3}[\"'“‘(]*(?:w\\d+|d\\d+|(?:[\\w.-]+(?:/[\\w.-]+)?)?#\\d+|[0-9a-f]{7,40})(?![\\w'’-]|\\.\\d)[\"'”’)]*";
 const AS_END = '(?:\\s+(?:of|by|in|with|since))?(?![\\w-])';
 const AS_NO = `(?:as\\s+)?(?:${CANCELLED_AS}|a\\s+duplicate|spam|out\\s+of\\s+scope|not\\s+needed)${AS_END}`;
@@ -464,13 +464,13 @@ const UNDOING: Partial<Record<GateVerb, RegExp>> = {
 UNDOING.approve_delegation = UNDOING.approve;
 const UNDOING_ANY = /\b(?:declin|reject|cancel|drop|withdraw)/i;
 /** What is told of it that speaks against doing it now. */
-const BAD_NEWS = /\b(?:red|fail(?:s|ed|ing)?|risky?|gamble|broken|unsafe|dangerous|unfinished|untested|unclear|in\s+use|mid-turn|open\s+pr|still|apart\s+from|almost|nearly|not\s+(?:yet|now))\b/i;
+const BAD_NEWS = /\b(?:red|(?<!\bfix(?:es)?\s+(?:for\s+)?(?:the\s+)?)fail(?:s|ed|ing)?|risky?|gamble|broken|unsafe|dangerous|unfinished|untested|unclear|in\s+use|mid-turn|open\s+pr|still|apart\s+from|almost|nearly|not\s+(?:yet|now)|must|(?:has|have|needs?|got)\s+to(?!\s+(?:go\s+live|ship))|first)\b/i;
 /** A "no" is told with a reason for one. */
 const NO_REASON = /\b(?:duplicates?|same|already|cover(?:s|ed)|out\s+of\s+scope|obsolete|replaced|old|joke|spam|nonsense|useless|no\s+use|(?:not|no\s+longer)\s+(?:needed|wanted|used))\b/i;
 const GOOD_NEWS = "(?:(?:ci|main|everything|all|(?:all\\s+)?(?:the\\s+)?tests?|the\\s+(?:branch|build|review))\\s+(?:is|are|has|have)\\s+(?:all\\s+)?(?:green|merged|fine|done|ready|tested|clean|passed)|(?:all\\s+)?(?:the\\s+)?tests?\\s+pass(?:ed)?|(?:all\\s+)?green)(?=\\W*$|\\s*[,;.?!)])";
 /** Go by the person's word: "once you agree", "if that is fine". */
 const TAIL_IF_YOU = "(?:once|if|when|as\\s+soon\\s+as|after|on|with)\\s+(?:you(?:['’]re|r)?|that(?:['’]s|\\s+is)|it(?:['’]s|\\s+is)|i\\s+(?:get|have)\\s+your)\\s+(?:(?:are|also|just)\\s+)?(?:agree|approve|confirm|want|like|wish|ok|okay|yes|fine|good|happy|say(?:\\s+(?:so|yes|go|ok|the\\s+word))?|give\\s+(?:me\\s+)?(?:the|your)\\s+(?:ok|okay|go|go-ahead|yes|word)|go|go-ahead|word)(?:\\s+(?:with|for|by)\\s+(?:it|that|this|you))?(?![\\w'’-])(?!\\s+to\\b)";
-const TAIL_REASON = "(?:since|because|so\\s+that|so(?!\\s+(?:far|long|late|slow|hard|badly)\\b)|given|as\\s+(?:it|they|w\\d+|this|that|the)(?![^,;?]*\\b(?:turns?|goes?|gets?|becomes?)\\b))\\b[^?;]*";
+const TAIL_REASON = "(?:since|now\\s+that|because|so\\s+that|so(?!\\s+(?:far|long|late|slow|hard|badly)\\b)|given|as\\s+(?:it|they|w\\d+|this|that|the)(?![^,;?]*\\b(?:turns?|goes?|gets?|becomes?)\\b))\\b[^?;]*";
 const TAIL_TELLS = "(?:it|that|this|they|which)\\s+(?:is|are|has|have|takes?|restarts?|fix(?:es)?|carries|contains?|includes?|only|will\\s+(?:only\\s+)?(?:take|restart))\\b[^?;]*";
 const TAIL_SAY = "(?:just\\s+)?(?:say\\s+(?:so|yes|go|if|the\\s+word)|tell\\s+me|let\\s+me\\s+know)\\b[^?;]*";
 const TAIL_OK = "(?:is\\s+(?:that|this|it)\\s+)?(?:ok|okay|yes|right|agreed?|good|fine|all\\s+right)(?:\\s+(?:with|for|by)\\s+you)?(?=\\s*\\?)";
@@ -481,18 +481,18 @@ const NO_TAIL = /\b(?:but|though|although|however|except|unless|no|nope|nah|neve
 const POINTS_WORD = "(?:it|this|that|them|these|those|everything|both|all|the\\s+(?:lot|whole\\s+(?:thing|lot)|thing))";
 
 /** Whether what is told in brackets only describes: "(the belt fix)", "(12 min)", not "(no)", "(bin it)", "(binned)". */
-const DESCRIBES_END = /\b(?:delet|remov|cancell|scrap|withdraw|revo[ck]|teardown|shut\s?down|bin\b|decline|refusal|rejection|volume|priority|notch|a\s+(?:bit|little|lot)\b|as\s+a\s+no\b|to\s+be\s+\w+ed\b)/i;
+const DESCRIBES_END = /\b(?:delet|remov|cancell|scrap|withdraw|revo[ck]|teardown|roll-?back|abandon|postpon|objects?\b|willing\b|dry\s+run|duplicate\b|its\s+clos|shut\s?down|bin\b|decline|refusal|rejection|volume|priority|notch|a\s+(?:bit|little|lot)\b|as\s+a\s+no\b|to\s+be\s+\w+ed\b)/i;
 const describes = (s: string): boolean => !NO_TAIL.test(s) && !DESCRIBES_END.test(s) && !BAD_NEWS.test(s) && !/^\W*only\b/i.test(s) && !/^\W*not\b/i.test(s) && !re(`\\b[a-z]+\\s+(?:up\\s+|off\\s+)?${POINTS_WORD}\\W*$`).test(s) && !re(`^\\W*(?:to\\s+be\\s+)?(?:\\w+ed|\\w+ing|${ASIDE_PAST}|bin|axe|nix|kill|void|off)\\W*$`).test(s) && !re(`\\b(?:${ASIDE_PAST})\\b`).test(s);
 
 /** A condition, wherever it stands: a yes to it is no yes to doing it now. */
 const COND = re(`(?<!\\b(?:ok|okay|fine|good|right|mind|problem|wrong|know|say|tell\\s+me|ask|see|check|happy|all)\\s+)\\bif\\b[^,;?!]*|(?<!\\bat\\s+)\\bonce\\b(?!\\s+(?:more|again)\\b)[^,;?!]*|\\b(?:when|whenever|after|as\\s+soon\\s+as|as\\s+long\\s+as|unless|until|till|pending(?!\\s+your\\b)|subject\\s+to|assuming|provided|providing|given|depending|in\\s+case|by\\s+the\\s+time|the\\s+(?:moment|minute|day)|not\\s+while|with\\s+\\S+\\s+(?:merged|landed|live|done|in))\\b[^,;?!]*|(?<!\\b(?:the|an?|your)\\s+)\\bonly\\s+(?!needs?\\b|wait|takes?\\b|has\\b|have\\b|one\\b|about\\b|an?\\b|your\\b|for\\s+you|restarts?\\b|the\\s+portal|chang|touch|fix|add|affect)[^,;?!]*`);
 /** It waits for the person's own word, or for what the call itself waits for. */
-const BY_YOU = re(`^\\W*(?:only\\s+)?(?:${TAIL_IF_YOU}(?!\\s+(?:w\\d|with\\s+w\\d|on\\s))|(?:if|when|once|after|whenever)\\s+you\\s+(?:want\\s+(?:me\\s+to|that|it|this)|have\\s+no|do\\s+not\\s+mind|don['’]t\\s+mind|(?:are|['’]re)\\s+ready|can)\\b|whenever\\s+you\\s+(?:want|like)|(?:if|when|once|after)\\s+your\\s+(?:yes|ok|okay|go|go-ahead|approval|word)\\b)`);
+const BY_YOU = re(`^\\W*(?:only\\s+)?(?:${TAIL_IF_YOU}|(?:if|when|once|after|whenever|as\\s+soon\\s+as)\\s+you\\s+(?:want\\s+(?:me\\s+to|that|it|this)|have\\s+no|do\\s+not\\s+mind|don['’]t\\s+mind|say\\s+(?:go|yes|so|ok|okay)|(?:are|['’]re)\\s+ready|can)\\b|whenever\\s+you\\s+(?:want|like)|(?:if|when|once|after)\\s+your\\s+(?:yes|ok|okay|go|go-ahead|approval|word)\\b)(?:\\s+(?:me|it|this|that|so))?(?:\\s+to(?:\\s+(?:me|deploy|do\\s+(?:it|so)|go(?:\\s+ahead)?))?)?\\W*$`);
 function waitsFor(s: string, facts: readonly string[]): boolean {
   const all = pattern(COND.source, 'gi');
   for (const m of s.matchAll(all)) {
     if (BY_YOU.test(m[0])) continue;
-    if (facts.some((f) => mentions(m[0], f)) && !NO_TAIL.test(m[0].replace(/^\s*(?:until|till|unless)\b/i, 'no ')) && !/\bnot\b|n['’]t\b|\b(?:fail|cancel|declin|drop|reject)/i.test(m[0])) continue;
+    if (facts.some((f) => mentions(m[0], f)) && !NO_TAIL.test(m[0].replace(/^\s*(?:until|till|unless)\b/i, 'no ')) && !/\bnot\b|n['’]t\b|\b(?:fail|cancel|declin|drop|reject|break|stall|slip)/i.test(m[0])) continue;
     return true;
   }
   return false;
@@ -530,7 +530,8 @@ function goesOnPlainly(tail: string, verb: GateVerb, c: Call): boolean {
       if (undoes(act, verb, c.refs)) return false;
       continue;
     }
-    if (eat(words) || eat(TAIL_IF_YOU)) continue;
+    if (eat(words)) continue;
+    if (pattern(`^${TAIL_IF_YOU}(?=\\s*(?:$|[,;.?!)]|[-–—]))`).test(t) && eat(TAIL_IF_YOU)) continue;
     if (eat(`(?:and\\s+)?${TAIL_OK}`)) continue;
     const told = eat(TAIL_REASON) ?? (joined ? (eat(TAIL_SAY) ?? eat(TAIL_TELLS)) : undefined);
     if (told) {
@@ -575,8 +576,11 @@ const UNKNOWN_ACT = `(?!(?:${BENIGN}|${NO_VERB})(?:p?p?ing|t?ting|n?ning|ing)?\\
 const OFFERS_OTHER = re(`\\b(?:${LEAD_SAYS}|${LEAD_ASKS}|${OFFER})${FILLER}${UNKNOWN_ACT}`);
 const ORDERS_OTHER = re(`(?:^|:\\s+|,\\s+)\\W*${UNKNOWN_ACT}(?=\\s*(?:[.!,?)]|$)|\\s+(?:for|until|till|instead|entirely|altogether|completely|now)\\b)|^\\W*(?=\\w+ing\\b)${UNKNOWN_ACT}`);
 const ADDS_OTHER = re(`(?:\\b(?:and|then|but)|[,;:]|\\s[-–—])\\s*(?:(?:then|and|just|rather|later|simply)\\s+)*${UNKNOWN_ACT}`);
-const SAYS_NO = /^\W*(?:no|nope|nein|nah)\s*[,;–—-]|^\W*(?:(?:(?:absolutely|hell|certainly|definitely|of course|please|sorry|well|oh)?[\s,]*(?:no|not|no way|nope|nah|nein|never|negative)|better not|rather not|please don['’]t)\b\W*|\P{L}*[❌🚫⛔👎🛑]\P{L}*)$|\b(?:bad|terrible|poor|awful|risky)\s+idea\b|\bunwise\b|\b(?:speaks?|speaking|argues?|am|are|is|decided|vote[ds]?|voting)\s+against\b|\b(?:the\s+bin|burial|bury)\b|\b(?:vote|voted|say|said|answer|advice|recommendation|recommend|is|it['’]s)\s*:?\s+(?:a\s+)?no\b(?=\W*(?:$|\b(?:ok|okay|agreed?)\b))/iu;
+const SAYS_NO = /^\W*(?:no|nope|nein|nah)\s*[,;–—-]|^\W*(?:(?:(?:absolutely|hell|certainly|definitely|of course|please|sorry|well|oh)?[\s,]*(?:no|not|no way|nope|nah|nein|never|negative)|better not|rather not|please don['’]t)\b\W*)$|\b(?:bad|terrible|poor|awful|risky)\s+idea\b|\bunwise\b|\b(?:speaks?|speaking|argues?|am|are|is|decided|vote[ds]?|voting)\s+against\b|\b(?:the\s+bin|burial|bury)\b|\b(?:vote|voted|say|said|answer|advice|recommendation|recommend|is|it['’]s)\s*:?\s+(?:a\s+)?no\b(?=\W*(?:$|\b(?:ok|okay|agreed?)\b))/iu;
 const OR_ELSE = /\bor\b(?!\s+(?:so|two|three|four|more)\b)/i;
+
+/** Only signs, a "no" among them. Not in SAYS_NO: one pattern for it takes cubic time on a long run of them. */
+const NO_SIGN = (s: string): boolean => /[❌🚫⛔👎🛑]/u.test(s) && !/\p{L}/u.test(s);
 
 /** What a sentence says is asked again for each sentence beside it: kept for one grantCovers call, which clears it. */
 const said = new Map<string, boolean>();
@@ -606,6 +610,15 @@ interface Call { facts: readonly string[]; strict: boolean; refs: readonly strin
 const OPS_DOES = /^\s+(?:for\s+(?:it|this|that|w\d+)\b|(?:to\s+)?(?:please\s+)?(?:(?:do|run|install|clean|build|rebuild|check|inspect|look\s+(?:at|into)|free|fix|repair|update|upgrade|restart|set|start|make|take\s+(?:on|over)|handle|get|test|move|copy|download|upload|collect|fetch|add|create|enable|configure|sign|plug|measure|find|open|see\s+to|work\s+on|carry\s+out)\b|clear\s+(?:the\s+)?(?:disk|space|cache)))/i;
 const OPS_NOT = /\b(?:off|dead|scrapped|binned|cancelled|canceled|dropped|early|out\s+of|away|rid|bin|stop|stops|ignore|(?:give|take|shut|set|put)\s+w\d+\s+(?:up|off|down|back|aside))\b(?!\s+(?:disk|date))|[,;(]\s*w\d+\s+(?:is|was|has|can)\b/i;
 
+/**
+ * Whether a clause before the offer opens with a word of a condition: "Should the tests pass, ...", "So long as ...", "With the tests
+ * green, ...". Prepositions, conjunctions and turned verbs are few and known; "since", "because" and "for" tell a reason.
+ */
+const OPENS_TERMS = /^\W*(?:(?:and|but|so(?!\s+long)|then|ok|okay|yes|also|only|even|just)[\s,]+)*(?:should|had|were|was|would|could|can|may|might|must|do|does|did|is|are|has|have|so\s+long|as\s+(?:long|soon|far)|with|without|within|on|upon|by|in|at|under|over|before|after|until|till|unless|if|once|when|whenever|where|while|whether|barring|granted|granting|supposing|suppose|assuming|given|provided|providing|pending|depending|subject|except|save|but|though|although|let|say|against|despite|during|following|contingent|conditional|following|from|to|through|per|via|the\s+(?:moment|minute|day|instant|second))\b/i;
+const FACT_OPENS = /^\W*(?:once|when|after|as\s+soon\s+as|if)\b/i;
+const setsTerms = (before: string, facts: readonly string[]): boolean =>
+  before.split(/[,;:.?!()–—]+\s*/).slice(0, -1).some((x) => OPENS_TERMS.test(x) && !BY_YOU.test(x) && !(FACT_OPENS.test(x) && facts.some((f) => mentions(x, f))));
+
 /** "(on M3)", "(without tests)": a no may be to that, not to the approval. */
 const HOW = /\b(?:on|with|without|as|skipping|for|by|in|after)\b/i;
 
@@ -629,8 +642,8 @@ function offers(s: string, sh: Shapes, verb: GateVerb, c: Call): boolean {
   };
   // "Ben asked: may I deploy?" is Ben's question.
   if (REPORTED.test(s) || waitsFor(s, c.facts)) return false;
-  const asks = (before: string) => !NO_OFFER_BEFORE.test(before) && (CLAUSE_START.test(before) || /^\W*(?:for|with|since|as|now that|given|because|after|on)\b(?![^,;:]*\b(?:no|not|little|few|only)\b)[^,;:]*$/i.test(before));
-  const says = (before: string) => (CLAUSE_START.test(before) || /(?:^|[,;:.]\s*)if\s+$/i.test(before)) && !/\bor\W*$|(?:\bnot|\bnever|n['’]t)\b[^,;:]*$/i.test(before);
+  const asks = (before: string) => !setsTerms(before, c.facts) && !NO_OFFER_BEFORE.test(before) && (CLAUSE_START.test(before) || /^\W*(?:for|since|as|now that|because)\b(?![^,;:]*\b(?:no|not|little|few|only)\b)[^,;:]*$/i.test(before));
+  const says = (before: string) => !setsTerms(before, c.facts) && (CLAUSE_START.test(before) || /(?:^|[,;:.]\s*)if\s+$/i.test(before)) && !/\bor\W*$|(?:\bnot|\bnever|n['’]t)\b[^,;:]*$/i.test(before);
   return (
     at(`\\b${LEAD_ASKS}${SO_THEN}${chain}(?:${sh.does})`, asks) ||
     at(`\\b(?:${LEAD_SAYS})${SO_THEN}${chain}(?:${sh.does})`, says) ||
@@ -676,11 +689,22 @@ const GOES_ON_ABOUT = /^(?!.*(?:\bm\d\b|\b(?:wip|delet|remov|eras)\w*))\W*(?:it|
 const TURNED = re(`\\b(?:${ASIDE_PAST}|but|though|although|however|except)\\b`);
 const PLAN_OF_ITS_OWN = re(`\\b(?:${OFFER}|plan|option|idea|safest|safer|wisest|instead|alternative|advice)\\b|(?<=\\S\\s+)\\b(?:${IT})\\b(?!\\s+(?:is|was|has|will|can)\\b)`);
 
+/** Whether what waits is the request, the deploy or the portal itself: "Closing w5 needs your approval" is about the close. */
+function isItself(before: string, verb: GateVerb, refs: readonly string[]): boolean {
+  if (/^\W*(?!(?:everything|nothing|waiting|holding|pending)\b)\w+ing\b/i.test(before)) return false;
+  const last = before.split(/[,;:]\s+/).pop()!.replace(/^.*\b(?:is|are|has|have|was|were)\b.*\band\s+(?=\w)/i, '');
+  const any = '(?:it|this|that|they|these|both|all|which|i|we)';
+  const named = refs.length ? refs.map((r) => `(?:the\\s+workers?\\s+(?:on|of|for)\\s+)?${onRef(r)}`).join('|') : '(?!)';
+  const wide = verb === 'deploy' ? `(?:(?:${DEPLOYABLE}|(?:next|today['’]s|a|belt|with|has|in|for|now)\\b|(?:re-?)?deploy(?:ment)?\\b|\\([^()]*\\)|[,&+])\\s*)+` : verb === 'restart' ? `(?:(?:${RESTARTABLE}|(?:a|of|new|config|setting|settings|change|update|version)\\b|restart\\b)\\s*)+` : '(?!)';
+  return re(`^\\W*(?:(?:so|and|also|now|then|ok|okay|yes|only|just|but|here)[\\s,]+)*(?:(?:${any}|${named}|${wide})(?:\\s*(?:['’]m|['’]s|['’]re))?)?(?:\\s*(?:is|are|am|still|now|only|also|just|all|then|has\\s+been|will))*[\\s"'”’*_)]*$`).test(last);
+}
+
 /** Whether a statement says it waits only for the person, and for the action itself: not "ready to go in the bin". */
 function standsReady(s: string, verb: GateVerb, c: Call): boolean {
   const m = STANDS_READY.exec(s);
   if (!m || TURNED.test(s) || /\b(?:no\s+longer|nothing|none|nobody|neither|nor|not|never|hardly|no)\b[^,;.]*$|n['’]t\b[^,;.]*$/i.test(s.slice(0, m.index))) return false;
   if (c.strict && !/\bapprov/i.test(s)) return false;
+  if (!isItself(s.slice(0, m.index), verb, c.refs)) return false;
   // Bad news behind it, a condition, or an approval "on its removal" is no word for it.
   if (waitsFor(s, c.facts) || BAD_NEWS.test(s) || DESCRIBES_END.test(s.slice(m.index))) return false;
   const behind = s.slice(m.index + m[0].length);
@@ -693,7 +717,7 @@ function standsReady(s: string, verb: GateVerb, c: Call): boolean {
 
 /** A statement beside it that answers it, or takes it back: "Not yet.", "Only if CI goes green.", "But CI is red.", "I say we scrap it." */
 const TURNS = re(
-  `^\\W*(?:but|however|although|though|except|on\\s+second\\s+thought|actually|then\\s+again|hold\\s+on|not)\\b|\\b(?:not\\s+(?:yet[.!]*$|so\\s+fast|while|before|until)|probably\\s+not|rather\\s+not|better\\s+not|against\\s+it|disagree|don['’]t\\s+(?:think|agree|like)|do\\s+not\\s+(?:think|agree|like)|(?:would|should)\\s+not|wouldn['’]t|shouldn['’]t|no\\s+need|says?\\s+no)\\b|\\bno\\W*$|(?<!\\b(?:is|was|had|fixes|fixed|the|a)\\s+)[❌🚫⛔👎🛑]|\\b(?:ci|tests?|build|checks?|main|branch)\\b[^,;.]{0,40}\\b(?:is|are|has|have)\\s+(?:still\\s+)?(?:red|fail\\w*|broken|down)\\b`,
+  `^\\W*(?:but|however|although|though|except|on\\s+second\\s+thought|actually|then\\s+again|hold\\s+on|not)\\b|\\b(?:not\\s+(?:yet[.!]*$|so\\s+fast|while|before|until)|(?<!\\b(?:may|might|not)\\s+)(?:must|(?:has|have|needs?|got)\\s+to)(?!\\s+(?:go\\s+live|ship|wait\\s+for\\s+your))|first[.!]*$|should\\s+(?:be|get|stay)\\s+(?:${ASIDE_PAST}|closed|dropped|left|kept)|(?:do\\s+not|don['’]t|never)\\s+(?:say|do|go|deploy|restart|approve|agree|click|react|answer|let|give)|i\\s+(?:cannot|can['’]t|must\\s+not|may\\s+not|will\\s+not|won['’]t)(?!.*\\b(?:without|until|before|unless)\\s+you)(?=\\W*$|\\s+(?:do|deploy|restart|approve|recommend|agree|advise|support))|we\\s+(?:cannot|can['’]t)|nobody\\s+should|no\\s+(?:way|chance)|hardly|unlikely|too\\s+(?:early|risky|soon)|(?:maybe|perhaps)\\s+(?:later|not)|objects?\\s*$|depends\\s+on|waits\\s+for\\s+(?!your)|(?:is|are)\\s+missing|(?:though|however|maybe)\\W*$|unfortunately|correction|a\\s+no\\s+from|failing\\s+tests|i['’]?\\s*a?m\\s+against|says?\\s+to\\s+wait|(?:declining|approving|waiting)\\s+is|deserves|assumes\\s+that|condition:|probably\\s+not|rather\\s+not|better\\s+not|against\\s+it|disagree|don['’]t\\s+(?:think|agree|like)|do\\s+not\\s+(?:think|agree|like)|(?:would|should)\\s+not|wouldn['’]t|shouldn['’]t|no\\s+need|says?\\s+no)\\b|\\bno\\W*$|(?<!\\b(?:is|was|had|fixes|fixed|the|a)\\s+)[❌🚫⛔👎🛑]|\\b(?:ci|tests?|build|checks?|main|branch)\\b[^,;.]{0,40}\\b(?:is|are|has|have)\\s+(?:still\\s+)?(?:red|fail\\w*|broken|down)\\b`,
 );
 /** Advice of one's own; right only when it is to do the very thing, or something harmless. */
 const ADVISES = re(`\\b(?:i\\s+would|i['’]d|i\\s+say(?:\\s+we)?|let\\s+us|let['’]s|better(?:\\s+to)?|best(?:\\s+to)?|we\\s+should|i\\s+suggest|i\\s+(?:lean|vote)(?:\\s+(?:to|for))?|(?:my|the)\\s+(?:advice|answer|vote|view)(?:\\s+is)?\\s*:?)\\s+(?:(?:rather|just|then|also|to)\\s+)*(?!(?:watch|check|test|verify|monitor|report|tell|announce|post|note|record|like\\s+your)\\b)[a-z]`);
@@ -721,7 +745,7 @@ function plainlyProposed(own: readonly string[], all: readonly string[], verb: G
   const rest = all.filter((x) => !own.includes(x));
   for (const x of rest) {
     if (verb === 'close_cancelled' && cancels(x)) continue;
-    if (once(`other ${x}`, () => SAYS_NO.test(x) || (x.includes('?') ? !besides(x, verb, refs, c) || turnsIt(x.replace(/([.!])\s+[^.!?]*\?\W*$|[^.!?]*\?\W*$/, '$1'), verb, refs, c) : turnsIt(x, verb, refs, c) || [OFFERS_OTHER, ORDERS_OTHER].some((p) => p.test(harmless(x)))))) return false;
+    if (once(`other ${x}`, () => SAYS_NO.test(x) || NO_SIGN(x) || (x.includes('?') ? !besides(x, verb, refs, c) || turnsIt(x.replace(/([.!])\s+[^.!?]*\?\W*$|[^.!?]*\?\W*$/, '$1'), verb, refs, c) : turnsIt(x, verb, refs, c) || [OFFERS_OTHER, ORDERS_OTHER].some((p) => p.test(harmless(x)))))) return false;
   }
   if (own.some((x) => proposesAct(x, verb, refs, c))) return true;
   if (verb === 'cell_start') return false;
@@ -766,7 +790,7 @@ export const putsOff = (said: string): boolean => setsAside(said) || SAYS_OBJECT
 const LABEL = /(^|[.?!]\s+)([-*•\s]*(?:\d+[.)]\s+)?(?:[\w'’#/.*-]+\s+){0,5}[\w'’#/.*-]+(?:\s*\([^()]*\))?)\s*:\**\s+([^.?!\n]*[.?!]*)/g;
 const REPORT_LINE = /^[^.?!\n]{1,60}:\s*$/;
 /** Labels of the orchestrator's own words, and a clause with a verb of its own before the colon. */
-const OWN_LABEL = /^[-*•\s\d.)]*(?:next(?:\s+(?:step|up))?|plan|proposal|(?:one|my|a|quick|the|last|only)\s+(?:(?:quick|last|only|next|small|more|other|first|second)\s+)?(?:question|proposal|suggestion|recommendation|advice|plan|thing|step|ask)(?:\s+(?:is|for\s+you))?|question|suggestion|recommendation|status|update|summary|so|ok|okay|done|also|then|now|and|note|your\s+call|decision|to\s+do|deploy|restart|approval|approve|decline|close|cancel)\W*:|^(?!.*\b(?:question|words?|asks?|said|says|title|called)\b)[^:]*\b(?:is|are|was|were|has|have|needs?|wants?|waits?|works?|passed|landed|shall|should|may|can|i|i['’]d|we|recommend|suggest)\b[^:]*:/i;
+const OWN_LABEL = /^[-*•\s\d.)]*(?:next(?:\s+(?:step|up))?|plan|proposal|(?:one|my|a|quick|the|last|only)\s+(?:(?:quick|last|only|next|small|more|other|first|second)\s+)?(?:question|proposal|suggestion|recommendation|advice|plan|thing|step|ask)(?:\s+(?:is|for\s+you))?|question|suggestion|recommendation|status|update|summary|so|ok|okay|done|also|then|now|and|note|your\s+call|decision|to\s+do|deploy|restart|approval|approve|decline|close|cancel)\W*:|^(?!.*\b(?:question|words?|asks?|said|says|title|called|what|sent|wrote|message|from)\b)[^:]*\b(?:is|are|was|were|has|have|needs?|wants?|waits?|works?|passed|landed|shall|should|may|can|i|i['’]d|we|recommend|suggest)\b[^:]*:/i;
 const withoutReported = (l: string): string =>
   l
     .replace(LABEL, (whole, start: string, label: string, _said: string) => (OWN_LABEL.test(`${label}:`) || /^\W*(?:(?:requests?|for|on|and|both|delegation|pr)\s+)*(?:[wd]\d+|\S*#\d+)(?:\s*\([^()]*\))?\W*$/i.test(label) ? whole : `${start}${label}. `))
@@ -836,7 +860,7 @@ export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefine
 
 const THE_PORTAL = "(?:(?:the|our|your|ff|new|whole|factory)\\s+)*(?:portal|factory|server)";
 /** Things that are restarted, or deployed, and are not the portal. */
-const NOT_PORTAL = /\b(?:(?<!\b(?:no|any)\s+)workers?\s+(?:on|of|for)\s+w?\d+|daemon|unity|editor|(?:game|test|build|steam|staging|play)\s+server|server\s+on\s+m\d|m\d|beast|mac|computer)\b/i;
+const NOT_PORTAL = /\b(?:(?<!\b(?:no|any)\s+)workers?\s+(?:(?:on|of|for)\s+w?\d+|hung|hangs|crashed|froze|is\s+(?:stuck|down|hung))|daemon|unity|editor|(?:game|test|build|steam|staging|play)\s+server|server\s+on\s+m\d|m\d|beast|mac|computer)\b/i;
 const NOT_LIVE = /\b(?:docs?|web\s*site|site|mod|steam|itch|demo|test\s+server|staging)\b/i;
 /** Whether the deploy or restart is the portal's: "The worker on w5 hung. Shall I restart it?" is not. */
 function onPortal(text: string, verb: 'deploy' | 'restart'): boolean {

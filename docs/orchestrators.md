@@ -5208,6 +5208,8 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     Limit: a statement in a sentence of its own is read only for the ways to say no that the lists know ("No.", "Not yet.", "Only if CI goes
     green.", "But CI is red.", "I think it is a bad idea."; `turnsIt`), so
     an orchestrator that argues against its own question in other words can still be taken at the question.
+    So can a player's or colleague's question it repeats with no quote marks or label ("Can we deploy? That is what Ben asks."), and an
+    "it" in a sentence that does not say what it is ("My session hangs. Shall I restart it?"): name the thing, and quote what others wrote.
     A 👎 or ❌ is no yes to anything: it covers only declining an intake request whose *approval* the message proposed
     ("Shall I approve w5?" then 👎, with nothing else asked in that sentence: `update_work decline`, the only other answer to it); on "decline w5?" it does nothing.
     So "Once w1037 lands, I can close w983 as handled; say if you want that." and a 👍 let the orchestrator record

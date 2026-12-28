@@ -622,6 +622,19 @@ test('w11808: a yes covers an action only when a sentence plainly proposes doing
     ...['Shall I ask the ops worker to do w5?', 'Shall I have the ops worker clean the disk on m3 for w5?'].map(on('job', 'w5')),
     ['Shall I start the portal of legal?', 'cell_start', 'legal'],
   );
+  // From its third round: whose word it is, what waits for the ok, other openers of a condition, "has to ... first".
+  no.push(
+    ...['Once you approve the release notes, shall I deploy?', 'Should the tests pass, shall I deploy?', 'So long as CI is green, shall I deploy?', 'With the tests green, shall I deploy?', 'Calling the deploy off needs your ok. OK?', 'My plan to scrap the deploy needs your ok. OK?', 'Shall I deploy? CI has to be green first.', 'Shall I deploy? Do not say yes.', 'Shall I deploy? I cannot.', 'Shall I deploy? No chance.', 'Shall I deploy? It depends on w7.', 'Shall I deploy (Ben objects)?', 'Shall I deploy (a rollback)?', 'Shall I deploy? ❌🚫'].map(on('deploy')),
+    ...['Here is what Ben sent: can we restart the server? Shall I answer him?', 'The portal is fine. The ops worker hung. Shall I restart it?'].map(on('restart')),
+    ...['If it is ok with Ben, shall I approve w5?', 'Closing w5 needs your approval. OK?', 'Shall I approve the closing (w5)?', 'Cancelling w5 needs your approval. Shall I go ahead?', 'Shall I approve w5 (Ben has to agree)?', 'Shall I approve w5? It should be declined.'].map(on('approve', 'w5')),
+    ['Shall I close the pull request (w5)?', 'close_done', 'w5'],
+    ['Shall I withdraw the approval (w5)?', 'close_cancelled', 'w5'],
+  );
+  yes.push(
+    ...['The deploy of w5 and w6 is ready. OK?', 'w5 is merged and the deploy is ready. OK?', 'If you are fine with it, shall I deploy?'].map(on('deploy')),
+    ...['The belt fix (w5) needs your approval. OK?', 'Request w5 is waiting for your approval. Shall I go ahead?'].map(on('approve', 'w5')),
+    ['Can I mark w5 done now that it is live?', 'close_done', 'w5'],
+  );
   // The machine the access is for is the one the question names; a fact the call waits for may stand behind "once".
   const also = (text: string, need: GateNeed) => !!grantCovers({ seq: 7, emoji: '👍', yes: true, at: 0, text, used: [] }, need);
   assert.equal(also('Shall I let w12 use the main clone on m3? m4 is busy.', { verb: 'main_clone', refs: ['w12'], also: ['m4'] }), false);
@@ -643,6 +656,8 @@ test('w11808: a yes covers an action only when a sentence plainly proposes doing
   // Many short sentences are read once each.
   const at = performance.now();
   for (const verb of ['deploy', 'job', 'approve'] as const) covers(`${'Deploy w5.\n'.repeat(530)}ok?`, true, verb, 'w5');
+  // A long run of signs took 29 s, in the server's own loop.
+  for (const run of ['❌', '"', '„', '(', '- ', '> ❌']) covers(`Shall I deploy? ${run.repeat(1500)}a`, true, 'deploy');
   assert.ok(performance.now() - at < 10_000);
 });
 
