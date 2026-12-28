@@ -234,7 +234,7 @@ export class UnityMemory {
   async look(procs: Proc[], unity: UnityProcess[], waited = false): Promise<MemClaimed> {
     const now = this.d.now();
     const { claims: read, claimPids } = await this.othersWithPids();
-    const young = this.young(unity, now);
+    const young = await this.young(unity, now);
     const builds = slotBuilds(procs, claimPids);
     const activeBuilds = new Set(builds);
     for (const pid of this.buildSeen.keys()) if (!activeBuilds.has(pid)) this.buildSeen.delete(pid);
@@ -323,13 +323,13 @@ export class UnityMemory {
     this.warned = !ok;
   }
 
-  /** The Unity processes still in their growth time. One already here at the very first look has no known start: it claims nothing. */
-  private young(unity: UnityProcess[], now: number): UnityProcess[] {
+  /** The Unity processes still in their growth time, the file read and written off the event loop (w11778). One already here at the very first look has no known start: it claims nothing. */
+  private async young(unity: UnityProcess[], now: number): Promise<UnityProcess[]> {
     const first = !this.seen;
     if (!this.seen) {
       let kept: [string, unknown][] = [];
       try {
-        kept = Object.entries(JSON.parse(fs.readFileSync(this.d.stateFile, 'utf8')) as Record<string, unknown>);
+        kept = Object.entries(JSON.parse(await fs.promises.readFile(this.d.stateFile, 'utf8')) as Record<string, unknown>);
       } catch {
         // none kept
       }
@@ -342,8 +342,8 @@ export class UnityMemory {
     for (const u of unity) if (!this.seen.has(u.pid)) changed = !!this.seen.set(u.pid, now);
     if (changed) {
       try {
-        fs.mkdirSync(path.dirname(this.d.stateFile), { recursive: true });
-        fs.writeFileSync(this.d.stateFile, JSON.stringify(Object.fromEntries(this.seen)));
+        await fs.promises.mkdir(path.dirname(this.d.stateFile), { recursive: true });
+        await fs.promises.writeFile(this.d.stateFile, JSON.stringify(Object.fromEntries(this.seen)));
       } catch {
         // only a restart reads it
       }

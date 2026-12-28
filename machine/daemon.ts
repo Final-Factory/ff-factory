@@ -39,7 +39,7 @@ import { LoopWatch, linkBeat, loopLabel, loopRun } from '../server/loopWatch.ts'
 import { LoopTally, StallProfiler } from '../server/stallProfile.ts';
 import { runClaudeSmoke } from '../server/claudeSmoke.ts';
 import { USAGE_HISTORY_EVERY_MS } from '../shared/usageHistory.ts';
-import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
+import { readUsageHistory } from '../server/usageHistoryStore.ts';
 import { collectUsageSample, suppressedUsageSample } from './usageHistory.ts';
 import { logOffLoop } from './logThread.ts';
 import { DAEMON_ENDING_MARKER, freezeWatchSettings, startFreezeWatch, type FreezeWatch } from './freezeWatch.ts';
@@ -5206,6 +5206,19 @@ export class Daemon {
     for (const [id, e] of this.entries) if (e.s.live && e.spec?.sandbox) this.workersOf.ran(e.spec.sandbox, id);
   }
 
+  private notingAll = false;
+  /** w11778: the same every 30 s, its file calls off the event loop. */
+  private async noteWorkersAgain(): Promise<void> {
+    for (const [id, e] of this.entries)
+      if (e.s.live && e.spec?.sandbox) void this.workersOf.stillRuns(e.spec.sandbox, id, () => !!this.entries.get(id)?.s.live).catch((x: Error) => log(`note of worker ${id}: ${x.message}`));
+    if (!this.welcomed || !this.gameOwner()) return;
+    if (this.notingAll) return;
+    this.notingAll = true;
+    await this.workersOf.noteAllLater().catch((x: Error) => log(`notes of workers: ${x.message}`));
+    this.notingAll = false;
+    void this.workersOf.look();
+  }
+
   private async createLight(id: string): Promise<string> {
     const there = this.light.onDisk(id);
     const text = await this.light.create(id);
@@ -6511,7 +6524,7 @@ export class Daemon {
     // The sandboxes' editors (state, hang/crash watch), their git status, the disk guard and the idle-editor stop.
     // A first look at once: until it, the portal shows every sandbox's git as "not read yet" (and its editor stopped).
     this.timers.push(setInterval(this.timerFn('pool.tick', () => { if (this.gameOwner()) void this.pool.tick(); }), 30_000));
-    this.timers.push(setInterval(this.timerFn('sandboxWorkers', () => { this.noteWorkers(); if (this.welcomed && this.gameOwner()) void this.workersOf.look(); }), 30_000));
+    this.timers.push(setInterval(this.timerFn('sandboxWorkers', () => void this.noteWorkersAgain()), 30_000));
     // w7132: sample the boot each minute, so a clock step between lock reads cannot move the anchor later (pids.ts bootedAtMs).
     this.timers.push(setInterval(this.timerFn('bootAnchor', () => void bootedAtMs()), 60_000));
     if (this.gameOwner() && !this.pauseTimerState().quiet) void this.pool.tick();
@@ -6866,12 +6879,15 @@ export class Daemon {
     } else log(`clean-up: the disk of ${this.cfg.root ?? 'this root'} is the parent daemon's to free; this project's daemon runs no pass of its own (w11545)`);
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
-    const keepLogs = () => {
-      const line = maintenanceLine(maintainLogs(logsDir));
+    const keepLogs = async () => {
+      const rolled = maintainLogs(logsDir, { only: 'roll' });
+      const rest = await offLoop('maintainLogs', logsDir);
+      const line = maintenanceLine({ ...rest, rolled: rolled.rolled, errors: [...rolled.errors, ...rest.errors] });
       if (line) log(line);
     };
-    keepLogs();
-    this.timers.push(setInterval(this.timerFn('keepLogs', keepLogs), LOG_MAINTAIN_EVERY_MS));
+    const keepLogsNow = () => void keepLogs().catch((e: Error) => log(`log upkeep failed: ${e.message}`));
+    keepLogsNow();
+    this.timers.push(setInterval(this.timerFn('keepLogs', keepLogsNow), LOG_MAINTAIN_EVERY_MS));
     // Git Bash's /tmp (Windows, w603): kept out of clean-up and made again if anything else removes it.
     if (process.platform === 'win32') {
       if (!this.pause.paused) void this.ensureBashTmp();
@@ -7905,7 +7921,7 @@ export class Daemon {
         },
       });
       if (!sample) return;
-      appendUsageSample(path.join(appDirOfConfig(this.cfg), 'logs'), sample);
+      await offLoop('usageSample', path.join(appDirOfConfig(this.cfg), 'logs'), sample).catch((e: Error) => log(`usage history: ${e.message}`));
       if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'usage_sample', sample });
     } catch (e) {
       log(`usage history: ${(e as Error).message}`);
@@ -8052,11 +8068,10 @@ export class Daemon {
   /** w11267: which of the portal's workers take no new build slot here (noNewHeavyWork): kept in its file, which every ffu-slot run and the Unity slots read. */
   private keepHeavyBar(scope: string, bar: HeavyBar | undefined): void {
     if (!this.cfg.root) return;
-    try {
-      if (writeHeavyBar(this.cfg.root, scope, bar)) log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`);
-    } catch (e) {
-      log(`no new heavy work: could not keep it: ${(e as Error).message}; the portal still places no heavy work here (w11267)`);
-    }
+    void writeHeavyBar(this.cfg.root, scope, bar).then(
+      (changed) => changed && log(`no new heavy work: ${bar ? `on (${bar.why}): ${bar.sessions.length} worker(s) here take no new build slot` : 'off'} (w11267)`),
+      (e: Error) => log(`no new heavy work: could not keep it: ${e.message}; the portal still places no heavy work here (w11267)`),
+    );
   }
 
   /** w10899: the portal's slot count for this computer: kept in its file, which every ffu-slot run reads, and reported at once. */
@@ -8228,7 +8243,7 @@ export class Daemon {
     const said = JSON.stringify([u?.head?.id, u?.head?.since, u?.unstarted ?? 0]);
     if (said !== this.unitySaid) {
       this.unitySaid = said;
-      this.writeSharedRootFacts();
+      this.writeSharedRootFacts(true);
     }
   }
 

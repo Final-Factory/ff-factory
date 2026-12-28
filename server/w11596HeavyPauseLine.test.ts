@@ -163,7 +163,7 @@ test('w11596: paused time is not the slot\'s lateness, but two days of waiting i
   assert.deepEqual([v(HOUR), v(25 * HOUR), v(25 * HOUR, HOUR), v(47 * HOUR, 25 * HOUR), v(49 * HOUR, HOUR)], ['open', 'stuck', 'open', 'stuck', 'stuck']);
 });
 
-test('w11596: ffu-slot says to wait asleep, keeps the place, and lets another project\'s worker by', (t) => {
+test('w11596: ffu-slot says to wait asleep, keeps the place, and lets another project\'s worker by', async (t) => {
   const { root, remote } = world(t);
   const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
   const awake: Owners = Object.fromEntries(live.map((s) => [s, own('active')]));
@@ -172,7 +172,7 @@ test('w11596: ffu-slot says to wait asleep, keeps the place, and lets another pr
   takeSlot(as('aaaa1111', 0, awake), { remote });
   assert.equal(ffuSlotMain(['take'], as('bbbb2222', 1, awake)), 4);
   const bar = (min: number, sessions: string[]) => writeHeavyBar(root, 'hub', { why: 'lag', sessions, keeps: 'until w4 closes' }, NOW + min * MIN);
-  bar(2, ['bbbb2222']);
+  await bar(2, ['bbbb2222']);
   const again = as('bbbb2222', 3, awake);
   assert.equal(ffuSlotMain(['take'], again), 4, 'the code that says to wait');
   assert.match(again.said.join(''), /until w4 closes \(lag\).*ffu_slot: true.*your place in line is kept/);
@@ -181,7 +181,7 @@ test('w11596: ffu-slot says to wait asleep, keeps the place, and lets another pr
   assert.equal(ffuSlotMain(['take'], as('cccc3333', 51, asleep)), 0, 'the other project is not paused');
   assert.ok(readSlotState(root).waiters?.some((w) => w.session === 'bbbb2222'), 'its place is kept');
   releaseSlot(as('cccc3333', 52, asleep));
-  bar(53, []);
+  await bar(53, []);
   assert.equal(ffuSlotMain(['take'], as('cccc3333', 54, asleep)), 4, 'over: the slot is the sleeper\'s again');
   assert.equal(ffuSlotMain(['take'], as('bbbb2222', 55, { ...awake, bbbb2222: { ...own('active'), slotWait: iso(NOW + MIN) } })), 0);
 });

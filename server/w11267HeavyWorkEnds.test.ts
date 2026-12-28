@@ -137,31 +137,31 @@ test('w11267: a worker there is offered no freed slot: it is woken and told how 
   assert.deepEqual([bar.sessions, /test: lagging/.test(bar.why)], [[id], true]);
 });
 
-test('w11267: the daemon keeps one file per project; a passed end, another session and a bad file bar nobody', (t) => {
+test('w11267: the daemon keeps one file per project; a passed end, another session and a bad file bar nobody', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heavybar-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  assert.equal(writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T), true);
-  assert.equal(writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T), false, 'unchanged');
-  writeHeavyBar(root, 'other', { why: 'timings', until: AT, sessions: ['s2'] }, T);
+  assert.equal(await writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T), true);
+  assert.equal(await writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T), false, 'unchanged');
+  await writeHeavyBar(root, 'other', { why: 'timings', until: AT, sessions: ['s2'] }, T);
   assert.deepEqual(['s1', 's2', 's3', undefined].map(heavyBarReader(root, T - 1)), ['lag', 'timings', undefined, undefined]);
   assert.equal(heavyBarReader(root, T)('s2'), undefined, 'its time came while the portal was away');
   const DAY = 24 * 3_600_000;
   assert.equal(heavyBarReader(root, T + DAY + 1000)('s1'), undefined, 'a portal gone for a day bars nobody');
-  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T + DAY);
+  await writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T + DAY);
   assert.equal(heavyBarReader(root, T + DAY + 1000)('s1'), 'lag', 'said again, unchanged: still on');
-  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T);
-  writeHeavyBar(root, 'hub', undefined);
+  await writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['s1'] }, T);
+  await writeHeavyBar(root, 'hub', undefined);
   assert.deepEqual(['s1', 's2'].map(heavyBarReader(root, T - 1)), [undefined, 'timings'], "lifting one project's leaves the other's");
   fs.writeFileSync(path.join(root, 'no-new-heavy-work.hub.json'), '{');
   assert.equal(heavyBarReader(root)('s1'), undefined);
 });
 
-test('w11267: ffu-slot hands a barred worker no new slot and no place in line; the slot it holds stays its own', (t) => {
+test('w11267: ffu-slot hands a barred worker no new slot and no place in line; the slot it holds stays its own', async (t) => {
   const { root, remote } = world(t);
   const live = ['aaaa1111', 'bbbb2222', 'cccc3333'];
   const o = { live, owners: Object.fromEntries(live.map((s) => [s, own('active')])), max: 3 };
   const slot = takeSlot(at(root, 'aaaa1111', NOW, o), { remote });
-  writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['aaaa1111', 'bbbb2222'] }, NOW);
+  await writeHeavyBar(root, 'hub', { why: 'lag', sessions: ['aaaa1111', 'bbbb2222'] }, NOW);
   assert.equal(takeSlot(at(root, 'aaaa1111', NOW, o), { remote }), slot);
   assert.throws(() => takeSlot(at(root, 'bbbb2222', NOW, o), { remote }), (err: Error) => err instanceof HeavyWorkOff && /no new build slot on this computer.*lag.*let CI build and test it/.test(err.message));
   assert.equal(ffuSlotMain(['take'], at(root, 'bbbb2222', NOW, o)), 3, 'not 4, which says to wait');

@@ -2037,15 +2037,21 @@ export async function runHost(dir: string, start: HostStart): Promise<void> {
   // The run's secrets, whatever they are called (w1688): the spec's secretEnv names what the vault gave, SECRET_ENV the rest.
   addSecretEnv(start.spec.env, Array.isArray(start.spec.secretEnv) ? start.spec.secretEnv : []);
   fs.writeFileSync(f.host, JSON.stringify({ hostProtocol: HOST_PROTOCOL, sessionId: id, pid: process.pid, startedAt: new Date().toISOString(), code: LOADED_CODE, tools: toolsOf(start.spec) } satisfies HostRecord));
-  const beat = () => {
-    try {
-      fs.writeFileSync(f.beat, String(Date.now()));
-    } catch {
-      // the folder is gone: the daemon removed it, so nobody reads this host any more
-    }
+  // w11778: off the event loop, one at a time, so a slow disk holds up no session. One that fails is not said: the folder is gone, so
+  // the daemon removed it and nobody reads this host any more.
+  let beating = false;
+  const beat = async () => {
+    if (beating) return;
+    beating = true;
+    await fs.promises.writeFile(f.beat, String(Date.now())).catch(() => {});
+    beating = false;
   };
-  beat();
-  const beatTimer = setInterval(beat, BEAT_MS);
+  try {
+    fs.writeFileSync(f.beat, String(Date.now())); // the first at once: the daemon looks for it
+  } catch {
+    // as above
+  }
+  const beatTimer = setInterval(() => void beat(), BEAT_MS);
   // Never a secret on disk (the vault's tokens, a Claude OAuth token), as the portal never keeps one either.
   const out = (m: HostMessage) => fs.appendFileSync(f.out, JSON.stringify(redactValue(m)) + '\n');
   let seq = start.seq;

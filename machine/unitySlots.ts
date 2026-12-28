@@ -13,7 +13,7 @@
 // batch builds that would hold a slot for hours are ended by machine/unityReaper.ts (w791).
 import fs from 'node:fs';
 import os from 'node:os';
-import { heavyBarReader } from './heavyBar.ts';
+import { heavyBarReaderLater } from './heavyBar.ts';
 import { HEAVY_WORK_CARRY_ON } from '../shared/workSettings.ts';
 import path from 'node:path';
 import { spawn, spawnSync, type StdioOptions } from 'node:child_process';
@@ -482,8 +482,26 @@ export function readSlotPriorities(root: string | undefined): (session?: string)
 }
 
 /** w5324: readSlotPriorities and each session's requests (wNNN), from one read of priorities.json. */
-export function readSlotWork(root: string | undefined): { priorityOf: (session?: string) => WorkPriority; requestsOf: (session?: string) => string[]; pairOf: (session?: string) => PairRaise | undefined } {
-  const sessions = root ? readJson<{ sessions?: Record<string, { priority?: unknown; level?: unknown; requests?: unknown; pair?: unknown }> }>(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json'))?.sessions : undefined;
+export function readSlotWork(root: string | undefined): SlotWork {
+  return slotWorkOf(root ? readJson<PrioritiesFile>(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json')) : undefined);
+}
+
+/** readSlotWork off the event loop (w11778). */
+async function readSlotWorkLater(root: string | undefined): Promise<SlotWork> {
+  return slotWorkOf(root ? await readJsonAsync<PrioritiesFile>(path.join(benchQueueDir(benchLockDir(root)), 'priorities.json')) : undefined);
+}
+
+interface PrioritiesFile {
+  sessions?: Record<string, { priority?: unknown; level?: unknown; requests?: unknown; pair?: unknown }>;
+}
+interface SlotWork {
+  priorityOf: (session?: string) => WorkPriority;
+  requestsOf: (session?: string) => string[];
+  pairOf: (session?: string) => PairRaise | undefined;
+}
+
+function slotWorkOf(file: PrioritiesFile | undefined): SlotWork {
+  const sessions = file?.sessions;
   const mark = (session?: string) => (session && sessions && typeof sessions === 'object' ? sessions[session] : undefined);
   return {
     priorityOf: (session) => {
@@ -1019,6 +1037,16 @@ const rm = (file: string) => fs.rmSync(file, { force: true });
 
 // ---------------------------------------------------------------- the arbiter (the daemon, or `unity-slot serve`)
 
+type DiskWork = Pick<AssessInput, 'priorityOf' | 'requestsOf' | 'pairOf' | 'heavyBarOf'>;
+
+/** What one decision takes from the disk (UnitySlots.disk). */
+interface Disk {
+  requests: SlotRequest[];
+  work: DiskWork;
+  /** Each sandbox folder's editor pid. */
+  pids: ReadonlyMap<string, number | undefined>;
+}
+
 export interface ArbiterDeps {
   dir: string;
   platform: UnityPlatform;
@@ -1096,6 +1124,20 @@ const CLAIM_SETTLE_MS = 250;
 /** A look older than this says nothing of who waits now (w11487). */
 const MEM_TURN_FRESH_MS = 2 * 60_000;
 
+/** One thing at a time per request file, for the workers' calls (slotRpcHandlers) and the look's removal of a gone holder (w11778). */
+const turns = new Map<string, Promise<unknown>>();
+function inTurn<T>(dir: string, id: string, act: () => Promise<T>): Promise<T> {
+  // Two ids that differ only in case are one file on Windows and macOS.
+  const key = path.resolve(reqFile(dir, id.toLowerCase()));
+  const done = (turns.get(key) ?? Promise.resolve()).then(act);
+  const tail = done.then(() => undefined, () => undefined);
+  turns.set(key, tail);
+  void tail.then(() => {
+    if (turns.get(key) === tail) turns.delete(key);
+  });
+  return done;
+}
+
 export class UnitySlots {
   private readonly d: ArbiterDeps;
   /** This arbiter's own mark in arbiter.json: another one writing the same mailbox is told apart by it. */
@@ -1125,13 +1167,19 @@ export class UnitySlots {
   }
 
   /** The requests in the mailbox; gone holders (dead process, no heartbeat) are removed with their files. */
-  private readRequests(): SlotRequest[] {
+  private async readRequests(): Promise<SlotRequest[]> {
     let names: string[] = [];
     try {
-      names = fs.readdirSync(this.d.dir);
-    } catch {
+      names = await fs.promises.readdir(this.d.dir);
+    } catch (e) {
+      // Made only when it is missing (w11778): each look's mkdir asked the disk twice, once for the fence's check of its path.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT' && !this.closed) await fs.promises.mkdir(this.d.dir, { recursive: true });
       return [];
     }
+    // Nothing is removed once the arbiter is closed: its folder may be going (close()).
+    const rmLater = async (f: string) => {
+      if (!this.closed) await fs.promises.rm(f, { force: true });
+    };
     const now = this.d.now();
     const stale = this.d.staleMs ?? STALE_MS;
     const out: SlotRequest[] = [];
@@ -1143,22 +1191,42 @@ export class UnitySlots {
       const file = path.join(this.d.dir, n);
       let mtime = 0;
       try {
-        mtime = fs.statSync(file).mtimeMs;
+        mtime = (await fs.promises.stat(file)).mtimeMs;
       } catch {
         continue;
       }
-      const f = readJson<RequestFile>(file);
-      if (!f || f.id !== id || !Number.isInteger(f.pid) || f.pid <= 0) {
-        // Half-written by a client that crashed: gone once it is old.
-        if (now - mtime > stale) rm(file);
+      const broken = (r: RequestFile | undefined) => !r || r.id !== id || !Number.isInteger(r.pid) || r.pid <= 0;
+      const whyGone = (r: RequestFile, at: number) => (!this.d.alive(r.pid) ? `its process ${r.pid} is gone` : now - at > stale ? `no heartbeat for ${Math.round((now - at) / 1000)} s` : undefined);
+      let f = await readJsonAsync<RequestFile>(file);
+      if (!f || broken(f)) {
+        // Half-written by a client that crashed: gone once it is old, unless it was filed anew since.
+        if (now - mtime > stale)
+          await inTurn(this.d.dir, id, async () => {
+            if (broken(await readJsonAsync<RequestFile>(file))) await rmLater(file);
+          });
         continue;
       }
-      const grant = readJson<{ grantedAt: string }>(grantFile(this.d.dir, id));
-      const deny = readJson<{ why: string }>(denyFile(this.d.dir, id));
+      const grant = await readJsonAsync<{ grantedAt: string }>(grantFile(this.d.dir, id));
+      const deny = await readJsonAsync<{ why: string }>(denyFile(this.d.dir, id));
       const label = String(f.label || `pid ${f.pid}`).slice(0, 120);
-      const gone = !this.d.alive(f.pid) ? `its process ${f.pid} is gone` : now - mtime > stale ? `no heartbeat for ${Math.round((now - mtime) / 1000)} s` : undefined;
+      let gone = whyGone(f, mtime);
+      // Asked again in its turn: a holder that came back while the disk was slow was told that it holds its slot, and keeps it.
+      if (gone)
+        gone = await inTurn(this.d.dir, id, async () => {
+          const at = await fs.promises.stat(file).then((x) => x.mtimeMs, () => undefined);
+          const is = await readJsonAsync<RequestFile>(file);
+          if (at !== undefined && is && !broken(is)) {
+            const still = whyGone(is, at);
+            if (!still) {
+              f = is;
+              mtime = at;
+              return undefined;
+            }
+          }
+          for (const x of [file, grantFile(this.d.dir, id), denyFile(this.d.dir, id)]) await rmLater(x);
+          return gone;
+        });
       if (gone) {
-        for (const x of [file, grantFile(this.d.dir, id), denyFile(this.d.dir, id)]) rm(x);
         if (grant && !deny) {
           const text = `freed ${f.count} Unity slot(s) of "${label}" (${f.holder}): ${gone}`;
           this.d.log?.(`unity slots: ${text}`);
@@ -1183,7 +1251,7 @@ export class UnitySlots {
     // Answers whose request is gone (released): removed.
     for (const n of names) {
       const m = /^(grant|deny)-(.+)\.json$/.exec(n);
-      if (m && !live.has(m[2])) rm(path.join(this.d.dir, n));
+      if (m && !live.has(m[2])) await rmLater(path.join(this.d.dir, n));
     }
     return out;
   }
@@ -1212,7 +1280,7 @@ export class UnitySlots {
   }
 
   /** What assess reads of the machine now, but for the requests: nothing is awaited here. */
-  private input(procs: Proc[], places: Place[], claimed: MemClaimed | undefined): Omit<AssessInput, 'requests'> {
+  private input(procs: Proc[], places: Place[], claimed: MemClaimed | undefined, work: DiskWork): Omit<AssessInput, 'requests'> {
     const mem = this.d.memSnapshot?.();
     const ciJobs = this.d.ciJobs?.();
     const ciParked = this.d.ciParked?.();
@@ -1234,7 +1302,7 @@ export class UnitySlots {
       ...(editorMinFreeGB ? { editorMinFreeGB } : {}),
       holderWaitMs: this.d.holderWaitMs,
       peerStarting: this.d.peerStarting?.() ?? 0,
-      ...this.work(),
+      ...work,
     };
   }
 
@@ -1242,18 +1310,18 @@ export class UnitySlots {
    * assess, and when it grants something: claim the memory first, let the claim stand a moment, and decide again on the
    * claims as they are then (w10901). A CI step or a build that took the same memory meanwhile is seen, or sees this one.
    */
-  private async decide(make: (claimed: MemClaimed | undefined) => AssessInput, procs: Proc[]): Promise<Assessment> {
+  private async decide(make: (claimed: MemClaimed | undefined, disk: Disk) => AssessInput, procs: Proc[], requests: () => Promise<SlotRequest[]>): Promise<Assessment> {
     const m = this.d.memory;
-    if (!m) return assess(make(undefined));
+    if (!m) return assess(make(undefined, await this.disk(requests)));
     const claimed = await m.look(procs, unityProcesses(procs, this.d.platform), !!this.last?.a.memHead).catch((e: Error) => void this.d.log?.(`unity memory: look failed, nothing claimed: ${e.message}`));
-    let a = assess(make(claimed ?? undefined));
+    let a = assess(make(claimed ?? undefined, await this.disk(requests)));
     if (this.closed) return a;
     if (a.grant.length && claimed && a.limit !== undefined) {
       await m.claim(a.unityClaimGB);
       await new Promise((r) => setTimeout(r, this.d.settleMs ?? CLAIM_SETTLE_MS));
       const c = await m.others();
       const before = claimed.others;
-      a = assess(make({ ...claimed, ciClaimGB: c.ciGB, buildsGB: claimed.buildsGB + c.workersGB - before.workersGB, others: c }));
+      a = assess(make({ ...claimed, ciClaimGB: c.ciGB, buildsGB: claimed.buildsGB + c.workersGB - before.workersGB, others: c }, await this.disk(requests)));
       if (this.closed) return a;
     }
     await m.claim(a.unityClaimGB);
@@ -1266,8 +1334,7 @@ export class UnitySlots {
 
   private async lookAlone(): Promise<Assessment> {
     if (this.closed) throw new Error('the Unity slots arbiter is closed (its daemon stopped)');
-    fs.mkdirSync(this.d.dir, { recursive: true });
-    const mailed = this.readRequests();
+    const mailed = await this.readRequests();
     const procs = await this.d.procs();
     let ramWords: string | undefined;
     try {
@@ -1277,15 +1344,15 @@ export class UnitySlots {
     }
     let reqs = mailed;
     let seen!: AssessInput;
-    const a = await this.decide((claimed) => {
-      const places = this.places();
-      reqs = [...mailed, ...this.editorWaits(places)];
-      return (seen = { ...this.input(procs, places, claimed), requests: reqs, ramWords });
-    }, procs);
+    const a = await this.decide((claimed, disk) => {
+      const places = this.places(disk.pids);
+      reqs = [...disk.requests, ...this.editorWaits(places)];
+      return (seen = { ...this.input(procs, places, claimed, disk.work), requests: reqs, ramWords });
+    }, procs, async () => mailed);
     if (this.closed) return a;
     const { now, ramPct } = seen;
     const work = { priorityOf: seen.priorityOf, requestsOf: seen.requestsOf, pairOf: seen.pairOf };
-    this.preempt(a, reqs, now);
+    this.preempt(a, reqs, now, seen.requestsOf);
     const byId = new Map(reqs.map((r) => [r.id, r]));
     this.logJumps(a, byId);
     for (const id of a.grant) {
@@ -1353,9 +1420,24 @@ export class UnitySlots {
   }
 
   /** The daemon's places, each with its editor's pid from its project's EditorInstance.json (w5324). */
-  private places(): Place[] {
-    const pidOf = this.d.editorPid ?? editorInstancePid;
-    return this.d.places().map((pl) => (pl.editorPid || !pl.path ? pl : { ...pl, editorPid: pidOf(pl.path) }));
+  private places(pids: ReadonlyMap<string, number | undefined>): Place[] {
+    return this.d.places().map((pl) => (pl.editorPid || !pl.path ? pl : { ...pl, editorPid: pids.get(pl.path) }));
+  }
+
+  /**
+   * What a decision needs from the disk, read off the event loop just before it (w11778: read on it, one look held BEAST's
+   * daemon 37 s, 2026-12-28 07:32Z). The decision itself awaits nothing, so the places, the memory and the limit it counts
+   * are those of that moment; a sandbox that came while this was read has its editor's pid read too before it returns.
+   */
+  private async disk(requests: () => Promise<SlotRequest[]>): Promise<Disk> {
+    const mail = await requests();
+    const work = await this.work();
+    const pids = new Map<string, number | undefined>();
+    for (;;) {
+      const unread = this.d.places().filter((pl) => !pl.editorPid && pl.path && !pids.has(pl.path));
+      if (!unread.length) return { requests: mail, work, pids };
+      for (const pl of unread) pids.set(pl.path!, this.d.editorPid ? this.d.editorPid(pl.path!) : await editorInstancePidAsync(pl.path!));
+    }
   }
 
   /** The editor starts that wait for memory, as requests of one slot at their sandbox's priority (w10901). */
@@ -1372,9 +1454,9 @@ export class UnitySlots {
   }
 
   /** Each session's priority and requests: the deps' (tests) or priorities.json read now. */
-  private work(): Pick<AssessInput, 'priorityOf' | 'requestsOf' | 'pairOf' | 'heavyBarOf'> {
-    const read = this.d.priorityOf && this.d.requestsOf && this.d.pairOf ? undefined : readSlotWork(this.d.root);
-    return { priorityOf: this.d.priorityOf ?? read!.priorityOf, requestsOf: this.d.requestsOf ?? read!.requestsOf, pairOf: this.d.pairOf ?? read!.pairOf, heavyBarOf: heavyBarReader(this.d.root, this.d.now()) };
+  private async work(): Promise<DiskWork> {
+    const read = this.d.priorityOf && this.d.requestsOf && this.d.pairOf ? undefined : await readSlotWorkLater(this.d.root);
+    return { priorityOf: this.d.priorityOf ?? read!.priorityOf, requestsOf: this.d.requestsOf ?? read!.requestsOf, pairOf: this.d.pairOf ?? read!.pairOf, heavyBarOf: await heavyBarReaderLater(this.d.root, this.d.now()) };
   }
 
   /**
@@ -1382,13 +1464,13 @@ export class UnitySlots {
    * a time per sandbox, a skipped one again after PREEMPT_RETRY_MS. Not awaited: a close takes up to minutes (the save and
    * the quit); its sandbox's slot frees when its editor is gone, and the next look grants the waiter.
    */
-  private preempt(a: Assessment, reqs: SlotRequest[], now: number) {
+  private preempt(a: Assessment, reqs: SlotRequest[], now: number, requestsOf: AssessInput['requestsOf']) {
     const go = this.d.preempt;
     if (!go) return;
     for (const p of a.preempt) {
       if (this.preempting.has(p.holder) || (this.preemptRetry.get(p.holder) ?? 0) > now) continue;
       const r = reqs.find((x) => x.id === p.for);
-      const work = r?.session ? (this.d.requestsOf ?? readSlotWork(this.d.root).requestsOf)(r.session) : [];
+      const work = (r?.session && requestsOf?.(r.session)) || [];
       const why = `"${r?.label ?? p.for}"${work.length ? ` (${work.join(', ')})` : ''}, ${p.forPriority}, waits for a Unity slot, and its editor is ${p.priority}${p.requests.length ? ` (${p.requests.join(', ')})` : ''}`;
       this.preempting.add(p.holder);
       this.d.log?.(`unity slots: closing the idle editor of ${p.holder} for ${why} (w5324)`);
@@ -1521,10 +1603,10 @@ export class UnitySlots {
   private probe(holder: string, hasSlot: boolean): Promise<Assessment> {
     return this.alone(async () => {
       const procs = await this.d.procs();
-      return this.decide((claimed) => {
-        const places = this.places().map((pl) => (pl.holder !== holder ? pl : { ...pl, waitSince: undefined, ...(hasSlot ? { editorUp: false } : {}) }));
-        return { ...this.input(procs, places, claimed), requests: [...this.readRequests(), ...this.editorWaits(places), this.editorRequest(holder, this.d.now() + 1)] };
-      }, procs);
+      return this.decide((claimed, disk) => {
+        const places = this.places(disk.pids).map((pl) => (pl.holder !== holder ? pl : { ...pl, waitSince: undefined, ...(hasSlot ? { editorUp: false } : {}) }));
+        return { ...this.input(procs, places, claimed, disk.work), requests: [...disk.requests, ...this.editorWaits(places), this.editorRequest(holder, this.d.now() + 1)] };
+      }, procs, () => this.readRequests());
     });
   }
 
@@ -1737,23 +1819,14 @@ export function rpcMailbox(env: NodeJS.ProcessEnv = process.env): SlotMailbox {
  */
 export function slotRpcHandlers(dir: string, o: { now?: () => number; filed?: () => void } = {}): Record<string, (c: Caller, b: Record<string, unknown>) => unknown> {
   const now = o.now ?? (() => Date.now());
-  const turns = new Map<string, Promise<unknown>>();
   const own = <T>(c: Caller, b: Record<string, unknown>, act: (id: string, f: RequestFile | undefined) => Promise<T>): Promise<T> => {
     const id = String(b.id ?? '');
     if (!ID.test(id)) throw new RpcRefused(`not a slot id: "${id.slice(0, 80)}"`);
-    // Two ids that differ only in case are one file on Windows and macOS.
-    const key = id.toLowerCase();
-    const done = (turns.get(key) ?? Promise.resolve()).then(async () => {
+    return inTurn(dir, id, async () => {
       const f = await readJsonAsync<RequestFile>(reqFile(dir, id));
       if (f && f.session !== c.session) throw new RpcRefused(`slot request ${id} is another session's`, 403);
       return act(id, f);
     });
-    const tail = done.then(() => undefined, () => undefined);
-    turns.set(key, tail);
-    void tail.then(() => {
-      if (turns.get(key) === tail) turns.delete(key);
-    });
-    return done;
   };
   return {
     'slots/status': async () => ({ arbiter: freshArbiter(await readJsonAsync<ArbiterFile>(arbiterFile(dir)), now()) }),

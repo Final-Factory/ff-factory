@@ -13,28 +13,35 @@ const PREFIX = 'no-new-heavy-work.';
 export const HEAVY_BAR_KEPT_MS = 24 * 3_600_000;
 const fileOf = (root: string, project: string) => path.join(root, `${PREFIX}${project.replace(/[^\w.-]/g, '_')}.json`);
 
-/** Keep the portal's last word for `project` (none: the setting is off). Whether it changed; throws when it cannot. */
-export function writeHeavyBar(root: string, project: string, bar: HeavyBar | undefined, now = Date.now()): boolean {
+const writing = new Map<string, Promise<unknown>>();
+
+/**
+ * Keep the portal's last word for `project` (none: the setting is off). Whether it changed; rejects when it cannot. Off the
+ * event loop (w11778: the portal says it each minute), one after the other, so the file ends with the last word given.
+ */
+export function writeHeavyBar(root: string, project: string, bar: HeavyBar | undefined, now = Date.now()): Promise<boolean> {
   const file = fileOf(root, project);
-  let was: string | undefined;
-  try {
-    was = fs.readFileSync(file, 'utf8');
-  } catch {
-    // none yet
-  }
+  const run = (writing.get(file) ?? Promise.resolve()).then(() => write(file, bar, now));
+  const kept = run.catch(() => undefined).then(() => void (writing.get(file) === kept && writing.delete(file)));
+  writing.set(file, kept);
+  return run;
+}
+
+async function write(file: string, bar: HeavyBar | undefined, now: number): Promise<boolean> {
+  const was = await fs.promises.readFile(file, 'utf8').catch(() => undefined); // none yet
   if (!bar) {
-    if (was !== undefined) fs.rmSync(file, { force: true });
+    if (was !== undefined) await fs.promises.rm(file, { force: true });
     return was !== undefined;
   }
   const text = `${JSON.stringify({ why: String(bar.why), ...(bar.until ? { until: bar.until } : {}), sessions: bar.sessions.map(String), ...(bar.keeps ? { keeps: String(bar.keeps) } : {}) })}\n`;
   if (text === was) {
-    fs.utimesSync(file, now / 1000, now / 1000);
+    await fs.promises.utimes(file, now / 1000, now / 1000);
     return false;
   }
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text);
-  fs.utimesSync(tmp, now / 1000, now / 1000);
-  fs.renameSync(tmp, file);
+  await fs.promises.writeFile(tmp, text);
+  await fs.promises.utimes(tmp, now / 1000, now / 1000);
+  await fs.promises.rename(tmp, file);
   return true;
 }
 
@@ -57,12 +64,36 @@ export function heavyBars(root: string | undefined, now = Date.now()): Map<strin
     try {
       const file = path.join(root!, n);
       if (now - fs.statSync(file).mtimeMs > HEAVY_BAR_KEPT_MS) continue;
-      const b = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<HeavyBar>;
-      if (typeof b.why !== 'string' || !Array.isArray(b.sessions) || (b.until && Date.parse(b.until) <= now)) continue;
-      for (const s of b.sessions) by.set(String(s), { why: b.why, ...(typeof b.keeps === 'string' ? { keeps: b.keeps } : {}) });
+      addBar(by, fs.readFileSync(file, 'utf8'), now);
     } catch {
       // unreadable: it bars nobody, and the portal still places no heavy work here
     }
   }
   return by;
+}
+
+/** heavyBarReader's read off the event loop (w11778), for the daemon's Unity slots look. */
+export async function heavyBarReaderLater(root: string | undefined, now = Date.now()): Promise<(session?: string) => string | undefined> {
+  const by: Bars = new Map();
+  const names = root ? await fs.promises.readdir(root).catch(() => [] as string[]) : [];
+  for (const n of names) {
+    if (!n.startsWith(PREFIX) || !n.endsWith('.json')) continue;
+    try {
+      const file = path.join(root!, n);
+      if (now - (await fs.promises.stat(file)).mtimeMs > HEAVY_BAR_KEPT_MS) continue;
+      addBar(by, await fs.promises.readFile(file, 'utf8'), now);
+    } catch {
+      // unreadable: as in heavyBars
+    }
+  }
+  return (session) => (session ? by.get(session)?.why : undefined);
+}
+
+type Bars = Map<string, { why: string; keeps?: string }>;
+
+/** Adds one file's sessions to `by`; throws on text that is no JSON. */
+function addBar(by: Bars, text: string, now: number): void {
+  const b = JSON.parse(text) as Partial<HeavyBar>;
+  if (typeof b.why !== 'string' || !Array.isArray(b.sessions) || (b.until && Date.parse(b.until) <= now)) return;
+  for (const s of b.sessions) by.set(String(s), { why: b.why, ...(typeof b.keeps === 'string' ? { keeps: b.keeps } : {}) });
 }
