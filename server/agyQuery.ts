@@ -1236,7 +1236,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           await restoreBundle(home, bundle);
           await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env));
           if (standing) {
-            const own = AGY_FOLDER_CONFIG.find((d) => fs.existsSync(path.join(cwd, d)));
+            const there = await Promise.all(AGY_FOLDER_CONFIG.map((d) => fs.promises.lstat(path.join(cwd, d)).then(() => true, (e: NodeJS.ErrnoException) => e.code !== 'ENOENT')));
+            const own = AGY_FOLDER_CONFIG.find((_d, i) => there[i]);
             if (own) throw new Error(`${path.join(cwd, own)} is there: the Antigravity CLI would take settings and hooks from it, so a standing agent does not start beside it. Remove it`);
             await writeAskAll(path.join(home, '.gemini'));
           }
