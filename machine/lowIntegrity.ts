@@ -1592,8 +1592,11 @@ export class LowCopies {
     // throw) keeps only its own paths, each said with that call's own error, and the next batch still runs.
     for (const all of deleteBatches(retry.map((x) => x.p))) {
       // w11809: looked at for each batch, right before its program starts.
-      const away = new Set(JSON.parse((yield { file: 'away', paths: all, root: this.root }).stdout) as string[]);
-      for (const p of away) kept.set(p, `Node: ${nodeSaid.get(p)}; File.Delete: not tried: it is not in the daemon's own tools/low (w11809)`);
+      let away = new Set(all); // a look that fails: none is tried
+      try {
+        away = new Set(JSON.parse((yield { file: 'away', paths: all, root: this.root }).stdout) as string[]);
+      } catch {}
+      for (const p of away) kept.set(p, `Node: ${nodeSaid.get(p)}; File.Delete: not tried: not shown to be in the daemon's own tools/low (w11809)`);
       const batch = all.filter((p) => !away.has(p));
       if (!batch.length) continue;
       let r: Ran;

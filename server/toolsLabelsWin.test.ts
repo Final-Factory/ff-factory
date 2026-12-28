@@ -102,6 +102,8 @@ test('w5717: a Low worker can no longer rename or replace tools\\node, still wri
     assert.notEqual(lowTry('control').control, 'ok', 'the probe runs at Low');
     // The hole: inside a Low tools, the Low process renames the Medium node folder away (and back).
     assert.equal(lowTry('rename-node')['rename-node'], 'ok', 'before w5717 a Low worker could take tools\\node away');
+    const old = lowTry('rename-low', 'rename-tools'); // w11809
+    t.diagnostic(`w11809, old layout: rename-low ${old['rename-low']}, rename-tools ${old['rename-tools']}`);
 
     // w5717: labelLow with the tools children.
     said.length = 0;

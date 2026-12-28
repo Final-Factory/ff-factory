@@ -81,6 +81,19 @@ for (const how of ['drive', 'driveAsync'] as const) {
   });
 }
 
+for (const how of ['drive', 'driveAsync'] as const)
+  test(`w11809: ${how}: the second try leaves a copy where the fence does not keep tools/low`, async (t) => {
+    const { root, low, copy } = place(t);
+    fs.mkdirSync(low);
+    fs.writeFileSync(copy, 'old');
+    setGitLauncher(() => ({ cmd: 'none', pre: [], open: [path.join(root, 'tools')], shut: [] }) as unknown as GitLaunch);
+    const { ran, exec } = programs();
+    const copies = new LowCopies(root, () => undefined, exec, undefined, undefined, refuses) as unknown as Inside;
+    const kept = await copies[how](copies.removeCopies([copy]));
+    assert.deepEqual([fs.existsSync(copy), ran], [true, []]);
+    assert.match(kept.get(copy) ?? '', /^Node: EPERM; File\.Delete: not tried/);
+  });
+
 test("w11809: the same after the Low helper's own EPERM", { skip: !win && 'needs Windows' }, async (t) => {
   const f = fenced(t);
   if ('skip' in f) return t.skip(f.skip);
