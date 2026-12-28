@@ -568,7 +568,7 @@ export function heldOpenReason(w: Pick<WorkItem, 'id' | 'status' | 'blocked' | '
 
 // ---------------------------------------------------------------- DONE: wNNN (w419)
 
-function stripCodeFences(text: string): string {
+export function stripCodeFences(text: string): string {
   return (text ?? '').replace(/^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2[ \t]*$/gm, '');
 }
 

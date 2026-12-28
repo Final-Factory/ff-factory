@@ -7940,15 +7940,19 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const why = `${lostLine(l)}, so nothing could deliver it`;
     const lead = `[lost check-in, w6768] FF Factory started you for ${w.id}: ${why}. Its note: "${l.note || '(none)'}". That worker no longer exists: carry ${w.id} on from its request, its log and its pull requests (their branches hold its pushed work).`;
     const hb: HandBack = { machine: '(removed)', why, note: `the check-in's note: ${l.note.slice(0, 400)}`, how: 'started by FF Factory: its worker was gone at its check-in (w6768)', to };
-    this.lostStarting.add(w.id);
+    // w11771: the rest of its group lost the same worker: one fresh worker has them all, as a move of a worker with several does.
+    const mates = this.orchestrators.groupLeftWith(w).filter((m) => !this.lostStarting.has(m.id) && !this.startUnderWay(m.id));
+    for (const m of [w, ...mates]) this.lostStarting.add(m.id);
     console.log(`lost check-in: ${w.id}: ${lostLine(l)}: a fresh worker starts on ${to} (${pick.why}) (w6768)`);
-    void this.startMoved(ghost, w, to, pick.why, why, undefined, lead, hb)
+    void this.startMoved(ghost, w, to, pick.why, why, undefined, lead, hb, mates)
       .then((at) => this.orchestrators.noteMove(w.id, `${lostLine(l)}: started a fresh worker in ${at} with the check-in's note (w6768)`))
       .catch((e) => {
         this.lostFailed.set(w.id, Date.now());
         console.warn(`lost check-in: ${w.id}: the fresh worker on ${to} did not start: ${(e as Error).message}; tried again in 10 min (w6768)`);
       })
-      .finally(() => this.lostStarting.delete(w.id));
+      .finally(() => {
+        for (const m of [w, ...mates]) this.lostStarting.delete(m.id);
+      });
     return `a fresh worker starts on ${to} for its lost check-in (w6768)`;
   }
 
@@ -15852,7 +15856,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       if (gated) throw new Error(gated);
       this.openPrRefusal(w, a.override_gate);
       // w11771: the other members of its group are not in flight: they start with it.
-      const mates = w.group?.state === 'confirmed' ? w.group.members : [];
+      const mates = w.group && w.group.state !== 'proposed' ? w.group.members : [];
       const repeats = this.orchestrators.blockingOverlaps(w).filter((o) => o.kind !== 'work' || !mates.includes(o.ref));
       if (repeats.length && !override) {
         throw new Error(
@@ -16081,9 +16085,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // w11771: a group's lead brings every member: each one's request as filed, what it builds on, its files and its PR line.
       const group = w && role === 'dispatcher' ? this.orchestrators.groupToStart(this.store.work.get(w.id) ?? w) : [];
       const mates = group.slice(1);
-      const matesText = mates.map((m) => [requestAsFiled(m), ...relatedLines(m, this.relatedOf(m))].join('\n')).join('');
+      const again = w?.group?.state === 'started';
+      const matesText = mates.map((m) => [requestAsFiled(m), ...relatedLines(m, this.relatedOf(m)), ...(again ? [this.handoverFor(m, this.target(a.sandbox, a.machine), handed.branch)] : [])].join('\n')).join('');
       const groupFiles = [...files, ...mates.flatMap((m) => this.attachmentsFor(undefined, m)).filter((f, i, all) => !files.some((x) => x.id === f.id) && all.findIndex((x) => x.id === f.id) === i)];
-      const prompt = `${a.prompt}${mates.length ? groupBrief(w!.group!, group) : ''}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}${matesText}`;
+      const prompt = `${a.prompt}${mates.length ? groupBrief(w!.group!, group, again) : ''}${w && ffuShared.length ? sharedFilesNote(w.id, ffuShared) : ''}${w ? requestAsFiled(w, a.prompt) : ''}${w ? this.handoverFor(w, this.target(a.sandbox, a.machine), handed.branch) : ''}${w?.source ? workerRules(w, handed.branch ?? this.sandboxBranchOf(this.target(a.sandbox, a.machine))) : ''}${w ? requestLineRule(w) : ''}${matesText}`;
       // w8888: a model that only follows the person's default is left to startWorker, which reads it live: the default
       // read above can be a minute old by now (w8872 started on fable at 09:04:31Z on 2026-12-07, 23 s after lothsahn
       // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
@@ -16202,6 +16207,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     const mode = autoDispatchMode(this.cfg.orchestrator.autoDispatch);
     if (mode === 'off') return 'wake_model';
     const fresh = this.store.work.get(w.id) ?? w;
+    // w11771: the members of its group start with it: they are no duplicates to judge.
+    const mates = fresh.group && fresh.group.state !== 'proposed' ? fresh.group.members : [];
     const pin = this.pinOf(fresh);
     const pinIds = pin?.ids ?? queuedNeeds(fresh) ?? [];
     const machineIds = this.machines.list().map((m) => m.id);
@@ -16219,8 +16226,8 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       return [...this.store.work.values()].some((x) => isOpen(x) && onRequest(x, rt.worker)) ? rt.worker : undefined;
     })();
     const earlyCtx: AutoDispatchEarlyContext = {
-      blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).length,
-      allOverlapsCount: fresh.overlaps?.length ?? 0,
+      blockingOverlapsCount: this.orchestrators.blockingOverlaps(fresh).filter((o) => !mates.includes(o.ref)).length,
+      allOverlapsCount: fresh.overlaps?.filter((o) => !mates.includes(o.ref)).length ?? 0,
       crashPeersCount: crashPeers.length,
       gateProblem: this.orchestrators.gateProblem(fresh),
       liveWorkersCount: this.workersOn(fresh).length,

@@ -1799,17 +1799,21 @@ groups, each minute, before the open pull request limit.
 
 - **The setting** is `placement.grouping`, live through `set_app_config`, apart from every other limit. `"propose"` (the
   default): FF Factory tells the dispatcher of likely groups, at most every 30 minutes, 6 at a time, each once; a proposal
-  holds and delays nothing, and is a group only when the dispatcher confirms it with `group_work`. `"auto"`: groups whose
-  members name the same uncommon file and share a title word are made with no confirmation. `"off"`: none are proposed or
-  made, every group not started is undone and its members take their own turns; a started one goes on, its worker has it.
+  holds and delays nothing, stands as told until one of its members starts, closes or no longer fits, and is a group only
+  when the dispatcher confirms it with `group_work`. `"auto"`: groups whose members name the same uncommon file and share a
+  title word are made with no confirmation. `"off"`: none are proposed or made, every group not started is undone and its
+  members take their own turns; a started one goes on, its worker has it.
 - **Small** is a brief and constraints of at most 3,000 characters and 7 list steps, with no word of large work (a design, a
-  spec, a plan, a refactor, a sweep, "part 2", several pull requests). These numbers are judgments.
+  spec, a refactor, a sweep, "part 2", several pull requests). These numbers are judgments.
 - **The same area** is one file both name, that few of the repository's requests of the last 14 days name, or uncommon
   words both titles share. Every member must match every other.
 - **Never grouped**: urgent or frantic requests; crashes, hangs and desyncs; a fix for a broken or flaky main; large
   requests; requests of different people; a request on any gate but the open pull request limit's, or whose words name a
   date, a hold or a person's go; one that others wait for; one from a player or a bot; reports, pair runs, timed runs,
-  Live views, builds, clean-ups, a pinned computer; one that ever had a worker or has a pull request.
+  Live views, builds, clean-ups, a pinned computer; one given a grant of its own (the ledger, spend, the main clone, heavy
+  work, a slot or a bench), which a group's worker would carry to the others; requests queued for different computers; one
+  that ever had a worker or has a pull request. Urgency, failures and a person's go are read from the brief too, not only
+  from the title and the priority.
 - **A confirmed group**: the lead (highest priority, then oldest) takes its own turn. The others are Blocked on a `group`
   gate, and the limit on open pull requests counts the group once. A member that stops fitting leaves by itself; "Start now"
   starts that one alone. When the lead leaves, the next leads. The row and `list_work` show the group, its members and why.
@@ -1821,12 +1825,15 @@ groups, each minute, before the open pull request limit.
 - **Splitting**: `group_work split` before the start sends a member back to its own turn. After the start, by the
   dispatcher or by the worker's own line `UNGROUP: w12: <why, branch>`, the member goes back to the queue with a note of who
   had it, the shared pull request and branch, and the last report; the worker is told to move its commits to a branch of
-  their own, and keeps the others. Those split are never proposed together again.
+  their own, and keeps the others. A wait the member carried for the whole worker (the shared pull request's CI) moves to a
+  member that stays. Those split are never proposed together again.
+- **A worker that is lost** (a hand-back, a move, a sandbox gone) leaves the group whole: one `start_agent`, on any member,
+  starts all that lost it and wait on nothing else, with each one's hand-over, on the branch and pull request they had.
 
 Why it proposes first: of ffu's pull requests filed within 12 hours of each other, two that name the same uncommon file
 changed a file in common 56% of the time (68% with a shared title word), two that share uncommon title words 41%, any two
-2% (measured, 1,110 pull requests). That is good enough to suggest and not to decide. A wrong group costs more than a wrong single: one
-failing member holds up the rest until it is taken out, and FFU's automatic revert of a merge that breaks main takes every
+2% (measured, 1,110 pull requests). That is good enough to suggest and not to decide. A wrong group costs more than a wrong
+single: one failing member holds up the rest until it is taken out, and FFU's automatic revert of a merge that breaks main takes every
 member's fix out with it (reasoned, not measured).
 
 The replay (`scripts/replayRequestGroups.ts`) over ffu's 1,525 requests with a pull request from 2026-12-14 to 2026-12-28,
@@ -1834,16 +1841,17 @@ the pull request standing in for the request as filed, which has no priority, ho
 
 | Longest wait | Groups | Requests in them | Pull requests fewer | Groups about the same files |
 |---|---|---|---|---|
-| 6 h | 136 | 321 | 185 (12%) | 79 (58%) |
-| 12 h | 178 | 421 | 243 (16%) | 111 (62%) |
-| 24 h | 201 | 501 | 300 (20%) | 123 (61%) |
-| 12 h, `auto` | 95 | 220 | 125 (8%) | 64 (67%) |
+| 6 h | 145 | 343 | 198 (13%) | 85 (59%) |
+| 12 h | 189 | 448 | 259 (17%) | 117 (62%) |
+| 24 h | 218 | 538 | 320 (21%) | 134 (61%) |
+| 12 h, `auto` | 100 | 232 | 132 (9%) | 68 (68%) |
 
 These are upper bounds: holds, priorities and different people, which the pull requests do not show, only take groups away.
 
 A hand check of 20 groups of each kind at 12 hours (a worker's reading of the titles and changed files): of the proposed,
-12 right, 4 loose, 3 wrong (two that named only a file everything touches, `sector.rs` and `run_tests_parallel.py`, and
-one ship-parking fix beside two comet fixes) and one a revert with its original; of the `auto` ones, 15 right, 3 loose, 2 wrong.
+9 right, 6 loose (near work that would share little), 4 wrong (such as two that named only `sector.rs`, a file much touches,
+and a ship-parking fix beside two comet fixes) and one a revert with its original; of the `auto` ones, 13 right, 4 loose, 3
+wrong. So about one group in five or six is one the dispatcher should refuse.
 
 ### A repo-wide CI hold (w7945)
 

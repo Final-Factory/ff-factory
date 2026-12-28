@@ -72,6 +72,19 @@ test('w11771: every exclusion', () => {
   ];
   for (const [what, over] of no) assert.ok(groupExcluded(belt(1, over)), what);
   assert.ok(groupExcluded(belt(1), { fixesTrunk: () => true }), 'fixes the trunk');
+  for (const brief of [
+    'The splitter test fails on every run: main is red since this morning.',
+    `${'The arrow is drawn too low. '.repeat(20)}With two players the host and client desync here.`,
+    'This is urgent: players hit it now.',
+    'Ben has to say which colour first.',
+    'Place it twice and the game crashes.',
+  ]) assert.ok(groupExcluded(belt(1, { brief })), brief.slice(-60));
+  for (const brief of ['The belt immediately stops, as in FF1. No crash is known.', 'The player has to choose a colour first.']) assert.equal(groupExcluded(belt(1, { brief })), undefined, brief);
+  for (const title of ['Show the release date on the splitter card', 'Splitter panel: step 2 text is cut off', 'Copy all belts to the clipboard', 'Review button is misaligned', 'Plan view tooltip is misaligned', 'Upload icon is blurry'])
+    assert.equal(groupExcluded(belt(1, { title })), undefined, title);
+  for (const title of ['Design a splitter', 'Splitter: design the panel', 'Belts: spec for lanes', 'Measure belt throughput', 'Review the belt code', 'Release 0.9.2', 'Port all belts', 'Belt refactor', 'Investigate slow belts', 'Belts, part 2'])
+    assert.ok(groupExcluded(belt(1, { title })), title);
+  assert.ok(groupExcluded(belt(1, { ledgerRead: { by: 'lothsahn', at: ago(0) } })), 'allowed the ledger, which the others are not');
   assert.ok(groupExcluded(belt(1), { waitedOn: () => true }), 'others wait on it');
   assert.ok(groupExcluded(belt(1), { underWay: () => true }), 'its start is under way');
 });
@@ -130,6 +143,44 @@ test('w11771: propose: the dispatcher is told once with each member and why; not
   e.o.groupPass();
   assert.equal(e.told.length, 1);
   assert.match(describeItem(e.w(2), (id) => id), /Group proposed \(g1\) with w1, w3/);
+});
+
+test('w11771: requests the dispatcher was told of are not proposed again in another mix', (t) => {
+  const e = ledger(t, [1, 2]);
+  e.o.groupPass();
+  assert.equal(e.told.length, 1);
+  putRequests(e.store, [belt(3, { queuedFor: { at: ago(MIN) } })]);
+  for (let i = 0; i < 20; i++) {
+    e.clock.now += 40 * MIN;
+    e.o.groupPass();
+  }
+  assert.equal(e.told.length, 1);
+  assert.deepEqual([e.w(1).group?.members, e.w(3).group], [['w1', 'w2'], undefined]);
+});
+
+test('w11771: requests queued for different computers are no group; a group goes where its members need', (t) => {
+  const e = ledger(t, [1, 2, 3]);
+  e.edit(2, { queuedFor: { at: ago(MIN), needs: ['mac'] } });
+  e.o.groupPass();
+  assert.deepEqual(e.w(1).group?.members, ['w1', 'w3']);
+  assert.throws(() => e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2'], why: 'x y z' }), /different ones \(w1: any, w2: mac\)/);
+});
+
+test('w11771: a member queued past the group gate leaves the group, which goes on', (t) => {
+  const e = ledger(t, [1, 2, 3]);
+  e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2', 'w3'], why: 'one panel' });
+  e.o.decide({ id: 'w2', action: 'queue', note: 'no room', override_gate: 'lothsahn: start w2 now' } as Parameters<typeof e.o.decide>[0]);
+  assert.deepEqual(e.o.groupToStart(e.w(2)).map((w) => w.id), ['w2'], 'by itself, never as if it led');
+  e.o.groupPass();
+  assert.deepEqual([e.w(2).group, e.w(2).status, e.w(1).group?.members], [undefined, 'queued', ['w1', 'w3']]);
+});
+
+test('w11771: a lead that no longer fits starts alone, also before the minute pass has seen it', (t) => {
+  const e = ledger(t, [1, 2, 3]);
+  e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2', 'w3'], why: 'one panel' });
+  e.edit(1, { priority: 'urgent' });
+  assert.deepEqual(e.o.groupToStart(e.w(1)).map((w) => w.id), ['w1']);
+  assert.deepEqual([e.w(1).group, e.w(2).group?.members, e.w(2).status], [undefined, ['w2', 'w3'], 'queued']);
 });
 
 test('w11771: confirm: the others wait for the lead; one raised to urgent leaves and starts alone', (t) => {
@@ -264,4 +315,78 @@ test('w11771: the dispatcher splits a started member: its worker is told to stop
   assert.match(e.w(3).notes!.at(-1)!.text, new RegExp(e.sid));
   e.store.putWork({ ...e.w(1), status: 'done' });
   assert.match((await e.call(e.dispatcher().info, 'group_work', { action: 'split', ids: ['w1'], why: 'too late' })).text, /done already/);
+});
+
+test('w11771: a member started past its gate on a person\'s word starts alone, and the others stay a group', async (t) => {
+  const e = await setupOnMachine(t);
+  agentsRoom(e.agents, ['pc']);
+  putRequests(e.store, [1, 2, 3].map((n) => ({ id: `w${n}`, title: `Splitter ${['arrow', 'colour', 'tooltip'][n - 1]}`, brief: `BRIEF-${n}`, repo: 'Final-Factory/FinalFactory', status: 'queued' as const, queuedFor: { at: new Date().toISOString() } })));
+  await e.call(e.dispatcher().info, 'group_work', { action: 'confirm', ids: ['w1', 'w2', 'w3'], why: 'one panel' });
+  const r = await e.call(e.dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do it', title: 'two', work_id: 'w2', override_gate: 'Ben: start w2 now' });
+  assert.equal(r.isError, false, r.text);
+  assert.doesNotMatch(r.text, /as one job/);
+  const w = (n: number) => e.store.work.get(`w${n}`)!;
+  assert.deepEqual([w(2).status, w(2).group, w(1).sessionIds.length, w(1).group?.state, w(1).group?.members], ['active', undefined, 0, 'confirmed', ['w1', 'w3']]);
+  const said = JSON.stringify(e.store.readTranscript(w(2).sessionIds.at(-1)!));
+  assert.doesNotMatch(said, /BRIEF-1|ONE pull request/);
+  await until('its first turn', () => e.sessions.get(w(2).sessionIds.at(-1)!).info.status === 'idle');
+});
+
+test('w11771: a group handed back from its worker starts again as one, on one start_agent for any of them', async (t) => {
+  const e = await startedGroup(t);
+  const told: string[] = [];
+  e.o.toDispatcher = ((s: string) => told.push(s) > 0) as typeof e.o.toDispatcher;
+  const info = e.sessions.get(e.sid).info;
+  e.sessions.get(e.sid).stop();
+  for (const n of [1, 2, 3]) e.o.handBack(e.w(n), info, { machine: 'pc', sandbox: 'alpha', branch: 'w1-splitter', why: 'paused', note: `HALF-${n}`, how: 'a test', siblingIds: ['w1', 'w2', 'w3'] });
+  assert.match(told[0], /one job with w2, w3 .*one start_agent/);
+  await until('the sandbox is free', () => !e.sessions.get(e.sid).live);
+  let got: { prompt: string; attachments?: { id: string }[] } | undefined;
+  const agents = e.agents as unknown as { startWorker: (a: { prompt: string }) => unknown; attachmentsFor: (ids: unknown, w?: WorkItem) => { id: string }[] };
+  const real = agents.startWorker.bind(agents);
+  // Each member's own files go with the start; the harness has no attachment store, so they are only looked at.
+  agents.attachmentsFor = (_ids, w) => (w ? [{ id: `att_${w.id}` }] : []);
+  agents.startWorker = (a) => ((got = a), real({ ...a, attachments: [] } as typeof a));
+  const r = await e.call(e.dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'Carry on', title: 'again', work_id: 'w2', extra_agent: true });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /w2, w1, w3 as one job/);
+  const next = e.w(2).sessionIds.at(-1)!;
+  assert.notEqual(next, e.sid);
+  for (const n of [1, 2, 3]) assert.deepEqual([e.w(n).status, e.w(n).sessionIds.at(-1), e.w(n).group?.members], ['active', next, ['w1', 'w2', 'w3']], `w${n}`);
+  for (const re of [/BRIEF-1/, /BRIEF-3/, /HALF-1/, /HALF-2/, /HALF-3/, /may have begun/]) assert.match(got!.prompt, re);
+  assert.deepEqual(got!.attachments!.map((a) => a.id).sort(), ['att_w1', 'att_w2', 'att_w3']);
+  assert.deepEqual(e.o.groupToStart(e.w(1)).map((w) => w.id), ['w1'], 'with a worker on it, nobody is brought twice');
+  await until('its first turn', () => e.sessions.get(next).info.status === 'idle');
+});
+
+test('w11771: the wait a member carried for the whole worker stays when that member leaves', async (t) => {
+  const e = await startedGroup(t);
+  const ci = { kind: 'prs', ref: 'ci:Final-Factory/FinalFactory#77', what: 'CI on #77', at: new Date().toISOString(), by: `worker ${e.sid}`, setBy: e.sid } as unknown as WorkBlocker;
+  e.store.putWork({ ...e.w(3), status: 'blocked', blocked: ci });
+  e.o.workerTurnEnded(e.sessions.get(e.sid).info, 'Example:\n```\nUNGROUP: w2: only quoted\n```\nUNGROUP: w3: it grew\nDONE: w1\nLearned: nothing new\nw2: still open: blocked on CI');
+  assert.equal(e.w(3).group, undefined);
+  assert.equal(e.w(3).blocked, undefined);
+  assert.ok(e.w(2).group, 'a quoted line splits nothing');
+  assert.deepEqual([e.w(1).status, e.w(2).status, e.w(2).blocked?.ref], ['done', 'blocked', 'ci:Final-Factory/FinalFactory#77']);
+});
+
+test('w11771: a split that is refused for one id changes none', async (t) => {
+  const e = await startedGroup(t);
+  e.store.putWork({ ...e.w(1), status: 'done' });
+  const r = await e.call(e.dispatcher().info, 'group_work', { action: 'split', ids: ['w3', 'w1'], why: 'another system' });
+  assert.match(r.text, /done already/);
+  assert.deepEqual([e.w(3).status, e.w(3).group?.members], ['active', ['w1', 'w2', 'w3']]);
+});
+
+test('w11771: a lead much like its mates starts by itself: they are no duplicates to judge', async (t) => {
+  const e = await setupOnMachine(t);
+  agentsRoom(e.agents, ['pc']);
+  putRequests(e.store, [1, 2].map((n) => ({
+    id: `w${n}`, title: `Splitter ${['arrow', 'colour'][n - 1]}`, brief: `BRIEF-${n}`, repo: 'Final-Factory/FinalFactory', status: 'queued' as const, queuedFor: { at: new Date().toISOString() },
+    overlaps: [{ kind: 'work', ref: `w${3 - n}`, title: 'Splitter', status: 'queued', score: 0.95, shared: ['splitter'] }] as unknown as WorkItem['overlaps'],
+  })));
+  e.cfg.orchestrator.autoDispatch = 'live';
+  assert.equal(e.agents.assessAutoDispatch(e.store.work.get('w1')!, 'capacity_freed'), 'wake_model', 'ungrouped, a likely duplicate is for the dispatcher');
+  await e.call(e.dispatcher().info, 'group_work', { action: 'confirm', ids: ['w1', 'w2'], why: 'one panel' });
+  assert.equal(typeof e.agents.assessAutoDispatch(e.store.work.get('w1')!, 'capacity_freed'), 'function');
 });

@@ -7,6 +7,7 @@ import { gatesOf } from '../shared/blockers.ts';
 import { needsBuild, needsLive, needsTimed, readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, type WorkGroup, type WorkItem } from '../shared/types.ts';
 import { failureOf } from './failurePriority.ts';
+import { stripCodeFences } from './ledgerRules.ts';
 import { hadWorker, repoKey } from './openPrLimit.ts';
 import { capacityOrder, startProblem } from './work.ts';
 
@@ -47,14 +48,24 @@ export const WORDS_SCORE = 11;
 
 const SENT_STATES = new Set(['new', 'queued', 'blocked']);
 
-/** Title words that name big or open-ended work: a design, an investigation, a measurement, a release, a port of a system. */
+/**
+ * Title words that name big or open-ended work: a design, an investigation, a measurement, a release. Those that are a thing
+ * on screen as often as a job (the Review button, a release date) count only where they read as the job.
+ */
 const LARGE_TITLE =
-  /\b(?:design|redesign|spec(?:ification)?|plan|epic|milestone|phase|part \d|step \d|investigat\w*|research|audit|survey|review|benchmark\w*|bench|measure\w*|profil(?:e|ing)|soak|playtest\w*|rewrite|rework|refactor\w*|overhaul|migrat\w*|architecture|roll ?out|release|deploy\w*|publish|upload|cherry-?pick|bisect\w*|entire|whole (?:system|game)|full (?:pass|sweep|parity)|sweep|import (?:all|every)|(?:all|every) \w+s? (?:to|from|in))\b/i;
+  /\b(?:redesign|specification|epic|milestone|(?:phase|part) \d|investigat\w*|audit|benchmark\w*|profiling|soak|playtest\w*|rewrite|rework|refactor\w*|overhaul|migrat\w*|architecture|roll ?out|cherry-?pick|bisect\w*|entire|whole (?:system|game)|full (?:pass|sweep|parity)|sweep|(?:move|convert|port|change|switch|import|replace|update|rename) (?:all|every)\b)\b|(?:^|: )(?:design|measure|profile|research|survey|bench|publish|deploy)\b|\b(?:design|spec|plan|review|research|survey|measure|profile|release|deploy|publish|upload) (?:and|the|an?|how|what|which|whether|why|of|for|our|new|v?\d[\w.]*)\b|\b(?:design|spec|plan|review|research|survey|release)$/i;
 const LARGE_BRIEF = /\b(?:multi-?day|several (?:days|weeks|pull requests|PRs)|in stages|staged (?:build|rollout)|write (?:a|the) (?:spec|design)|(?:large|big|major) (?:change|port|refactor|rewrite|feature))\b/i;
 /** A date, or a person's word, that the brief itself makes the start wait for. The ledger's own gates are read apart. */
 const WAITS_FOR_SOMEONE =
   /\b(?:do not start|don't start|not (?:to be )?start(?:ed)? (?:before|until)|start (?:only )?(?:after|once|when)|hold (?:this |it )?(?:until|for)|on hold|wait(?:s|ing)? for (?:\w+'s |an? |the )?(?:go|ok|approval|yes|word|answer)|(?:needs|pending) (?:\w+'s )(?:go|ok|approval|yes|word)|(?:not before|not until|no earlier than) (?:the )?(?:\d|mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|tomorrow|next)\w*)\b/i;
 const URGENT_WORDS = /\b(?:urgent|frantic|asap|emergency|immediately|hotfix|right now)\b/i;
+/** The same three in a brief, where they must be said of this request: a brief may name an old crash, or what is not urgent. */
+const URGENT_BRIEF = /\b(?:this|it) (?:is|'s) (?:very |really )?(?:urgent|frantic|an emergency)\b|(?:^|\n)\W*urgent\b|\basap\b|\bhotfix\b/i;
+const FAILURE_BRIEF =
+  /\b(?:game|client|server|editor|engine|player|sector|it|which|that|this) (?:then |now |also |always |sometimes )?(?:crash(?:es|ed)|panic(?:s|ked)|hangs|hung|freezes|froze|deadlock(?:s|ed)|desync(?:s|ed))\b|\b(?:is|was|causes?|caused|leads? to|ends? in) an? (?:\w+ )?(?:crash|panic|hang|freeze|deadlock|desync)\b|\b(?:host|clients?|peers?|machines?) (?:and \w+ )?(?:desync|diverge)\w*/i;
+const TRUNK_BRIEF = /\bfixes-trunk\b|\b(?:main|master|trunk) (?:is|was|went|goes) (?:broken|red|failing|flaky)\b|\b(?:broken|red|failing|flaky) (?:main|master|trunk)\b/i;
+/** A person named as the one who must decide first; "the player has to choose" is the game's. */
+const PERSON_DECIDES = /\b(?!Players?\b|Users?\b|The\b|It\b|This\b|That\b|You\b|He\b|She\b|They\b|We\b|One\b|Which\b|FFU\b)(?:[A-Z]\w+|lothsahn) (?:has|needs) to (?:say|decide|choose|pick|approve|confirm|answer)\b|\b(?:ask|check with) (?:Ben|[Ll]othsahn) (?:first|before)\b/;
 const FAILURE_WORDS = /\b(?:crash(?:es|ed|ing)?|panic(?:s|ked|king)?|hang(?:s|ing)?|hung|freez(?:e|es|ing)|frozen|deadlock\w*|desync\w*|diverg\w*|data loss|corrupt\w*)\b/i;
 const TRUNK_WORDS = /\bfixes-trunk\b|\b(?:broken|red|failing|flaky) (?:main|master|trunk|tests?|CI|checks?)\b|\b(?:main|master|trunk|CI) (?:is|was|went|goes|runs?) (?:broken|red|failing|flaky)\b|\bflak(?:y|e|es|iness)\b/i;
 
@@ -104,11 +115,18 @@ export function groupExcluded(w: WorkItem, facts: GroupFacts = {}): string | und
   const urgent = URGENT_WORDS.exec(w.title);
   if (urgent) return `its title says "${urgent[0]}"`;
   if (TRUNK_WORDS.test(w.title) || facts.fixesTrunk?.(w)) return 'it fixes a broken or flaky main';
+  const said = FAILURE_BRIEF.exec(w.brief) ?? URGENT_BRIEF.exec(w.brief);
+  if (said) return `its brief says "${said[0].trim()}"`;
+  if (TRUNK_BRIEF.test(w.brief)) return 'it fixes a broken or flaky main';
   const gate = gatesOf(w).find((g) => g.kind !== 'openprs' && g.kind !== 'group');
   if (gate) return `it is blocked on ${gate.what}`;
   if (w.question || w.needsYou || w.flag || w.approval?.state === 'pending') return 'it waits on a person';
   const go = WAITS_FOR_SOMEONE.exec(words) ?? WAITS_FOR_SOMEONE.exec([w.constraints ?? '', ...(w.notes ?? []).map((n) => n.text)].join('\n'));
   if (go) return `it says "${go[0]}"`;
+  const decides = PERSON_DECIDES.exec(`${words}\n${w.constraints ?? ''}`);
+  if (decides) return `it says "${decides[0]}"`;
+  // What one request was allowed holds for its worker, who would have it for the others too.
+  if (w.ledgerRead || w.spendRead || w.mainCloneAccess || w.loadTestYes || w.heavyWorkYes || w.slotGrants?.length || w.benchGrants?.length) return 'a person allowed it something of its own';
   if (w.conditional?.length) return 'a decision it was given depends on a condition';
   if (w.source) return "it came from a player or a bot, whose words keep their own worker";
   if (w.delegation || w.unattributed) return 'no person asked for it themselves';
@@ -228,7 +246,8 @@ export const keptApart = (a: WorkItem, b: WorkItem): boolean => !!a.groupApart?.
 export function planGroups(candidates: readonly WorkItem[], index: AreaIndex, strongOnly = false): PlannedGroup[] {
   const buckets = new Map<string, WorkItem[]>();
   for (const w of candidates) {
-    const key = groupBucket(w);
+    const bucket = groupBucket(w);
+    const key = bucket && `${bucket}|${groupNeeds(w)}`;
     if (key) buckets.set(key, [...(buckets.get(key) ?? []), w]);
   }
   const out: PlannedGroup[] = [];
@@ -271,6 +290,9 @@ export function planGroups(candidates: readonly WorkItem[], index: AreaIndex, st
   return out;
 }
 
+/** The computers a request was queued for, in one order; empty when any will do. A confirmed member's are kept in groupHeld. */
+export const groupNeeds = (w: WorkItem): string => [...(w.groupHeld?.needs ?? w.queuedFor?.needs ?? [])].map((n) => n.toLowerCase()).sort().join('+');
+
 /** The members of `w`'s group, its lead first, that `find` still has in it. */
 export function membersOf(w: Pick<WorkItem, 'group'>, find: (id: string) => WorkItem | undefined): WorkItem[] {
   const g = w.group;
@@ -282,10 +304,10 @@ export function membersOf(w: Pick<WorkItem, 'group'>, find: (id: string) => Work
  * What the one worker of a group is told, before each member's own request as filed. Each member is finished, reported and
  * closed by itself: closing one says nothing of the others.
  */
-export function groupBrief(group: WorkGroup, members: readonly Pick<WorkItem, 'id' | 'title'>[]): string {
+export function groupBrief(group: WorkGroup, members: readonly Pick<WorkItem, 'id' | 'title'>[], again = false): string {
   const ids = members.map((m) => m.id);
   return [
-    `\n\n---\nOne job, ${members.length} requests (group ${group.id}, added by the harness, w11771): ${group.why}. Do them all, on one branch and in ONE pull request:`,
+    `\n\n---\nOne job, ${members.length} requests (group ${group.id}, added by the harness, w11771): ${group.why}. Do them all, on one branch and in ONE pull request${again ? ', which the worker before you may have begun: carry on from its branch and pull request (the handovers below)' : ''}:`,
     ...members.map((m) => `- ${m.id}: ${m.title}`),
     '',
     `- Make each request its own commit or commits, never one commit for two, so one can be taken out again.`,
@@ -297,5 +319,5 @@ export function groupBrief(group: WorkGroup, members: readonly Pick<WorkItem, 'i
 
 /** The members a worker's report asks to take out of its group: `UNGROUP: w123: why`. */
 export function ungroupLines(report: string): { id: string; why: string }[] {
-  return [...report.matchAll(/^[ \t>*_`-]*UNGROUP:[ \t*_`]*(w\d+)\b[*_`]*[ \t]*[:,-]?[ \t]*(.*)$/gim)].map((m) => ({ id: m[1].toLowerCase(), why: m[2].replace(/[`*]+$/, '').trim().slice(0, 400) || 'its worker gave no reason' }));
+  return [...stripCodeFences(report).matchAll(/^[ \t*_`-]*UNGROUP:[ \t*_`]*(w\d+)\b[*_`]*[ \t]*[:,-]?[ \t]*(.*)$/gim)].map((m) => ({ id: m[1].toLowerCase(), why: m[2].replace(/[`*]+$/, '').trim().slice(0, 400) || 'its worker gave no reason' }));
 }
