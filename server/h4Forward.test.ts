@@ -7,7 +7,8 @@ import path from 'node:path';
 import { Auth, HUB_PROJECT } from './auth.ts';
 import { CellIdentity } from './cellIdentity.ts';
 import { CellProxy, matchCellPath } from './cellProxy.ts';
-import { H4Forward, LEGACY_FF_API } from './h4Forward.ts';
+import { H4Forward, hubMedia, LEGACY_FF_API } from './h4Forward.ts';
+import { REVIEW_DEFAULTS, ReviewStore } from './review.ts';
 import { Projects, cellSecret } from './projects.ts';
 
 function tmpDir(prefix: string): string {
@@ -79,6 +80,7 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
         return sendJson(res, 200, { ok: true, scope: who.scope });
       }
       cellHits.push(`${url.pathname}:${v.user}`);
+      if (url.href.includes('nowhere')) return sendJson(res, 404, { cell: true, path: url.pathname, user: v.user });
       return sendJson(res, 200, { cell: true, path: url.pathname, user: v.user });
     });
 
@@ -100,6 +102,11 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       publicUrl: () => 'http://127.0.0.1',
     });
 
+    const review = new ReviewStore(() => ({ ...REVIEW_DEFAULTS, root: path.join(dir, 'review') }));
+    const shown = path.join(dir, 'review', 'w1', 'here.png');
+    fs.mkdirSync(path.dirname(shown), { recursive: true });
+    fs.writeFileSync(shown, 'x');
+
     const fwd = new H4Forward({
       cfg: () => ({ hub: { finalFactoryCell: true, forwardLegacyFinalFactory: true, forwardUnboundMcp: true } }),
       auth: hubAuth,
@@ -108,10 +115,18 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       send: sendJson,
       hasHubLiveView: () => false,
       hasHubReport: (id) => id === 'r100',
-      hasHubMedia: (url) => {
-        const p = url.searchParams.get('path');
-        return p && !p.startsWith('/review/') ? undefined : `${url.pathname}${p ?? ''}`.includes('here');
-      },
+      hubMedia: (url) =>
+        hubMedia(url, {
+          store: { imagePath: (_s, id) => (id === 'here' ? shown : undefined) },
+          attachments: {
+            resolve: (ids) => {
+              if (String(ids).includes('gone')) throw new Error('removed');
+              return [{ sha256: String(ids) }] as any;
+            },
+            pathOf: (r) => (r.sha256.includes('here') ? shown : path.join(dir, 'no-such-file')),
+          },
+          review,
+        }),
       ownerUserId: () => 'ben',
       log: () => {},
     });
@@ -201,16 +216,27 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       assert.ok(miaCookie);
       const get = async (p: string, cookie: string, init: RequestInit = {}) =>
         (await (await fetch(`${base}${p}`, { ...init, headers: { cookie } })).json()) as { cell?: boolean; hub?: boolean; path: string; user?: string };
-      const gone = ['/api/uploads/s1/gone', '/api/attachments/att_gonegonegone', '/api/attachments/att_gonegonegone/download', '/api/image?path=/review/w1/gone.png'];
-      const here = ['/api/uploads/s1/here', '/api/attachments/att_herehereher1', '/api/image?path=/review/w1/here.png'];
+      const gone = ['/api/uploads/s1/gone', '/api/attachments/att_gonegonegone', '/api/attachments/att_gonegonegone/download', '/api/attachments/att_lostlostlost', `/api/image?path=${path.join(dir, 'review/w1/gone.png')}`, '/api/image?path=/srv/fff/review/w1/gone.png'];
+      const here = ['/api/uploads/s1/here', '/api/attachments/att_herehereher1', `/api/image?path=${shown}`, '/api/image?path=/srv/fff/review/w1/here.png'];
       for (const p of gone) assert.deepEqual(await get(p, benCookie), { cell: true, path: p.split('?')[0], user: 'ben' }, p);
       for (const p of here) assert.equal((await get(p, benCookie)).hub, true, p);
       // A member who may not open this portal's files gets the cell's answer either way, so it does not tell what is here
       for (const p of [...gone, ...here]) assert.equal((await get(p, miaCookie)).user, 'mia', p);
+      // Neither portal has it: an owner gets this portal's own words, a member the cell's
+      assert.equal((await get('/api/uploads/s1/nowhere', benCookie)).hub, true);
+      assert.equal((await get('/api/uploads/s1/nowhere', miaCookie)).cell, true);
+      assert.ok(cellHits.includes('/api/uploads/s1/nowhere:ben'));
       // No Final Factory grant, signed out, a file outside the review folder, a write: this portal's own answer
       for (const p of [...gone, ...here]) for (const c of [scottCookie, '']) assert.equal((await get(p, c)).hub, true, p);
-      for (const c of [benCookie, miaCookie]) assert.equal((await get('/api/image?path=/etc/gone.png', c)).hub, true);
+      const outside = ['/etc/gone.png', path.join(dir, 'review/../gone.png'), path.join(dir, 'review/.uploads/gone.png')];
+      for (const p of outside) for (const c of [benCookie, miaCookie]) assert.equal((await get(`/api/image?path=${p}`, c)).hub, true, p);
       assert.equal((await get(gone[0], benCookie, { method: 'DELETE' })).hub, true);
+
+      // The cell is down: an owner still gets this portal's own answer
+      cellServer.closeAllConnections();
+      await new Promise((r) => cellServer.close(r));
+      assert.equal((await get(gone[0], benCookie)).hub, true);
+      assert.equal((await fetch(`${base}${gone[0]}`, { headers: { cookie: miaCookie } })).status, 502);
 
       // Scott never reached the cell at all
       assert.equal(cellHits.some((h) => h.includes('scott')), false);
