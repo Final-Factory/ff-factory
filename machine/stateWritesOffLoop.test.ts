@@ -71,6 +71,8 @@ test("the listeners' restarts are read with no look on the loop, and a lost thre
   const seen = syncLooks(t);
   assert.deepEqual(await readListenerHealState(root, () => {}), { restarts: { r: [1, 2] } });
   assert.deepEqual(seen, []);
+  // Asked of a thread that is only just being started, and stopped in the same turn: it cannot have answered.
+  await stopFsChecksForTests();
   const read = assert.rejects(readListenerHealState(root, () => {}), /the file-check thread stopped/);
   await stopFsChecksForTests();
   await read;
