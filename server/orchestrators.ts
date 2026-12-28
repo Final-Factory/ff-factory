@@ -6390,6 +6390,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (!w.machinePin) return `${w.id} was pinned nowhere.`;
       w.machinePin = undefined;
       w.awayKept = undefined;
+      this.dropOnly(w);
       this.stamp(w, `dispatcher: pin lifted: ${clip(note.trim(), 200)}`);
       this.store.putWork(w);
       return `${w.id} is pinned nowhere now: it goes on any computer that fits.`;
@@ -7206,7 +7207,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // lothdesktop or beast, was never started on biscuit, which had room.
       if (pair && !pair.started && !pin) needs.splice(0);
       // w1944: room that queued work ahead of it takes (one free sandbox, older requests that fit it) is not its: it queues.
-      if (input.needs_only && !needs.length) throw new Error('needs_only goes with needs: the only computers that can take it');
+      if (input.needs_only && !input.needs?.length) throw new Error('needs_only goes with needs: the only computers that can take it');
       // w11648: judged as it would be queued: with needs_only no other computer's empty ffu slot counts as room for it.
       const tie: QueueNeeds = queueNeedsOf({ needs, only: input.needs_only ? true : undefined, why: clip(note, 300) });
       const asked = { ...w, pair, queuedFor: { at: w.queuedFor?.at ?? w.createdAt, ...tie } };
@@ -10945,10 +10946,19 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     this.store.putWork(w);
     const move = worker ? `stop_agent its worker ${worker} with move_to (and pin_words with the person's words if they asked for the new computer)` : "start it elsewhere with start_agent (pin_words with the person's words naming the new computer)";
     this.toDispatcher(
-      `[ledger] KEPT (w2544): ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) waits for ${line}. Its brief names ${m} (${clip(pinWhy, 200)}), so FF Factory does not move it as it moves other work off a computer away past the grace. If its person says it may go elsewhere, ${move}. Said once.`,
+      `[ledger] KEPT (w2544): ${w.id} "${clip(w.title, 80)}" (${names(w.requesters)}, ${w.priority}) waits for ${line}. It names ${m} (${clip(pinWhy, 200)}), so FF Factory does not move it as it moves other work off a computer away past the grace. If its person says it may go elsewhere, ${move}. Said once.`,
       w.requesters[0],
     );
     return true;
+  }
+
+  /** w11648: a pin to `to`, or a lifted pin, is a later word than the needs_only `w` was queued or held with: that ends. */
+  private dropOnly(w: WorkItem, to?: string): void {
+    for (const q of [w.queuedFor, w.openPrHeld, w.groupHeld])
+      if (q?.only) {
+        q.needs = to ? [to] : undefined;
+        q.only = q.why = undefined;
+      }
   }
 
   /**
@@ -10962,6 +10972,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (w.machinePin?.ids.length === 1 && w.machinePin.ids[0] === m && w.machinePin.why === why) return;
     w.machinePin = { ids: [m], why };
     w.awayKept = undefined;
+    this.dropOnly(w, m); // the person's computer replaces those it was queued for (w11648)
     this.stamp(w, `pinned to ${m} (w2544): ${why}`);
     this.store.putWork(w);
   }

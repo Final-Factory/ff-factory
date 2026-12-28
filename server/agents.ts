@@ -8016,7 +8016,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const pin = this.pinOf(w);
     const named = needs.find((n) => namesMachine(pin?.ids, placeId(n)));
     // w11648: queued with needs_only, no other computer can take it: kept for them as a pin is.
-    if (!named && w.queuedFor!.only) {
+    if (!pin && w.queuedFor!.only) {
       this.orchestrators.awayKeptNotice(w, placeId(needs[0]!), lines, `queued with needs_only: ${w.queuedFor!.why ?? 'no reason given'}`, undefined, needs.map(placeId));
       return [];
     }

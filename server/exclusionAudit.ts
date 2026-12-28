@@ -236,7 +236,7 @@ export function needsLetEmptySlot(w: WorkItem, id: string, needs: readonly strin
   if (needs.some((n) => words.some((t) => namesMachine(t, n, known)))) return false;
   if (textExclusions({ ...w, brief: `${w.title}\n${w.brief}` }, undefined, known)[at]) return false;
   const platform = facts.computers.find((c) => placeId(c.id) === at)?.platform;
-  if (words.some((t, i) => otherSystem(t, platform, i === 0)) || queue.some((q) => noteTies(q?.why ?? '', needs, at, platform, known))) return false;
+  if (words.some((t, i) => otherSystem(t, platform, i === 0) || idRuledOut(t, at)) || queue.some((q) => noteTies(q?.why ?? '', needs, at, platform, known))) return false;
   const { [at]: _avoided, ...avoid } = facts.prefs.avoid ?? {};
   return !exclusionReason(id, w, { ...facts, prefs: { ...facts.prefs, avoid } });
 }
@@ -252,8 +252,15 @@ const SYSTEMS: Record<string, { name: string; own?: RegExp }> = {
 };
 const NEEDS = String.raw`\b(?:[Nn]eeds?|[Rr]equires?|[Mm]ust|[Oo]nly)\b[^.;,\n]{0,25}?\b`;
 const RULED_OUT = String.raw`\b(?:[Nn]ot|[Nn]ever|[Nn]o|[Cc]annot|[Cc]an't|[Ww]on't|[Dd]oesn't|[Ee]xcept|[Ww]ithout)(?: (?:be|do|run|runs|use|build|builds|built|work|works|start|tested|this|it|for|on|under|in|a|an|the|any))* `;
+const NOT_ON = String.raw`\b(?:[Nn]ot|[Cc]annot|[Cc]an['’]t|[Dd]oesn['’]t|[Dd]on['’]t|[Ww]on['’]t)(?: (?!the\b)\w+){0,2} (?:on|for|under) (?:an? |the |any )?`;
+const RUN_ON = String.raw`\b(?:(?:[Rr]un|[Tt]est|[Cc]heck|[Bb]uild|[Rr]eproduce|[Ss]tart|[Tt]ry|[Vv]erify|(?:has|have) to \w+)(?: \w+){0,2} (?:on|under)|[Uu]se) (?:an? |the )?`;
 /** Part of a queue note that says who has no room now: it ends with the wait, so it ties nothing. */
-const NO_ROOM = /\b(?:full|busy|taken|in use|now|yet|not free|(?:no|has|have|without) (?:\w+ ){0,3}(?:room|slots?|places?))\b/i;
+const NO_ROOM = /\b(?:full|busy|taken|in use|not free|(?:no|has|have|without) (?:\w+ ){0,3}(?:room|slots?|places?))\b/i;
+
+const ruledOut = (text: string, name: string): boolean => new RegExp(`(?:${RULED_OUT}|${NOT_ON})(?:${name})\\b`).test(text);
+/** "cannot run on m3": the computer `id` itself ruled out, in small or capital letters. */
+const idRuledOut = (text: string | undefined, id: string): boolean =>
+  !!text && ruledOut(text, id.replace(/[^\w]/g, '\\$&').replace(/[a-z]/gi, (c) => `[${c.toUpperCase()}${c.toLowerCase()}]`));
 
 /**
  * Whether `text` ties work to a system other than `platform`, or rules `platform` out (w11648). A system's name counts beside
@@ -262,8 +269,8 @@ const NO_ROOM = /\b(?:full|busy|taken|in use|now|yet|not free|(?:no|has|have|wit
 function otherSystem(text: string | undefined, platform: string | undefined, title = false): boolean {
   if (!text) return false;
   return Object.entries(SYSTEMS).some(([p, { name, own }]) => {
-    if (p === platform) return new RegExp(`${RULED_OUT}(?:${name})\\b`).test(text);
-    return new RegExp(`${NEEDS}(?:${name})\\b|\\b(?:${name})[- ]only\\b${title ? `|\\b(?:${name})\\b` : ''}`).test(text) || !!own?.test(text);
+    if (p === platform) return ruledOut(text, name);
+    return new RegExp(`${NEEDS}(?:${name})\\b|${RUN_ON}(?:${name})\\b|\\b(?:${name})(?: (?:PC|computer|machine))? is (?:needed|required)\\b|\\b(?:${name})[- ]only\\b${title ? `|\\b(?:${name})\\b` : ''}`).test(text) || !!own?.test(text);
   });
 }
 
@@ -272,7 +279,7 @@ function noteTies(why: string, needs: readonly string[], id: string, platform: s
   // A note is about computers, never a game's panels: `windows` is the system there.
   if (otherSystem(why.replace(/\b(?:needs?|requires?|must|only|for|on) windows\b/gi, 'needs Windows'), platform)) return true;
   const lasting = why.split(/[.;,:\n]|\b(?:and|but|so)\b/).filter((c) => !NO_ROOM.test(c));
-  return lasting.some((c) => (/\b(?:only|needs?|must|requires?)\b/i.test(c) && needs.some((n) => namesMachine(c, n, known))) || !!textExclusions({ brief: c } as WorkItem, undefined, known)[id]);
+  return lasting.some((c) => (/\b(?:only|needs?|must|requires?)\b/i.test(c) && needs.some((n) => namesMachine(c, n, known))) || idRuledOut(c, id) || !!textExclusions({ brief: c } as WorkItem, undefined, known)[id]);
 }
 
 /** w6754: config placement.exclusions as the audit reads it (the settings in force); unset is warn. */

@@ -54,10 +54,12 @@ test('w11648: a queue note or brief ties work only where it says what the work n
   const full = ['m3 has no free ffu slot now', 'No free slot on the Mac now, queue for lothdesktop', "the Mac's one slot is busy, lothdesktop next", 'm3 is full, both Windows PCs are full too', 'cannot start now: m3 (Mac) and lothdesktop are full', 'not on m3 while its slot is taken', 'only lothdesktop has room'];
   for (const why of full) assert.equal(note(why), true, why);
   const tied = ['needs Windows', 'needs windows', 'windows only', 'for windows', 'needs an x64 PC', 'needs x86-64 (AVX2)', 'needs a PC, not arm64', 'needs Visual Studio', 'needs an NVIDIA card', 'only lothdesktop has the save it needs', 'needs Windows, lothdesktop is full', 'it cannot run on the Mac', 'not on m3: its disk is too small'];
+  tied.push('does not build on m3 yet', 'cannot run on M3', 'it must run on lothdesktop now', 'only lothdesktop has the save it needs right now');
   for (const why of tied) assert.equal(note(why), false, why);
   const plain = ['CI is red on ubuntu: clippy finds an unused import.', 'The hash differs between Windows and Mac. Make the sum order fixed.', 'The hash is not the same on the Mac.', 'The panel needs two windows side by side.'];
   for (const brief of plain) assert.equal(lets({ brief }), true, brief);
   const only = ['Fix the ffu.dll export.', 'The fault needs Linux to show.', 'It must run on a Windows PC.', 'This is Linux-only.', 'It does not matter; do not run it on a Mac.'];
+  only.push('Run it on Windows.', 'Use a Windows PC.', 'Check it on a Windows computer.', 'Reproduce it on Windows first.', 'It has to run on Windows.', 'Windows is required.', 'A Windows machine is needed.', 'It does not compile on macOS.', 'It cannot be reproduced on a Mac.', 'Not supported on macOS.', "Don't run it on a Mac", 'It doesn’t run on a Mac', 'Use a PC for this', 'It cannot run on m3.');
   for (const brief of only) assert.equal(lets({ brief }), false, brief);
   assert.equal(lets({ title: 'Crash at start on Windows' }), false, 'a title that names another system');
 });

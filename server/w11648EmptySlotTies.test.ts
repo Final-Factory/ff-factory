@@ -65,3 +65,26 @@ test("w11648: a person's words that name the other computer (pin_words) are not 
   assert.equal(r.isError, false, r.text);
   assert.deepEqual(e.on(), ['big']);
 });
+
+test("w11648: a person's later computer, or a lifted pin, ends needs_only: the next look does not bring it back", async (t) => {
+  const e = await two(t);
+  const only = { queuedFor: { at: T, needs: ['big'], only: true as const, why: 'its save is there' } };
+  putRequests(e.store, [{ id: 'w1', ...FFU, ...only }, { id: 'w2', ...FFU, ...only, queuedFor: { ...only.queuedFor } }]);
+  const inside = e.agents as unknown as { longAwayOf(m: string): unknown; unpinAwayNeeds(w: WorkItem, now: number): unknown[] };
+  inside.longAwayOf = (m) => (m === 'big' ? { line: 'big (offline)' } : undefined);
+  const look = () => ['w1', 'w2'].forEach((id) => inside.unpinAwayNeeds(e.store.work.get(id)!, Date.now()));
+  look();
+  e.now.freeGB = 5;
+  const low = await e.byHand('pc', { pin_words: 'then use pc' });
+  assert.equal(low.isError, true, 'its disk is low');
+  const lift = await e.call(e.dispatcher().info, 'decide_work', { id: 'w2', pin: 'none', note: 'any computer will do' });
+  assert.equal(lift.isError, false, lift.text);
+  look();
+  const [named, lifted] = ['w1', 'w2'].map((id) => e.store.work.get(id)!);
+  assert.deepEqual([named!.machinePin?.ids, named!.queuedFor?.needs, named!.queuedFor?.only], [['pc'], ['pc'], undefined]);
+  assert.deepEqual([lifted!.machinePin, lifted!.queuedFor?.needs, lifted!.queuedFor?.only], [undefined, undefined, undefined]);
+  e.now.freeGB = 26;
+  await e.auto();
+  await until('it starts', () => e.on().length === 1);
+  assert.deepEqual(e.on(), ['pc']);
+});
