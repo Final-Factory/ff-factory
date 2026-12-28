@@ -469,7 +469,8 @@ The rule for each switch:
 
 - The standard is the furthest stage that already runs on some machine of that OS, plus the end state the w7745 brief
   named: slot repos on every machine, and the machine config enforced.
-- A switch that no machine turned on stays at its default (`FLAG_DEFAULTS`).
+- A switch that no machine turned on stays at its default (`FLAG_DEFAULTS`; `MACHINE_FLAG_DEFAULTS` where one machine's
+  default is its own: `m5` keeps `playerCacheMode` and `smallLeavingsMode` at `warn`, w11780).
 - Moving a machine to a stronger stage it never ran needs lothsahn's go under his lockout rule. A stronger stage is on,
   enforce, move, refuse, a fence or an isolation. The line marks it `needs a go`, and an update never makes that move
   unless the switch is in the heal list below (lothsahn gave his go for those on 2026-12-02).
