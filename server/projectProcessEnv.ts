@@ -4,7 +4,7 @@
  * after splitProcessEnv(), `process.env` in a project's work (projectRun.ts, with `env` set) is that project's, and everywhere
  * else the process's. A program started there with no `env` gets that project's as well.
  *
- * What it does not reach: a worker thread made with no `env` or with SHARE_ENV has the process's, and so has os.tmpdir() on
+ * What it does not reach: a worker thread made with no `env` or with SHARE_ENV has the process's, and so has node's temp folder on
  * macOS and Linux, which asks the system; a value read when a file is loaded is whoever's loaded it.
  *
  * Nothing splits it yet: a daemon has one project.
