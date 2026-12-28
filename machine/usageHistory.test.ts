@@ -18,7 +18,8 @@ import {
   parseWinUsageOut,
   winUsageScript,
 } from './usageHistory.ts';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { appendUsageSample, readUsageHistory } from '../server/usageHistoryStore.ts';
 import { formatUsageSampleLine, sanitizeUsageSample, USAGE_HISTORY_FILE, type UsageSample } from '../shared/usageHistory.ts';
 import { benchLockDir } from './benchLock.ts';
@@ -304,4 +305,61 @@ test('w9700: on Windows the probe runs, writes its CPU state, and a second run a
   const second = parseWinUsageOut(run().stdout);
   assert.ok(second.topRam?.every((p) => p.cpuPct >= 0 && p.rssMiB >= 0 && p.cmd.length > 0));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('w11756: a busy drive is named with its idle time, its queue and the processes using it, before the 1,000-character cut', async () => {
+  const probe = parseWinUsageOut([
+    'diskio|V:|100|0|5662310|3|14',
+    'diskio|D:|7|0|0||',
+    'io|10|0|5242880|0|40|link.exe',
+    'io|11|4194304|0|50|0|rustc.exe',
+    'io|12|1048576|1048576|20|20|git.exe',
+    'io|13|2097152|1048576|30|10|node.exe',
+    'io|14|0|409600|0|9000|ffu|server.exe',
+    'io|x|1|1|1|1|bad.exe',
+    'io|15|-1|1|1|1|bad.exe',
+  ].join('\n'));
+  assert.deepEqual(probe.disks?.map((d) => [d.drive, d.idlePct, d.queue]), [['V:', 3, 14], ['D:', undefined, undefined]]);
+  // three by bytes, then the most operations: 9,000 small writes a second count though they are few bytes
+  assert.deepEqual(probe.topIo?.map((p) => p.pid), [10, 11, 13, 14, 12]);
+
+  const sample = await collectUsageSample({
+    platform: 'win32',
+    getHostStats: async () => ({ hostname: 'h', platform: 'win32 10', cpuModel: 'x', cpuCount: 8, loadPct: 10, memTotalBytes: 1000, memFreeBytes: 500 }),
+    probe: async () => probe,
+  });
+  const kept = sanitizeUsageSample(JSON.parse(JSON.stringify(sample)))!;
+  assert.deepEqual(kept.topIo, probe.topIo);
+  const line = formatUsageSampleLine('m', { ...kept, runners: [{ name: 'r'.repeat(900), pid: 1 }] });
+  assert.match(line, /V:\[100% r=0\.0M\/s w=5\.4M\/s idle=3% q=14\]/);
+  assert.ok(line.indexOf('ffu|server.exe(14) r=0.0M/s w=0.4M/s 9000ops/s') > 0);
+  assert.ok(line.indexOf('9000ops/s') < 1000);
+});
+
+test('w11756: on Windows the probe names a process that is writing', { skip: process.platform !== 'win32' }, async () => {
+  const dir = tmp('w11756');
+  const file = path.join(dir, 'probe.ps1');
+  fs.writeFileSync(file, winUsageScript(path.join(dir, 'cpu.txt')), 'utf8');
+  // the same megabyte about 20 times a second: light, and near the top unless the computer is busy, hence three tries
+  const code = "const fs=require('fs'),f=fs.openSync(process.argv[1],'w'),b=Buffer.alloc(1<<20);setInterval(()=>fs.writeSync(f,b,0,b.length,0),50)";
+  const writer = spawn(process.execPath, ['-e', code, path.join(dir, 'w.bin')], { stdio: 'ignore' });
+  try {
+    const seen: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8', timeout: 60_000 });
+      const parsed = parseWinUsageOut(r.stdout);
+      const p = parsed.topIo?.find((x) => x.pid === writer.pid);
+      seen.push(parsed.topIo);
+      if (!p) continue;
+      assert.equal(p.name.toLowerCase(), path.basename(process.execPath).toLowerCase());
+      assert.ok(p.writeBps > 2 ** 20 && p.writesPerSec > 0 && p.writesPerSec < 100, JSON.stringify(p));
+      assert.ok(parsed.disks?.some((d) => d.idlePct !== undefined && d.queue !== undefined));
+      return;
+    }
+    assert.fail(`the writer ${writer.pid} is in none of ${JSON.stringify(seen)}`);
+  } finally {
+    writer.kill();
+    await once(writer, 'exit');
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
 });
