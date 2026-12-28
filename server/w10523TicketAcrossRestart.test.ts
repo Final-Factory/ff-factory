@@ -279,8 +279,13 @@ test('w10523: a helper that dies under a running daemon is replaced at once, one
   assert.equal((await p.state(ME, { handle: a.handle })).kind, 'granted', 'the queue keeps the ticket meanwhile');
   assert.equal(queueTickets(benchLockDir(m.root), up).length, 1, 'and the daemon still counts it');
   now += RESTORE_RETRY_MS[0] + 1_000;
+  // The state look above asks for a helper too, and may be the one that starts it (w11807: its look at the disk is off the
+  // event loop), so the helpers are counted, not who started them.
   const both = await Promise.all([p.restoreAll(), p.restoreAll()]);
-  assert.equal(both[0] + both[1], 1, 'one helper, though asked twice');
+  assert.ok(both[0] + both[1] <= 1, 'one helper, though asked twice');
+  await until('a third helper', () => m.kids.length >= 3);
+  await nap(300);
+  assert.equal(m.kids.length, 3, 'one helper, though asked three times');
 });
 
 test('w10523: after a restart a helper\'s pid that another process has now does not count as the helper', { timeout: 60_000 }, async (t) => {

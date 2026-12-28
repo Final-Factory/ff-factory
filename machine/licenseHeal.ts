@@ -68,15 +68,17 @@ export interface UnixSock {
   pids: number[];
 }
 
+export type SocketAt = 'socket' | 'missing' | 'other';
+
 export interface LicenseHealDeps {
   platform: NodeJS.Platform;
-  mode(): LicenseHealMode;
+  mode(): LicenseHealMode | Promise<LicenseHealMode>;
   /** This user's processes. */
   procs(): Promise<HealProc[]>;
   /** `ss -xapn` read, or why it could not be (Linux only). */
   sockets(): Promise<UnixSock[] | string>;
   /** What is at a path: a socket, nothing, or something else (a file, a folder, an error). */
-  stat(p: string): 'socket' | 'missing' | 'other';
+  stat(p: string): SocketAt | Promise<SocketAt>;
   /** SIGTERM; a note when it failed. */
   term(pid: number): Promise<string | undefined>;
   alive(pid: number): boolean;
@@ -251,7 +253,7 @@ export class LicenseHeal {
   }
 
   private async lookNow(why: string): Promise<ClientVerdict[]> {
-    const mode = this.d.mode();
+    const mode = await this.d.mode();
     if (mode === 'off') return [];
     if (this.d.platform === 'win32') {
       if (!this.noOpSaid) this.d.log("license heal: Windows: the licensing client's named pipe lives in the kernel and no clean-up can remove it: nothing to look at here (w6902)");
@@ -261,7 +263,14 @@ export class LicenseHeal {
     const procs = await this.d.procs();
     const anyClient = procs.some((p) => isLicensingClient(p.cmd));
     const socks = this.d.platform === 'linux' && anyClient ? await this.d.sockets() : undefined;
-    const verdicts = judge(this.d.platform, procs, socks, (p) => this.d.stat(p));
+    // judge asks what is at each client's socket: looked at off the event loop first (w11807).
+    const at = new Map<string, SocketAt>();
+    for (const c of procs) {
+      const pipe = isLicensingClient(c.cmd) ? namedPipe(c.cmd) : undefined;
+      const sock = pipe && path.posix.join(SOCKET_DIR, `${pipe}.sock`);
+      if (sock && !at.has(sock)) at.set(sock, await this.d.stat(sock));
+    }
+    const verdicts = judge(this.d.platform, procs, socks, (p) => at.get(p) ?? 'other');
     const summary = verdicts.length
       ? verdicts.map((v) => `pid ${v.pid} ${v.kind}${v.sock ? ` (${v.sock})` : ''}`).join(', ')
       : 'no Unity licensing client runs for this user';
@@ -290,7 +299,7 @@ export class LicenseHeal {
   /** Enforce: end the orphan with SIGTERM, then say whether a fresh client serves the socket. */
   private async end(v: ClientVerdict, why: string, restarter: string) {
     // Looked at again right before: a socket back by now means another client took the name.
-    if (this.d.stat(v.sock!) !== 'missing') {
+    if ((await this.d.stat(v.sock!)) !== 'missing') {
       this.d.log(`license heal: Unity licensing client pid ${v.pid} left alone (${why}): its socket ${v.sock} is back (w6902)`);
       return;
     }
@@ -312,8 +321,8 @@ export class LicenseHeal {
       this.d.log(`license heal: WARNING: Unity licensing client pid ${v.pid} still runs ${ENDED_WAIT_MS / 1000} s after SIGTERM; left to end by itself (no SIGKILL) (w6902)`);
       return;
     }
-    for (let waited = 0; this.d.stat(v.sock!) !== 'socket' && waited < FRESH_WAIT_MS; waited += 1000) await this.d.sleep(1000);
-    if (this.d.stat(v.sock!) === 'socket') {
+    for (let waited = 0; (await this.d.stat(v.sock!)) !== 'socket' && waited < FRESH_WAIT_MS; waited += 1000) await this.d.sleep(1000);
+    if ((await this.d.stat(v.sock!)) === 'socket') {
       const fresh = (await this.d.procs()).filter((p) => isLicensingClient(p.cmd) && p.pid !== v.pid).map((p) => p.pid);
       this.d.log(`license heal: Unity licensing client pid ${v.pid} ended; ${v.sock} is back${fresh.length ? ` (client pid ${fresh.join(', ')})` : ''} (w6902)`);
     } else {
@@ -323,7 +332,7 @@ export class LicenseHeal {
 }
 
 /** The real machine: ps and ss of this user, lstat, SIGTERM. */
-export function realLicenseHealDeps(o: { platform: NodeJS.Platform; mode: () => LicenseHealMode; log: (line: string) => void }): LicenseHealDeps {
+export function realLicenseHealDeps(o: { platform: NodeJS.Platform; mode: LicenseHealDeps['mode']; log: (line: string) => void }): LicenseHealDeps {
   const uid = String(process.getuid?.() ?? '');
   return {
     platform: o.platform,
@@ -338,9 +347,9 @@ export function realLicenseHealDeps(o: { platform: NodeJS.Platform; mode: () => 
       if (r.code !== 0) return `ss failed (${r.code}): ${r.stderr.trim().slice(0, 200)}`;
       return parseSs(r.stdout);
     },
-    stat: (p) => {
+    stat: async (p) => {
       try {
-        return fs.lstatSync(p).isSocket() ? 'socket' : 'other';
+        return (await fs.promises.lstat(p)).isSocket() ? 'socket' : 'other';
       } catch (e) {
         return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'other';
       }

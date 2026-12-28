@@ -212,10 +212,10 @@ export interface RunnerPlaceDeps {
   owns(root: string): boolean;
   registration(root: string): RunnerRegistration | undefined | Promise<RunnerRegistration | undefined>;
   /** Whether a path exists (a re-place target already taken). */
-  exists?(p: string): boolean;
+  exists?(p: string): boolean | Promise<boolean>;
   log(text: string): void;
   /** Stage 2: daemon.json runnerPlace, read at every look; unset: "warn". */
-  mode?(): PlaceMode;
+  mode?(): PlaceMode | Promise<PlaceMode>;
   /** w8413: why this machine runs no CI runner (machine/noCiRunners.ts): then no look at all, not even a move under way. */
   never?(): string | undefined;
   /** Stage 2's operations and what it judges idleness by; without them nothing is moved. */
@@ -285,7 +285,7 @@ export class RunnerPlace {
     // a move under way (a daemon that died in one, a put-back not over) is carried on first, whatever the mode says now;
     // no new move starts while one is
     const open = this.d.move ? await this.advance(this.d.move) : false;
-    const mode = this.d.mode?.() ?? 'warn';
+    const mode = (await this.d.mode?.()) ?? 'warn';
     if (mode === 'off') return;
     const p = this.d.platform;
     const mv = mode === 'move' ? this.d.move : undefined;
@@ -297,7 +297,7 @@ export class RunnerPlace {
       if (placedInside(r.root, wr, p)) continue;
       const target = placeTarget(r, reg, wr, p);
       found.push({ name: r.name, root: r.root, ...(reg?.agentName ? { agentName: reg.agentName } : {}), ...(target ? { target } : {}) });
-      const taken = !!target && (this.d.exists ?? fs.existsSync)(target);
+      const taken = !!target && (await this.there(target));
       const takenText = taken ? ` (${target} already exists: a re-place would need another name)` : '';
       this.sayOnce(
         `out/${mv ? 'move' : 'warn'}/${norm(r.root).toLowerCase()}`,
@@ -329,6 +329,10 @@ export class RunnerPlace {
 
   private listening(c: RunnerCensus, root: string) {
     return c.listeners.find((x) => same(x.root, root, this.d.platform));
+  }
+
+  private async there(p: string): Promise<boolean> {
+    return this.d.exists ? this.d.exists(p) : fs.promises.access(p).then(() => true, () => false);
   }
 
   private skip(r: PlacedRunner, kind: string, text: string): false {
@@ -367,7 +371,7 @@ export class RunnerPlace {
     const later = this.retryAt.get(norm(r.root).toLowerCase());
     if (later !== undefined && mv.now() < later) return false;
     if (mv.opsRunner(r.root)) return this.skip(r, 'ops', 'an operations runner: not moved');
-    if (p === 'win32' && (mv.service ? mv.service(r.root) : fs.existsSync(path.join(r.root, '.service')))) return this.skip(r, 'service', 'runs as a Windows service: not moved by this');
+    if (p === 'win32' && (mv.service ? mv.service(r.root) : await this.there(path.join(r.root, '.service')))) return this.skip(r, 'service', 'runs as a Windows service: not moved by this');
     try {
       checkFolder(r.root, p);
       checkFolder(to, p);
@@ -566,7 +570,7 @@ export class RunnerPlace {
     } catch (err) {
       return wait(`a step failed: ${(err as Error).message}`);
     }
-    const kept = (this.d.exists ?? fs.existsSync)(e.to)
+    const kept = (await this.there(e.to))
       ? await mv.ops.keepFailed(e.to).then(
           (k) => `; the copy is kept in ${k}, its registration files removed`,
           (err: Error) => `; moving the copy out of ${path.dirname(e.to)} failed (${err.message})`,
@@ -582,7 +586,7 @@ export class RunnerPlace {
    */
   private async keepUp(mv: PlaceMove, s: PlaceState, e: MoveEntry) {
     const c = await mv.census();
-    if (this.listening(c, e.to) || this.listening(c, e.from) || !(this.d.exists ?? fs.existsSync)(e.to)) {
+    if (this.listening(c, e.to) || this.listening(c, e.from) || !(await this.there(e.to))) {
       if (e.down) {
         delete e.down;
         mv.writeState(s);

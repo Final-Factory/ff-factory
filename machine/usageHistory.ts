@@ -600,14 +600,14 @@ function readWorkerLogHead(root: string): string | undefined {
   }
 }
 
+export interface RunnerLogs {
+  runnerTail?: string;
+  workerHead?: string;
+}
+export const runnerLogs = (root: string): RunnerLogs => ({ runnerTail: readListenerLog(root), workerHead: readWorkerLogHead(root) });
+
 /** Build busy CI runner entries from a `RunnerCensus` plus each busy runner's `_diag` logs. */
-export function buildBusyRunners(
-  census: RunnerCensus,
-  readLogs: (root: string) => { runnerTail?: string; workerHead?: string } = (r) => ({
-    runnerTail: readListenerLog(r),
-    workerHead: readWorkerLogHead(r),
-  }),
-): UsageRunner[] {
+export function buildBusyRunners(census: RunnerCensus, readLogs: (root: string) => RunnerLogs = runnerLogs): UsageRunner[] {
   return census.workers.map((w) => {
     const logs = readLogs(w.root);
     const info = parseRunnerJobFromLogs(logs.runnerTail, logs.workerHead);
@@ -727,14 +727,17 @@ export interface CollectUsageDeps {
   probe?: (platform: NodeJS.Platform) => Promise<PlatformProbeData>;
   /** w9700: where the Windows probe keeps each process's CPU time between samples (per-interval averages). */
   winCpuStatePath?: string;
-  readRunnerLogs?: (root: string) => { runnerTail?: string; workerHead?: string };
+  /** isUsageSamplingSuppressed, read on another thread (w11807); else read here. */
+  suppressed?: () => Promise<boolean>;
+  /** runnerLogs, read on another thread (w11807); else read here. */
+  readRunnerLogs?: (root: string) => RunnerLogs | Promise<RunnerLogs>;
 }
 
 /**
  * Collect one 10-minute usage sample. Returns `undefined` without spawning any probe if a timing or bench lock is held.
  */
 export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageSample | undefined> {
-  if (isUsageSamplingSuppressed(deps.root, deps.extraLocked)) return undefined;
+  if (await (deps.suppressed ?? (() => isUsageSamplingSuppressed(deps.root, deps.extraLocked)))()) return undefined;
 
   const platform = deps.platform ?? process.platform;
   const nowMs = (deps.now ?? Date.now)();
@@ -744,7 +747,10 @@ export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageS
   ]);
 
   const procs = deps.getProcs?.() ?? [];
-  const runners = procs.length ? buildBusyRunners(runnerCensus(procs), deps.readRunnerLogs) : [];
+  const census = procs.length ? runnerCensus(procs) : undefined;
+  const logs = new Map<string, RunnerLogs>();
+  for (const { root } of census?.workers ?? []) if (!logs.has(root)) logs.set(root, await (deps.readRunnerLogs ?? runnerLogs)(root));
+  const runners = census ? buildBusyRunners(census, (root) => logs.get(root)!) : [];
   const u = deps.getUnity?.();
   const unity: UsageUnity | undefined = u
     ? {

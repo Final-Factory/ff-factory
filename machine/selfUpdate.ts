@@ -66,6 +66,16 @@ export function readJson<T>(file: string): T | undefined {
   }
 }
 
+/** The same off the event loop (w11807), for a timer's read. */
+export async function readJsonLater<T>(file: string): Promise<T | undefined> {
+  try {
+    const text = await fs.promises.readFile(file, 'utf8');
+    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text) as T;
+  } catch {
+    return undefined;
+  }
+}
+
 export function writeJson(file: string, v: unknown) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(`${file}.tmp`, `${JSON.stringify(v, null, 2)}\n`);

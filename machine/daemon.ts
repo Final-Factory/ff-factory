@@ -27,7 +27,8 @@ import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
 import { ShellGroupTracker, installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
-import { checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelMadeLater, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
+import type { LoginLook, ReadLabelInput } from './readLabelLook.ts';
+import { labelFresh, checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelMadeLater, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
 import { AGY_PATH_ENV, isAgyEnv } from '../server/agyQuery.ts';
 import { compilerServersAsync, compilerServersLookAsync, isStrayLowServer, newStrayLines, strayPlan, unityProcessesAsync } from './compilerServer.ts';
 import { agentGitBash, agentGitPathDir, agentGitProblem, gitBashPath } from '../server/agentGit.ts';
@@ -88,7 +89,7 @@ import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, 
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
-import { SelfUpdater, readJson as readJsonFile, type PublishedOrigin } from './selfUpdate.ts';
+import { SelfUpdater, readJson as readJsonFile, readJsonLater, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
 import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
@@ -163,7 +164,7 @@ import { LOOP_RENAME, heldPartLine, makeSessionGit, probeSessionTmp, sessionGitP
 import { readImage } from '../server/images.ts';
 import { publishFromMachine } from './review.ts';
 import { PortalFacts, Portals } from './portalFacts.ts';
-import { LOG_MAINTAIN_EVERY_MS, maintainLogs, maintenanceLine } from './logRetention.ts';
+import { LOG_MAINTAIN_EVERY_MS, maintainLogs, maintenanceLine, rollDue } from './logRetention.ts';
 import { DEV_TIER_SNIPPET, LiveSession, ProcessBirths, gameCommand, type LiveDeps } from './live.ts';
 import { backupScenes, idleCloseEditor, idleClosedDetail, idleReopenNote, putBackMats, snapshotMats, type MatSnapshot } from './liveIdle.ts';
 import { LIVE_MATERIAL_NAME, LIVE_PROPERTY_NAME, keepInMat, type MatKnobType } from './matText.ts';
@@ -236,7 +237,9 @@ import { fencedCopy, fencedFiles, fencedFilesSync, type FencedOp } from '../serv
 import { ATTACHMENT_ID } from '../shared/attachments.ts';
 import { postImagesFromFiles, postTextFromFile } from '../server/ffboxPostFile.ts';
 import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
-import { installPlayer, packPlayer, playerCacheRoot, readPlayerCache } from './playerCache.ts';
+import type { ToolDirs } from './projectTools.ts';
+import type { NightsLook } from './statsReads.ts';
+import { installPlayer, packPlayer, playerCacheRoot } from './playerCache.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
 import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { CiJobMemory } from './ciJobMemory.ts';
@@ -308,7 +311,6 @@ import { TimedRunner, timedRunEnv, timingDirOf } from './timedRunner.ts';
 import { GAME_DATA_VARIABLE, PLAYER_HOME_VARIABLE, gameDataOverride, legacyGameDataRoot, sandboxGameDataDirs, sandboxGameDataEnv, workerGameDataDir, workerPlayerHomeDir } from './gameData.ts';
 import { findFixtures, fixturesDir, installFixture, listFixtures, offeredDir, sendFixture } from './labFixtures.ts';
 import { timedRunFromMachine } from './timedRunPack.ts';
-import { readBenchState } from './benchState.ts';
 import { attachmentLine, fetchingDetail, playerAttachmentOf } from '../shared/attachments.ts';
 import { PauseKeeper, pauseFile } from './pause.ts';
 import { DAEMON_TIMER_POLICIES, pauseGated, type PauseTimerState } from './pauseTimers.ts';
@@ -3415,9 +3417,9 @@ export class Daemon {
           ? {
               reviveMode: () => runnerEnvHealMode(cfg),
               agentName: async (root: string) => (await readRegistrationOffLoop(root))?.agentName,
-              moving: (root: string) => {
+              moving: async (root: string) => {
                 if (!cfg.root) return false;
-                const st = readJsonFile<PlaceState>(placeStateFileOf(cfg.root));
+                const st = await readJsonLater<PlaceState>(placeStateFileOf(cfg.root));
                 return (Array.isArray(st?.moves) ? st.moves : []).some(
                   (m) => m.phase !== 'done' && m.phase !== 'failed' && (sameRoot(m.from, root, 'win32') || sameRoot(m.to, root, 'win32')),
                 );
@@ -3476,8 +3478,8 @@ export class Daemon {
           return !!this.loadGate.hold() || (st.startOnLift ?? []).some((x) => (healPlatform === 'win32' ? sameRoot(x, r.root, 'win32') : x === r.root));
         },
         scaledOff: (r) => !!this.ciRunnerScale?.scaledOff(r),
-        moving: (r) => {
-          const st = readJsonFile<PlaceState>(placeStateFileOf(root));
+        moving: async (r) => {
+          const st = await readJsonLater<PlaceState>(placeStateFileOf(root));
           return (Array.isArray(st?.moves) ? st.moves : []).some(
             (m) => m.phase !== 'done' && m.phase !== 'failed' && (sameRoot(m.from, r, healPlatform === 'win32' ? 'win32' : 'darwin') || sameRoot(m.to, r, healPlatform === 'win32' ? 'win32' : 'darwin')),
           );
@@ -3565,10 +3567,10 @@ export class Daemon {
       owns: (root) => owners.owns(root, process.platform === 'linux' ? 'runner units' : 'runner env'),
       registration: (root) => readRegistrationOffLoop(root),
       log: (line) => log(line),
-      mode: () => {
+      mode: async () => {
         // w8413: a machine that runs no CI runner moves and starts none
         if (noCiRunnersWhy(cfg.id)) return 'off';
-        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        const file = cfg.configFile ? await readJsonLater<DaemonConfig>(cfg.configFile) : undefined;
         return runnerPlaceMode(file ? file.runnerPlace : cfg.configFile ? 'warn' : cfg.runnerPlace);
       },
       // w8413: nor carries on a move under way
@@ -3684,10 +3686,10 @@ export class Daemon {
         : {}),
       io: { ...fsStartIo, readIn: (...a) => startCheck('notes', 'readStartIn', ...a) },
       log: (line) => log(line),
-      mode: () => {
+      mode: async () => {
         // w8413: a machine that runs no CI runner writes no runner logon entry
         if (noCiRunnersWhy(cfg.id)) return 'off';
-        const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        const file = cfg.configFile ? await readJsonLater<DaemonConfig>(cfg.configFile) : undefined;
         return runnerStartMode(file ? file.runnerStart : cfg.configFile ? 'warn' : cfg.runnerStart);
       },
     });
@@ -3695,8 +3697,8 @@ export class Daemon {
     this.licenseHeal = new LicenseHeal(
       realLicenseHealDeps({
         platform: process.platform,
-        mode: () => {
-          const file = cfg.configFile ? readJsonFile<DaemonConfig>(cfg.configFile) : undefined;
+        mode: async () => {
+          const file = cfg.configFile ? await readJsonLater<DaemonConfig>(cfg.configFile) : undefined;
           // daemon.json unreadable or broken: warn, never a start-up enforce the file may since have turned off
           return licenseHealMode(real, file ? file.licenseClientHeal : cfg.configFile ? 'warn' : cfg.licenseClientHeal);
         },
@@ -4011,7 +4013,7 @@ export class Daemon {
       deferred: (why) => log(`clean-up: ${why}`),
       paused: () => this.pause.paused,
       // The temp folder apart: a RAM-backed one (a Linux tmpfs) is never the disk (w566).
-      diskPaths: () => [HOME, cfg.repoPath, ...(this.sandboxRoot() && fs.existsSync(this.sandboxRoot()!) ? [this.sandboxRoot()!] : [])],
+      diskPaths: () => [HOME, cfg.repoPath, ...(this.sandboxRoot() ? [this.sandboxRoot()!] : [])],
       tempPaths: () => [env.tmp],
       statfs: volumeStat,
       pass: async (low, opts) => {
@@ -4499,11 +4501,22 @@ export class Daemon {
     return runnerFirstSettings(this.cfg).ffuFloorMode !== 'off' && underFfuFloor(this.pool?.diskState().freeBytes, this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB);
   }
 
+  /** Whether this root has ffu slots, as last looked at (w11807): asked again, off the event loop, each time it is used. */
+  private ffuSlotsHere?: boolean;
+  private hasFfuSlots(): boolean {
+    if (!this.cfg.root) return false;
+    const dir = path.join(this.cfg.root, 'ffu-sandboxes');
+    // sync-ok: a daemon's first question only
+    if (this.ffuSlotsHere === undefined) return (this.ffuSlotsHere = fs.existsSync(dir));
+    void startCheck('notes', 'exists', dir).then((yes) => (this.ffuSlotsHere = yes), () => undefined);
+    return this.ffuSlotsHere;
+  }
+
   /** w10337: the line this computer's passes start at while its ffu slots need room; none without slots or with ffuFloorMode off. */
   private ffuRoom() {
     const room = ffuRoom({
       mode: runnerFirstSettings(this.cfg).ffuFloorMode,
-      hasSlots: !!this.cfg.root && fs.existsSync(path.join(this.cfg.root, 'ffu-sandboxes')),
+      hasSlots: this.hasFfuSlots(),
       warnGB: this.currentPool()?.diskWarnGB,
       buildGB: this.ffuReport?.buildGB,
       sandboxFreeBytes: this.pool?.diskState().freeBytes,
@@ -6675,8 +6688,9 @@ export class Daemon {
     // w1829: another worker's timed run holds the bench lock: the other editors and players close, and come back after.
     if (this.benchProxy) {
       // w10523: a job outlives the daemon that started its ticket's helper; its ticket gets a new helper.
-      void this.benchProxy.restoreAll(true);
-      this.timers.push(setInterval(this.timerFn('benchProxy.restoreAll', () => void this.benchProxy!.restoreAll()), 60_000));
+      const restoreFailed = (e: Error) => log(`bench proxy: the look at the kept tickets failed: ${e.message}; tried again in a minute`);
+      void this.benchProxy.restoreAll(true).catch(restoreFailed);
+      this.timers.push(setInterval(this.timerFn('benchProxy.restoreAll', () => void this.benchProxy!.restoreAll().catch(restoreFailed)), 60_000));
     }
     if (this.cfg.root) {
       const lock = benchLockDir(this.cfg.root);
@@ -6871,7 +6885,7 @@ export class Daemon {
     }
     // An update job's result (w1596): sent once the link is up, then the job's task or LaunchAgent removed.
     this.timers.push(setInterval(this.timerFn('selfUpdate.tick', () => void this.selfUpdate.tick().catch((e) => log(`update job report: ${(e as Error).message}`))), 10_000));
-    this.timers.push(setInterval(this.timerFn('reportStats', () => void this.reportStats()), STATS_MS));
+    this.timers.push(setInterval(this.timerFn('reportStats', () => void (this.statsBusy || this.reportStats())), STATS_MS));
     this.timers.push(setInterval(this.timerFn('reportBenchHours', () => void this.reportBenchHours()), BENCH_HOURS_MS));
     // w9691: 10-minute machine usage-stats history (written locally under <appDir>/logs/ and sent to the portal; skipped while bench/timing locked).
     if (process.env.FF_KEEP_AWAKE !== 'off') {
@@ -6913,7 +6927,7 @@ export class Daemon {
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
     const logsDir = path.join(appDirOfConfig(this.cfg), 'logs');
     const keepLogs = async () => {
-      const rolled = maintainLogs(logsDir, { only: 'roll' });
+      const rolled = (await rollDue(logsDir)) ? maintainLogs(logsDir, { only: 'roll' }) : { rolled: [], errors: [] };
       const rest = await offLoop('maintainLogs', logsDir);
       const line = maintenanceLine({ ...rest, rolled: rolled.rolled, errors: [...rolled.errors, ...rest.errors] });
       if (line) log(line);
@@ -7943,7 +7957,7 @@ export class Daemon {
     if (this.usageHistoryBusy || process.env.FF_KEEP_AWAKE === 'off') return;
     this.usageHistoryBusy = true;
     try {
-      const suppressed = suppressedUsageSample(this.cfg.root, !!this.timed?.busy());
+      const suppressed = await startCheck('notes', 'suppressedUsageSample', this.cfg.root, !!this.timed?.busy());
       const procs = suppressed ? [] : await this.procs().catch(() => []);
       const sample = suppressed ?? await collectUsageSample({
         root: this.cfg.root,
@@ -7954,6 +7968,7 @@ export class Daemon {
           this.lastStats && Date.now() - this.lastStats.at < 30_000 ? this.lastStats.stats : this.probes.stats(() => this.diskPath()),
         getProcs: () => procs,
         getDaemon: (other) => this.daemonMeter.take(other),
+        readRunnerLogs: (root) => startCheck('notes', 'runnerLogs', root),
         getUnity: () => this.slots.report(),
         getAgents: () => {
           const c = this.census();
@@ -7991,7 +8006,22 @@ export class Daemon {
 
   /** This Mac's CPU, RAM, GPU and disk (the disk holding the clone), for the portal's meters (protocol 4), with its Unity editors (w469). */
   private async reportStats() {
-    this.sendLongRuns();
+    this.statsBusy++;
+    try {
+      await this.sendStats();
+    } finally {
+      this.statsBusy--;
+    }
+  }
+
+  /** w11807: how many stats reports are under way: a timer's tick does not start one behind a slow disk's (a welcome's does). */
+  private statsBusy = 0;
+
+  private async sendStats() {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      const nights = await this.nightsLater();
+      this.sendLongRuns(nights);
+    }
     // The GPU Whisper gives its VRAM back to the editors even while the link is down (w615).
     if (this.ws?.readyState !== WebSocket.OPEN && !this.voice) return;
     try {
@@ -8006,23 +8036,23 @@ export class Daemon {
       // w10826: read bench queue tickets once per stats tick and share across benchLock/benchQueue/benchWarnings/benchState (eliminates 4x redundant sync dir scans).
       const now = Date.now();
       const tickets = this.cfg.root ? this.benchTickets(this.cfg.root) : undefined;
-      // A timed run's bench lock (w1600): the portal keeps Live view editors from starting beside it.
-      const benchLock = readBenchLock(this.cfg.root, now, pidAlive, tickets);
+      // On the small-file thread (w11807): a timed run's bench lock (w1600: the portal keeps Live view editors from starting
+      // beside it), the queue's mode, holders and waiters (w1835: the machine view shows them), and the players its shared
+      // player cache holds (w4601: a pair leg goes where its commit's player already is).
+      const { benchLock, bench, limits, playerCache } = await startCheck('notes', 'statsReads', { root: this.cfg.root, now, tickets, playersAsked: this.benchTurn.playersAsked(), players: playerCacheRoot(this.cfg.root) });
       // Its timed legs, running or waiting (w1628): a release build goes to another build computer meanwhile.
       const benchQueue = readBenchQueue(this.cfg.root, pidAlive, tickets);
       // Holders warned that their turn ends (w1832): the portal messages each worker once per deadline.
-      const benchWarnings = readBenchWarnings(this.cfg.root, pidAlive, undefined, tickets);
-      // Its queue's mode, holders and waiters (w1835): the machine view shows them.
-      const bench = readBenchState(this.cfg.root, now, pidAlive, this.benchTurn.playersAsked(), tickets);
+      const benchWarnings = readBenchWarnings(this.cfg.root, pidAlive, undefined, tickets, limits);
       // A person playing here (w1894): the portal holds the machine and says why.
       const personPlay = this.personPlayReport();
-      // The players its shared player cache holds (w4601): a pair leg goes where its commit's player already is.
-      const playerCache = readPlayerCache(playerCacheRoot(this.cfg.root));
       // Its ffu build slots (w5912): the machine view and list_sandboxes show who holds each, and which holds are stale.
       this.refreshFfuReport();
       const ffuSlots = this.ffuReport;
+      const nights = await this.nightsLater();
+      if (this.ws?.readyState !== WebSocket.OPEN) return;
       // w8417: its live agents a night runs under (machine/longRunHold.ts): the portal moves none of them between turns.
-      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), ...this.longRunReport(), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
+      this.send({ type: 'stats', stats, ciMemory: this.ciMemoryNow(), ...(playerCache?.entries.length ? { playerCache } : {}), ...(ffuSlots ? { ffuSlots } : {}), ...(unity ? { unity } : {}), ...(benchLock ? { benchLock } : {}), ...(benchQueue ? { benchQueue } : {}), ...(benchWarnings.length ? { benchWarnings } : {}), ...(bench ? { bench } : {}), ...(personPlay ? { personPlay } : {}), agents: this.census(), ...this.longRunReport(nights), ...(this.children?.active() ? { projects: this.children.occupancy() } : {}) });
     } catch (e) {
       log('stats:', (e as Error).message);
     }
@@ -10190,12 +10220,12 @@ export class Daemon {
   }
 
   /** w11595: each tool this project's workers are given, from the kept decisions; undefined for a main daemon. */
-  private projectToolLooks(): ProjectToolLooks | undefined {
+  private projectToolLooks(dirs: ToolDirs): ProjectToolLooks | undefined {
     if (!this.cfg.parentAdmission) return undefined;
     const win = process.platform === 'win32';
     const looks: ProjectToolLooks = {
       rust: { found: this.pinnedRustDecision()?.rustc, why: this.pinnedRustWhy },
-      node: win ? { found: this.agentNodeDir(), why: 'no agent node under the worker root' } : { found: this.pinnedNodeDecision(), why: this.pinnedNodeWhy },
+      node: win ? { found: dirs.node, why: 'no agent node under the worker root' } : { found: this.pinnedNodeDecision(), why: this.pinnedNodeWhy },
       python: { found: this.agentPythonDir() },
       uv: { found: this.pinnedUvDecision()?.uv },
       gh: { found: this.pinnedGhDecision() },
@@ -10204,8 +10234,8 @@ export class Daemon {
       gitleaks: { found: this.pinnedGitleaksDecision() },
     };
     // w11612: the machine's own Git cannot start its shell at Low, so without this one they have no Git Bash, hooks or local clones.
-    if (win) looks.git = { found: this.agentGitDir(), why: "no agents' Git under the worker root" };
-    if (!win) looks['git-lfs'] = { found: this.mainLfsDir() };
+    if (win) looks.git = { found: dirs.git, why: "no agents' Git under the worker root" };
+    if (!win) looks['git-lfs'] = { found: dirs.lfs };
     if (this.cfg.sharedRoot && !this.cfg.compileCache?.off) looks.sccache = { found: this.compileEnv().find(([k]) => k === 'FF_SCCACHE')?.[1], why: 'the compile cache is on and its sccache is not ready under the worker root' };
     return looks;
   }
@@ -10215,7 +10245,7 @@ export class Daemon {
     if (!this.cfg.parentAdmission) return undefined;
     this.compileEnv();
     await this.compileEnv.settled?.();
-    return this.projectToolLooks();
+    return this.projectToolLooks(await startCheck('tools', 'toolDirsLook', this.cfg.root, process.platform, this.pinnedToolParents()));
   }
 
   private projectToolsSaid?: string;
@@ -11328,10 +11358,15 @@ export class Daemon {
 
   /** w5546: every secrets folder the fences close (`<root>/secrets`, and the Dev Drive host folder's: lockout review B3). */
   private get secretsDirs(): string[] {
+    return this.cfg.root ? [...this.secretFolders, ...this.loginFiles.closed] : [];
+  }
+
+  /** Those without the login files, whose split may look at the disk (loginFiles). */
+  private get secretFolders(): string[] {
     // w8913 S3 (review item 1): a parent's runs are fenced from its children's credentials, and a child's from its parent's
     // and its siblings' (fence.json, which the parent keeps).
     const more = this.cfg.parentAdmission ? (this.childFence.get()?.secrets ?? []) : (this.children?.secretsDirs() ?? []);
-    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...more, ...this.loginFiles.closed] : [];
+    return this.cfg.root ? [...secretsDirs(this.cfg.root, this.cfg.tokenFile), ...more] : [];
   }
 
   /** The daemon folder whose code runs here: a child daemon runs its parent's (readFenceOnHeld looks at its `app` link). */
@@ -11345,7 +11380,13 @@ export class Daemon {
    * ~/.claude by fixed path (the checkout marker, plugins/cache).
    */
   private get loginFiles(): { closed: string[]; left: string[] } {
-    return loginFenceFiles(fencedLoginFiles(process.env, HOME), { platform: process.platform, machineId: this.cfg.id, onSystemDrive: (p) => onSystemDrive(p) });
+    const l = this.loginLook;
+    return loginFenceFiles(l.files, { ...l, onSystemDrive: (p) => onSystemDrive(p) });
+  }
+
+  /** What that split starts from: names only, no file looked at, so the login watcher can have it made off the loop (w11807). */
+  private get loginLook(): LoginLook {
+    return { files: fencedLoginFiles(process.env, HOME), platform: process.platform, machineId: this.cfg.id };
   }
 
   /** The Windows labeller's system-drive test: the closed login files are labelled there (BEAST's, w5559), nothing else. */
@@ -11378,10 +11419,11 @@ export class Daemon {
   private watchReadBack(exec: Exec, say: (line: string) => void): void {
     if (this.readBackWatch) return;
     this.readBackWatch = setInterval(this.timerFn('readBackWatch', () => {
-      const appDir = appDirOfConfig(this.cfg);
-      if (this.readBackLooking || readFenceMode(appDir) !== 'on') return;
+      if (this.readBackLooking) return;
       this.readBackLooking = true;
-      void labelMadeLater(this.readLabelTargets(appDir), this.readBackSeen, exec, say, { systemDrive: this.labelSystemDrive })
+      // w11807: the mode, the stats and the drive test in one step off the loop. Every login file counts as closed there.
+      void startCheck('fence', 'readBackLook', this.readLabelInput(appDirOfConfig(this.cfg), [...this.secretFolders, ...this.loginLook.files]), this.cleansRoot() ? undefined : this.lowRoot, Object.fromEntries(this.readBackSeen))
+        .then((fresh) => labelFresh(fresh, this.readBackSeen, exec, say))
         .catch((e) => say(`worker integrity: read-back labels: ${(e as Error).message}`))
         .finally(() => void (this.readBackLooking = false));
     }), 60_000);
@@ -11620,17 +11662,22 @@ export class Daemon {
     }
   }
 
-  /** The read fence's Windows labels (applyReadLabels), and what the probe's mirror copies (w5957). */
-  private readLabelTargets(appDir: string) {
+  /** The paths readLabelTargets looks at. */
+  private readLabelInput(appDir: string, secrets: string[]): ReadLabelInput {
     const childAppDirs = this.children?.appDirs() ?? [];
-    const all = noReadUpTargets({
+    return {
       root: this.cfg.root!,
       appDir,
       childAppDirs,
       allowBack: FENCE_READ_ALLOW,
       extraBack: [ghAppPaths(appDir).sessions, ...fenceRootReadBack(this.cfg.root!), ...childExtraReadBack(childAppDirs)],
-      secrets: this.secretsDirs,
-    });
+      secrets,
+    };
+  }
+
+  /** The read fence's Windows labels (applyReadLabels), and what the probe's mirror copies (w5957). */
+  private readLabelTargets(appDir: string) {
+    const all = noReadUpTargets(this.readLabelInput(appDir, this.secretsDirs));
     // w11579: a project's daemon on a shared root labels its own folders only; the rest is the main daemon's.
     return this.cleansRoot() ? all : all.filter((t) => inFolder(this.lowRoot, t.path));
   }
@@ -11691,6 +11738,8 @@ export class Daemon {
    * just before a switch to off or warn could set No-Read-Up on a login file after that switch's pass had opened it, leaving
    * it closed under off until the next on. In the queue it reads the mode only once the pass before it has finished, and
    * stops before its label run when the mode changed meanwhile. It labels only files, never a folder, so it is quick.
+   * w11807: its looks at the files and the mode run on the fence-check thread, so the label script reads the mode again
+   * itself before each label (stopUnless), closer to the act than the daemon's own look was.
    */
   private relabelLoginsInTurn(exec: Exec, say: (line: string) => void): Promise<void> {
     if (this.loginRelabelQueued) return this.readLabelPass;
@@ -11699,9 +11748,10 @@ export class Daemon {
       this.loginRelabelQueued = false;
       if (!this.cfg.root) return;
       const appDir = appDirOfConfig(this.cfg);
-      if (readFenceMode(appDir) !== 'on') return;
-      const t = this.loginFiles.closed.filter((f) => fs.existsSync(f)).map((f) => ({ path: f, sddl: NO_READ_UP.file }));
-      if (t.length) await labelNoReadUp(t, exec, say, { systemDrive: this.labelSystemDrive, still: () => readFenceMode(appDir) === 'on', what: 'No-Read-Up on the Claude login files, w5559' });
+      const t = await startCheck('fence', 'loginLabelLook', appDir, this.loginLook);
+      const still = async () => (await startCheck('fence', 'readFenceMode', appDir)) === 'on';
+      // Every one is a closed login file, which labelSystemDrive never holds back.
+      if (t.length) await labelNoReadUp(t, exec, say, { systemDrive: () => false, still, stopUnless: { file: readFenceModeFile(appDir), want: 'on' }, what: 'No-Read-Up on the Claude login files, w5559' });
     }).catch((e) => say(`worker integrity: login read labels: ${(e as Error).message}`));
     this.readLabelPass = tick;
     return tick;
@@ -12298,8 +12348,8 @@ export class Daemon {
   }
 
   /** longRunHolds as the portal gets it. */
-  private longRunReport(): { longRuns: LongRunHold[]; longRunsUnknown?: string } {
-    const longRuns = this.longRunHolds();
+  private longRunReport(nights?: () => ReturnType<typeof runningNights>): { longRuns: LongRunHold[]; longRunsUnknown?: string } {
+    const longRuns = this.longRunHolds(nights);
     return { longRuns, ...(this.nightsUnknown ? { longRunsUnknown: this.nightsUnknown } : {}) };
   }
 
@@ -12307,8 +12357,8 @@ export class Daemon {
    * w11689: the same in a message of its own: before each stats report, whose other readings may fail, and before a turn's
    * end, at which the portal may move the worker at once: a night started in that turn is known by then.
    */
-  private sendLongRuns() {
-    if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'long_runs', ...this.longRunReport() });
+  private sendLongRuns(nights?: () => ReturnType<typeof runningNights>) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: 'long_runs', ...this.longRunReport(nights) });
   }
 
   /** w11689: each night's state file as last read (switchHolds.ts NightReads.seen), and what was logged about them, once each. */
@@ -12317,6 +12367,43 @@ export class Daemon {
   private lastLongRuns: LongRunHold[] = [];
   /** Why the last longRunHolds may leave a night out; undefined when it read everything. */
   private nightsUnknown?: string;
+
+  /** w11807: how many times the nights were read here, on this thread (a turn's end, a hold's question). */
+  private nightsRead = 0;
+
+  /**
+   * The same read for the stats timer, off the event loop (w11807): what gives the nights, or throws as the read did, for
+   * longRunHolds. A read made here meanwhile is the newer one (a night a turn just started): then it is read again, twice at
+   * most, so that turns ending faster than a slow disk answers cannot hold the stats back.
+   */
+  private async nightsLater(): Promise<() => ReturnType<typeof runningNights>> {
+    for (let tries = 1; ; tries++) {
+      const { alive: _alive, problem, seen, ...ask } = this.nightReads();
+      const at = this.nightsRead;
+      let look: NightsLook;
+      try {
+        look = await startCheck('notes', 'nightsLook', { ...ask, seen: new Map(seen) });
+      } catch (e) {
+        return () => {
+          throw e;
+        };
+      }
+      if (at !== this.nightsRead && tries < 3) continue;
+      return () => {
+        if (at === this.nightsRead) {
+          seen.clear();
+          for (const [f, st] of look.seen) seen.set(f, st);
+        }
+        for (const p of look.problems) problem(p.what, p.unknown);
+        return look.nights;
+      };
+    }
+  }
+
+  private nightsNow() {
+    this.nightsRead++;
+    return runningNights(this.nightReads());
+  }
 
   private sayNight(line: string) {
     if (this.nightsSaid.has(line)) return;
@@ -12340,7 +12427,7 @@ export class Daemon {
   }
 
   /** w8417: the nights running in a checkout: also one a worker of it started (w11689), `session` among them. */
-  private nightsUnder(checkout: string, session?: string, nights = runningNights(this.nightReads())) {
+  private nightsUnder(checkout: string, session?: string, nights = this.nightsNow()) {
     const platform = machinePlatformOf(process.platform);
     const key = holdKey(checkout, platform);
     const sessions = [...this.entries].filter(([, e]) => e.spec?.cwd && holdKey(e.spec.cwd, platform) === key).map(([id]) => id);
@@ -12351,10 +12438,10 @@ export class Daemon {
    * w8417: its live agents whose checkout a night runs in, with each stats report: the portal skips the between-turns moves
    * (w1166 new code, w1076 another account, which a w1745 token switch's resend takes) that would stop their process and the night with it.
    */
-  private longRunHolds(): LongRunHold[] {
+  private longRunHolds(read = () => this.nightsNow()): LongRunHold[] {
     this.nightsUnknown = undefined;
     try {
-      const nights = runningNights(this.nightReads()); // read once for all of them (w11689)
+      const nights = read(); // read once for all of them (w11689)
       // w10826: memoize nightsUnder by cwd within a single stats tick so agents sharing a checkout scan nightly state once.
       const byCwd = new Map<string, ReturnType<Daemon['nightsUnder']>>();
       const holds = longRunHolds(
@@ -12497,7 +12584,7 @@ export class Daemon {
   /** w11175: the old Low copies of tools/low that were in use when the last copy was made: listed under warn, gone under on. */
   private async retryLowCopies() {
     const mode = runnerFirstSettings(this.cfg).smallLeavingsMode;
-    const old = mode === 'off' ? [] : (this.lowCopies?.oldCopies() ?? []);
+    const old = mode === 'off' ? [] : ((await this.lowCopies?.oldCopies()) ?? []);
     if (!old.length) return;
     if (mode === 'warn') {
       const said = old.join(', ');
@@ -12521,12 +12608,12 @@ export class Daemon {
   private async sweepLeavings() {
     await this.retryLowCopies().catch((e: Error) => log(`tools/low: the old copies could not be tried again: ${e.message} (w11175)`));
     if (!this.leavings || !this.welcomed) return;
-    const back = await this.light.restoreLooked();
+    const back = await this.light.restoreLookedLater();
     if (back.length) log(`light folders: put back what the sweep had renamed for its last look: ${back.join(', ')} (w11705)`);
     const trash = await this.light.emptyTrash();
     const pass = await this.leavings.sweep(this.lightLimit);
     const removed = [...trash, ...pass.removed];
-    const kept = [...this.light.trash().map((p) => ({ path: p, why: 'it could not be removed; tried again at the next pass' })), ...pass.kept];
+    const kept = [...(await this.light.trashLater()).map((p) => ({ path: p, why: 'it could not be removed; tried again at the next pass' })), ...pass.kept];
     const key = (l: Leaving[]) => l.map((x) => `${x.path}: ${x.why}`).join('; ');
     const news = key(kept) !== key(this.leavingsKept);
     this.leavingsKept = kept;
@@ -12633,6 +12720,8 @@ export class Daemon {
     return slotHoldersOf(this.slotHoldersRead.slots, mid);
   }
 
+  /** w11807: this daemon's version, read once: its report to the parent goes every 15 s, and a running daemon's version does not change. */
+  private versionSaid?: string;
   /** w8913 S3 / w8946: a child's census + grow state to its parent; syncs parent pause, devDriveHold, and hubSessions. */
   private reportToParent(linked: boolean): void {
     const file = this.cfg.parentAdmission;
@@ -12643,7 +12732,7 @@ export class Daemon {
     const idleForGrow = this.cfg.sharedRoot ? liveEditors === 0 && liveSandboxWorkers === 0 : undefined;
     void reportToParentFull(file, {
       counted,
-      ...(linked ? { linked: true, version: readVersion() } : {}),
+      ...(linked ? { linked: true, version: (this.versionSaid ??= readVersion()) } : {}),
       ...(idleForGrow !== undefined ? { idleForGrow } : {}),
       ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),
       ...(this.cfg.sharedRoot && this.parentDevDriveHold ? { holding: true } : {}),

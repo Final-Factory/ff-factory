@@ -123,7 +123,7 @@ export async function resolveSteamExe(d: Pick<SteamStartDeps, 'run' | 'exists' |
     if (!cand) continue;
     const exe = path.win32.normalize(cand.replace(/^"|"$/g, ''));
     if (!/^[a-z]:\\/i.test(exe) || path.win32.basename(exe).toLowerCase() !== 'steam.exe') continue;
-    if (d.exists(exe)) return { exe };
+    if (await d.exists(exe)) return { exe };
   }
   return { missing: "Steam's install record names no steam.exe that exists" };
 }

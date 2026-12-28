@@ -1188,7 +1188,8 @@ export class SlotCaches {
 
   /** Under off: only the folders of gone sandboxes, from a fresh read of the pool (none when it fails). */
   private async offTick(): Promise<string | undefined> {
-    if (!fs.existsSync(slotCachesRoot(this.d.root))) return undefined;
+    // No answer (its thread ended): asked again at the next tick.
+    if (!(await startCheck('notes', 'exists', slotCachesRoot(this.d.root)).catch(() => false))) return undefined;
     return this.goneLane();
   }
 

@@ -304,12 +304,22 @@ function localPs(script: string): Promise<string> {
  * (installHelpersOf). Empty without a readable root.json.
  */
 export async function installFlags(root: string | undefined, platform: NodeJS.Platform, ps: (script: string) => Promise<string>, env?: NodeJS.ProcessEnv, where?: EditorWhere): Promise<Record<string, string>> {
-  if (!root || (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux')) return installHelpersOf(root);
-  const m = readJson<{ slots?: unknown; firewallSuffix?: unknown }>(path.join(root, 'root.json'));
-  if (!m || typeof m.slots !== 'number') return platform === 'win32' ? {} : installHelpersOf(root);
+  // On the tool-check thread (w11807): the baseline is read again on a timer.
+  const { m, helpers, ssh } = await startCheck('tools', 'installLook', root);
+  if (!root || (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux')) return helpers;
+  if (!m || typeof m.slots !== 'number') return platform === 'win32' ? {} : helpers;
   // A Mac or Linux PC (w6913, "run the same check on Mac and Linux"): its slot config and the portal's key, read itself.
   if (platform !== 'win32') return readUnixHelpers({ root, pairs: m.slots, platform });
-  return readHelperBaseline({ root, pairs: m.slots, key: installHasSsh(root) === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}), ...(where ? { where } : {}) });
+  return readHelperBaseline({ root, pairs: m.slots, key: ssh === true, ps, platform, ...(typeof m.firewallSuffix === 'string' && m.firewallSuffix ? { suffix: m.firewallSuffix } : {}), ...(env ? { env } : {}), ...(where ? { where } : {}) });
+}
+
+/** What installFlags reads of an install's root.json. */
+export function installLook(root: string | undefined) {
+  return {
+    m: root ? readJson<{ slots?: unknown; firewallSuffix?: unknown }>(path.join(root, 'root.json')) : undefined,
+    helpers: installHelpersOf(root),
+    ssh: root ? installHasSsh(root) : undefined,
+  };
 }
 
 /** The helper read in flight (one at a time) and the last one that finished, for a hello that could not wait for it. */

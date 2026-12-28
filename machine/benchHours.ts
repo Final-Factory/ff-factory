@@ -6,7 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { BENCH_HOURS_MAX_REQUESTS, BENCH_HOURS_MAX_ROWS, HOUR_MS, hourStartIso, type BenchHourRow } from '../shared/benchHours.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
-import { benchQueueDir, queueTickets } from './benchQueue.ts';
+import { benchQueueDir, queueTickets, type QueueTicket } from './benchQueue.ts';
 
 /** The events that end a ticket; keep, limit, limit-cancel, warn and legacy-free say nothing about who held what. */
 const END_EVS = new Set(['release', 'gone', 'revoke', 'job-stopped', 'leave']);
@@ -196,14 +196,14 @@ export function benchHistoryFiles(root: string): string[] {
  * of one) of a root's bench history, or undefined when there is no history. Streams each file; keeps only the lines that
  * name a ticket's take, grant or end.
  */
-export async function readBenchHours(root: string | undefined, nowMs = Date.now(), alive: (pid: number) => boolean = pidAlive): Promise<BenchHourRow[] | undefined> {
+export async function readBenchHours(root: string | undefined, nowMs = Date.now(), alive: (pid: number) => boolean = pidAlive, tickets: () => QueueTicket[] | Promise<QueueTicket[]> = () => queueTickets(benchLockDir(root!), alive)): Promise<BenchHourRow[] | undefined> {
   if (!root) return undefined;
   const kept: string[] = [];
   let found = false;
   for (const file of benchHistoryFiles(root)) {
     let input: fs.ReadStream;
     try {
-      if (!fs.statSync(file).isFile()) continue;
+      if (!(await fs.promises.stat(file)).isFile()) continue;
       input = fs.createReadStream(file, { encoding: 'utf8' });
     } catch {
       continue; // not there (a machine that never queued, or no rotation yet)
@@ -219,6 +219,6 @@ export async function readBenchHours(root: string | undefined, nowMs = Date.now(
   }
   if (!found) return undefined;
   const sinceMs = Math.floor((nowMs - BENCH_HOURS_MAX_ROWS * HOUR_MS) / HOUR_MS) * HOUR_MS;
-  const live = new Set(queueTickets(benchLockDir(root), alive).map((t) => t.ticket));
+  const live = new Set((await tickets()).map((t) => t.ticket));
   return capBenchRows(benchHours(kept, { sinceMs, nowMs, live }));
 }

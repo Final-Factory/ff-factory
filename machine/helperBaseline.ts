@@ -523,6 +523,15 @@ export function sshdListens(timeoutMs = 1500, port = 22): Promise<boolean> {
  * Macs and Linux where Remote Login or sshd is already on").
  */
 export async function readUnixHelpers(o: { root: string; pairs: number; platform: NodeJS.Platform; home?: string; sshd?: () => Promise<boolean>; read?: (f: string) => string; gamePorts?: () => string | undefined }): Promise<Record<string, string>> {
+  const { sshd, ...rest } = o;
+  const listens = await (sshd ?? (() => sshdListens()))().catch(() => undefined);
+  // The real files are read on the tool-check thread (w11807); given readers (tests) here.
+  if (o.read || o.gamePorts) return unixHelpersNow(rest, listens);
+  return startCheck('tools', 'unixHelpersNow', { root: o.root, pairs: o.pairs, platform: o.platform, home: o.home }, listens);
+}
+
+/** readUnixHelpers' reads, once it is known whether an sshd listens. */
+export function unixHelpersNow(o: { root: string; pairs: number; platform: NodeJS.Platform; home?: string; read?: (f: string) => string; gamePorts?: () => string | undefined }, listens: boolean | undefined): Record<string, string> {
   const read = o.read ?? ((f: string) => fs.readFileSync(f, 'utf8'));
   let m: { outside?: { kind?: string; name?: string; note?: string }[] } | undefined;
   try {
@@ -533,7 +542,6 @@ export async function readUnixHelpers(o: { root: string; pairs: number; platform
   const outside = Array.isArray(m?.outside) ? m.outside : [];
   const cfg = unixSlotConfig(o.home);
   const real = outside.some((x) => x?.kind === 'file' && x.name === cfg);
-  const listens = await (o.sshd ?? (() => sshdListens()))().catch(() => undefined);
   const keyEntry = outside.find((x) => x?.kind === 'authorized-key' && typeof x.name === 'string');
   let portalSsh: string;
   if (listens === undefined) portalSsh = 'unread';

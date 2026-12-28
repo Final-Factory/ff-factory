@@ -186,6 +186,8 @@ it('a file torn while the pool ran is written again from what the pool knows bef
   const r = rig(t);
   await r.adopt(r.pool, 'old1');
   await r.adopt(r.pool, 'new2');
+  // A look over the sandboxes holds a handover back until it is done, and the daemon asks again (w11807: it runs off the loop).
+  await r.until(() => r.pool.inFlight() === undefined, 'looked over');
   fs.writeFileSync(r.main, '[{"id":');
   assert.equal(r.pool.saveForHandover(), undefined);
   assert.deepEqual(inFile(r.main), ['new2', 'old1']);

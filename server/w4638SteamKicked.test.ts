@@ -94,8 +94,8 @@ test('w4638: readSteamClient reads steamui_login.txt beside the connection log',
     platform: 'win32',
     home: 'c:/users/x',
     now: () => new Date('2026-11-17T22:42:00Z'),
-    exists: (f) => f.replace(/\\/g, '/') in files,
-    read: (f) => files[f.replace(/\\/g, '/')],
+    exists: async (f) => f.replace(/\\/g, '/') in files,
+    read: async (f) => files[f.replace(/\\/g, '/')],
     run: async (cmd, args) => cmd === 'reg' ? { code: 0, stdout: reg[args[1]] ?? '', stderr: '' } as never : { code: 0, stdout: '"steam.exe","9796","Console","1","120,000 K"\r\n', stderr: '' } as never,
   };
   const s = await readSteamClient(d);

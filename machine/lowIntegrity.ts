@@ -924,8 +924,17 @@ export const execOffThread: ExecAsync = (cmd, args) =>
 
 /** One program a LowCopies step runs: run by `exec` (make, check) or `execAsync` (makeAsync). */
 type Program = { cmd: string; args: string[] };
-/** One slow piece of file work of a LowCopies step (w11127): on the event loop in make and check, on a thread in makeAsync. */
-type FileWork = { file: 'hash'; path: string } | { file: 'copy'; path: string; to: string } | { file: 'remove'; path: string };
+/**
+ * One piece of file work of a LowCopies step (w11127): on the event loop in make and check, on the fence's thread in makeAsync
+ * and checkAsync, the smallest look too (w11807: under the worker fence one mkdir held Wingman's daemon for 82 s). The answer is
+ * text: a hash; a stat's key; `<size> <mtime in ms>` for `stat`; '1' or '' for `sweep` (something was there); 'file', 'other' or '' for
+ * `kind`; a JSON list for `names`, `exist` (which of these are there) and `old` (the copies unwritten since `before`).
+ */
+type FileWork =
+  | { file: 'hash' | 'remove' | 'sweep' | 'stat' | 'key' | 'mkdir' | 'names' | 'kind'; path: string }
+  | { file: 'copy' | 'rename'; path: string; to: string }
+  | { file: 'exist'; paths: string[] }
+  | { file: 'old'; path: string; before: number };
 type Step = Program | FileWork;
 const powershell = (script: string): Program => ({ cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] });
 
@@ -968,24 +977,79 @@ const COPY_SLOTS = 20;
 
 /**
  * Removes `p` without following it (w5838): a junction or link goes itself, never what it leads to (a Unity install); a
- * real folder goes with everything in it. Nothing there: nothing to do.
+ * real folder goes with everything in it. Nothing there: nothing to do, and false.
  */
-export function removeEntry(p: string): void {
+export function removeEntry(p: string): boolean {
   let st: fs.Stats;
   try {
     st = fs.lstatSync(p);
   } catch {
-    return;
+    return false;
   }
   fs.rmSync(p, { recursive: !st.isSymbolicLink() && st.isDirectory(), force: true });
+  return true;
 }
 
-/** A LowCopies step's file work (w11127); a hash is answered as text, the rest as ''. */
+const isFile = (p: string): boolean => {
+  try {
+    return fs.lstatSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** The copies in `dir` unwritten since `before`; none where it cannot be read. */
+function settledCopies(dir: string, before: number): string[] {
+  const settled = (p: string) => {
+    try {
+      const st = fs.lstatSync(p);
+      return st.isFile() && Math.max(st.mtimeMs, st.ctimeMs, st.birthtimeMs) < before;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    return fs.readdirSync(dir).filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter(settled);
+  } catch {
+    return [];
+  }
+}
+
+/** A LowCopies step's file work (w11127), answered as FileWork says. Under the fence its check and its change are one step here. */
 export function lowFileWork(s: FileWork, hash: (p: string) => string = fileHash, remove: (p: string) => void = removeEntry): string {
-  if (s.file === 'hash') return hash(s.path);
-  if (s.file === 'copy') fs.copyFileSync(s.path, s.to);
-  else remove(s.path);
-  return '';
+  switch (s.file) {
+    case 'hash':
+      return hash(s.path);
+    case 'remove':
+      remove(s.path);
+      return '';
+    case 'sweep':
+      return removeEntry(s.path) ? '1' : '';
+    case 'stat': {
+      const st = fs.statSync(s.path);
+      return `${st.size} ${Math.floor(st.mtimeMs)}`;
+    }
+    case 'key':
+      return statKey(s.path);
+    case 'mkdir':
+      fs.mkdirSync(s.path, { recursive: true });
+      return '';
+    case 'names':
+      return JSON.stringify(fs.readdirSync(s.path));
+    case 'kind':
+      return isFile(s.path) ? 'file' : fs.existsSync(s.path) ? 'other' : '';
+    case 'copy':
+      fs.rmSync(s.to, { force: true });
+      fs.copyFileSync(s.path, s.to);
+      return '';
+    case 'rename':
+      fs.renameSync(s.path, s.to);
+      return '';
+    case 'exist':
+      return JSON.stringify(s.paths.filter((p) => fs.existsSync(p)));
+    case 'old':
+      return JSON.stringify(settledCopies(s.path, s.before));
+  }
 }
 
 /** These keys of `env` (any case, as Windows' are), for a run that should have only them (w5838). */
@@ -1263,7 +1327,7 @@ export class LowCopies {
     return n.value;
   }
 
-  /** drive's twin for makeAsync: each program and each hash, copy and removal runs off the event loop, in the same order. */
+  /** drive's twin for makeAsync: each program and each piece of file work runs off the event loop, in the same order. */
   private async driveAsync<T>(g: Generator<Step, T, Ran>): Promise<T> {
     let n = g.next();
     while (!n.done) {
@@ -1279,8 +1343,13 @@ export class LowCopies {
     return n.value;
   }
 
+  /** Which of these are there. */
+  private *exist(paths: string[]): Generator<Step, Set<string>, Ran> {
+    return new Set(JSON.parse((yield { file: 'exist', paths }).stdout) as string[]);
+  }
+
   private *sourceHash(exe: string): Generator<Step, string, Ran> {
-    const key = statKey(exe);
+    const key = (yield { file: 'key', path: exe }).stdout;
     const had = this.sources.get(exe);
     if (had?.key === key) return had.hash;
     const hash = (yield { file: 'hash', path: exe }).stdout;
@@ -1313,19 +1382,20 @@ export class LowCopies {
     // Copies made by another make while this one waits on a program (makeAsync) are that make's: never pruned by this one.
     const before = new Map(this.copies);
     try {
-      const st = fs.statSync(exe);
+      const [size, mtime] = (yield { file: 'stat', path: exe }).stdout.split(' ');
       const dir = lowToolsDir(this.root);
-      fs.mkdirSync(dir, { recursive: true });
+      yield { file: 'mkdir', path: dir };
       yield* this.folderCheck(dir);
-      this.sweep(dir);
+      yield* this.sweep(dir);
       const base = path.basename(exe, path.extname(exe));
-      const stem = `${base}-${st.size}-${Math.floor(st.mtimeMs)}`;
+      const stem = `${base}-${size}-${mtime}`;
       const want = yield* this.sourceHash(exe);
       const names = Array.from({ length: COPY_SLOTS }, (_, n) => path.join(dir, `${stem}${n ? `-${n}` : ''}${path.extname(exe)}`));
-      for (const p of names) if (this.copies.get(p)?.source === exe && fs.existsSync(p) && (yield* this.sameAs(p, want)) && this.copies.has(p)) return p;
+      for (const p of names) if (this.copies.get(p)?.source === exe && (yield* this.exist([p])).size && (yield* this.sameAs(p, want)) && this.copies.has(p)) return p;
       // w6321: every taken name is an earlier run's copy or not its source's bytes, so all of them go in one pass (one
       // PowerShell call where Node cannot remove them, removeCopies); one still running is kept and its name skipped.
-      const taken = names.filter((p) => fs.existsSync(p) && !this.busy.has(p));
+      const there = yield* this.exist(names);
+      const taken = names.filter((p) => there.has(p) && !this.busy.has(p));
       for (const p of taken) {
         if (!(yield* this.sameAs(p, want))) this.say(`worker integrity: WARNING: the Low copy ${p} is not ${exe} (its bytes differ, or it cannot be read); made again (w5838)`);
         else this.say(`worker integrity: ${p} was made by an earlier daemon run; made again, never taken over (w5838)`);
@@ -1336,16 +1406,16 @@ export class LowCopies {
         this.keptSaid.add(p);
         this.say(`worker integrity: could not remove ${p} (${why}); its name is skipped (w6321)`);
       }
-      const copy = names.find((p) => !fs.existsSync(p) && !this.busy.has(p));
+      const copy = yield* this.freeName(names);
       if (!copy) {
         // w6085 (item 1 of the w5838 reviews): every name is held by a copy still running from an earlier daemon run.
         // Said loudly: at the daemon's start this turns the Low fence off and holds sandbox runs until the next start;
         // before a run (check) that run is held and the next one tries again. A name frees as its program exits.
-        const held = names.filter((p) => fs.existsSync(p) || this.busy.has(p)).map((p) => path.basename(p));
+        const left = yield* this.exist(names);
+        const held = names.filter((p) => left.has(p) || this.busy.has(p)).map((p) => path.basename(p));
         this.say(`worker integrity: WARNING: no free name for the Low copy of ${exe} in ${dir}: all ${COPY_SLOTS} names are taken by copies still running from earlier daemon runs (${held.join(', ')}); a name frees as its program exits, and nothing of it is run until then (w6085)`);
       }
       if (!copy) throw new Error(`no free name for it in ${dir}: ${COPY_SLOTS} copies of it could not be removed; the last said: ${[...kept.values()].pop() ?? 'nothing'} (w6321)`);
-      this.busy.add(copy);
       try {
         return yield* this.place(exe, copy, want, dir, before);
       } finally {
@@ -1357,11 +1427,29 @@ export class LowCopies {
     }
   }
 
+  /**
+   * The first of these names with no file and no other make on it, held in busy (the caller gives it back). w11807: held before
+   * the look, which another make may run beside, so no two makes take one name.
+   */
+  private *freeName(names: readonly string[]): Generator<Step, string | undefined, Ran> {
+    for (const p of names) {
+      if (this.busy.has(p)) continue;
+      this.busy.add(p);
+      let free = false;
+      try {
+        free = !(yield* this.exist([p])).size;
+      } finally {
+        if (!free) this.busy.delete(p);
+      }
+      if (free) return p;
+    }
+    return undefined;
+  }
+
   /** makeSteps' copy, lock and check of `exe` at the free name `copy` (held in busy meanwhile); throws why it could not. */
   private *place(exe: string, copy: string, want: string, dir: string, before: ReadonlyMap<string, unknown>): Generator<Step, string, Ran> {
     {
       const part = `${copy}.part`;
-      fs.rmSync(part, { force: true });
       yield { file: 'copy', path: exe, to: part };
       // w5904: the access list and the Low label in one call, while the `.part` is still Medium (no label: a Low worker
       // cannot open it for writing), and only then its name. icacls' two calls are the fallback, with a WARNING.
@@ -1376,7 +1464,7 @@ export class LowCopies {
         const why = /^err \d+/m.exec(ps.stdout)?.[0] || (ps.stderr || ps.stdout).trim().slice(-200) || 'no answer';
         this.say(`worker integrity: WARNING: could not lock the Low copy ${copy} in one call (${why}); labelled and made read-only in two, so a Low worker may write it in between (w5904)`);
       }
-      fs.renameSync(part, copy);
+      yield { file: 'rename', path: part, to: copy };
       let g: Ran | undefined;
       if (!locked) {
         let r = yield { cmd: 'icacls', args: [copy, '/setintegritylevel', 'low'] };
@@ -1409,10 +1497,12 @@ export class LowCopies {
    * tried again after the next copy is made; it is said once per daemon run, not at every make.
    */
   private *prune(dir: string, keep: string, before: ReadonlyMap<string, unknown>): Generator<Step, void, Ran> {
+    // Listed first: what other makes hold is asked after it, with no wait before the removals take their names (w11807).
+    const names = JSON.parse((yield { file: 'names', path: dir }).stdout) as string[];
     // This run's copies of other programs stay (each still its program's copy); its own older one of `keep`'s program goes.
     // w6479: so do the copies another make made or is making while this one waited (not in `before`, or busy).
     const current = new Set([...this.copies].filter(([p, c]) => p !== keep && (c.source !== this.copies.get(keep)?.source || before.get(p) !== c)).map(([p]) => p));
-    const old = fs.readdirSync(dir).filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter((p) => p !== keep && !current.has(p) && !this.busy.has(p));
+    const old = names.filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter((p) => p !== keep && !current.has(p) && !this.busy.has(p));
     for (const [p, why] of yield* this.removeCopies(old)) {
       if (this.keptSaid.has(p)) continue;
       this.keptSaid.add(p);
@@ -1424,27 +1514,16 @@ export class LowCopies {
    * w11175: the old copies in `tools/low` that prune would take, written over an hour ago: prune runs only when a copy is made,
    * so one in use then (LothLaptop: 986 MB) stayed until the next. None before this run has made its first copy.
    */
-  oldCopies(now = Date.now()): string[] {
+  async oldCopies(now = Date.now()): Promise<string[]> {
     if (!this.copies.size) return [];
-    const dir = lowToolsDir(this.root);
-    const settled = (p: string) => {
-      try {
-        const st = fs.lstatSync(p);
-        return st.isFile() && Math.max(st.mtimeMs, st.ctimeMs, st.birthtimeMs) < now - 3_600_000;
-      } catch {
-        return false;
-      }
-    };
-    try {
-      return fs.readdirSync(dir).filter((n) => LOW_COPY_NAME.test(n)).map((n) => path.join(dir, n)).filter((p) => !this.copies.has(p) && !this.busy.has(p) && settled(p));
-    } catch {
-      return [];
-    }
+    const old = await this.fileWorkAsync({ file: 'old', path: lowToolsDir(this.root), before: now - 3_600_000 });
+    return (JSON.parse(old.stdout) as string[]).filter((p) => !this.copies.has(p) && !this.busy.has(p));
   }
 
   /** w11175: tries the old copies again, off the event loop; Windows refuses one that still runs. Answers what went. */
   async retryOld(now = Date.now()): Promise<string[]> {
-    const old = this.oldCopies(now);
+    // Asked again after the wait: a copy made or tried meanwhile is not old.
+    const old = (await this.oldCopies(now)).filter((p) => !this.copies.has(p) && !this.busy.has(p));
     if (!old.length) return [];
     const kept = await this.driveAsync(this.removeCopies(old));
     return old.filter((p) => !kept.has(p));
@@ -1477,14 +1556,9 @@ export class LowCopies {
       } catch (e) {
         const err = e as NodeJS.ErrnoException;
         const why = err.code ?? err.message;
-        let file = false;
-        try {
-          file = fs.lstatSync(p).isFile();
-        } catch {
-          /* gone after all */
-        }
-        if (file && (err.code === 'EPERM' || err.code === 'EACCES')) retry.push({ p, why });
-        else if (fs.existsSync(p)) kept.set(p, `${why}: ${err.message}`.slice(0, 300));
+        const kind = (yield { file: 'kind', path: p }).stdout; // '' : gone after all
+        if (kind === 'file' && (err.code === 'EPERM' || err.code === 'EACCES')) retry.push({ p, why });
+        else if (kind) kept.set(p, `${why}: ${err.message}`.slice(0, 300));
         else this.copies.delete(p);
       }
     }
@@ -1504,8 +1578,9 @@ export class LowCopies {
         const m = /^(gone|kept|err) (\d+) ?(.*)$/.exec(l.trim());
         if (m) said.set(Number(m[2]), m[1] === 'err' ? m[3] : m[1]);
       }
+      const left = yield* this.exist(batch);
       batch.forEach((p, i) => {
-        if (!fs.existsSync(p)) {
+        if (!left.has(p)) {
           this.copies.delete(p);
           return;
         }
@@ -1558,19 +1633,24 @@ export class LowCopies {
    * w5838 review: everything in `tools/low` that is not named as a copy goes, with a WARNING each: a DLL planted beside the
    * copies while the folder was still Low (before this change) would be loaded by every copy run from it.
    */
-  private sweep(dir: string): void {
-    for (const n of fs.readdirSync(dir)) {
+  private *sweep(dir: string): Generator<Step, void, Ran> {
+    for (const n of JSON.parse((yield { file: 'names', path: dir }).stdout) as string[]) {
       if (LOW_COPY_NAME.test(n)) continue;
       const p = path.join(dir, n);
       // w8447: never a copy this run made or is making, whatever its name (a program not in LOW_COPY_BASES).
       if (this.copies.has(p) || this.busy.has(p)) continue;
       // w6479: a make still in flight's `.part` (makeAsync) is its copy being made, not a stray.
-      if (n.endsWith('.part') && this.busy.has(p.slice(0, -'.part'.length))) continue;
+      const of = n.endsWith('.part') ? p.slice(0, -'.part'.length) : p;
+      if (this.busy.has(of)) continue;
+      // w11807: held while it goes, so no make beside this one starts a copy whose `.part` this would remove.
+      const held = [...new Set([p, of])];
+      for (const h of held) this.busy.add(h);
       try {
-        removeEntry(p);
-        this.say(`worker integrity: WARNING: removed ${p}: it is not a copy the daemon made (planted while the folder was Low?) (w5838)`);
+        if ((yield { file: 'sweep', path: p }).stdout) this.say(`worker integrity: WARNING: removed ${p}: it is not a copy the daemon made (planted while the folder was Low?) (w5838)`);
       } catch (e) {
         this.say(`worker integrity: WARNING: ${p} is not a copy the daemon made and could not be removed: ${(e as Error).message} (w5838)`);
+      } finally {
+        for (const h of held) this.busy.delete(h);
       }
     }
   }
@@ -1614,9 +1694,10 @@ export class LowCopies {
     try {
       // w5838 re-review (w5877): every copy is hashed in full before every run (about 250 ms for claude, measured on
       // BEAST). Its stat is no proof: a worker that could write it can put its times back after a same-size rewrite.
-      if (this.folderOpen) this.sweep(path.dirname(copy));
-      const sourceSame = this.sources.get(c.source)?.key === statKey(c.source);
-      const key = note ? statKey(copy) : '';
+      if (this.folderOpen) yield* this.sweep(path.dirname(copy));
+      const sourceKey = (yield { file: 'key', path: c.source }).stdout;
+      const sourceSame = this.sources.get(c.source)?.key === sourceKey;
+      const key = note ? (yield { file: 'key', path: copy }).stdout : '';
       if (sourceSame && (yield { file: 'hash', path: copy }).stdout === (yield* this.sourceHash(c.source))) {
         if (note) this.checkedKey.set(copy, key);
         return copy;
@@ -1879,13 +1960,20 @@ export function labelScript(t: readonly LabelTarget[], stop?: { file: string; wa
  * pass (the new mode's) sets what it wants. `stopUnless` (the mode file and the mode wanted) stops a label run between its
  * Sets too (labelScript); the Set going at that moment runs to its end, as one Set walks a folder inside Windows.
  */
-export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (line: string) => void, o: { account?: string; systemDrive?: (p: string) => boolean; grant?: boolean; what?: string; still?: () => boolean; stopUnless?: { file: string; want: string; onStop?: () => void } } = {}): Promise<boolean> {
+export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: (line: string) => void, o: { account?: string; systemDrive?: (p: string) => boolean | Promise<boolean>; grant?: boolean; what?: string; still?: () => boolean | Promise<boolean>; stopUnless?: { file: string; want: string; onStop?: () => void } } = {}): Promise<boolean> {
   let stopped = false;
-  const still = () => !stopped && (o.still ?? (() => true))();
+  // A look at the mode that fails counts as no longer wanted: a closing step needs a plain yes.
+  const still = async () => {
+    try {
+      return !stopped && (await (o.still ?? (() => true))());
+    } catch {
+      return false;
+    }
+  };
   const sys = o.systemDrive ?? ((p: string) => onSystemDrive(p));
   const todo: LabelTarget[] = [];
   for (const x of t) {
-    if (sys(x.path)) {
+    if (await sys(x.path)) {
       say(`worker integrity: left ${x.path} without a read label: it is on the system drive, which the fence does not touch`);
       continue;
     }
@@ -1895,7 +1983,7 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
     todo.push(x);
   }
   if (!todo.length) return true;
-  if (!still()) {
+  if (!(await still())) {
     say(`worker integrity: read labels not set on ${todo.length} path(s): the read fence changed before the label run started (${o.what ?? "the daemon's folder, secrets and root.json"}); the next pass sets the new mode's`);
     return false;
   }
@@ -1931,12 +2019,12 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
     // w6120: once the mode changed, only the given-back paths (which open) are granted and set again, never a closed one.
     const retry: LabelTarget[] = [];
     for (const x of denied) {
-      if (!givenBack(x) && (stopped || (stopped = !still()))) continue;
+      if (!givenBack(x) && (stopped || (stopped = !(await still())))) continue;
       const g = await exec('icacls', [x.path, '/grant', `${account}:${x.sddl.includes('OICI') ? '(OI)(CI)' : ''}F`], { timeoutMs: 30 * 60_000 });
       if (g.code === 0) say(`worker integrity: gave ${account} Full on ${x.path}, which setting its label needs (WRITE_OWNER)`);
       retry.push(x);
     }
-    if (!stopped && !still()) stopped = true;
+    if (!stopped && !(await still())) stopped = true;
     const list = stopped ? retry.filter(givenBack) : retry;
     if (stopped) say(`worker integrity: the read fence changed: ${denied.length - list.length} closed path(s) refused for want of WRITE_OWNER get no grant or retry and stay without their label${list.length ? `; setting the ${list.length} given-back one(s) only` : ''}`);
     const again = list.length ? await runOnce(list) : new Map<number, string>();
@@ -1957,7 +2045,7 @@ export async function labelNoReadUp(t: readonly LabelTarget[], exec: Exec, say: 
 }
 
 /** One file as it is now, so one made anew at the same path is told apart; undefined when it is not there. */
-const fileMark = (p: string): string | undefined => {
+export const fileMark = (p: string): string | undefined => {
   try {
     const s = fs.statSync(p);
     return s.isFile() ? `${s.ino}:${s.birthtimeMs}` : undefined;
@@ -1982,9 +2070,15 @@ export async function labelMadeLater(t: readonly LabelTarget[], seen: Map<string
     const m = mark(x.path);
     if (m && seen.get(x.path) !== m && !sys(x.path)) fresh.push({ x, m });
   }
+  return labelFresh(fresh.map(({ x, m }) => ({ path: x.path, mark: m })), seen, exec, say, sys);
+}
+
+/** The labelling half of labelMadeLater, for files a look has found fresh and off the system drive (readLabelLook.ts readBackLook, w11807). */
+export async function labelFresh(fresh: readonly { path: string; mark: string }[], seen: Map<string, string>, exec: Exec, say: (line: string) => void, systemDrive: (p: string) => boolean = () => false): Promise<boolean> {
   if (!fresh.length) return true;
-  if (!(await labelNoReadUp(fresh.map((f) => f.x), exec, say, { systemDrive: sys, what: 'given-back files made after the label pass, w11582' }))) return false;
-  for (const { x, m } of fresh) seen.set(x.path, m);
+  const t = fresh.map((f) => ({ path: f.path, sddl: READ_BACK.file }));
+  if (!(await labelNoReadUp(t, exec, say, { systemDrive, what: 'given-back files made after the label pass, w11582' }))) return false;
+  for (const f of fresh) seen.set(f.path, f.mark);
   return true;
 }
 
