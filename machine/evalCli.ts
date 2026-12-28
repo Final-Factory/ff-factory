@@ -78,7 +78,14 @@ export async function evalMain(argv: string[], env: NodeJS.ProcessEnv = process.
     process.stderr.write(`${(e as Error).message}\n`);
     return 2;
   }
-  if (!rpcAvailable(env)) {
+  let asks: boolean;
+  try {
+    asks = rpcAvailable(env);
+  } catch (e) {
+    process.stderr.write(`ff-eval: ${(e as Error).message}\n`);
+    return 2;
+  }
+  if (!asks) {
     process.stderr.write('ff-eval: no daemon to ask (FF_DAEMON_RPC and FF_DAEMON_TOKEN are set only in an FF Factory agent\'s shell); in your own shell run the script with node\n');
     return 2;
   }

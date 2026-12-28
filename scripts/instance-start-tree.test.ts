@@ -11,6 +11,7 @@ import path from 'node:path';
 import { agentGitBash } from '../server/agentGit.ts';
 import { fencedPs } from '../server/testProcs.ts';
 import { parseWhoamiGroups } from '../server/elevation.ts';
+import { testChildEnv } from '../server/testChildEnv.ts';
 import { type Cell, endProcs, endStart, listProcs, lookOf, type Proc, raiseStart, samePathForm, startOf, type TreeDeps, words } from './instance/startTree.ts';
 
 // Which Git Bash runs here: instance-priority.test.ts (w6475).
@@ -115,7 +116,7 @@ const t = setInterval(async () => {
 
 async function startCell(c: ReturnType<typeof cell>) {
   const from = Date.now();
-  const p = spawn(bash, [fwd(path.join(c.dir, 'start-portal.sh'))], { stdio: 'ignore', windowsHide: true });
+  const p = spawn(bash, [fwd(path.join(c.dir, 'start-portal.sh'))], { env: testChildEnv(), stdio: 'ignore', windowsHide: true });
   started.push(p);
   await until(`${c.name} to load`, () => c.log().includes('loading'));
   const to = Date.now();
@@ -179,7 +180,7 @@ test('a portal whose shell is gone is found by its folder', { skip }, async () =
 
 test('ending a list with processes that already exited is no error, first, last or alone, and ends the live one', async () => {
   const idle = () => {
-    const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: testChildEnv(), stdio: 'ignore', windowsHide: true });
     started.push(p);
     return p;
   };

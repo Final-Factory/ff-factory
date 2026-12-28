@@ -8,6 +8,7 @@ import type { Proc } from '../machine/unity.ts';
 import { EXIT_NO_TIMED_RUNS, main } from '../machine/unitySlots.ts';
 import { UNITY_PEAK_GB, unityMemNeed } from '../shared/unityMemory.ts';
 import { tmpDir } from './testTmp.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w11443: refinements to w10901's Unity memory rule:
@@ -116,7 +117,7 @@ function fakeQueue(t: TestContext, body: string) {
   fs.writeFileSync(script, body);
   const ran = path.join(root, 'ran');
   const env = {
-    ...process.env,
+    ...testChildEnv(),
     FF_PYTHON: process.execPath,
     FF_SANDBOX_PATH: checkout,
     FF_WORKER_ROOT: root,
@@ -126,8 +127,6 @@ function fakeQueue(t: TestContext, body: string) {
     FF_UNITY_SLOT_HELD: '',
     FF_BENCH_TICKETS: '',
     FF_UNITY_SLOT_BENCH: '',
-    FF_DAEMON_RPC: '',
-    FF_DAEMON_TOKEN: '',
   };
   const cmd = [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(ran)}, process.env.FF_BENCH_TICKET || 'NONE')`];
   return { root, env, cmd, ran };

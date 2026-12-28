@@ -8,6 +8,7 @@ import { closedDetail } from '../machine/benchTurn.ts';
 import { BenchTicket, benchQueueDir, findBenchQueueScript } from '../machine/benchQueue.ts';
 import { BENCH_STATE_MAX_RUNNING, readBenchState } from '../machine/benchState.ts';
 import { benchGlance } from '../shared/benchGlance.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w1835 (lothsahn, 2026-10-23: "Please display on FF factory's webpage for the machine view whether each machine is in
@@ -267,7 +268,7 @@ test('w1835: against the real bench_queue.py, the mode follows the queue: Exclus
   const root = tmp(t);
   const lock = benchLockDir(root);
   const script = findBenchQueueScript([GAME])!;
-  const env: NodeJS.ProcessEnv = { ...process.env, BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' };
+  const env: NodeJS.ProcessEnv = testChildEnv({ BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' });
   delete env.FF_BENCH_TICKET;
   assert.equal(readBenchState(root)!.mode, 'free');
   const tickets: BenchTicket[] = [];

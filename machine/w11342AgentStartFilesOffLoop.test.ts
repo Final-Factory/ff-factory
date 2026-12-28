@@ -14,6 +14,7 @@ import { useSpawnThread } from '../server/spawnThread.ts';
 import { removeTmp } from '../server/testTmp.ts';
 import type { FromDaemon } from '../server/machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
+import { testChildEnv } from '../server/testChildEnv.ts';
 
 const SYNC_FS_CALLS = [
   'rmSync',
@@ -94,7 +95,7 @@ function makeSession(root: string, id: string, extra: Partial<HostDeps> = {}) {
   const out: FromDaemon[] = [];
   const logs: string[] = [];
   let changed = 0;
-  const env = { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: 'fake-token-w11342' };
+  const env = testChildEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'fake-token-w11342' }) as Record<string, string>;
   const lock = { FF_PLAYER_BROKER: '1' };
   const deps: HostDeps = {
     root,

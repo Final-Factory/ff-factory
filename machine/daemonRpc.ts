@@ -244,7 +244,26 @@ export class DaemonRpc {
 // ---------------------------------------------------------------- the client (unity-slot, and the game repo's scripts mirror it)
 
 /** Whether this process can ask the daemon (its agent gave it a token and the daemon's rpc.json). */
-export const rpcAvailable = (env: NodeJS.ProcessEnv = process.env) => !!(env[RPC_ENV] && env[TOKEN_ENV]);
+export function rpcAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!env[RPC_ENV] || !env[TOKEN_ENV]) return false;
+  refuseBareTestRun(env);
+  return true;
+}
+
+/**
+ * w11783: a test run without scripts/testEnv.ts still holds its worker's own daemon address and token, and what it starts
+ * files real requests with that daemon (a Unity slot on m3 stood for hours). node's test runner sets NODE_TEST_CONTEXT in
+ * every test file and so in what that starts; the guard sets FF_TEST_ENV_CLEAN once it has taken the address away, so an
+ * address seen after it is one a test made itself.
+ */
+export const bareTestRun = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  !!(env.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT) && !(env.FF_TEST_ENV_CLEAN || process.env.FF_TEST_ENV_CLEAN);
+
+/** Throws in such a run. A plain Error, never RpcUnavailable: "no daemon" makes unity-slot run its command with no slot. */
+function refuseBareTestRun(env: NodeJS.ProcessEnv): void {
+  if (bareTestRun(env))
+    throw new Error("a test run without scripts/testEnv.ts asks no FF Factory daemon (w11783): in ff-factory use `npm test`, or `node --import ./scripts/testEnv.ts --test <files>`; elsewhere clear FF_DAEMON_RPC and FF_DAEMON_TOKEN for the run");
+}
 
 export function readRpcInfo(env: NodeJS.ProcessEnv = process.env): RpcInfo | undefined {
   try {
@@ -259,6 +278,7 @@ export class RpcUnavailable extends Error {}
 
 /** One call. Throws RpcUnavailable when the daemon cannot be reached, RpcRefused (with its words) when it says no. */
 export async function rpcCall<T = Record<string, unknown>>(op: string, body: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = process.env, timeoutMs = 15_000): Promise<T> {
+  refuseBareTestRun(env);
   const info = readRpcInfo(env);
   if (!info) throw new RpcUnavailable(`no daemon rpc (${env[RPC_ENV] || `${RPC_ENV} unset`} missing or unreadable)`);
   const ctl = new AbortController();
@@ -293,6 +313,7 @@ export class RpcDropped extends RpcTimedOut {}
  * not answer in time or answered no JSON (it may have acted), RpcRefused when it says no.
  */
 export function rpcCallLong<T = Record<string, unknown>>(op: string, body: Record<string, unknown>, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<T> {
+  if (bareTestRun(env)) return Promise.resolve().then(() => refuseBareTestRun(env)) as Promise<never>;
   const info = readRpcInfo(env);
   if (!info) return Promise.reject(new RpcUnavailable(`no daemon rpc (${env[RPC_ENV] || `${RPC_ENV} unset`} missing or unreadable)`));
   const data = JSON.stringify(body);

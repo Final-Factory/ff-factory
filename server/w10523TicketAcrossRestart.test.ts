@@ -9,6 +9,7 @@ import { benchQueueDir, queueTickets, ticketNews } from '../machine/benchQueue.t
 import { benchLockDir } from '../machine/benchLock.ts';
 import { DaemonRpc, RPC_ENV, TOKEN_ENV, loadRpcKey, makeToken } from '../machine/daemonRpc.ts';
 import { UnitySlots, slotRpcHandlers } from '../machine/unitySlots.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w10523: LothDesktop, 2026-12-23. At 12:33Z a daemon update ended, with the daemon, the helpers that held six running jobs'
@@ -170,7 +171,7 @@ test('w10523: a daemon restart in the middle of a unity-slot run: the run keeps 
     return { proxy, stop };
   };
   const one = await daemon();
-  const env: NodeJS.ProcessEnv = { ...process.env, FF_WORKER_ROOT: m.root, FF_SESSION_ID: ME.session, FF_SANDBOX_ID: 'slot4', [RPC_ENV]: info, [TOKEN_ENV]: makeToken(key, ME) };
+  const env: NodeJS.ProcessEnv = testChildEnv({ FF_WORKER_ROOT: m.root, FF_SESSION_ID: ME.session, FF_SANDBOX_ID: 'slot4', [RPC_ENV]: info, [TOKEN_ENV]: makeToken(key, ME) });
   delete env.FF_BENCH_TICKET;
   delete env.FF_BENCH_TICKETS;
   const finish = path.join(m.root, 'finish');

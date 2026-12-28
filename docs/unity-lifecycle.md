@@ -305,6 +305,8 @@ session and priority it wrote. Now:
   `<root>/secrets/daemon-rpc.key` (owner-only, kept across restarts). The daemon's own children run under
   `daemon-<machine id>`. The session, the sandbox (so the holder) and the priority (`priorities.json`, by session) come
   from the token, never from the body; a call naming another session's request or ticket is refused (403).
+- A test run without `scripts/testEnv.ts` never reaches the daemon (w11783): under node's test runner
+  (`NODE_TEST_CONTEXT`) without the guard's mark, the client throws an error naming `npm test`, and the command that asked for a slot does not run.
 - **Slots**: `slots/status`, `slots/request`, `slots/touch`, `slots/look`, `slots/release` (`slotRpcHandlers` in
   `machine/unitySlots.ts`). The arbiter reads requests only from `<app_dir>/slot-queue`, where no worker writes (the
   fences' `LOCKED_CHILDREN`). `<root>/unity-slots` stays the workers' mailbox for the process broker, shell groups, the shims and the job files of a `unity-slot run --detach`

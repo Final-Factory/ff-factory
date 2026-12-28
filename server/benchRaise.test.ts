@@ -7,6 +7,7 @@ import { benchLockDir, pidAlive, readPassedMarks, writeBenchPriorities } from '.
 import { BenchTicket, benchQueueDir, findBenchQueueScript, queueTickets, rulesVersion, type QueueTicket } from '../machine/benchQueue.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, sandboxOfPath } from '../machine/benchRaise.ts';
 import type { BenchPriority } from '../shared/types.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w1962 (lothsahn: "a shared bench-queue ticket (an editor start, a build) must not wait for hours behind one exclusive
@@ -178,7 +179,7 @@ test('w4620: against the real bench_queue.py, the daemon marks nothing and raise
   const lock = benchLockDir(root);
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   const script = findBenchQueueScript([GAME])!;
-  const env: NodeJS.ProcessEnv = { ...process.env, BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' };
+  const env: NodeJS.ProcessEnv = testChildEnv({ BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' });
   for (const k of ['FF_BENCH_TICKET', 'FF_SANDBOX_ID', 'FF_SESSION_ID', 'FF_BENCH_SESSION']) delete env[k];
   const sessions: Record<string, BenchPriority> = { sU: { priority: 'urgent', requests: ['w1853'] }, sN: { priority: 'normal', requests: ['w1905'] } };
   writeBenchPriorities(root, sessions, new Date(), false);
@@ -221,7 +222,7 @@ test('w4620: against the real bench_queue.py, a normal build waits behind a late
   const lock = benchLockDir(root);
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   const script = findBenchQueueScript([GAME])!;
-  const env: NodeJS.ProcessEnv = { ...process.env, BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' };
+  const env: NodeJS.ProcessEnv = testChildEnv({ BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' });
   for (const k of ['FF_BENCH_TICKET', 'FF_SANDBOX_ID', 'FF_SESSION_ID', 'FF_BENCH_SESSION']) delete env[k];
   const sessions: Record<string, BenchPriority> = { sP: { priority: 'urgent', requests: ['w1782'] }, sX: { priority: 'urgent', requests: ['w1853'] }, sH: { priority: 'high', requests: ['w1789'] }, sN: { priority: 'normal', requests: ['w1905'] } };
   writeBenchPriorities(root, sessions, new Date(), false);

@@ -42,7 +42,7 @@ check (w925)
 ```bash
 npm test                  # node --test server/*.test.ts scripts/*.test.ts scripts/worker/*.test.ts machine/*.test.ts
 npm run test:coverage     # the same, with a coverage table (node's built-in coverage)
-node --test server/guard.test.ts    # one file
+node --import ./scripts/testEnv.ts --test server/guard.test.ts    # one file: never without the guard (w11783)
 ```
 
 Tests live next to the code as `*.test.ts` and use `node:test`. CI runs every test on Linux (`ci.yml`; PowerShell 7
@@ -53,6 +53,11 @@ test that needs Windows goes in that list, with its files in `windows.yml`'s pat
 fails a Windows-only test left out, and a covered file missing from the paths. Prefer a test Linux can run: pass the
 platform in, or run the script under pwsh. `server/agentSession.test.ts` shows how to test session behaviour without Claude: it swaps
 the Agent SDK's `query()` for the scripted fake in `e2e/fakeAgent.ts` (`setQueryForTesting`).
+
+A test that starts one of our programs (`unitySlots.ts`, `benchQueue.ts`, `evalCli.ts`, `agentHost.ts`) gives it
+`testChildEnv({ ... })` (`server/testChildEnv.ts`), never `{ ...process.env }`: it takes this computer's daemon out of the
+environment, and the program ends when the test run does, a stopped one included. A run without the guard is refused by
+the daemon's client (`machine/daemonRpc.ts`, `bareTestRun`), with an error naming `npm test` (w11783).
 
 The portal VM's shell tests (`deploy/vm/test/*.test.sh`, which `lint.sh` runs in CI) need bash, jq, GNU coreutils and
 flock. On a Windows worker, run them in WSL (`wsl.exe -d Ubuntu -- bash <script>`, with `MSYS_NO_PATHCONV=1` from Git

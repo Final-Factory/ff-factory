@@ -6,7 +6,7 @@
 // It never sends the token, only its fingerprint (the first 12 hex digits of its SHA-256, as the vault names tokens).
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { rpcAvailable, rpcCall } from './daemonRpc.ts';
+import { bareTestRun, rpcAvailable, rpcCall } from './daemonRpc.ts';
 import { classifyGh, isGhLane, outcomeOf, type GhCall, type GhLane, type GhOutcome } from '../shared/ghThrottle.ts';
 
 export const fingerprintOfToken = (token: string) => createHash('sha256').update(token).digest('hex').slice(0, 12);
@@ -82,12 +82,12 @@ export function slowWatch(args: readonly string[], c: GhCall): string[] {
 
 /**
  * Run one gh command (`exec` with its arguments) under the throttle. Free calls, a run without a daemon to ask, a token-less
- * run and FF_GH_THROTTLED (set for the calls this module makes itself) skip it.
+ * run, a test run without its guard (daemonRpc.ts bareTestRun) and FF_GH_THROTTLED (set for the calls this module makes itself) skip it.
  */
 export async function withGhThrottle(args: readonly string[], env: NodeJS.ProcessEnv, exec: (args: string[]) => Promise<GhExecResult>, d: ThrottleDeps): Promise<GhExecResult> {
   const c = classifyGh(args);
   const token = env.GH_TOKEN || env.GITHUB_TOKEN;
-  if (c.free || !token || env.FF_GH_THROTTLED || env.FF_GH_THROTTLE === 'off' || !rpcAvailable(env)) return exec([...args]);
+  if (c.free || !token || env.FF_GH_THROTTLED || env.FF_GH_THROTTLE === 'off' || bareTestRun(env) || !rpcAvailable(env)) return exec([...args]);
   const lane = workerLane(c, env);
   const argv = slowWatch(args, c);
   const fp = fingerprintOfToken(token);
