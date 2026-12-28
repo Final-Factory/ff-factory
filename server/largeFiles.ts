@@ -7,6 +7,8 @@
  * - Only the file goes. Its folder's tombstone (mediaRetention.ts) keeps its name and date, and the page shows those in its place.
  * - Nothing goes that cannot be judged: a source of uses that cannot be read, or another portal of the same split that has not said what
  *   it uses, keeps every file.
+ * - The main portal also lists which of its files could go early because the Final Factory portal has and keeps the same one (`Copies`).
+ *   Only listed: no batch reads it. Never the other way round, so no file can go in both because the other has it.
  * - One deleter at a time: a batch holds the portal's media lock (mediaLock.ts, w11651).
  */
 import { createHash } from 'node:crypto';
@@ -18,7 +20,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { playerAttachmentOf } from '../shared/attachments.ts';
 import { sourceSession, type AttachmentRecord, type AttachmentStore } from './attachments.ts';
-import { collectUses, IN_USE, LARGE_EXT, TranscriptScans, type UseNow, type Uses, type UseSources } from './inUse.ts';
+import { breathe, collectUses, IN_USE, LARGE_EXT, TranscriptScans, type UseNow, type Uses, type UseSources } from './inUse.ts';
 import { whileCleaning } from './whileCleaning.ts';
 import { topicRequest, writeTombstone } from './mediaRetention.ts';
 import type { RetentionSettings } from './retention.ts';
@@ -129,6 +131,22 @@ export interface PlaceList {
   undated: Tally;
 }
 
+/** Why a file both portals have stays here (docs/retention.md, "Files both portals have"). */
+export const STAYS = ['in use here', 'used here in the last days', 'whose it is not known', 'the copy goes soon or its use is not known', 'another name on this disk'] as const;
+
+/** The main portal's files the other portal has too, by content read in full on both sides, in the same place. Listed, never deleted by it. */
+export interface Copies {
+  /** Would go: the other portal keeps its copy, and nothing of this portal uses the file. Not those the days alone remove. */
+  go: Tally;
+  byPlace: Partial<Record<Place, Tally>>;
+  /** Of those, what is on this list as in use: only the other portal uses it. */
+  inUseThere: Tally;
+  stays: Partial<Record<(typeof STAYS)[number], Tally>>;
+  /** Not proven: the other portal has no file there, or another content. */
+  noCopy: Tally;
+  files: { place: Place; file: string; bytes: number; sha256: string }[];
+}
+
 export interface LargeFileList {
   at: string;
   days: number;
@@ -137,6 +155,8 @@ export interface LargeFileList {
   /** Why files are kept as unknown. */
   unread: string[];
   due: DueFile[];
+  /** The main portal only, once both have read all their files. */
+  copies?: Copies;
   freeBytes?: number;
 }
 
@@ -156,6 +176,13 @@ interface Said {
   contents?: string[];
   /** The main portal only: file (its place and path, an attachment's hash), content, own date. */
   dates?: [string, string, number][];
+  /**
+   * The project portal only: file and content as in `dates`, each read in full, that it keeps now, and until when by its own judgement
+   * (-1: in use). Never one it could delete.
+   */
+  keeps?: [string, string, number][];
+  /** When `keeps` was judged: the rest of the word may be newer. */
+  keepsAt?: number;
 }
 const HORIZON_DAYS = 120;
 /** How long a use that ended is remembered, and longer when the rule's days are. */
@@ -185,6 +212,10 @@ interface Memory {
   gone: Record<string, number>;
   /** Worker -> when this portal first found it in use, of this use: the other must have heard that since (Said.heard). */
   since?: Record<string, number>;
+  /** As `seen`, but only this portal's own uses (UseNow.here): the main portal's, for `Copies`. */
+  here?: Record<string, number>;
+  /** When `here` was last written: what `seen` got later (an older version ran, or the other had said nothing yet) counts as this portal's own. */
+  hereAt?: number;
   /** The memory was lost then: every use may have lasted until that day. */
   restarted?: number;
 }
@@ -208,6 +239,8 @@ export interface LargeFilesDeps {
   other?: string;
   /** In the portal the files were moved to: what the move dated (its copies did not keep the dates). */
   moved?: MovedFiles;
+  /** In the portal the files were moved from: when. */
+  splitAt?(): number | undefined;
   /** Free bytes of the data disk. */
   free?(): Promise<number | undefined>;
   log(line: string): void;
@@ -231,10 +264,13 @@ export class LargeFiles {
   private readonly dir: string;
   private readonly scans = new TranscriptScans();
   private memory?: Memory;
-  private said?: { at: number; said: Said; uses: Uses; contents?: Set<string>; dates?: Map<string, number> };
+  private said?: { at: number; said: Said; uses: Uses; contents?: Set<string>; dates?: Map<string, number>; keeps?: Map<string, number> };
   private mine?: Said;
   private hashes?: Record<string, { bytes: number; mtimeMs: number; sha: string }>;
   private contents?: string[];
+  private keeps?: Said['keeps'];
+  private keepsAt?: number;
+  private listedCopies = false;
   private busy: Promise<unknown> = Promise.resolve();
 
   constructor(d: LargeFilesDeps) {
@@ -267,9 +303,13 @@ export class LargeFiles {
     return this.alone(async () => {
       const now = this.now();
       const s = this.d.settings();
-      const { judge, unread } = await this.judging(now, SAID_LIST_MS);
+      const { judge, unread, here } = await this.judging(now, SAID_LIST_MS);
       const items = await this.items();
       const list = this.tally(items, judge, s, now, unread);
+      await this.keep(items, judge, s, now);
+      const copies = unread.length ? undefined : await this.copies(items, judge, here, s, now);
+      if (copies) list.copies = copies;
+      this.listedCopies = !!copies;
       // with the owners first found gone today
       await fileWrites.writeJson(this.memoryFile, this.memory);
       const free = await this.d.free?.().catch(() => undefined);
@@ -330,6 +370,94 @@ export class LargeFiles {
     }
     due.sort((a, b) => a.usedAt.localeCompare(b.usedAt) || a.file.localeCompare(b.file));
     return { at: new Date(now).toISOString(), days: s.days, delete: s.delete, places, unread, due };
+  }
+
+  // ---------------------------------------------------------------- files both portals have
+
+  /** This portal lists what it could leave to the other; the other never does. */
+  private get lends(): boolean {
+    return !!this.d.other && !this.d.moved;
+  }
+
+  /** The content of a file as it was read in full, not as its name says; undefined when it changed since or was not read. */
+  private contentOf(i: Item): string | undefined {
+    const h = this.hashes?.[i.file];
+    return h && h.bytes === i.bytes && h.mtimeMs === i.mtimeMs && (!i.ids || h.sha === path.basename(i.file)) ? `${h.bytes}:${h.sha}` : undefined;
+  }
+
+  /** Where the file is, the same in both portals: an attachment is in as many places as it has records. */
+  private placesOf(i: Item): string[] {
+    return i.ids?.map((id) => `attachments/${id}`) ?? [this.placeOf(i.file)];
+  }
+
+  /** For the main portal: each file here that stays, and until when. By this portal's own judgement, which no copy elsewhere changes. */
+  private async keep(items: Item[], judge: Judge, s: RetentionSettings, now: number): Promise<void> {
+    if (!this.d.moved || !this.hashes) return;
+    const out: NonNullable<Said['keeps']> = [];
+    for (const [n, i] of items.entries()) {
+      if (n % 500 === 499) await breathe();
+      const [content, days] = [this.contentOf(i), daysFor(i.place, s)];
+      const v = judge(i, days);
+      if (!content || (v.why !== 'in use' && v.why !== 'young')) continue;
+      for (const p of this.placesOf(i)) out.push([p, content, v.why === 'in use' ? -1 : v.at! + days * DAY]);
+    }
+    Object.assign(this, { keeps: out, keepsAt: now });
+  }
+
+  /** Whether a list can say now what it could not at the last one: both portals have read their files since. */
+  get owesCopies(): boolean {
+    return !this.listedCopies && this.canList(this.now()) && !this.said!.said.unread.length && !this.mine?.unread.length;
+  }
+
+  /** Both have read their files, and the other said lately what it keeps. */
+  private canList(now: number): boolean {
+    const at = this.said?.said.keepsAt;
+    return this.lends && !!this.hashes && !!this.said?.keeps && typeof at === 'number' && at <= now + HOUR && now - at <= SAID_LIST_MS;
+  }
+
+  private async copies(items: Item[], judge: Judge, here: Uses, s: RetentionSettings, now: number): Promise<Copies | undefined> {
+    const [keeps, theirs] = [this.said?.keeps, this.said?.uses];
+    if (!this.canList(now) || !keeps || !theirs) return undefined;
+    const out: Copies = { go: none(), byPlace: {}, inUseThere: none(), stays: {}, noCopy: none(), files: [] };
+    const split = this.d.splitAt?.();
+    for (const [n, i] of items.entries()) {
+      if (n % 500 === 499) await breathe();
+      const days = daysFor(i.place, s);
+      const v = judge(i, days);
+      if (v.why === 'due') continue;
+      const [content, places] = [this.contentOf(i), this.placesOf(i)];
+      const until = places.map((p) => (content ? keeps.get(`${p}\n${content}`) : undefined));
+      // In another place, or gone there, is no copy: a link would not find it.
+      if (!content || until.some((u) => u === undefined) || !until.length) {
+        add(out.noCopy, i.bytes);
+        continue;
+      }
+      let used = this.memory?.restarted ?? 0;
+      for (const t of i.tokens) used = Math.max(used, here.get(t) ?? 0);
+      // A name alone ("n:") says nothing of whose it is.
+      const ours = i.tokens.some((t) => /^[swrt]:/.test(t) && here.has(t));
+      const known = ours || i.tokens.some((t) => !t.startsWith('n:') && theirs.has(t));
+      // One that is this portal's own, or changed or was sent on here since the split, or that nothing says is the other's.
+      const own = Math.max(i.ownAt, i.mtimeMs);
+      const asOwn = ours || !(split !== undefined && Number.isFinite(split) && own <= split);
+      const recent = (at: number) => !(at <= now - days * DAY);
+      const why: (typeof STAYS)[number] | undefined =
+        used === IN_USE || i.held ? 'in use here'
+        : !known ? 'whose it is not known'
+        : recent(used) || (asOwn && recent(own)) ? 'used here in the last days'
+        : until.some((u) => u! <= now) ? 'the copy goes soon or its use is not known'
+        : i.nlink > 1 ? 'another name on this disk'
+        : undefined;
+      if (why) {
+        add((out.stays[why] ??= none()), i.bytes);
+        continue;
+      }
+      add(out.go, i.bytes);
+      add((out.byPlace[i.place] ??= none()), i.bytes);
+      if (v.why === 'in use') add(out.inUseThere, i.bytes);
+      out.files.push({ place: i.place, file: i.file, bytes: i.bytes, sha256: content.slice(content.indexOf(':') + 1) });
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------- a batch
@@ -512,11 +640,12 @@ export class LargeFiles {
   }
 
   /** `again` reads the uses once more into the same judge, and returns what could not be read. */
-  private async judging(now: number, saidMs: number): Promise<{ judge: Judge; unread: string[]; again: () => Promise<string[]> }> {
+  private async judging(now: number, saidMs: number): Promise<{ judge: Judge; unread: string[]; again: () => Promise<string[]>; here: Uses }> {
     if (this.d.other && !this.said) await this.loadSaid();
     const heard = this.said;
     const elsewhere = [...(heard?.uses ?? [])].filter(([t, end]) => end === IN_USE && t.startsWith('s:')).map(([t]) => t.slice(2));
-    const own = await collectUses({ ...this.d.uses, now: () => now }, this.scans, elsewhere);
+    const known = new Set(this.lends ? [...(heard?.uses.keys() ?? [])].filter((t) => t.startsWith('s:')).map((t) => t.slice(2)) : []);
+    const own = await collectUses({ ...this.d.uses, now: () => now }, this.scans, elsewhere, known, this.d.splitAt?.());
     const unread = [...own.unread];
     const m = await this.remember(own, now, unread);
     this.scans.keep(own.unfinished);
@@ -553,11 +682,13 @@ export class LargeFiles {
       const began = [...fresh.uses].filter(([t, end]) => end === IN_USE && t.startsWith('s:') && own.uses.get(t) !== IN_USE).map(([t]): [string, number] => [t, Infinity]);
       return other && this.said && !heardAll(this.said, began) ? [...fresh.unread, NOT_HEARD(other)] : fresh.unread;
     };
-    return { judge, unread, again };
+    const here: Uses = new Map(own.here);
+    for (const [t, at] of Object.entries(m.here ?? {})) if ((here.get(t) ?? 0) < at) here.set(t, at);
+    return { judge, unread, again, here };
   }
 
   /** The uses seen before, with today's: written before anything is judged by them. */
-  private async remember({ uses, finished }: UseNow, now: number, unread: string[]): Promise<Memory> {
+  private async remember({ uses, finished, here }: UseNow, now: number, unread: string[]): Promise<Memory> {
     const file = this.memoryFile;
     if (!this.memory) {
       try {
@@ -571,13 +702,24 @@ export class LargeFiles {
       }
     }
     const m = this.memory;
+    const seenBefore = this.lends && this.said ? Object.entries(m.seen) : [];
     for (const [t, end] of uses) if (end === IN_USE) m.seen[t] = now;
+    // Not before the other's first word: which workers it knows is not known.
+    if (this.lends && this.said) {
+      // Its first time: the finished workers' transcripts are read once more, for which of their uses are this portal's own.
+      const split = this.d.splitAt?.();
+      const from = m.hereAt ?? (Number.isFinite(split) ? split! : -Infinity);
+      if (!m.here) Object.assign(m, { here: {}, read: {} });
+      for (const [t, at] of seenBefore) if (at > from && at > (m.here![t] ?? 0) && !(t.startsWith('s:') && uses.get(t) === IN_USE && here.get(t) !== IN_USE)) m.here![t] = at;
+      m.hereAt = now;
+      for (const [t, end] of here) if (end === IN_USE) m.here![t] = now;
+    }
     const since = (m.since ??= {});
     for (const t of Object.keys(since)) if (uses.get(t) !== IN_USE) delete since[t];
     for (const [t, end] of uses) if (end === IN_USE && t.startsWith('s:')) since[t] ??= now;
     const days = this.d.settings().days;
-    await this.readFinished(m, finished, now - days * DAY, unread);
-    for (const [t, at] of Object.entries(m.seen)) if (now - at > Math.max(REMEMBER_DAYS, days + 30) * DAY) delete m.seen[t];
+    await this.readFinished(m, finished, here, now - days * DAY, unread);
+    for (const kept of [m.seen, m.here ?? {}]) for (const [t, at] of Object.entries(kept)) if (now - at > Math.max(REMEMBER_DAYS, days + 30) * DAY) delete kept[t];
     for (const t of Object.keys(m.gone)) if (uses.has(t)) delete m.gone[t];
     try {
       await fsp.mkdir(this.dir, { recursive: true });
@@ -592,15 +734,18 @@ export class LargeFiles {
    * A worker that finished before this portal first looked, or while it was down: what its conversation points at was in use until
    * then. Each is read once, slowly, and saved as it goes: a first run reads a month of them.
    */
-  private async readFinished(m: Memory, finished: UseNow['finished'], since: number, unread: string[]): Promise<void> {
+  private async readFinished(m: Memory, finished: UseNow['finished'], here: Uses, since: number, unread: string[]): Promise<void> {
     const read = (m.read ??= {});
     for (const id of Object.keys(read)) if (!((finished.get(id)?.end ?? 0) > since)) delete read[id];
     let unsaved = 0;
     for (const [id, { end, active }] of finished) {
-      if (end <= since || read[id] === active) continue;
+      // Read as the other portal's alone, it is read again once it is this one's too.
+      const as = here.has(`s:${id}`) ? active : `${active} theirs`;
+      if (end <= since || read[id] === as) continue;
       try {
-        for (const t of await this.scans.tokens(id, this.d.uses.transcript(id))) if ((m.seen[t] ?? 0) < end) m.seen[t] = end;
-        read[id] = active;
+        const into = m.here && here.has(`s:${id}`) ? [m.seen, m.here] : [m.seen];
+        for (const t of await this.scans.tokens(id, this.d.uses.transcript(id))) for (const kept of into) if ((kept[t] ?? 0) < end) kept[t] = end;
+        read[id] = as;
         this.scans.forget(id);
       } catch (e) {
         unread.push(`the transcript of ${id}: ${(e as Error).message}`);
@@ -611,7 +756,11 @@ export class LargeFiles {
 
   /** Reads what is in use now, for the other portal. */
   refresh(): Promise<void> {
-    return this.alone(async () => void (await this.judging(this.now(), SAID_LIST_MS)));
+    return this.alone(async () => {
+      const now = this.now();
+      const { judge } = await this.judging(now, SAID_LIST_MS);
+      if (this.d.moved && this.hashes) await this.keep(await this.items(), judge, this.d.settings(), now);
+    });
   }
 
   // ---------------------------------------------------------------- the other portal
@@ -619,7 +768,7 @@ export class LargeFiles {
   /** This portal's word for the other: what it uses, and the contents of its files. Undefined before its first list. */
   async word(): Promise<{ gz: string } | undefined> {
     if (!this.mine) return undefined;
-    const said: Said = { ...this.mine, ...(this.contents ? { contents: this.contents, ...(this.d.moved ? {} : { dates: this.dates() }) } : {}) };
+    const said: Said = { ...this.mine, ...(this.contents ? { contents: this.contents, ...(this.d.moved ? {} : { dates: this.dates() }) } : {}), ...(this.keeps ? { keeps: this.keeps, keepsAt: this.keepsAt } : {}) };
     return { gz: (await gzip(JSON.stringify(said))).toString('base64') };
   }
 
@@ -647,12 +796,14 @@ export class LargeFiles {
     }
     this.said = { at: Math.min(said.at, this.now()), said, uses, ...(Array.isArray(said.contents) ? { contents: new Set(said.contents) } : {}) };
     if (this.d.moved && Array.isArray(said.dates)) this.said.dates = new Map(said.dates.filter(([f, c, at]) => typeof f === 'string' && typeof c === 'string' && at > 0 && at <= this.now()).map(([f, c, at]) => [`${f}\n${c}`, at]));
+    if (this.lends && Array.isArray(said.keeps)) this.said.keeps = new Map(said.keeps.filter(([f, c, until]) => typeof f === 'string' && typeof c === 'string' && typeof until === 'number').map(([f, c, until]) => [`${f}\n${c}`, until === -1 ? IN_USE : until]));
     delete said.dates;
+    delete said.keeps;
   }
 
   /** The date of each file here, for the portal that has a copy with the move's date. */
   private dates(): NonNullable<Said['dates']> {
-    const out: NonNullable<Said['dates']> = Object.entries(this.hashes ?? {}).map(([file, h]) => [this.placeOf(file), `${h.bytes}:${h.sha}`, h.mtimeMs]);
+    const out: NonNullable<Said['dates']> = Object.entries(this.hashes ?? {}).map(([file, h]): [string, string, number] => [this.placeOf(file), `${h.bytes}:${h.sha}`, h.mtimeMs]).filter(([place]) => place);
     const used = new Map<string, [number, number]>();
     for (const r of this.d.attachments.all()) used.set(r.sha256, [r.size, Math.max(used.get(r.sha256)?.[1] ?? 0, lastUse(r))]);
     // By record: one that is gone here may have been used later than another of the same content.
@@ -665,7 +816,7 @@ export class LargeFiles {
 
   /** A file's place and path in it: the same in both halves of a split portal. */
   private placeOf(file: string): string {
-    for (const [name, root] of [['uploads', this.d.uploadsDir], ['review', this.d.reviewRoot], ['reports', this.d.reportsRoot]]) {
+    for (const [name, root] of [['uploads', this.d.uploadsDir], ['review', this.d.reviewRoot], ['reports', this.d.reportsRoot], ['voice', path.join(this.d.dataDir, 'voice-debug')]]) {
       const rel = path.relative(root, file);
       if (!rel.startsWith('..') && !path.isAbsolute(rel)) return `${name}/${rel}`;
     }
@@ -677,7 +828,7 @@ export class LargeFiles {
    * content, that one's date counts instead; any other keeps the move's, the later one. So does a file changed after the move, and an
    * attachment one of whose records was sent on, or made, since, was copied more than once, or is not in the other portal.
    */
-  private dateMoved(items: Item[]): void {
+  private async dateMoved(items: Item[]): Promise<void> {
     const moved = this.d.moved;
     if (!moved) return;
     const split = moved.splitAt();
@@ -695,7 +846,8 @@ export class LargeFiles {
       this.d.log(`large files: the record of what the move copied cannot be read, its attachments count from the move: ${(e as Error).message}`);
     }
     const records = new Map(this.d.attachments.all().map((r) => [r.id, r]));
-    for (const i of items) {
+    for (const [n, i] of items.entries()) {
+      if (n % 500 === 499) await breathe();
       const ofIt = i.ids?.map((id) => records.get(id));
       if (ofIt ? !ofIt.every((r) => r && Date.parse(r.lastUsedAt) && runs.get(r.id)?.has(r.lastUsedAt)) : !(split !== undefined && Number.isFinite(split) && i.mtimeMs <= split)) continue;
       i.moved = true;
@@ -742,10 +894,8 @@ export class LargeFiles {
         unsaved = 0;
       };
       for (const i of await this.items()) {
-        if (i.ids) {
-          out.push(`${i.bytes}:${path.basename(i.file)}`);
-          continue;
-        }
+        // An attachment is named after its content, but read too: a copy counts only as it is on the disk (contentOf).
+        if (i.ids) out.push(`${i.bytes}:${path.basename(i.file)}`);
         const h = had[i.file];
         try {
           if (h?.bytes === i.bytes && h.mtimeMs === i.mtimeMs) next[i.file] = h;
@@ -753,7 +903,7 @@ export class LargeFiles {
             next[i.file] = { bytes: i.bytes, mtimeMs: i.mtimeMs, sha: await hashSlowly(i.file, this.d.readRate ?? 8 * 1024 * 1024) };
             unsaved += i.bytes;
           }
-          out.push(`${i.bytes}:${next[i.file].sha}`);
+          if (!i.ids) out.push(`${i.bytes}:${next[i.file].sha}`);
         } catch {
           // gone meanwhile
         }
@@ -826,7 +976,7 @@ export class LargeFiles {
 
     const voice = path.join(this.d.dataDir, 'voice-debug');
     for (const name of await files(voice)) await see('voice recordings', voice, name, []);
-    this.dateMoved(out);
+    await this.dateMoved(out);
     return out;
   }
 }
@@ -897,6 +1047,12 @@ export function describeList(l: LargeFileList, s: RetentionSettings): string[] {
   out.push(`large files: comes due in each of the next ${WEEKS} weeks (the first with what is due already; own settings aside): ${weeks((p) => p.weeks)}`);
   if (all.some((p) => p.weeksWithoutCopies)) out.push(`large files: the same without files the other portal has too: ${weeks((p) => p.weeksWithoutCopies)}`);
   if (all.some((p) => p.alsoInOther)) out.push(`large files: the other portal has a copy of ${say(sum((p) => p.alsoInOther))} of these; ${say(sum((p) => p.copiesInUse))} of them are in use here`);
+  const c = l.copies;
+  if (c) {
+    const places = PLACES.filter((p) => c.byPlace[p]).map((p) => `${p} ${say(c.byPlace[p]!)}`);
+    const stays = STAYS.filter((w) => c.stays[w]).map((w) => `${w} ${say(c.stays[w]!)}`);
+    out.push(`large files: copies the other portal keeps too (list only, nothing deletes these): ${say(c.go)} could go here early${places.length ? ` (${places.join(', ')})` : ''}, ${say(c.inUseThere)} of them in use there only; stay although the other portal has them: ${stays.join(', ') || 'none'}; no proven copy in the same place ${say(c.noCopy)}`);
+  }
   const [dated, undated] = [sum((p) => p.dated), sum((p) => p.undated)];
   if (dated.files || undated.files) out.push(`large files: the move gave new dates to ${say(sum((p) => ({ files: p.dated.files + p.undated.files, bytes: p.dated.bytes + p.undated.bytes })))}: ${say(dated)} count from the date of the other portal's copy, ${say(undated)} from the move`);
   if (l.unread.length) out.push(`large files: nothing can go until this is known: ${l.unread.join('; ')}`);
@@ -929,7 +1085,7 @@ export function startLargeFiles(files: LargeFiles, o: { swap(): Promise<void>; s
       const due = !compared || !last || Date.now() - last.at > DAY - HOUR / 2 || last.days !== o.settings().days;
       await files.refresh();
       await o.swap();
-      if (due) await files.list();
+      if (due || files.owesCopies) await files.list();
       if (due && Date.now() - compared > DAY - HOUR / 2) {
         await files.compare();
         compared = Date.now();

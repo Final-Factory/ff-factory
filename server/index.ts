@@ -1662,6 +1662,7 @@ const largeFiles = new LargeFiles({
   settings: () => retentionSettings(cfg),
   ...(store.peer || splitAtNow() !== undefined ? { other: cfg.cellMode ? 'the main portal' : 'the Final Factory portal' } : {}),
   ...(peerSplit ? { moved: { splitAt: peerSplit.at, runs: () => readRuns(cfg.dataDir) } } : {}),
+  splitAt: splitAtNow,
   free: async () => (await volumeStat(cfg.dataDir))?.free,
   log: (line) => console.log(line),
 });
