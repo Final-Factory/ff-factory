@@ -394,14 +394,14 @@ test('w5639: <root>/steam (steamcmd\'s cached login, the upload config) is read-
   const { NO_READ_UP, noReadUpTargets } = await import('../machine/lowIntegrity.ts');
   const { daemonOnlyDirs } = await import('../machine/readFence.ts');
   assert.deepEqual([...DAEMON_ONLY_CHILDREN], ['steam', 'tmp-daemon']);
-  // macOS: in the deny block, absent from the allow block; steam-lobby-gate (the lobby gate's folder) is no subpath of it.
+  // macOS: in the deny block, absent from the allow block; steam-lobby-gate (the retired lobby gate's folder) is no subpath of it.
   const p = seatbeltProfile(F);
   const deny = p.slice(p.indexOf('(deny file-read-data'), p.indexOf('(allow file-read-data'));
   const allow = p.slice(p.indexOf('(allow file-read-data'));
   const sub = `(subpath ${JSON.stringify(path.posix.join(F.root, 'steam'))})`;
   assert.ok(deny.includes(sub), deny);
   assert.ok(!/steam/.test(allow), allow);
-  assert.ok(!deny.includes('steam-lobby-gate'), "the lobby gate's folder, which workers write, stays readable");
+  assert.ok(!deny.includes('steam-lobby-gate'), "the retired lobby gate's folder stays readable");
   assert.ok(seatbeltProfile({ ...F, readOff: true }).includes(sub), 'read-fence-off keeps the write deny');
   assert.ok(!/\(deny file-read-data/.test(seatbeltProfile({ ...F, readOff: true })), 'read-fence-off: no read rules, steam included (the recovery route)');
   // Linux: a --no-read, never a --read.
@@ -443,7 +443,7 @@ test('w5639: <root>/steam (steamcmd\'s cached login, the upload config) is read-
     assert.deepEqual(readFenceProbeTargets({ root: r, appDir: path.join(r, 'daemon'), secrets: [], allowBack: ['logs'], linux: false, owner }).closed, [path.join(r, 'steam'), ssh]);
     assert.deepEqual(readFenceProbeTargets({ root: r, appDir: path.join(r, 'daemon'), secrets: [], allowBack: ['logs'], linux: true, owner }).closed, [path.join(r, 'steam', 'config.json'), path.join(ssh, 'id_ed25519')]);
     if (process.platform === 'darwin' && fs.existsSync(SANDBOX_EXEC)) {
-      // Under the real profile: steam's folder and its config.json refused, the lobby gate's file open.
+      // Under the real profile: steam's folder and its config.json refused, the retired lobby gate's file open.
       const real = fs.realpathSync(r);
       const fence: WorkerFence = { ...F, root: real, home: os.homedir(), appDir: path.join(real, 'daemon') };
       const want = { closed: [path.join(real, 'steam'), path.join(real, 'steam', 'config.json')], open: [path.join(real, 'steam-lobby-gate', 'x.json'), path.join(real, 'daemon', 'logs')] };
