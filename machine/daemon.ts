@@ -119,6 +119,7 @@ import { closedCloneMode, closedCloneModeLine, passLine, putBackClones, sweepClo
 import { CloneLedger } from './cloneLedger.ts';
 import { OwnerRecord } from './ownerRecord.ts';
 import { RemovedWorkers } from './removedWorkers.ts';
+import { ciTemp } from './ciTempFolders.ts';
 import { ShutRounds, openShut, settleShut, shutHelper, unlockDoomed, type ShutFoldersDeps } from './shutFolders.ts';
 import { renameAway, type Unlock } from '../server/renameAway.ts';
 import { closedPackStore, closedTempPackMode, closedTempPackModeLine, packClosedTemp, packStore, type PackMemo } from './closedTempPack.ts';
@@ -5725,7 +5726,8 @@ export class Daemon {
   }
 
   private shutDeps(root: string): ShutFoldersDeps {
-    return { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked };
+    return { root, tempRoots: this.agentTempRoots(), guard: (dir) => neverDelete(dir, this.cleanupGuard()), helper: shutHelper(appDirOfConfig(this.cfg), log), log: (line) => log(`clean-up: ${line} (w11194)`), asked: this.shutAsked,
+      ci: ciTemp({ root, cleansRoot: this.cleansRoot(), mode: runnerFirstSettings(this.cfg).runnerTempMode, stale: staleOutputSettings(this.cleanupSettings.staleOutput).mode, bashTmp: this.bashTmp, guard: () => this.cleanupGuard(), procs: () => this.procs() }) };
   }
 
   /** The closed workers' temp folders opened whole for reading: once each, until the daemon restarts. */

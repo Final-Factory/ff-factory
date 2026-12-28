@@ -87,6 +87,8 @@ on:
       - 'machine/closedTempPack.ts'
       - 'server/w11194SaidDone.test.ts'
       - 'server/w11194ClosedWait.test.ts'
+      - 'server/w11194CiTemp.test.ts'
+      - 'machine/ciTempFolders.ts'
       - 'server/w11677Review.test.ts'
       - 'server/w11679ClosedTemp.test.ts'
       - 'server/w11679ClosedTempMore.test.ts'
