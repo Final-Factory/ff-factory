@@ -332,12 +332,20 @@ export class BenchTicket {
 
   /** What the helper says now. */
   state(): TicketState {
-    let line = '';
     try {
-      line = fs.readFileSync(this.status, 'utf8').trim().split(/\r?\n/)[0] ?? '';
+      return this.said(fs.readFileSync(this.status, 'utf8'));
     } catch {
-      // not written yet
+      return this.said(''); // not written yet
     }
+  }
+
+  /** w11807: `state` for the daemon's timers, read off the event loop. */
+  async stateLater(): Promise<TicketState> {
+    return this.said(await fs.promises.readFile(this.status, 'utf8').catch(() => ''));
+  }
+
+  private said(text: string): TicketState {
+    const line = text.trim().split(/\r?\n/)[0] ?? '';
     const g = /^granted (t\d{8})/.exec(line);
     if (g) return { kind: 'granted', ticket: g[1], line };
     if (/^(gave up|revoked|released)/.test(line)) return { kind: 'failed', line };

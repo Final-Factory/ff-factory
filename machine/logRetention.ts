@@ -88,6 +88,21 @@ export interface LogMaintenance {
 }
 
 /**
+ * Whether a live log here is big enough to roll (w11807): asked every few hours off the event loop, so the roll itself, which must run
+ * on it, is only gone into when there is one.
+ */
+export async function rollDue(dir: string, o: { platform?: NodeJS.Platform; rollBytes?: number } = {}): Promise<boolean> {
+  for (const base of rollable(o.platform ?? process.platform)) {
+    const st = await fs.promises.stat(path.join(dir, base)).catch(() => undefined);
+    if (st?.isFile() && st.size >= (o.rollBytes ?? LOG_RETENTION.rollBytes)) return true;
+  }
+  return false;
+}
+
+/** Windows' daemon.log and daemon.err.log are held by the running daemon's redirect (not O_APPEND): the supervisor rolls them. */
+const rollable = (platform: NodeJS.Platform) => LOG_BASES.filter((base) => platform !== 'win32' || base === 'supervisor.log');
+
+/**
  * One pass over a logs folder: adopt `.prev` files, roll big live files where safe, gzip all but each base's newest
  * archive, prune the oldest. Never throws; what failed is in `errors`. `only`: the daemon rolls on its own thread, where no line of
  * its own can come between the copy and the cut, and does the rest on the file-check thread (w11778).
@@ -114,9 +129,7 @@ export function maintainLogs(dir: string, o: { now?: Date; platform?: NodeJS.Pla
     });
   }
 
-  for (const base of o.only === 'rest' ? [] : LOG_BASES) {
-    // Windows' daemon.log and daemon.err.log are held by the running daemon's redirect (not O_APPEND): the supervisor rolls them.
-    if (platform === 'win32' && base !== 'supervisor.log') continue;
+  for (const base of o.only === 'rest' ? [] : rollable(platform)) {
     const live = path.join(dir, base);
     const st = safeStat(live);
     if (!st?.isFile() || st.size < r.rollBytes) continue;

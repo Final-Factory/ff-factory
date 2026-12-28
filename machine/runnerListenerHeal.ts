@@ -238,7 +238,7 @@ export interface RunnerListenerHealDeps {
   /** Whether the runner is scaled off by ci_runners. */
   scaledOff?(root: string): boolean;
   /** Whether a runner move is under way for this folder. */
-  moving?(root: string): boolean;
+  moving?(root: string): boolean | Promise<boolean>;
   /** Whether runnerEnv is already restarting/recovering this folder. */
   restarting?(root: string): boolean;
   /** Operations runner (ff-ops-runner): never restarted. */
@@ -377,7 +377,8 @@ export class RunnerListenerHeal {
       }
 
       // Skip held, scaled-off, moving, ops, or already restarting runners
-      if (this.d.held(r) || this.d.scaledOff?.(r.root) || this.d.moving?.(r.root) || this.d.restarting?.(r.root) || this.d.opsRunner(r.root)) {
+      const moving = await this.d.moving?.(r.root);
+      if (moving || this.d.held(r) || this.d.scaledOff?.(r.root) || this.d.restarting?.(r.root) || this.d.opsRunner(r.root)) {
         this.deadLooks.delete(r.name);
         this.stallLooks.delete(r.name);
         if (l) {

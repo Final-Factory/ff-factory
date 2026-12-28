@@ -342,9 +342,10 @@ export async function createTestMachine(o: TestMachineOptions = {}): Promise<Tes
       m.daemon = daemon;
       daemon.start();
       const names = pool.list().map((s) => s.id);
-      await until(`machine ${id} online with its sandboxes`, () => {
+      // Its first stats too: they follow the hello (w11807: read off the event loop), and before them no computer has room.
+      await until(`machine ${id} online with its sandboxes and stats`, () => {
         const rec = mm.list().find((x) => x.id === id);
-        return mm.isOnline(id) && !!rec?.info && names.every((n) => rec.sandboxes?.some((s) => s.id === n && s.status === 'ready'));
+        return mm.isOnline(id) && !!mm.statsOf(id) && !!rec?.info && names.every((n) => rec.sandboxes?.some((s) => s.id === n && s.status === 'ready'));
       });
     },
     async stop() {

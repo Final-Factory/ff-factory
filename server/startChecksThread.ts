@@ -1,17 +1,24 @@
 // The thread of startChecks.ts (w11127): the daemon's start-up steps that ask where a path really is, as they are.
+import { bridgeInfo, bridgeUpSince } from './unityHang.ts';
+import { workerNotes } from '../machine/sandboxWorkers.ts';
 import fs from 'node:fs';
 import { hostLookNow } from '../machine/hostLook.ts';
-import { probeTools } from '../machine/baseline.ts';
+import { installLook, probeTools } from '../machine/baseline.ts';
 import { saveGhAppTokens } from '../machine/ghApp.ts';
 import { quietOrphansOf } from '../machine/benchQuiet.ts';
 import { readActiveHook } from '../machine/benchRunners.ts';
 import { runnerAgentName, runnerFolders } from '../machine/ciRunnerScale.ts';
 import { readStartIn, startupEntryOf } from '../machine/runnerStart.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
-import { winHelperFlags, winHelperPrograms } from '../machine/helperBaseline.ts';
+import { toolDirsLook } from '../machine/projectTools.ts';
+import { unixHelpersNow, winHelperFlags, winHelperPrograms } from '../machine/helperBaseline.ts';
 import { insideRoot, readText } from '../machine/hookRefresh.ts';
 import { hashLoose, looseState } from '../machine/looseCopy.ts';
 import { lastUsed, sameFolder, trulyWithin, withoutGit, workerFolders } from '../machine/pausedClones.ts';
+import { loginLabelLook, readBackLook } from '../machine/readLabelLook.ts';
+import { readFenceMode } from '../machine/readFence.ts';
+import { nightsLook, statsReads } from '../machine/statsReads.ts';
+import { runnerLogs, suppressedUsageSample } from '../machine/usageHistory.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
 import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
@@ -24,6 +31,9 @@ import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
+import { mendShimModes } from '../machine/pathFence.ts';
+import { keptTicketOf } from '../machine/benchProxy.ts';
+import { goneSandboxes } from '../machine/goneSandboxes.ts';
 import { fenceThread } from './fenceGuard.ts';
 import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from './cleanup.ts';
 import { writeCheckoutPinFile } from './checkoutPin.ts';
@@ -49,6 +59,9 @@ const CHECKS = {
   leavingLook,
   asideStands,
   probeTools,
+  installLook,
+  toolDirsLook,
+  unixHelpersNow: (o: Parameters<typeof unixHelpersNow>[0], listens: boolean | undefined) => unixHelpersNow(o, listens),
   sameFolder,
   trulyWithin,
   workerFolders,
@@ -89,6 +102,20 @@ const CHECKS = {
   runnerFolders,
   runnerAgentName,
   exists: (file: string) => fs.existsSync(file),
+  loginLabelLook,
+  readBackLook,
+  mendShimModes,
+  keptTicketOf,
+  goneSandboxes,
+  // The status folders come with the ask: the daemon learns of them (addMcpStatusDir), this thread does not.
+  bridgeInfo: (project: string, dirs: string[]) => bridgeInfo(project, dirs),
+  bridgeUpSince: (project: string, since: number | undefined, dirs: string[]) => bridgeUpSince(project, since, dirs),
+  workerNotes: (dir: string) => workerNotes(dir),
+  statsReads,
+  nightsLook,
+  runnerLogs: (root: string) => runnerLogs(root),
+  suppressedUsageSample: (root: string | undefined, busy: boolean) => suppressedUsageSample(root, busy),
+  readFenceMode: (appDir: string) => readFenceMode(appDir),
   readStartIn,
   startupEntryOf,
   quietOrphansOf,

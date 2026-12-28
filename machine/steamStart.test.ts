@@ -68,8 +68,8 @@ function world(over: Partial<World> = {}) {
       return 999;
     },
     log: (l) => void logs.push(l),
-    read: () => undefined,
-    exists: (f) => w.installed && [EXE, `${w.steamPath}/steam.exe`].map((x) => x.toLowerCase().replace(/\//g, '\\')).includes(f.toLowerCase().replace(/\//g, '\\')),
+    read: async () => undefined,
+    exists: async (f) => w.installed && [EXE, `${w.steamPath}/steam.exe`].map((x) => x.toLowerCase().replace(/\//g, '\\')).includes(f.toLowerCase().replace(/\//g, '\\')),
     run: async (full, args) => {
       // Windows' own tools come by full path (steamStart.ts) or by name (steamClient.ts): both answer here.
       const cmd = ({ [REG]: 'reg', [TASKLIST]: 'tasklist' } as Record<string, string>)[full] ?? full;
@@ -118,6 +118,8 @@ test("w6727: the exe comes from Steam's own install record only, must be a steam
   // A SteamExe that names another program is never started: SteamPath\steam.exe is.
   assert.deepEqual(await resolveSteamExe(world({ steamExe: 'c:/windows/system32/cmd.exe' }).d), { exe: EXE });
   assert.match(JSON.stringify(await resolveSteamExe(world({ installed: false }).d)), /not installed/);
+  // The record outlived Steam's folder: no such exe is started (w11807: the look is a promise, awaited).
+  assert.match(JSON.stringify(await resolveSteamExe({ ...world().d, exists: async () => false })), /names no steam.exe that exists/);
   assert.match(JSON.stringify(await resolveSteamExe(world({ steamPath: 'relative/steam' }).d)), /names no steam.exe/);
 });
 

@@ -257,7 +257,7 @@ export interface RunnerEnvDeps {
   /** w8040: the GitHub runner name in the folder's .runner (runnerPlace.ts readRegistration); undefined when unreadable. */
   agentName?(root: string): string | undefined | Promise<string | undefined>;
   /** w8040: whether a runner move (runnerPlace.ts, runnerMove.ts) under way names this folder: revive() leaves it to the move. */
-  moving?(root: string): boolean;
+  moving?(root: string): boolean | Promise<boolean>;
   census(): Promise<RunnerCensus>;
   diag(root: string): string | undefined;
   paused(): Set<number>;
@@ -436,7 +436,7 @@ export class RunnerEnv {
       }
       if (s.restarting.some((e) => sameRoot(e.root, r.root, p))) { miss(); continue; }
       if (census.workers.some((w) => sameRoot(w.root, r.root, p))) { miss(); continue; }
-      if (this.d.held(r) || this.d.moving?.(r.root)) { miss(); continue; }
+      if (this.d.held(r) || (await this.d.moving?.(r.root)) || this.d.held(r)) { miss(); continue; }
       const name = await this.d.agentName?.(r.root);
       if (name && (await twinRuns(census.listeners, (l) => !sameRoot(l.root, r.root, p), name, (root) => this.d.agentName?.(root)))) {
         miss();

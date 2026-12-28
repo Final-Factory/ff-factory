@@ -791,12 +791,12 @@ test('w11175: old copies in use at the last make are tried again: never the curr
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(old, 'old claude');
     const later = Date.now() + 2 * 3_600_000;
-    assert.deepEqual(copies.oldCopies(later), [], 'no copy made yet: which are current is not known');
+    assert.deepEqual(await copies.oldCopies(later), [], 'no copy made yet: which are current is not known');
     const current = copies.make(node)!;
     fs.writeFileSync(old, 'old claude');
     fs.writeFileSync(planted, 'x');
-    assert.deepEqual(copies.oldCopies(), [], 'written within the hour');
-    assert.deepEqual(copies.oldCopies(later), [old]);
+    assert.deepEqual(await copies.oldCopies(), [], 'written within the hour');
+    assert.deepEqual(await copies.oldCopies(later), [old]);
     assert.deepEqual(await copies.retryOld(later), [old]);
     assert.deepEqual([old, current, planted].map((p) => fs.existsSync(p)), [false, true, true]);
   } finally {

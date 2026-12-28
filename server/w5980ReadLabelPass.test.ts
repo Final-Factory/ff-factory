@@ -670,8 +670,8 @@ test("w6120: the login watcher's tick waits for the label pass, queues once, and
     const { d, appDir, inTurn } = daemonIn(dir);
     const login = path.join(dir, ".credentials.json");
     fs.writeFileSync(login, "{}");
-    Object.defineProperty(d, "loginFiles", {
-      get: () => ({ closed: [login], left: [] }),
+    Object.defineProperty(d, "loginLook", {
+      get: () => ({ files: [login], platform: "linux" }),
     });
     Object.defineProperty(d, "labelSystemDrive", { get: () => () => false });
     const tick = (

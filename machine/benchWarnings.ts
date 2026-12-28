@@ -41,8 +41,8 @@ export async function checkoutState(cwd: string | undefined, git?: (args: string
 /** Each warning's checkout state, read once, in the background (the stats tick reports a warning until its turn ends). */
 const seen = new Map<string, { done: boolean; state?: CheckoutState }>();
 
-/** The warned holders in this machine's bench queue: granted, unrevoked, with a worker session and a `warned` deadline. */
-export function readBenchWarnings(root: string | undefined, alive: (pid: number) => boolean = pidAlive, state: (cwd: string | undefined) => Promise<CheckoutState> = checkoutState, tickets?: QueueTicket[]): BenchWarning[] {
+/** `limits`: each ticket's limit.json already read (machine/statsReads.ts), else read here. The warned holders in this machine's bench queue: granted, unrevoked, with a worker session and a `warned` deadline. */
+export function readBenchWarnings(root: string | undefined, alive: (pid: number) => boolean = pidAlive, state: (cwd: string | undefined) => Promise<CheckoutState> = checkoutState, tickets?: QueueTicket[], limits?: Record<string, string>): BenchWarning[] {
   if (!root) return [];
   const lock = benchLockDir(root);
   const out: BenchWarning[] = [];
@@ -50,7 +50,7 @@ export function readBenchWarnings(root: string | undefined, alive: (pid: number)
     if (!t.granted || t.revoked || !t.session) continue;
     let lim: { deadline?: number; warned?: number; why?: string; release?: string } | undefined;
     try {
-      lim = JSON.parse(fs.readFileSync(path.join(benchQueueDir(lock), t.ticket, 'limit.json'), 'utf8'));
+      lim = JSON.parse(limits ? (limits[t.ticket] ?? 'null') : fs.readFileSync(path.join(benchQueueDir(lock), t.ticket, 'limit.json'), 'utf8'));
     } catch {
       continue;
     }

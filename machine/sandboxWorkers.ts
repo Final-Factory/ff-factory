@@ -3,6 +3,7 @@ import path from 'node:path';
 import { dataFile, realGit, type GitRun } from './lightFolders.ts';
 import { within as pathIn } from '../server/cleanup.ts';
 import { offLoop } from '../server/fsChecks.ts';
+import { startCheck } from '../server/startChecks.ts';
 import { unknownWorkerWhy } from '../server/knownWorker.ts';
 
 /**
@@ -115,6 +116,16 @@ function readNote(dir: string, worker: string): Note | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** What `unknown` reads of a sandbox: the workers noted there, and those of them that left nothing but what a delete would lose. */
+export interface WorkerNotes {
+  noted?: string[];
+  clean: string[];
+}
+export function workerNotes(dir: string): WorkerNotes {
+  const noted = workersNoted(dir);
+  return { noted, clean: (noted ?? []).filter((w) => !!readNote(dir, w)?.clean) };
 }
 
 const isEmpty = (dir: string) => {
@@ -280,9 +291,12 @@ export class SandboxWorkers {
   unknown(id: string, gone = false, but?: string): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
-    const noted = workersNoted(p.path);
+    return this.unknownOf(id, workerNotes(p.path), gone, but);
+  }
+
+  private unknownOf(id: string, { noted, clean }: WorkerNotes, gone = false, but?: string): string | undefined {
     const all = noted ?? [...this.d.remembered(id).keys()];
-    const who = all.filter((w) => w !== but && (gone || !noted || !this.strange(w) || !readNote(p.path, w)?.clean));
+    const who = all.filter((w) => w !== but && (gone || !noted || !this.strange(w) || !clean.includes(w)));
     const strange = who.filter((w) => w !== UNRECORDED && this.strange(w)).sort();
     if (strange.length) return `worker ${strange.join(', ')}, which this computer's portal does not know`;
     return who.includes(UNRECORDED) || (!noted && !all.length) ? 'a worker nobody has a record of' : undefined;
@@ -385,7 +399,8 @@ export class SandboxWorkers {
     this.looking ??= (async () => {
       for (const p of this.d.places()) {
         if (p.light) continue;
-        const who = this.unknown(p.id);
+        // w11807: asked every 30 s for every sandbox, so its notes are read off the event loop.
+        const who = this.unknownOf(p.id, await startCheck('notes', 'workerNotes', p.path));
         const last = this.looks.get(p.id);
         if (who && !(last?.who === who && this.now() - last.at < LOOK_MS)) await this.check(p.id);
       }

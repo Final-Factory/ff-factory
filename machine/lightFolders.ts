@@ -2016,24 +2016,45 @@ export class LightFolders {
     return names && (this.deleting.has(id) || fs.existsSync(p));
   }
 
+  /** The names in the light folders' folder, read off the event loop (w11807: the sweep's timer); undefined: it cannot be read. */
+  private async namesLater(d: string): Promise<fs.Dirent[] | undefined> {
+    return fs.promises.readdir(d, { withFileTypes: true }).catch(() => undefined);
+  }
+
+  /** restoreLooked for a timer: nothing is looked at on the event loop unless a folder waits to be put back. */
+  async restoreLookedLater(): Promise<string[]> {
+    const d = this.dir();
+    if (!this.stuck.size && !(d && (await this.namesLater(d))?.some((n) => LOOKED_AT.test(n.name)))) return [];
+    return this.restoreLooked();
+  }
+
+  /** trash() off the event loop. */
+  async trashLater(): Promise<string[]> {
+    const d = this.dir();
+    return d ? this.trashOf(d, (await this.namesLater(d)) ?? []) : [];
+  }
+
   /** What is left of folders whose delete was cut short and is not going on now. */
   trash(): string[] {
     const d = this.dir();
-    const names = d ? (this.read(d) ?? []) : [];
-    return names.map((n) => n.name).filter((n) => TRASH.test(n) && ![...this.deleting.keys()].some((id) => n.startsWith(`.trash-${id}-`))).map((n) => path.join(d!, n));
+    return d ? this.trashOf(d, this.read(d) ?? []) : [];
+  }
+
+  private trashOf(d: string, names: { name: string }[]): string[] {
+    return names.map((n) => n.name).filter((n) => TRASH.test(n) && ![...this.deleting.keys()].some((id) => n.startsWith(`.trash-${id}-`))).map((n) => path.join(d, n));
   }
 
   /** Remove what a delete cut short left (trash): a folder gets such a name only once every check passed. */
   async emptyTrash(): Promise<string[]> {
     const gone: string[] = [];
-    for (const p of this.trash()) {
+    for (const p of await this.trashLater()) {
       try {
         this.o.check?.(p);
       } catch {
         continue; // a link leads out of its place: left alone
       }
       await removeTree(p).catch(() => undefined); // tried again at the next look
-      if (!fs.existsSync(p)) gone.push(p);
+      if (await fs.promises.access(p).then(() => false, () => true)) gone.push(p);
     }
     return gone;
   }

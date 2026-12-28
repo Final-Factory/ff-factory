@@ -14,6 +14,7 @@
 // therefore taken with `hold --keep`: the queue itself keeps a granted ticket while the process it follows runs (pid and
 // start), so nothing can be granted in the gap, daemon or no daemon. restore() then puts a new helper on the same ticket
 // (`hold --resume`): at the daemon's start, when a helper of its own exits, and when its job asks for its state.
+import { startCheck } from '../server/startChecks.ts';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -274,24 +275,8 @@ export class BenchProxy {
    * w10523: the granted ticket of a handle whose helper is gone, as the queue has it: `held` while the queue keeps it for its
    * owner, `revoked` with why. Undefined: it is no kept ticket, was asked back, or has left the queue.
    */
-  private keptTicket(r: BenchHandleRecord): { ticket: string; held: boolean; revoked?: string } | undefined {
-    const lock = this.d.lock();
-    const ticket = /^granted (t\d{8})/.exec(this.firstLine(this.status(r.handle)))?.[1];
-    if (!r.keep || !lock || !ticket || fs.existsSync(`${this.status(r.handle)}.release`)) return undefined;
-    const dir = path.join(benchQueueDir(lock), ticket);
-    const read = (f: string) => {
-      try {
-        return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Record<string, unknown>;
-      } catch {
-        return undefined;
-      }
-    };
-    if (read('info.json')?.keep === undefined) return undefined;
-    if (fs.existsSync(path.join(dir, 'revoked'))) {
-      const v = read('revoked');
-      return { ticket, held: false, revoked: `revoked ${ticket} at ${String(v?.at ?? '?')}: ${String(v?.why ?? 'its turn was ended')}` };
-    }
-    return { ticket, held: true };
+  private keptTicket(r: BenchHandleRecord): KeptTicket | undefined {
+    return keptTicketOf(this.status(r.handle), !!r.keep, this.d.lock());
   }
 
   /**
@@ -303,10 +288,12 @@ export class BenchProxy {
     if (this.restoring.has(handle)) return false;
     this.restoring.add(handle);
     try {
-      const first = this.read(handle);
+      const first = await this.readAsync(handle);
       if (!first || this.helperRuns(first)) return false;
-      const kept = this.keptTicket(first);
-      if (!kept?.held) return false;
+      // Off the event loop (w11807: every kept record, each minute). A release or a revoke since then is settled by the queue,
+      // which resumes no such ticket.
+      const kept = await startCheck('notes', 'keptTicketOf', this.status(handle), !!first.keep, this.d.lock());
+      if (!kept?.held || this.dropped.has(handle)) return false;
       const now = this.now();
       const k = first.keep!;
       if (k.triedAt !== undefined && now - k.triedAt < Math.min(RESTORE_RETRY_MS[0] * 2 ** (k.tries - 1), RESTORE_RETRY_MS[1])) return false;
@@ -351,14 +338,15 @@ export class BenchProxy {
     this.lastLook = look;
     let names: string[] = [];
     try {
-      names = fs.readdirSync(this.d.dir);
+      names = await fs.promises.readdir(this.d.dir);
     } catch {
       return 0;
     }
-    const recs = names.flatMap((n) => {
-      const r = /^h[0-9a-f]{16}\.json$/.test(n) ? this.read(n.slice(0, -5)) : undefined;
-      return r?.keep ? [r] : [];
-    });
+    const recs: BenchHandleRecord[] = [];
+    for (const n of names) {
+      const r = /^h[0-9a-f]{16}\.json$/.test(n) ? await this.readAsync(n.slice(0, -5)) : undefined;
+      if (r?.keep) recs.push(r);
+    }
     if (checkPids && this.d.startedAt) {
       const old = recs.filter((r) => this.helperRuns(r) && r.pidAt);
       const at = old.length ? await this.d.startedAt(old.map((r) => r.pid!)).catch(() => new Map<number, number>()) : new Map<number, number>();
@@ -396,7 +384,7 @@ export class BenchProxy {
       if (this.now() - Math.max(Date.parse(r.createdAt), this.since) < UNASKED_MS) continue;
       if (this.helperRuns(r)) due.push(r);
       // With no helper nobody would read the release: a kept ticket waits for restore()'s new one, any other has ended.
-      else if (!this.keptTicket(r)?.held) await this.unmark(h);
+      else if (!(await startCheck('notes', 'keptTicketOf', this.status(h), !!r.keep, this.d.lock()))?.held) await this.unmark(h);
     }
     if (!due.length) return;
     await new Promise((done) => setTimeout(done, this.d.unaskedGraceMs ?? UNASKED_GRACE_MS));
@@ -591,4 +579,37 @@ function spawnDetached(python: string, args: string[], o: { cwd?: string; env: N
   child.on('error', () => undefined);
   child.unref();
   return { pid: child.pid, onExit: (cb: (code: number | null) => void) => void child.on('exit', cb) };
+}
+
+export interface KeptTicket {
+  ticket: string;
+  held: boolean;
+  revoked?: string;
+}
+
+/** keptTicket's look at the disk: `status` is the handle's status file, `lock` the queue's. */
+export function keptTicketOf(status: string, keep: boolean, lock: string | undefined): KeptTicket | undefined {
+  if (!keep || !lock) return undefined;
+  let line = '';
+  try {
+    line = fs.readFileSync(status, 'utf8').trim().split(/\r?\n/)[0] ?? '';
+  } catch {
+    return undefined;
+  }
+  const ticket = /^granted (t\d{8})/.exec(line)?.[1];
+  if (!ticket || fs.existsSync(`${status}.release`)) return undefined;
+  const dir = path.join(benchQueueDir(lock), ticket);
+  const read = (f: string) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Record<string, unknown>;
+    } catch {
+      return undefined;
+    }
+  };
+  if (read('info.json')?.keep === undefined) return undefined;
+  if (fs.existsSync(path.join(dir, 'revoked'))) {
+    const v = read('revoked');
+    return { ticket, held: false, revoked: `revoked ${ticket} at ${String(v?.at ?? '?')}: ${String(v?.why ?? 'its turn was ended')}` };
+  }
+  return { ticket, held: true };
 }

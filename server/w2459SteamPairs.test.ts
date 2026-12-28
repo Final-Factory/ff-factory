@@ -106,8 +106,8 @@ const fake = (o: { platform: NodeJS.Platform; files?: Record<string, string>; re
     platform: o.platform,
     home: '/home/ben',
     now: () => new Date(AT),
-    exists: (f) => Object.keys(o.files ?? {}).some((k) => k === norm(f) || k.startsWith(`${norm(f)}/`)),
-    read: (f) => o.files?.[norm(f)],
+    exists: async (f) => Object.keys(o.files ?? {}).some((k) => k === norm(f) || k.startsWith(`${norm(f)}/`)),
+    read: async (f) => o.files?.[norm(f)],
     run: async (cmd, args) => {
       ran.push([cmd, ...args].join(' '));
       if (cmd === 'reg') {

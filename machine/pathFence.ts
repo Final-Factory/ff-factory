@@ -20,6 +20,7 @@
 //
 // tools/node is not part of it off Windows: no agent runs it there (server/agentNode.ts agentNodePathDir is Windows only;
 // server/lowIntegrity.test.ts pins that).
+import { startCheck } from '../server/startChecks.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -322,6 +323,28 @@ export function readyShimDir(dir: string): void {
  * w6074 E: then, while the daemon runs, the modes it wrote there are put back on every change seen in the folder (a
  * chmod is one) and every `everyMs`, the folder's included; logged once per name an hour. Returns a stop.
  */
+export function mendShimModes(dir: string, want: Map<string, number>): string[] {
+  const fixed: string[] = [];
+  try {
+    // w6080 G: <root>/tools-medium as well: a chmod 000 there takes the shims from every agent.
+    for (const f of [path.dirname(dir), dir]) {
+      const d = lstat(f);
+      if (d?.isDirectory() && (d.mode & 0o7777) !== 0o755 && ownFolderMode(f, 0o755)) fixed.push(f);
+    }
+    for (const [n, m] of want) {
+      const p = path.join(dir, n);
+      const st = lstat(p);
+      if (!st?.isFile() || (st.mode & 0o7777) === m) continue;
+      fs.chmodSync(p, m);
+      fixed.push(p);
+    }
+  } catch (e) {
+    fixed.push(`${dir} (not mended: ${(e as NodeJS.ErrnoException).code ?? (e as Error).name})`);
+  }
+  return fixed;
+}
+
+/** The guard: mendShimModes on the start-check thread (w11807), one at a time; a change seen meanwhile is mended after it. */
 export function guardShimModes(dir: string, o: { log: (l: string) => void; everyMs?: number; now?: () => number }): ShimModeGuard {
   const now = o.now ?? Date.now;
   const want = new Map<string, number>();
@@ -341,24 +364,28 @@ export function guardShimModes(dir: string, o: { log: (l: string) => void; every
   };
   learnModes();
   const said = new Map<string, number>();
+  let mending = false;
+  let again = false;
+  let stopped = false;
   const mend = () => {
-    const fixed: string[] = [];
-    try {
-      // w6080 G: <root>/tools-medium as well: a chmod 000 there takes the shims from every agent.
-      for (const f of [path.dirname(dir), dir]) {
-        const d = lstat(f);
-        if (d?.isDirectory() && (d.mode & 0o7777) !== 0o755 && ownFolderMode(f, 0o755)) fixed.push(f);
-      }
-      for (const [n, m] of want) {
-        const p = path.join(dir, n);
-        const st = lstat(p);
-        if (!st?.isFile() || (st.mode & 0o7777) === m) continue;
-        fs.chmodSync(p, m);
-        fixed.push(p);
-      }
-    } catch (e) {
-      fixed.push(`${dir} (not mended: ${(e as NodeJS.ErrnoException).code ?? (e as Error).name})`);
+    if (mending || stopped) {
+      again = mending;
+      return;
     }
+    mending = true;
+    void startCheck('soon', 'mendShimModes', dir, new Map(want))
+      .catch((e: Error) => [`${dir} (not mended: ${e.message})`])
+      .then((fixed) => {
+        mending = false;
+        if (stopped) return;
+        say(fixed);
+        if (again) {
+          again = false;
+          mend();
+        }
+      });
+  };
+  const say = (fixed: string[]) => {
     const t = now();
     const fresh = fixed.filter((f) => (said.get(f) ?? -Infinity) <= t - 3600_000);
     for (const f of fresh) said.set(f, t);
@@ -388,6 +415,7 @@ export function guardShimModes(dir: string, o: { log: (l: string) => void; every
   const timer = setInterval(mend, o.everyMs ?? 60_000);
   timer.unref?.();
   const stop = () => {
+    stopped = true;
     clearInterval(timer);
     for (const w of ws.values()) w.close();
     ws.clear();
@@ -398,6 +426,7 @@ export function guardShimModes(dir: string, o: { log: (l: string) => void; every
     learn: () => {
       learnModes();
       watch();
+      if (mending) again = true; // that mend has the modes from before
     },
   });
 }

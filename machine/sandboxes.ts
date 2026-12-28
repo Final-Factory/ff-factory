@@ -2,6 +2,9 @@
 // clone, each on its own branch in the configured sandbox root, with its own Library (seeded warm) and at most one
 // Unity editor. The portal keeps the labels and agents; this keeps the folders, git and the editors, and reports every
 // change as a snapshot. State survives daemon restarts in <app_dir>/sandboxes.json.
+import { startCheck } from '../server/startChecks.ts';
+import { mcpStatusDirs } from '../server/unityHang.ts';
+import { isGone, isThere, nonEmpty } from './goneSandboxes.ts';
 import { slotCacheEnv, type SharedLockSetting } from './slotCaches.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +16,6 @@ import type { CheckoutPinMode } from '../server/checkoutPin.ts';
 import { recordForeign, SAVE_SKIPS, saveWork, someFiles, type SaveLayout, type SaveResult } from '../server/saveWork.ts';
 import { readGitStatus } from '../server/gitStatus.ts';
 import { diskLevel } from '../server/hostHealth.ts';
-import { bridgeUpSince } from '../server/unityHang.ts';
 import { sandboxGameDataEnv } from './gameData.ts';
 import { ensureOwnDir } from './ownDir.ts';
 import { TEST_HISTORY_DIR_VARIABLE, testHistoryEnv } from './testHistorySpool.ts';
@@ -29,7 +31,7 @@ import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
 import { lfsUnlinkWords, unlinkLfsObjects } from './lfsUnlink.ts';
-import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
+import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isSlotRepoLater, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
 import { lowFenceWanted, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
@@ -149,7 +151,7 @@ export interface PoolDeps {
    * The Unity MCP bridge of a project: up once it has a port and, given `since`, a status file written at or after it (the
    * editor that runs now, not one before it: server/unityHang.ts bridgeUpSince, w1829).
    */
-  bridgeUp(project: string, since?: number): boolean;
+  bridgeUp(project: string, since?: number): boolean | Promise<boolean>;
   gitStatus(dir: string): Promise<GitStatus | undefined>;
   now(): number;
   /** Below-normal priority for an editor (pool setting belowNormal: a game the user plays on this computer wins). */
@@ -355,20 +357,6 @@ export function hasLibrary(dir: string): boolean {
 
 const hasLibraryFiles = (dir: string) => nonEmpty(dir);
 
-function nonEmpty(dir: string): boolean {
-  try {
-    return fs.readdirSync(dir).length > 0;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * A sandbox folder that is missing, empty (remakeGone, w1915), or holds no .git: an agent placed there makes its folder at its
- * start and may write its own files (an Inbox) before the remake (w1918). provision refuses one holding a checkout's files.
- */
-const isGone = (dir: string) => !nonEmpty(dir) || !fs.existsSync(path.join(dir, '.git'));
-
 /** Whether two paths name the same folder: case-insensitive with either slash on Windows. Exported for tests. */
 export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
   const P = platform === 'win32' ? path.win32 : path.posix;
@@ -519,7 +507,7 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
       const unity = new MacUnity(sb.path, shared, undefined, platform, where, { logFile, fence: fence && (() => fence(sb.id)), env: () => editorLaunchEnv(env, fs, (line) => log(`sandbox ${sb.id}: ${line}`)), gitPackages });
       return { unity, watch: new MacUnityWatch(unity, report, { log }) };
     },
-    bridgeUp: (project, since) => bridgeUpSince(project, since),
+    bridgeUp: (project, since) => startCheck('notes', 'bridgeUpSince', project, since, mcpStatusDirs()),
     gitStatus: readGitStatus,
     now: () => Date.now(),
     lowerPriority,
@@ -1222,12 +1210,18 @@ export class SandboxPool {
    * nothing remade it); git makes a worktree in an empty folder. A remake a daemon restart cut off is made again in the next run
    * (Rec.remaking), from the worktree it had added.
    */
-  private remakeGone() {
+  private async remakeGone() {
+    // Off the event loop (w11807); only when one looks gone is it looked at again here, right before it is made again.
+    const at = this.settings?.root;
+    const ready = [...this.recs.values()].filter((r) => r.status === 'ready' && !this.busy.has(r.id) && !this.remade.has(r.id));
+    if (!at || !ready.length) return;
+    const gone = await startCheck('notes', 'goneSandboxes', at, this.o.repoPath, ready.map((r) => r.path));
+    if (!gone.length && !ready.some((r) => r.remaking)) return;
     const s = this.settings;
     if (!s || !fs.existsSync(s.root)) return;
     if (!fs.existsSync(path.join(this.o.repoPath, 'HEAD')) && !fs.existsSync(path.join(this.o.repoPath, '.git'))) return;
-    for (const r of this.recs.values()) {
-      if (r.status !== 'ready' || this.busy.has(r.id) || this.remade.has(r.id) || (!isGone(r.path) && !r.remaking)) continue;
+    for (const r of [...gone.map((i) => ready[i]), ...ready.filter((x, i) => x.remaking && !gone.includes(i))]) {
+      if (this.recs.get(r.id) !== r || r.status !== 'ready' || this.busy.has(r.id) || this.remade.has(r.id) || (!isGone(r.path) && !r.remaking)) continue;
       if (!deletable(r.path, r.id, s.root, this.o.repoPath) || linkedProblem(r.path, s.root)) continue;
       this.remade.add(r.id);
       const live = this.o.liveAgents?.(r.id) ?? 0;
@@ -2282,14 +2276,17 @@ export class SandboxPool {
       const l = this.lfsSwept.get(id);
       return !l || (!l.clean && now - l.at >= LFS_SWEEP_RETRY_MS);
     };
-    const todo = [...this.recs.values()].filter((r) => r.status === 'ready' && due(r.id) && isSlotRepo(r.path));
+    const todo = [...this.recs.values()].filter((r) => r.status === 'ready' && due(r.id));
     if (!todo.length) return;
     this.lfsSweeping = true;
     void (async () => {
-      for (const r of todo) await this.unlinkLfs(r);
-    })().finally(() => {
-      this.lfsSweeping = false;
-    });
+      // Not a slot repo (yet): it holds no links, and is asked again at a later look.
+      for (const r of todo) if (await isSlotRepoLater(r.path)) await this.unlinkLfs(r);
+    })()
+      .catch((e: Error) => this.o.log?.(`sandboxes: the LFS look failed: ${e.message}; tried again at a later look`))
+      .finally(() => {
+        this.lfsSweeping = false;
+      });
   }
 
   /**
@@ -2341,13 +2338,13 @@ export class SandboxPool {
     this.ticking = true;
     // w7744 (w7748's review): first and on its own, so a step below that throws never skips or starves the store's fetch.
     try {
-      this.fetchStore();
+      await this.fetchStore();
     } catch (e) {
       this.o.onEvent({ text: `main clone: the store fetch could not start: ${(e as Error).message}` });
     }
     try {
       await this.look();
-      this.remakeGone();
+      await this.remakeGone();
       this.trimReleased();
       await this.reseedIdle();
       await this.convertIdle();
@@ -2363,9 +2360,9 @@ export class SandboxPool {
    * w7744: start the main clone's fetch of origin when it is due (every storeFetchMs); it runs on behind the tick, under the
    * main clone's lock, and warns when it fails. Only a machine with a sandbox pool and a main clone on disk.
    */
-  private fetchStore() {
+  private async fetchStore() {
     const every = this.o.storeFetchMs ?? 0;
-    if (!(every > 0) || !this.settings || this.storeFetcher?.due() === false || !fs.existsSync(this.o.repoPath)) return;
+    if (!(every > 0) || !this.settings || this.storeFetcher?.due() === false || !(await isThere(this.o.repoPath))) return;
     this.storeFetcher ??= new StoreFetcher({
       git: (args, opts) => this.d.git(args, opts),
       net: () => this.storeNet(),
@@ -2398,7 +2395,10 @@ export class SandboxPool {
       if (r.status !== 'ready') continue;
       const ed = this.editorFor(r);
       const pid = ed.unity.editors(procs)[0]?.pid;
-      const prev = this.unityState.get(r.id) ?? { state: 'stopped' as const };
+      const was = this.unityState.get(r.id);
+      const prev = was ?? { state: 'stopped' as const };
+      // w11807: a stop, a start or a removal during one of this look's waits made its process list old: the next look sees it.
+      const moved = () => this.recs.get(r.id) !== r || r.status !== 'ready' || this.unityState.get(r.id) !== was;
       // w1829: the bridge counts only once this editor's own bridge wrote its status (bridgeUpSince); a port file left by
       // an earlier editor marked a booting editor running 12 s into its 199 s first import, beside a timed run.
       let bs = pid ? this.bridgeSince.get(r.id) : undefined;
@@ -2409,7 +2409,8 @@ export class SandboxPool {
         this.bridgeSince.set(r.id, bs);
       }
       if (!pid) this.bridgeSince.delete(r.id);
-      const up = !!pid && this.d.bridgeUp(r.path, bs?.since);
+      const up = !!pid && (await this.d.bridgeUp(r.path, bs?.since));
+      if (moved()) continue;
       // w1860 (lothsahn, 2026-10-23: "running editors and game players hold a shared ticket while they run"): an editor's
       // shared ticket is held for as long as it runs, no longer only while it boots (w1615), and goes once it is gone (a
       // boot gets 2 minutes to show its process).
@@ -2422,9 +2423,14 @@ export class SandboxPool {
       // (adopted, started by hand, or the queue was not reachable at its start) takes a new one; the editor runs on
       // meanwhile, and the w1829 turn closes it if a timed run is granted first.
       if (pid && !this.queuedBoots.has(r.id) && this.o.bootTicket) {
+        const seen = this.bootTickets.get(r.id);
+        const said = seen && (await (seen.ticket.stateLater?.() ?? seen.ticket.state()));
+        if (moved()) continue;
         const cur = this.bootTickets.get(r.id);
-        if (cur && cur.ticket.state().kind === 'failed') {
-          this.o.log?.(`sandbox ${r.id}: its running editor's bench ticket ended (${cur.ticket.state().line}); it takes a new one (w1860)`);
+        if (cur !== seen || this.queuedBoots.has(r.id)) {
+          // A boot, a stop or a release changed its ticket meanwhile: the next look sees it.
+        } else if (cur && said?.kind === 'failed') {
+          this.o.log?.(`sandbox ${r.id}: its running editor's bench ticket ended (${said.line}); it takes a new one (w1860)`);
           cur.ticket.release();
           this.bootTickets.delete(r.id);
           this.ticketRetryAt.set(r.id, now + EDITOR_TICKET_RETRY_MS);
@@ -2483,7 +2489,7 @@ export class SandboxPool {
   }
 
   private async diskGuard(s: SandboxPoolSettings): Promise<boolean> {
-    const free = await this.d.freeBytes(fs.existsSync(s.root) ? s.root : path.dirname(s.root));
+    const free = await this.d.freeBytes((await isThere(s.root)) ? s.root : path.dirname(s.root));
     const was = this.disk.level;
     const level = diskLevel(free === undefined ? undefined : free / GB, was, { warnFreeGB: s.diskWarnGB, criticalFreeGB: s.diskCriticalGB, hysteresisGB: 5 });
     // w10898: against the figure last told, not the last look's: a build that wrote under 1 GB between two looks was never told,

@@ -484,7 +484,7 @@ export interface RunnerStartDeps {
   io: StartIo;
   log(text: string): void;
   /** daemon.json runnerStart, read at every look. */
-  mode(): StartMode;
+  mode(): StartMode | Promise<StartMode>;
 }
 
 /** Writes the standard start file, says once per change what each runner's logon start runs, and (enforce) points it there. */
@@ -525,7 +525,7 @@ export class RunnerStart {
 
   private async step() {
     const { platform } = this.d;
-    const mode = this.d.mode();
+    const mode = await this.d.mode();
     if (mode === 'off') return;
     const host = await this.d.host();
     if (!host) return;

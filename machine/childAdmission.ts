@@ -424,16 +424,21 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
 /** The channel file a parent wrote into its child's secrets folder, or undefined. */
 export function readChannel(file: string): AdmissionChannel | undefined {
   try {
-    const c = JSON.parse(fs.readFileSync(file, 'utf8')) as AdmissionChannel;
-    return typeof c.url === 'string' && typeof c.token === 'string' ? c : undefined;
+    return channelOf(fs.readFileSync(file, 'utf8'));
   } catch {
     return undefined;
   }
 }
 
+function channelOf(text: string): AdmissionChannel | undefined {
+  const c = JSON.parse(text) as AdmissionChannel;
+  return typeof c.url === 'string' && typeof c.token === 'string' ? c : undefined;
+}
+
 /** One call to the parent's channel; its JSON answer. */
 async function call(file: string, what: '/admit' | '/report', body: unknown, timeoutMs: number): Promise<ChildReportReply & { why?: string }> {
-  const c = readChannel(file);
+  // Off the event loop (w11807): a child reports every 15 s. No channel refuses, as readChannel's undefined does.
+  const c = await fs.promises.readFile(file, 'utf8').then(channelOf).catch(() => undefined);
   if (!c) throw new Error(`no admission channel in ${file}`);
   const r = await fetch(`${c.url}${what}`, {
     method: 'POST',

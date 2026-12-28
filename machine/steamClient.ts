@@ -21,8 +21,8 @@ export const READ_EVERY_MS = 2 * 60_000;
 export interface SteamClientDeps {
   run: (cmd: string, args: string[], opts?: RunOptions) => Promise<RunResult>;
   /** A file's text, or undefined when it is missing or unreadable. */
-  read: (file: string) => string | undefined;
-  exists: (file: string) => boolean;
+  read: (file: string) => Promise<string | undefined>;
+  exists: (file: string) => Promise<boolean>;
   platform: NodeJS.Platform;
   home: string;
   now: () => Date;
@@ -30,14 +30,9 @@ export interface SteamClientDeps {
 
 export const realSteamDeps = (): SteamClientDeps => ({
   run,
-  read: (file) => {
-    try {
-      return fs.readFileSync(file, 'utf8');
-    } catch {
-      return undefined;
-    }
-  },
-  exists: (file) => fs.existsSync(file),
+  // w11807: read every few minutes by a timer, so never on the event loop.
+  read: (file) => fs.promises.readFile(file, 'utf8').catch(() => undefined),
+  exists: (file) => fs.promises.access(file).then(() => true, () => false),
   platform: process.platform,
   home: os.homedir(),
   now: () => new Date(),
@@ -107,7 +102,7 @@ export async function readSteamClient(d: SteamClientDeps): Promise<SteamClient> 
     if (d.platform === 'win32') {
       const base = await d.run('reg', ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'], RUN);
       root = base.code === 0 ? regValue(base.stdout, 'SteamPath') : undefined;
-      if (!root || !d.exists(path.join(root, 'steam.exe'))) return { checkedAt, installed: false, running: false };
+      if (!root || !(await d.exists(path.join(root, 'steam.exe')))) return { checkedAt, installed: false, running: false };
       const act = await d.run('reg', ['query', 'HKCU\\Software\\Valve\\Steam\\ActiveProcess'], RUN);
       accountId = act.code === 0 ? dword(regValue(act.stdout, 'ActiveUser')) : undefined;
       const activePid = act.code === 0 ? dword(regValue(act.stdout, 'pid')) : undefined;
@@ -118,10 +113,15 @@ export async function readSteamClient(d: SteamClientDeps): Promise<SteamClient> 
         running = false;
       }
     } else {
-      const place = unixSteamPlaces(d.platform, d.home).find((p) => d.exists(path.join(p.root, 'config')) || d.exists(p.registry));
+      let place: ReturnType<typeof unixSteamPlaces>[number] | undefined;
+      for (const p of unixSteamPlaces(d.platform, d.home))
+        if ((await d.exists(path.join(p.root, 'config'))) || (await d.exists(p.registry))) {
+          place = p;
+          break;
+        }
       if (!place) return { checkedAt, installed: false, running: false };
       root = place.root;
-      const reg = d.read(place.registry);
+      const reg = await d.read(place.registry);
       const active = reg ? vdfGet(parseVdf(reg), 'Registry', 'HKCU', 'Software', 'Valve', 'Steam', 'ActiveProcess') : undefined;
       accountId = dword(String(vdfGet(active, 'ActiveUser') ?? ''));
       const activePid = dword(String(vdfGet(active, 'pid') ?? ''));
@@ -135,11 +135,11 @@ export async function readSteamClient(d: SteamClientDeps): Promise<SteamClient> 
     }
     const base: SteamClient = { checkedAt, installed: true, running };
     if (!running || !accountId) return base;
-    const users = d.read(path.join(root, 'config', 'loginusers.vdf'));
+    const users = await d.read(path.join(root, 'config', 'loginusers.vdf'));
     // w2461: signed in is not connected; its connection log's tail says whether it is (the file grows to megabytes).
-    const log = d.read(path.join(root, 'logs', 'connection_log.txt'));
+    const log = await d.read(path.join(root, 'logs', 'connection_log.txt'));
     // w4638: and its login log's tail whether another sign-in kicked it off and it waits for a person.
-    const login = d.read(path.join(root, 'logs', 'steamui_login.txt'));
+    const login = await d.read(path.join(root, 'logs', 'steamui_login.txt'));
     const notConnected = log ? steamConnection(log.slice(-64_000), login ? { login: login.slice(-16_000) } : {}) : undefined;
     return { ...base, accountId, ...(users ? loginUserOf(users, accountId) : {}), ...(notConnected ? { notConnected } : {}) };
   } catch (e) {

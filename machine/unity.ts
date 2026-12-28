@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
+import { startCheck } from '../server/startChecks.ts';
+import { DEFAULT_HANG, bridgeInfo, bridgePing, bridgeUpSince, mcpStatusDirs, editorVerdict, restartAllowed, type HangThresholds } from '../server/unityHang.ts';
 import { closeWindow, decide, decideClose, describeDialog, findClosable, findDialogs, listWindows, mainWindow, parsePsJson, pressButton, sceneFilesUnchanged, type Dialog } from '../server/watchdog.ts';
 import { ensureBurstPrefOn, realBurstPrefDeps } from './burstPref.ts';
 import { editorStatusDir } from './editorHome.ts';
@@ -1251,12 +1252,15 @@ function realDepsMac(): UnityDeps {
 
 // ---------------------------------------------------------------- the watch: hangs and crashes, restarted
 
+/** Read off the event loop (w11807: the watch looks every few seconds), or at once, as a test gives it. */
+type Maybe<T> = T | Promise<T>;
+
 export interface WatchDeps {
   /** Size and last-write time of the editor log, or undefined when there is none. */
-  logStat(): { size: number; mtimeMs: number } | undefined;
+  logStat(): Maybe<{ size: number; mtimeMs: number } | undefined>;
   /** The last few KB of the editor log (crash evidence after the editor is gone). */
-  logTail(): string;
-  bridge(): { port?: number; reloading?: boolean };
+  logTail(): Maybe<string>;
+  bridge(): Maybe<{ port?: number; reloading?: boolean }>;
   ping(port: number, timeoutMs?: number): Promise<boolean>;
   now(): number;
   /** The main display is asleep (pmset displaysleepnow, the lid, the screensaver's sleep): App Nap then throttles everything. */
@@ -1284,7 +1288,7 @@ export interface WatchDeps {
   /** Show macOS's own Accessibility prompt on the Mac's screen. */
   axPrompt?(): Promise<void>;
   /** The end of the editor log, at most maxBytes (the Safe Mode prompt check reads back to the start of the boot's refresh). */
-  logRead?(maxBytes: number): string;
+  logRead?(maxBytes: number): Maybe<string>;
 }
 
 /** What Unity writes to its log when it crashes (macOS: signals and the native crash reporter; Windows: its stack trace dump). */
@@ -1395,32 +1399,24 @@ export class MacUnityWatch {
     // Linux takes the Mac's calls, which find no dialogs off a Mac: there is no dialog watch on Linux yet.
     const mac = u.platform !== 'win32';
     this.d = {
-      logStat: () => {
-        try {
-          const s = fs.statSync(log);
-          return { size: s.size, mtimeMs: s.mtimeMs };
-        } catch {
-          return undefined;
-        }
-      },
+      logStat: () => fs.promises.stat(log).then((s) => ({ size: s.size, mtimeMs: s.mtimeMs }), () => undefined),
       logTail: () => this.d.logRead!(16 * 1024),
-      logRead: (maxBytes) => {
+      logRead: async (maxBytes) => {
+        let fd: fs.promises.FileHandle | undefined;
         try {
-          const fd = fs.openSync(log, 'r');
-          try {
-            const size = fs.fstatSync(fd).size;
-            const n = Math.min(size, maxBytes);
-            const buf = Buffer.alloc(n);
-            fs.readSync(fd, buf, 0, n, size - n);
-            return buf.toString('utf8');
-          } finally {
-            fs.closeSync(fd);
-          }
+          fd = await fs.promises.open(log, 'r');
+          const { size } = await fd.stat();
+          const n = Math.min(size, maxBytes);
+          const buf = Buffer.alloc(n);
+          await fd.read(buf, 0, n, size - n);
+          return buf.toString('utf8');
         } catch {
           return '';
+        } finally {
+          await fd?.close().catch(() => {});
         }
       },
-      bridge: () => bridgeInfo(u.repo),
+      bridge: () => startCheck('notes', 'bridgeInfo', u.repo, mcpStatusDirs()),
       ping: (port, timeoutMs) => bridgePing(port, timeoutMs),
       now: () => Date.now(),
       displayAsleep: async () => {
@@ -1454,6 +1450,11 @@ export class MacUnityWatch {
     this.expectedPid = this.pid;
   }
 
+  /** Whether this editor was told to quit, asked again after a look's waits (w11807). */
+  private toldToQuit(): boolean {
+    return this.pid === this.expectedPid && this.d.now() < this.expectedUntil;
+  }
+
   /** One look. Returns what it did (for tests); never throws. */
   async tick(): Promise<'ok' | 'restarted' | 'gave-up' | 'closed' | 'skipped'> {
     if (this.busy) return 'skipped';
@@ -1472,7 +1473,7 @@ export class MacUnityWatch {
     const now = this.d.now();
     const procs = await this.u.procsNow();
     const eds = this.u.editors(procs);
-    const st = this.d.logStat();
+    const st = await this.d.logStat();
     if (st && st.size !== this.logSize) {
       if (this.logSize >= 0 || !this.logGrewAt) this.logGrewAt = st.mtimeMs;
       this.logSize = st.size;
@@ -1483,8 +1484,9 @@ export class MacUnityWatch {
       this.bridgeUp = false;
       this.bridgeFailingSince = undefined;
       if (!had || now < this.expectedUntil) return 'ok';
-      const evidence = this.u.reporters(procs).length ? 'its crash reporter is open' : CRASH_MARKERS.test(this.d.logTail()) ? 'its log ends in a crash' : '';
+      const evidence = this.u.reporters(procs).length ? 'its crash reporter is open' : CRASH_MARKERS.test(await this.d.logTail()) ? 'its log ends in a crash' : '';
       if (!evidence) return 'ok'; // quit by someone: leave it closed
+      if (this.d.now() < this.expectedUntil) return 'ok'; // stopped while its log was read (w11807)
       return this.restart(`the editor crashed (${evidence})`, now);
     }
     const pid = eds[0].pid;
@@ -1507,11 +1509,12 @@ export class MacUnityWatch {
       this.dialogRestart = undefined;
       return this.restart(`the editor keeps showing a dialog: ${why}`, now);
     }
-    if (!this.bridgeUp && now - this.logGrewAt >= SAFE_MODE_STALL_MS && this.d.logTail().includes('AssetDatabase: script compilation time:')) {
-      const errors = safeModePromptErrors(this.d.logRead ? this.d.logRead(16 * 1024 * 1024) : this.d.logTail());
+    if (!this.bridgeUp && now - this.logGrewAt >= SAFE_MODE_STALL_MS && (await this.d.logTail()).includes('AssetDatabase: script compilation time:')) {
+      const errors = safeModePromptErrors(await (this.d.logRead ? this.d.logRead(16 * 1024 * 1024) : this.d.logTail()));
+      if (this.toldToQuit()) return 'ok';
       if (errors) return this.closeAtSafeMode(errors, now);
     }
-    const b = this.d.bridge();
+    const b = await this.d.bridge();
     // A quick ping first; when it fails, one long one (60 s): a throttled or idle editor gets to it, a frozen
     // one does not. With the display asleep a silent bridge proves nothing (App Nap), so its clock restarts.
     let ok = b.port ? await this.d.ping(b.port) : false;
@@ -1538,7 +1541,7 @@ export class MacUnityWatch {
       now,
       this.opts.hang,
     );
-    if (v.kind === 'ok') return 'ok';
+    if (v.kind === 'ok' || this.toldToQuit()) return 'ok';
     return this.restart(`the editor ${v.kind === 'crashed' ? 'crashed' : 'hung'}: ${v.why}`, now);
   }
 
