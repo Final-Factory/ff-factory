@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,8 @@ import { ShellGroupTracker, readShellGroups, shellGroupsDir, type KnownSessionHo
 import { realDeps as realUnityDeps, type Proc, type UnityPlatform } from '../machine/unity.ts';
 import { playerText, unitySlotsLine } from '../shared/fleet.ts';
 import { tmpDir } from './testTmp.ts';
+import { fencedPs } from './testProcs.ts';
+import { execRefused } from '../machine/procsBroker.ts';
 
 /**
  * What a stopped worker left running (w1196, w1197; machine/leftovers.ts). The kill cases are biscuit's of 2026-10-13: pid
@@ -614,17 +616,8 @@ test('readLeases: every slot\'s lease files, the session player_slots.py writes 
 
 const platform: UnityPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
 
-// Under the worker fence (w5397) the setuid ps cannot run: the tests that read this machine's processes with it skip,
-// and server/procsBroker.test.ts covers the fenced path.
-const PS_REFUSED = process.platform === 'darwin' && (() => {
-  try {
-    execFileSync('ps', ['-p', String(process.pid), '-o', 'pid='], { stdio: 'ignore' });
-    return false;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM' && 'ps is refused here (the worker fence)';
-  }
-})();
-test('readEnvs on this machine finds the session of a process started with it, and none in one started without', { skip: PS_REFUSED }, async () => {
+test('readEnvs on this machine finds the session of a process started with it, and none in one started without', async (t) => {
+  fencedPs(t);
   const sleeper = (extra: Record<string, string>) => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { env: { ...process.env, FF_SESSION_ID: '', FF_MACHINE_ID: '', FF_WORKER_ROOT: '', ...extra }, stdio: 'ignore' });
   const a = sleeper({ FF_SESSION_ID: 'w1196abc', FF_SANDBOX_ID: 'slot9', FF_MACHINE_ID: 'testbox', FF_WORKER_ROOT: '/srv/ffw-test' });
   const b = sleeper({});
@@ -653,14 +646,80 @@ test('w5768: the Windows environment script names a live process whose block it 
   assert.doesNotMatch(winEnvScript([1234]), /unread/);
 });
 
+// The macOS job of worker-update.yml runs this file with the real ps; behind the worker fence the stand-in alone is checked.
+test('w11768: on a Mac the stand-in for ps (server/fencedPs.py) prints what ps does, of the test\'s own processes only', { skip: platform !== 'darwin' && 'macOS only' }, async (t) => {
+  const marker = `w11768-${process.pid}-orphan`;
+  const from = Date.now();
+  const code = 'setTimeout(() => {}, 60000)';
+  const child = spawn(process.execPath, ['-e', code, 'a b\n\tc é'], { env: { ...process.env, FF_SESSION_ID: 'w11768' }, detached: true, stdio: 'ignore' });
+  const parent = spawn(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(code)}], { env: { ...process.env, MARK: ${JSON.stringify(marker)} }, detached: true, stdio: 'ignore' }); console.log(c.pid); c.unref();`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let said = '';
+  parent.stdout.on('data', (b) => (said += b));
+  await new Promise((r) => parent.on('close', r));
+  const orphan = Number(said);
+  t.after(() => [child.pid!, orphan].forEach((pid) => process.kill(pid, 'SIGKILL')));
+  await new Promise((r) => setTimeout(r, 1000));
+
+  const run = (file: string, args: string[]) => {
+    const r = spawnSync(file, args, { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 64 * 1024 * 1024 });
+    if (r.error) throw r.error;
+    return r.stdout.split('\n').filter(Boolean);
+  };
+  const standIn = (args: string[], mark = '') => run('python3', ['-I', path.join(import.meta.dirname, 'fencedPs.py'), String(process.pid), mark, ...args]);
+  const real = (args: string[]) => run('ps', args);
+  let fenced = false;
+  try {
+    real(['-p', '1', '-o', 'pid=']);
+  } catch (e) {
+    assert.ok(execRefused(e), String(e));
+    fenced = true;
+  }
+
+  const row = (lines: string[]) => {
+    assert.equal(lines.length, 1, lines.join('\n'));
+    const [, pid, ppid, pgid, stat, start, rss, args] = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w{3} \w{3} [ \d]\d [\d:]{8} \d{4})\s+(\d+)\s+(.*?)\s*$/.exec(lines[0]!) ?? assert.fail(lines[0]);
+    return { ids: [pid, ppid, pgid].map(Number), stat: stat!, start: start!, rss: Number(rss), args: args! };
+  };
+  const columns = ['-ww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=,rss=,args=', '-p', String(child.pid)];
+  const got = row(standIn(columns));
+  assert.deepEqual(got.ids, [child.pid, process.pid, child.pid]);
+  assert.match(got.stat, /^[RS][<N]?s$/);
+  assert.ok(Math.abs(Date.parse(got.start) - from) < 5000, got.start);
+  assert.ok(got.rss > 5_000 && got.rss < 1_000_000, `${got.rss} KiB`);
+  assert.equal(got.args, `${process.execPath} -e ${code} a b\\012\\011c M-CM-)`);
+  if (!fenced) {
+    const want = row(real(columns));
+    assert.deepEqual({ ...got, rss: 0 }, { ...want, rss: 0 });
+    assert.ok(Math.abs(got.rss - want.rss) < want.rss / 10, `${got.rss} KiB, ps ${want.rss}`);
+  }
+
+  const pids = (lines: string[]) => lines.map((l) => Number(l.trim().split(/\s/)[0]));
+  const uid = String(process.getuid!());
+  for (const args of [['-A'], ['-e'], ['-ax'], ['-x', '-u', uid], ['-x', '-U', uid], ['-U', '1', '-p', String(child.pid)], ['-U', '1']]) {
+    const own = pids(standIn([...args, '-o', 'pid=']));
+    assert.equal(own.includes(child.pid!), args.join() !== '-U,1', args.join(' '));
+    assert.ok(!own.includes(1) && !own.includes(process.ppid) && !own.includes(orphan), `${args.join(' ')}: only the test's own`);
+    if (!fenced) assert.equal(pids(real([...args, '-o', 'pid='])).includes(child.pid!), own.includes(child.pid!), `ps ${args.join(' ')}`);
+  }
+  const marked = pids(standIn(['-A', '-o', 'pid='], marker));
+  assert.ok(marked.includes(orphan) && !marked.includes(1), 'an orphan of the test is found by its marker');
+});
+
 // Git Bash on Windows (not WSL's System32\bash.exe), bash elsewhere. The agents' own Git Bash first (w5915): a Low-integrity
 // worker's is <root>/tools/git (machine/lowIntegrity.ts), since Program Files' msys bash dies at Low integrity
 // (NtCreateDirectoryObject 0xC0000022, measured on BEAST).
 const BASH = process.platform === 'win32' ? [process.env.CLAUDE_CODE_GIT_BASH_PATH, 'C:\\Program Files\\Git\\bin\\bash.exe'].find((b) => !!b && fs.existsSync(b)) : '/bin/bash';
 
-test('on this machine: `ff-leftovers end` run through its shim from a bash pipeline ends the agent\'s background job, never the agent or its shell (w1219)', { skip: (!BASH && 'no Git Bash') || PS_REFUSED }, async (t) => {
+test('on this machine: `ff-leftovers end` run through its shim from a bash pipeline ends the agent\'s background job, never the agent or its shell (w1219)', { skip: !BASH && 'no Git Bash' }, async (t) => {
+  fencedPs(t);
   // A throwaway session of its own: only this test's processes carry it, so nothing else can be listed or ended.
   const session = `w1219t${process.pid}`;
+  // w11768: macOS hides the environment, and so the session, of Apple's own programs (its /bin/bash) where SIP is on, from
+  // the real ps too. A real worker's shells leave records for that (shellGroups.test.ts); this job has none, so where
+  // Homebrew's bash is installed the job runs in that.
+  const jobBash = (process.platform === 'darwin' && ['/opt/homebrew/bin/bash', '/usr/local/bin/bash'].find((b) => fs.existsSync(b))) || BASH;
+  // Ending that bash leaves Apple's sleep, which shows no session either: it ends its own.
+  const job = jobBash === BASH ? 'sleep 600; true' : "trap 'kill $!' TERM; sleep 600 & wait";
   const root = tmpDir('ffleft-', t);
   const bin = path.join(root, 'bin');
   installLeftoversShim(bin);
@@ -670,7 +729,7 @@ test('on this machine: `ff-leftovers end` run through its shim from a bash pipel
     const { spawn, execFile } = require('node:child_process');
     // A compound command, as claude's background tasks are: bash stays (a lone \`bash -c 'sleep 600'\` execs into sleep on
     // Linux, and a non-shell child of the agent is one of its own tools, like an MCP server, so it is spared by design).
-    const bg = spawn(${JSON.stringify(BASH)}, ['-c', 'sleep 600; true'], { stdio: 'ignore' });
+    const bg = spawn(${JSON.stringify(jobBash)}, ['-c', ${JSON.stringify(job)}], { stdio: 'ignore' });
     // The pipeline's reader is a subshell (w1758): a shell beside the command, as a forked tail is until it execs, which
     // a loaded CI runner caught and ended ("status=0 Terminated"); it is the command's own and must be spared every time.
     setTimeout(() => execFile(${JSON.stringify(BASH)}, ['-c', ${JSON.stringify(`'${shim}' end 2>&1 | while IFS= read -r l; do echo "$l"; done | tail -20; echo "status=\${PIPESTATUS[0]}"`)}], { timeout: 120000 }, (e, out, err) => {
@@ -698,7 +757,8 @@ test('on this machine: `ff-leftovers end` run through its shim from a bash pipel
 // Linux and a Mac (w1197: the m5's path is this one, with `ps -E` for the environments; the macOS CI job runs this file).
 const posixPlatform = process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'darwin' : undefined;
 
-test('on a real Linux machine or Mac: a detached "player" and "Xvfb" of a stopped session end, a live session\'s player stays', { skip: (!posixPlatform && 'Linux and macOS only') || PS_REFUSED }, async (t) => {
+test('on a real Linux machine or Mac: a detached "player" and "Xvfb" of a stopped session end, a live session\'s player stays', { skip: !posixPlatform && 'Linux and macOS only' }, async (t) => {
+  fencedPs(t);
   const plat = posixPlatform!;
   // A Mac's player is the binary inside finalfactory.app, a Linux one finalfactory.x86_64 (unitySlots.ts gamePlayers).
   const playerIn = (slot: string) => (plat === 'darwin' ? path.join(root, 'players', slot, 'player', 'finalfactory.app', 'Contents', 'MacOS', 'finalfactory') : path.join(root, 'players', slot, 'player', 'finalfactory.x86_64'));
@@ -1137,7 +1197,8 @@ test('w4047: personEnv drops the worker\'s ownership variables and credentials, 
   assert.deepEqual(w, { Path: 'C:\\Windows', TEMP: 'C:\\Users\\b\\AppData\\Local\\Temp', TMP: 'C:\\Users\\b\\AppData\\Local\\Temp', LOCALAPPDATA: 'C:\\Users\\b\\AppData\\Local', FF_FOR_PERSON: 'cf018e8d' });
 });
 
-test('on this machine (w4047): a program started with `ff-leftovers launch` survives a sweep of its stopped worker, whose ordinary leftover is ended', { skip: PS_REFUSED }, async (t) => {
+test('on this machine (w4047): a program started with `ff-leftovers launch` survives a sweep of its stopped worker, whose ordinary leftover is ended', async (t) => {
+  fencedPs(t);
   const session = `w4047t${process.pid}`;
   const dir = tmpDir('ffperson-', t);
   const out = path.join(dir, 'env.json');

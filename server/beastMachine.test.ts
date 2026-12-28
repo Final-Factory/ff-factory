@@ -27,6 +27,7 @@ import { readGitStatus } from './gitStatus.ts';
 import type { Config } from './config.ts';
 import type { ImageInput, Machine, PermissionMode, Sandbox, SandboxPoolSettings, SessionInfo, SystemStats } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
+import { fencedPs } from './testProcs.ts';
 import './testLocalRemotes.ts'; // w7773: provision now guards the store's origin; this test's origin is a temp bare repo
 
 // Daemons started here keep their Unity slots mailbox in a folder of their own, not the real one in the home folder.
@@ -587,7 +588,8 @@ test('w536: a daemon refuses every agent in its main clone, and checks a standin
   }
 });
 
-test('w3626: the daemon refuses a switch while a night runs in the sandbox or a unity-slot run holds its slot, and switches once neither does', async () => {
+test('w3626: the daemon refuses a switch while a night runs in the sandbox or a unity-slot run holds its slot, and switches once neither does', async (t) => {
+  fencedPs(t);
   const dir = tmpDir('ff-dhold-');
   try {
     const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'lothdesktop', token: 't', repoPath: path.join(dir, 'FinalFactory'), appDir: path.join(dir, 'app'), root: dir, maxEventsFile: null, unitySlotsDir: path.join(dir, 'slots') }, (i, s, o, e) => new FakeAgent(i, s, o, e), PROBES);
@@ -630,7 +632,8 @@ test('w3626: the daemon refuses a switch while a night runs in the sandbox or a 
   }
 });
 
-test('w5545: the daemon arbitrates slots in its own folder, not the workers\' mailbox, and gives each agent a token naming its session and sandbox', async () => {
+test('w5545: the daemon arbitrates slots in its own folder, not the workers\' mailbox, and gives each agent a token naming its session and sandbox', async (t) => {
+  fencedPs(t);
   const dir = tmpDir('ff-drpc-');
   try {
     const appDir = path.join(dir, 'daemon');

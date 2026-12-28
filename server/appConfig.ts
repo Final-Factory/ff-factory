@@ -1,4 +1,5 @@
 import { moveRescueConfigError, type MoveRescueConfig } from './moveRescue.ts';
+import { readOpenPrAdjust } from './openPrAdjust.ts';
 import { readOpenPrLimit } from './openPrLimit.ts';
 import { readGrouping } from './requestGroups.ts';
 import { lightCapConfigError, type LightFolderCapConfig } from './lightCap.ts';
@@ -263,6 +264,9 @@ export const SETTABLE_KEYS = [
   // The open pull requests a repository may have before no new request starts there (w11690, docs/orchestrators.md "The open
   // pull request limit"); unset: Final-Factory/ffu 25, every other repository none. "off" lifts one.
   'placement.openPrLimit',
+  // How that limit adjusts itself between a floor and a ceiling (w11769, docs/orchestrators.md "The limit that adjusts itself"):
+  // mode on, log (only logged) or off; unset: Final-Factory/ffu in the log only.
+  'placement.openPrAdjust',
   'placement.grouping',
   // When the orchestrators compact their conversations by themselves (w535, server/autoCompact.ts): the context in
   // tokens, and a turn's cost in USD. 0 turns either trigger off.
@@ -1273,6 +1277,8 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'placement.openPrLimit':
       return readOpenPrLimit(value, cfg?.repo.url);
+    case 'placement.openPrAdjust':
+      return readOpenPrAdjust(value, cfg?.repo.url);
     case 'placement.grouping':
       return readGrouping(value);
     case 'placement.minPriority': {
@@ -1624,9 +1630,9 @@ export function setAppConfig(file: string, cfg: Config, key: SettableKey, value:
     else t[field] = v as number;
     cfg.timing = Object.keys(t).length ? t : undefined;
   }
-  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions' || key === 'placement.openPrLimit' || key === 'placement.grouping') {
+  else if (key === 'placement.prefer' || key === 'placement.avoid' || key === 'placement.hold' || key === 'placement.live' || key === 'placement.build' || key === 'placement.minPriority' || key === 'placement.spillAtPercent' || key === 'placement.exclusions' || key === 'placement.openPrLimit' || key === 'placement.openPrAdjust' || key === 'placement.grouping') {
     const p = { ...cfg.placement };
-    const field = key === 'placement.grouping' ? 'grouping' : key === 'placement.openPrLimit' ? 'openPrLimit' : key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
+    const field = key === 'placement.grouping' ? 'grouping' : key === 'placement.openPrAdjust' ? 'openPrAdjust' : key === 'placement.openPrLimit' ? 'openPrLimit' : key === 'placement.exclusions' ? 'exclusions' : key === 'placement.spillAtPercent' ? 'spillAtPercent' : key === 'placement.prefer' ? 'prefer' : key === 'placement.avoid' ? 'avoid' : key === 'placement.live' ? 'live' : key === 'placement.build' ? 'build' : key === 'placement.minPriority' ? 'minPriority' : 'hold';
     const split = field === 'hold' ? splitHold(v) : undefined;
     if (v === undefined) delete p[field];
     else (p as Record<string, unknown>)[field] = split ? split.hold : v;

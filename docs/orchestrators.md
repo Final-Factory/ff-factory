@@ -1759,7 +1759,8 @@ Automatic placement starts an unstarted request only while its repository has fe
 work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrators.openPrPass` holds and releases.
 
 - **The setting** is `placement.openPrLimit`, live through `set_app_config`: a repository to a whole number from 1 to 500,
-  or `"off"`. Unset, `Final-Factory/ffu` has 25 and no other repository has a limit. For example
+  or `"off"`. Unset, `Final-Factory/ffu` has 25 and no other repository has a limit. It can also move by itself
+  ([below](#the-limit-that-adjusts-itself)). For example
   `{ "Final-Factory/ffu": 40 }` raises it and `{ "Final-Factory/ffu": "off" }` ends it. The game repository is refused. A
   request that names no repository counts as FFU work when it reads as FFU work.
 - **Never held**: a crash, hang or desync; a fix for a broken main; a request for the game repository; a request that
@@ -1769,8 +1770,16 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   dashboard. It never stalls. A request blocked on something else keeps that gate alone, and meets the limit when it clears. A request
   held out of the queue goes back to it on release, for the same computers.
 - **Room** is the limit, less the open pull requests, less the starts whose pull request is still to come: a start under
-  way, a request started in the last 24 hours with no pull request, and one whose pull request is newer than the count. So
-  one merge frees one start. Places go by priority, then age. A request free to start for 30 minutes that found no computer
+  way, a request started in the last 24 hours that is being worked on and has no pull request, and one whose pull request
+  is newer than the count. So one merge frees one start. **Being worked on** (w11769, `atWork`) is a live state of Working,
+  of Queued, or of Blocked on no gate (its computer's queue, a resume on its way) or on an ffu build slot alone; a worker
+  whose computer dropped off for a moment still counts. One that waits on another request,
+  a date or a person, is paused, or sleeps until a check-in with no sandbox kept holds no place, and holds one again when it works again: on
+  2026-12-28 about 16 of the 23 places kept for started requests were held by such ones, by an orchestrator's list, while
+  new work waited. Requests with the same newest worker hold one place, since it works through them in turn, and one that an open pull request names (its `Request:` or
+  `Part of:` line, title or branch) holds none, since that pull request is counted. The states are read once a count, every
+  5 minutes. Several blocked requests that resume together, or one worker with several pull requests, can take a repository over its limit for a while: nothing new
+  starts there until it is under it again. Places go by priority, then age. A request free to start for 30 minutes that found no computer
   stops keeping the next one from trying, and stays Queued itself while there is any room; every start checks the limit
   again, so many Queued never start past it. With no room left all are held again. When there is room
   again, those that had their turn go by priority, then the least recently let go, beside those that had none. Those
@@ -1781,7 +1790,7 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   wakes the dispatcher at its first turn only. One look, each minute, lets at most 25 go, so a raised limit or `"off"` never
   starts everything at once.
 - **The count** is read by the CI metrics collector (`server/ciMetricsCollect.ts`) at its look every 5 minutes, one page
-  after another with ETags, and kept in the test history database. With no count, or one over an hour old, one request
+  after another with ETags, with the requests each pull request names, and kept in the test history database. With no count, or one over an hour old, one request
   starts every 15 minutes until a new count comes: work never stops for good and never all starts at once. The portal's log
   says so and why ("open pull request limit: ..."). A portal without the collector, or with test history off, holds nothing.
 - **Starting one anyway**: a person says to start it, and the dispatcher passes their words as `override_gate` on
@@ -1789,6 +1798,52 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   has no other gate: words given for another gate do not. "Start now" on a delegation passes it too.
 
 The 24 hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
+
+#### The limit that adjusts itself
+
+`placement.openPrAdjust` (w11769, lothsahn) moves a repository's limit slowly between a floor and a ceiling, from what the
+portal has already measured. `server/openPrAdjust.ts` decides. `placement.openPrLimit` stays the number it starts from
+and falls back to, and everything above holds whatever the number is: what is never held, the count, the room, the turns.
+
+- **The setting**, live through `set_app_config`: `{ "Final-Factory/ffu": { "mode": "on", "floor": 25, "ceiling": 60 } }`.
+  `on` puts the adjusted number in force. `log` works it out and logs it while the fixed number stays in force. `off`
+  leaves the fixed number alone. Unset, ffu has `log` with 25 to 60 and no other repository adjusts. A repository whose
+  `placement.openPrLimit` is `"off"` has no limit to adjust.
+- **It moves by 5, at most every 3 hours.** It goes **down** when pull requests wait a median of 60 minutes or more for the
+  first runner of a run (runs that ended in the last 3 hours), when at least 4 merges and 10% of them broke main in 24 hours, or when the open pull
+  requests would take over 10 hours to merge at the pace of the last 6 hours while at least the floor are open. It goes
+  **up** only when requests are held and no place is free, the open ones would merge in under 5 hours, the wait is known and under
+  30 minutes, and breaks are under 5% (or fewer than 4). Between those it stays.
+- **Where the readings come from**: the test history's own tables, once per 15 minutes, on the CI collector's look. They
+  ask GitHub nothing. When the look could not read GitHub no new reading is taken, and a repository the collector does
+  not read never has any, so its fixed number holds. A CI jam shows late, because a run's
+  wait is recorded once the run has finished; the merge pace covers that gap.
+- **Readings missing or over 60 minutes old**: the fixed number is in force, the gate says so, and the adjusted number
+  stands still until they are back. It stands still too while the count of open pull requests is missing.
+- **A change by hand holds at once.** A new fixed number, floor, ceiling or mode (off and on again too) starts the limit again from the fixed
+  number, kept inside the floor and the ceiling.
+- **Where it shows**: each held request's gate gives the number in force and why it is that (in `log`, also what it would
+  have been). The portal log has a line for every move, with its reason; search it for `open pull request limit of`. The
+  last 200 moves, each with its readings, are in the test history's `meta` table, `open_pr_adjust:<repository>`, and the
+  latest readings in `open_pr_readings:<repository>`. The readings include the median hours from a request's first start
+  to its pull request, kept for tuning; it decides nothing.
+
+Why these numbers. From ffu's 14 days to 2026-12-28 (measured): 3.3% to 5.0% of merges broke main whatever the number
+open, so breaks are only a brake; merges an hour were 6.0 with 15 to 24 open, 9.0 with 25 to 39, 7.5 with 40 to 79 and 6.4
+with 80 or more. A replay of those 14 days (simulated: it assumes how merge speed follows the number open, and 2 or 4
+hours from a start to its pull request) gave, as requests merged and mean hours from asked to merged:
+
+| Case | Fixed 25 | Fixed 40 | Fixed 60 | Adjusting, 25 to 60 |
+|---|---|---|---|---|
+| Merge speed as measured, 2 h to a pull request | 1349, 25.1 h | 1552, 12.5 h | 1553, 8.4 h | 1552, 10.0 h |
+| The same, 4 h | 1068, 44.1 h | 1378, 24.9 h | 1540, 13.6 h | 1542, 18.2 h |
+| 2 h, 40% more requests | 1486, 43.5 h | 1873, 25.3 h | 2098, 17.6 h | 2109, 20.1 h |
+| 40% more requests, merging slows above 40 open | 1523, 40.9 h | 1891, 24.3 h | 1885, 24.7 h | 1903, 25.2 h |
+
+So 25 is too low as a fixed number, and adjusting does about as well as a well chosen fixed number without anyone choosing
+it, at 13 to 28 moves in two weeks. It does not beat one. In `log` the fixed number is in force, so the logged number shows
+which way it would go, not what would have followed. That is why it starts there. The band, step, times and thresholds are
+judgments checked against that replay, constants at the top of `server/openPrAdjust.ts`.
 
 ### Grouping small requests
 
@@ -1833,8 +1888,8 @@ groups, each minute, before the open pull request limit.
 Why it proposes first: of ffu's pull requests filed within 12 hours of each other, two that name the same uncommon file
 changed a file in common 56% of the time (68% with a shared title word), two that share uncommon title words 41%, any two
 2% (measured, 1,110 pull requests). That is good enough to suggest and not to decide. A wrong group costs more than a wrong
-single: one failing member holds up the rest until it is taken out, and FFU's automatic revert of a merge that breaks main takes every
-member's fix out with it (reasoned, not measured).
+single: one failing member holds up the rest until it is taken out, and FFU's automatic revert of a merge that breaks
+main takes every member's fix out with it (reasoned, not measured).
 
 The replay (`scripts/replayRequestGroups.ts`) over ffu's 1,525 requests with a pull request from 2026-12-14 to 2026-12-28,
 the pull request standing in for the request as filed, which has no priority, hold or requester:

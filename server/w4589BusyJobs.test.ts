@@ -7,6 +7,7 @@ import path from 'node:path';
 import { LEFTOVER, LeftoverReaper, readEnvs, sessionVerdict, type LeftoverDeps, type ProcEnv } from '../machine/leftovers.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
 import { inspectProcs, type ProcFacts } from '../machine/unityReaper.ts';
+import { fencedPs } from './testProcs.ts';
 
 /**
  * w4589: a worker's own live background jobs count as activity. On biscuit, 2026-11-17, w4568's worker 202bc503 (slot1)
@@ -93,7 +94,8 @@ async function scenario(o: { requestOpen: boolean }) {
   return { batch, hung, alive, look, events, reaper, done };
 }
 
-test('biscuit, 2026-11-17: a stopped worker\'s CPU-busy scenario batch outlives the sweep while its request is open, and is reported busy; its hung, idle process still ends', async () => {
+test('biscuit, 2026-11-17: a stopped worker\'s CPU-busy scenario batch outlives the sweep while its request is open, and is reported busy; its hung, idle process still ends', async (t) => {
+  fencedPs(t);
   const s = await scenario({ requestOpen: true });
   try {
     // 13 looks a minute apart: past the 10 min a waited-for worker's leftovers are kept.
@@ -113,7 +115,8 @@ test('biscuit, 2026-11-17: a stopped worker\'s CPU-busy scenario batch outlives 
   }
 });
 
-test('a busy job of a worker whose request is closed is no work any more: ended after the grace, as before', async () => {
+test('a busy job of a worker whose request is closed is no work any more: ended after the grace, as before', async (t) => {
+  fencedPs(t);
   const s = await scenario({ requestOpen: false });
   try {
     let ended = 0;

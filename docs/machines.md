@@ -3589,7 +3589,9 @@ LothDesktop and Beast, not just when BEAST is full").
       a fake `Runner.Listener.exe`: the PR's evidence.
 - **A repository may have a limit on its open pull requests** (w11690): `placement.openPrLimit` (25 for
   `Final-Factory/ffu`, none for others) holds unstarted requests while the repository is at it
-  ([orchestrators.md](orchestrators.md#the-open-pull-request-limit)).
+  ([orchestrators.md](orchestrators.md#the-open-pull-request-limit));
+  `placement.openPrAdjust` lets the limit move by itself between a floor and a ceiling
+  ([orchestrators.md](orchestrators.md#the-limit-that-adjusts-itself)).
 - **Small related requests can start as one job** (w11771): `placement.grouping` is `"propose"` (the default), `"auto"` or
   `"off"` ([orchestrators.md](orchestrators.md#grouping-small-requests)).
 - **A computer can be reserved for higher work** (w1643, lothsahn, 2026-10-20: "Instead of a single setting, let's make

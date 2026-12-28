@@ -2472,6 +2472,7 @@ if (!projectFeatureSkips('CI metrics collector')) {
   ciMetricsCollector.start();
   // w11690: a portal that counts no pull requests has no limit on them.
   agents.orchestrators.openPrCount = (repo) => ciMetricsCollector.openPrs(repo);
+  agents.orchestrators.openPrAdjust = { readings: (repo) => ciMetricsCollector.openPrReadings(repo), load: (repo) => ciMetricsCollector.openPrAdjustState(repo), save: (repo, state) => ciMetricsCollector.saveOpenPrAdjustState(repo, state) };
 }
 const ciMetricsDaily = new CiMetricsDailyJob({
   cfg,

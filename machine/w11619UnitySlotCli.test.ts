@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { leftoversMain } from './leftovers.ts';
 import { isSlotWrapper } from './unityReaper.ts';
 import { asksHelp, isAlive, jobFile, JOB_ID, KEEPER_SPAWN, KEPT_SPAWN, ramUsedPct } from './unitySlots.ts';
+import { fencedPs } from '../server/testProcs.ts';
 
 const SCRIPT = path.join(import.meta.dirname, 'unitySlots.ts');
 type T = { after: (fn: () => void) => void };
@@ -44,6 +45,7 @@ async function serve(t: T, dir: string, env: NodeJS.ProcessEnv): Promise<void> {
 }
 
 test('w11619: a detached run outlives the call that started it, holds its slot, and keeps its log and exit code', { timeout: 90_000 }, async (t) => {
+  fencedPs(t);
   const { dir, env } = world(t);
   await serve(t, dir, env);
   const go = path.join(dir, 'go');
@@ -70,6 +72,7 @@ test('w11619: a detached run outlives the call that started it, holds its slot, 
 });
 
 test('w11619: an acquired slot is still held once the acquire call is over, until its release', { timeout: 90_000 }, async (t) => {
+  fencedPs(t);
   const { dir, env } = world(t);
   await serve(t, dir, env);
   const a = cli(['acquire', '--label', 'w11619-hold', '--ttl', '2', '--dir', dir], env);

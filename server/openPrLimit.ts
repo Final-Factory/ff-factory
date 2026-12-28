@@ -3,10 +3,12 @@
 // lands before new work begins (lothsahn, 2026-12-27: "Let's do your recommendations including limiting the number of open
 // prs"). This file decides; Orchestrators.openPrPass and openPrStart hold and release.
 
-import { gatesOf } from '../shared/blockers.ts';
+import { gatesOf, newestFirst } from '../shared/blockers.ts';
 import { readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, priorityRank, type WorkItem } from '../shared/types.ts';
+import type { WorkLive } from '../shared/workState.ts';
 import { failureOf } from './failurePriority.ts';
+import { requestIdsIn, titleIdsIn } from './ledgerRules.ts';
 import { startProblem, capacityOrder } from './work.ts';
 
 export type OpenPrLimit = number | 'off';
@@ -27,16 +29,32 @@ export const OPEN_PR_TURN_MS = 30 * 60_000;
 /** The most held requests one look lets go: the rest go in the next minutes, highest first. */
 export const OPEN_PR_RELEASES = 25;
 
-/** What the collector read of a repository: `newest` is its highest open pull request number, which tells a later one apart. */
+/** How long the live states of started requests are kept: as long as a count, so both are of about the same moment. */
+export const OPEN_PR_LIVE_MS = 5 * 60_000;
+
+/**
+ * What the collector read of a repository: `newest` is its highest open pull request number, which tells a later one apart;
+ * `names` the requests its open pull requests name (openPrNames), absent from a count kept by an older portal.
+ */
 export interface OpenPrCount {
   at: string;
   open: number;
   newest: number;
+  names?: string[];
+}
+
+/** The requests an open pull request is for: its `Request:` and `Part of:` lines, its title's ids and its branch's. */
+export function openPrNames(p: { title?: unknown; body?: unknown; branch?: unknown }): string[] {
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const branch = [...text(p.branch).matchAll(/(?<![a-z0-9])w\d+(?![a-z0-9])/gi)].map((m) => m[0].toLowerCase());
+  return [...new Set([...requestIdsIn(text(p.body)), ...titleIdsIn(text(p.title)).ids, ...branch])];
 }
 
 export interface RepoLimit {
   repo: string;
   limit: number;
+  /** Where the number comes from, for the gate and the log (w11769); unset: placement.openPrLimit. */
+  why?: string;
 }
 
 /** A start refused because its request is held on the limit: auto-dispatch takes it as handled, not as a failure. */
@@ -169,6 +187,50 @@ export const firstStart = (w: WorkItem): number | undefined => {
   return at.length ? Math.min(...at) : undefined;
 };
 
+/** Whether a started request with no pull request yet can take a place: not one that opens none, or started a day ago. */
+export function mayOpenPr(w: WorkItem, key: string, now: number): boolean {
+  if (!hadWorker(w) || prsIn(w, key).length || w.status === 'stalled' || w.report || w.pair || w.timedLeg || w.diskCleanup) return false;
+  const since = firstStart(w);
+  return since !== undefined && now - since < OPEN_PR_PENDING_MS;
+}
+
+/**
+ * Whether a started request is being worked on, so its pull request is on its way (w11769). One Blocked on another request, a
+ * date or the like, waiting on a person, paused, or asleep until a check-in opens none until it works again, and counts
+ * again then: about 16 of 23 places were held by such requests while new work waited (an orchestrator's list, 2026-12-28).
+ * Blocked with no gate and on no other request (a computer's queue, a resume or a message on its way) or on an ffu build slot alone is short and ends
+ * in more work, so it keeps its place. `linkDown`: its worker's computer has just dropped off (a daemon update, a portal
+ * restart), which reads as a stopped worker, or gates it on that computer, while it still runs.
+ */
+export function atWork(w: WorkItem, live: WorkLive | undefined, linkDown: boolean): boolean {
+  switch (live?.state) {
+    case undefined:
+    case 'queued':
+      return true;
+    case 'working':
+      return !live!.inReview && !live!.backlog;
+    case 'blocked':
+      if (!gatesOf(w).length) return !live!.waitsOn?.some((on) => /^w\d+\b/.test(on));
+      return gatesOf(w).every((g) => g.kind === 'ffuslot' || (g.kind === 'machine' && linkDown));
+    case 'stalled':
+      return linkDown && w.status !== 'stalled';
+    default:
+      return false;
+  }
+}
+
+/** One of each group with the same newest worker: it opens their pull requests one after another. */
+function onePerWorker(of: readonly WorkItem[]): WorkItem[] {
+  const seen = new Set<string>();
+  return of.filter((w) => {
+    const worker = newestFirst(w)[0];
+    if (!worker) return true;
+    if (seen.has(worker)) return false;
+    seen.add(worker);
+    return true;
+  });
+}
+
 /**
  * How many pull requests `coming` stands for: the members of a started group open ONE between them (w11771), so once any of
  * them has it the others add nothing, and before that they count as one. A request in no group counts as itself, as before.
@@ -188,7 +250,7 @@ function comingPrs(of: readonly WorkItem[], coming: readonly WorkItem[], key: st
 
 /**
  * What one repository may start now. `of` is every open request for it; `candidates` those of them the limit places (not
- * exempt); `turns` how long each has been free to start without starting; `last` when each had its turn or was last let go.
+ * exempt); `atWork` whether a started one is being worked on (atWork above); `turns` how long each has been free to start without starting; `last` when each had its turn or was last let go.
  */
 export function planOpenPrs(x: {
   key: string;
@@ -198,32 +260,28 @@ export function planOpenPrs(x: {
   of: readonly WorkItem[];
   candidates: readonly WorkItem[];
   underWay: (id: string) => boolean;
+  atWork?: (w: WorkItem) => boolean;
   turns: ReadonlyMap<string, number>;
   last: ReadonlyMap<string, number>;
 }): OpenPrPlan {
-  const { key, limit: { repo, limit }, count, now } = x;
+  const { key, limit: { repo, limit, why = 'placement.openPrLimit' }, count, now } = x;
   const starting = x.of.filter((w) => !hadWorker(w) && x.underWay(w.id));
   const age = count ? now - Date.parse(count.at) : undefined;
   let room: number;
   let what: string;
   let unknown: string | undefined;
   if (count && age! <= OPEN_PR_COUNT_OLD_MS) {
-    const coming = x.of.filter((w) => {
-      if (!hadWorker(w)) return false;
-      const prs = prsIn(w, key);
-      if (prs.length) return prs.some((p) => p.state === 'open' && p.number > count.newest);
-      if (w.status === 'stalled' || w.report || w.pair || w.timedLeg || w.diskCleanup) return false;
-      const since = firstStart(w);
-      return since !== undefined && now - since < OPEN_PR_PENDING_MS;
-    });
-    const pending = comingPrs(x.of, coming, key, count.newest) + starting.length;
+    const opened = x.of.filter((w) => hadWorker(w) && prsIn(w, key).some((p) => p.state === 'open' && p.number > count.newest));
+    const named = new Set(count.names);
+    const coming = onePerWorker(x.of.filter((w) => mayOpenPr(w, key, now) && !named.has(w.id.toLowerCase()) && (x.atWork?.(w) ?? true)));
+    const pending = comingPrs(x.of, [...opened, ...coming], key, count.newest) + starting.length;
     room = Math.max(0, limit - count.open - pending);
-    what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (placement.openPrLimit)${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
+    what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (${why})${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
   } else {
     unknown = count ? `the last count is from ${count.at.slice(0, 16)}Z, over ${OPEN_PR_COUNT_OLD_MS / 60_000} min old` : 'they have not been counted yet';
     const last = Math.max(0, ...x.of.map((w) => firstStart(w) ?? 0));
     room = !starting.length && now - last >= OPEN_PR_TRICKLE_MS ? 1 : 0;
-    what = `${repo} may have ${limit} open pull requests (placement.openPrLimit), but ${unknown}: one request starts every ${OPEN_PR_TRICKLE_MS / 60_000} min until a new count`;
+    what = `${repo} may have ${limit} open pull requests (${why}), but ${unknown}: one request starts every ${OPEN_PR_TRICKLE_MS / 60_000} min until a new count`;
   }
   const order = [...x.candidates].sort(capacityOrder);
   const had = (w: WorkItem) => (x.turns.get(w.id) ?? 0) >= OPEN_PR_TURN_MS;

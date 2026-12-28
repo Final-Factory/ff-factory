@@ -26,6 +26,7 @@ import { credsOf, HOST_PROTOCOL, HostedSession, type HostStart } from './agentHo
 import { lsRemoteRefs } from '../server/guard.ts';
 import { hostFiles } from './hostLook.ts';
 import { ownerRunWiring } from './ownerSecrets.ts';
+import { fencedPs } from '../server/testProcs.ts';
 
 const OSES = [
   { platform: 'win32', root: 'F:\\ff-demo', sep: '\\', out: 'C:\\Users\\p', key: { workerIntegrity: 'low' } },
@@ -452,6 +453,7 @@ test('a real light child stops an adopted agent host with no mark of the fence, 
 });
 
 test('a real light child ends an agent host with no mark of the fence that speaks another protocol, and no other program with its pid', async (t) => {
+  fencedPs(t);
   const c = childDaemon(t, {});
   const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   t.after(() => void old.kill('SIGKILL'));

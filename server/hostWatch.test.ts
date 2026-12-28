@@ -3,7 +3,7 @@
 // refuses to delete a folder a live process works in); one ran on for half an hour, its tool calls unanswered, while its
 // sandbox went to a new worker. These tests run real processes standing in for hosts: a node that works in the host
 // folder (as the real host did, its cwd) and starts a child of its own (as a host starts claude.exe and the Unity MCP).
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,6 +14,10 @@ import { HostedSession, cpuSince, hostFiles, hostFolders, hostLook, pidAlive, HO
 import { HOST_WATCH, HostWatch, folderLastWrite, lingeringRefusal, realHostProcs, removeHostDir, sameHost, trimOutbox, unsentBytes, waitGone, type LingeringHost } from '../machine/hostWatch.ts';
 import type { FromDaemon } from './machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
+import { fencedPs } from './testProcs.ts';
+
+// For the whole file: cleanUp, a t.after of its tests, reads start times with ps too.
+fencedPs({ after });
 
 const until = async (what: string, cond: () => boolean, ms = 30_000, detail?: () => string) => {
   const end = Date.now() + ms;
