@@ -535,7 +535,7 @@ export function opsAgyEnv(person: string, model: string, ctx: VaultContext | und
  * unpinned pools: `payer`'s, by `pool`, their pool setting, w11696), whoever it is for, that model, the portal's agy, and `home`, the folder its agy conversations are kept in across processes.
  * Throws PoolHeldError with the reason when it cannot (no such sign-in, all capped/exhausted/unhealthy, agy not in place): the caller then runs it on Claude.
  */
-export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; /** `payer`'s pool setting (w11685). */ poolPref?: string; home: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
+export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; payer?: string; /** `payer`'s pool setting (w11685). */ poolPref?: string; /** Absent: a private folder for this run only (a helper role's one turn, w11737). */ home?: string }, ctx: VaultContext | undefined = vaultContext()): { env: Record<string, string | undefined>; account: string } {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
   let entry: VaultEntryMeta | undefined;
   let token: string | undefined;
@@ -558,7 +558,7 @@ export function coordinatorAgyEnv(run: { model: string; signIn?: string | null; 
   const agy = ctx.agyPath?.();
   if (!agy) throw new PoolHeldError("this portal's Antigravity CLI is not in place yet (it downloads at the start)", new Date(Date.now() + 60_000).toISOString());
   return {
-    env: { ...hostBaseEnv(), FF_AGY_BUNDLE: token, FF_AGY_MODEL: run.model, FF_AGY_PATH: agy, FF_AGY_HOME: run.home },
+    env: { ...hostBaseEnv(), FF_AGY_BUNDLE: token, FF_AGY_MODEL: run.model, FF_AGY_PATH: agy, ...(run.home ? { FF_AGY_HOME: run.home } : {}) },
     account: `Antigravity sign-in ${entry.name} (${entry.owner ?? 'shared'}'s Google account, config orchestrator.gemini, docs/agy-runtime.md)`,
   };
 }

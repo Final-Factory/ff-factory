@@ -100,7 +100,8 @@ nothing until a model has read it. Who an owner is comes from the author id Disc
 message says: ben and lothsahn (and `intake.reviewers`) wherever FFBox's `operators` block (in each `bug_threads`
 answer), `intake.discord.trusted` or the portal host's ffbox config names their Discord id, plus
 `intake.bugThreads.owners`. The judge (`sdkJudge`: one tool-less
-Agent SDK turn, `judgeModel` default Haiku, on that owner's own vault pool) answers whether the message acknowledges
+turn on that owner's own Chat models and Account pool: `judgeModel`, default Haiku, on Claude, their Gemini model on Gemini,
+[agy-runtime.md](agy-runtime.md#helper-roles-w11737)) answers whether the message acknowledges
 the report as a real bug, in any words: "yeah that's a bug", "good catch", "oops", "thanks, looking into it",
 "confirmed", "I broke this in the last patch", a promise to fix. A question back to the reporter, "works as designed", "a
 feature request", "already fixed in 1.0.0.4" and chatter are not. The thread's text reaches the judge fenced as players'
