@@ -330,7 +330,7 @@ test('w11769: the readings come from the test history alone, at most every 15 mi
     assert.ok(asked.length <= first && first > 0, 'readings ask GitHub nothing');
 
     const state: OpenPrAdjustState = { value: 30, at: iso(NOW), why: 'raised', under: '25/on/20-45', moves: [] };
-    c.saveOpenPrAdjustState(FFU, state);
+    await c.saveOpenPrAdjustState(FFU, state);
     assert.deepEqual(make().openPrAdjustState(FFU), state);
     history.setMeta(`open_pr_adjust:${KEY}`, '{"value":"x"}');
     assert.equal(c.openPrAdjustState(FFU), undefined);

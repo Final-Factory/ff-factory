@@ -597,6 +597,7 @@ export class CiMetricsCollector {
         const numbers = prs.map((p) => p.number);
         const names = [...new Set(prs.flatMap((p) => p.names))].sort();
         const count: OpenPrCount = { at: new Date((this.d.now ?? Date.now)()).toISOString(), open: new Set(numbers).size, newest: Math.max(0, ...numbers), names };
+        await this.d.history.idle();
         this.d.history.setMeta(openPrMeta(repo), JSON.stringify(count));
       } catch (e) {
         this.d.log?.(`open pull request limit: could not count ${repo}'s: ${(e as Error).message}`);
@@ -619,6 +620,7 @@ export class CiMetricsCollector {
       if (now >= last && now - last < READINGS_EVERY_MS) continue;
       try {
         const r = await readOpenPrReadings(this.d.history, repo, now, (id) => this.d.store?.work.get(id)?.firstStartAt);
+        await this.d.history.idle();
         this.d.history.setMeta(readingsMeta(repo), JSON.stringify(r));
       } catch (e) {
         this.d.log?.(`open pull request limit: could not take ${repo}'s merge readings: ${(e as Error).message}`);
@@ -644,8 +646,15 @@ export class CiMetricsCollector {
     return s && Number.isInteger(s.value) && Number.isFinite(Date.parse(s.at)) && typeof s.under === 'string' && Array.isArray(s.moves) ? s : undefined;
   }
 
-  saveOpenPrAdjustState(repo: string, state: OpenPrAdjustState) {
-    this.d.history.setMeta(adjustMeta(repo), JSON.stringify(state));
+  /** Kept once the writer thread is idle; the minute look that calls this goes on with the state it holds. */
+  async saveOpenPrAdjustState(repo: string, state: OpenPrAdjustState): Promise<void> {
+    const kept = JSON.stringify(state);
+    try {
+      await this.d.history.idle();
+      this.d.history.setMeta(adjustMeta(repo), kept);
+    } catch (e) {
+      this.d.log?.(`open pull request limit of ${repo}: its state could not be kept for a restart: ${(e as Error).message}`);
+    }
   }
 
   /** The last count of a repository's open pull requests, whatever its age (w11690); 'off' with test history off, when none is taken. */
