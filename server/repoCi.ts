@@ -128,6 +128,8 @@ export function repoCi(repo: string | undefined): RepoCi | undefined {
 
 /** A workflow run as the Actions API lists it (the fields used here). */
 export interface ActionsRun {
+  /** w11800: set by the trunk watch, not GitHub: the run's Linux graphics card tests did not run. */
+  gpuNote?: string;
   id: number;
   name?: string;
   path?: string;

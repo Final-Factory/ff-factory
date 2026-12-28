@@ -163,8 +163,8 @@ function setup(t: { after: (fn: () => void) => void }) {
   const identity = { systemPayer: () => BEN, requester: (id?: string) => (id ? known.get(id) : undefined) };
   const gh = new FakeGh();
   const clock = { t: NOW };
-  const make = (reverts?: FakeReverts, onVerdict?: (repo: string, v: PostMergeVerdict) => void) =>
-    new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, onVerdict, now: () => clock.t });
+  const make = (reverts?: FakeReverts, onVerdict?: (repo: string, v: PostMergeVerdict) => void, linuxGpuSince?: () => Promise<string | null>) =>
+    new FfuPostMergeWatch({ cfg, store: { work } as never, identity: identity as never, orchestrators: orchestrators as never, gh, reverts, onVerdict, linuxGpuSince, now: () => clock.t });
   return { dir, work, told, people, answer, gh, make, clock };
 }
 
@@ -841,4 +841,17 @@ test('w11744: [ffu main RED] says what each red job\'s log says failed, or that 
   await make().tick();
   assert.equal(people.length, 1);
   assert.match(people[0].text, /What its log says: test \(Windows\): temp leak check: 1 entry left behind: ffu-save-unreadable-KPoVyM; check-release: cause not known\. /);
+});
+
+test('w11800: [ffu main RED] says when the Linux graphics card tests did not run, and says nothing of them when they did', async (t) => {
+  const { people, gh, make } = setup(t);
+  gh.list = [run(190, { conclusion: 'failure' })];
+  gh.jobsOf.set(190, [job('linux-gpu', 'success', { id: 1901 }), job('check (Windows)', 'failure', { id: 1902 })]);
+  await make(undefined, undefined, async () => '2026-12-28T08:42:52Z').tick();
+  assert.equal(people.length, 1);
+  assert.match(people[0].text, /is red: run 190 .* Linux graphics card tests not run \(biscuit offline\) since 2026-12-28 08:42Z\. Its culprit bisect/);
+  gh.list = [run(191, { conclusion: 'failure' })];
+  gh.jobsOf.set(191, [job('linux-gpu', 'success', { id: 1911 }), job('check (Linux)', 'failure', { id: 1912 }), job('check (Windows)', 'success', { id: 1913 })]);
+  await make().tick();
+  assert.doesNotMatch(people.at(-1)!.text, /graphics card tests/);
 });

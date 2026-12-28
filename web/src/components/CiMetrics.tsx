@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   activeCiMetrics,
   coverageText,
+  linuxGpuText,
   formatMetricValue,
   MAIN_BREAK_CAUSE_LABEL,
   NO_CULPRIT_LABEL,
@@ -216,6 +217,14 @@ export function CiMetricsTab() {
           <p className="small dim" style={{ marginBottom: 10 }}>
             <strong>{data.repo}</strong> · Today (24h): {data.today.mergedPrs} merged PRs, {data.today.totalRuns} CI runs · Prev 7d: {data.prev7d.mergedPrs} merged PRs ({(data.prev7d.mergedPrs / 7).toFixed(1)}/d), {data.prev7d.totalRuns} runs · Registry: <span className="mono">{data.registryPath}</span>
           </p>
+
+          {data.mainRun && (
+            <p className="small" style={{ marginBottom: 10 }}>
+              Newest full run of main: <strong className={data.mainRun.green ? 'tone-green' : 'tone-red'}>{data.mainRun.green ? 'green' : 'red'}</strong>
+              <span className="dim"> (run {data.mainRun.runId}, finished {data.mainRun.completedAt.slice(0, 16).replace('T', ' ')}Z)</span>
+              {data.mainRun.linuxGpu && <strong className="tone-amber"> · {linuxGpuText(data.mainRun.linuxGpu)}</strong>}
+            </p>
+          )}
 
           {/* Compact Scoreboard */}
           <table className="spend-table small" style={{ width: '100%', marginBottom: 14 }}>

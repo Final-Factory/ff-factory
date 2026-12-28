@@ -17,7 +17,7 @@ import { Identity } from './identity.ts';
 import { BlockerWatch, type BlockerWatchDeps } from './blockerWatch.ts';
 import { TrunkWatch } from './trunkWatch.ts';
 import { repoCi, type ActionsRun } from './repoCi.ts';
-import { blameMergedPr, massMergeGreenText, massMergeRedText, parseTrunkFailureLog, trunkHoldTold } from './trunkHold.ts';
+import { blameMergedPr, massMergeGreenText, massMergeRedText, parseTrunkFailureLog, trunkHoldLine, trunkHoldTold } from './trunkHold.ts';
 import type { Runner } from './githubTokens.ts';
 import type { Config } from './config.ts';
 import type { CiHold, Requester, SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
@@ -167,6 +167,7 @@ async function setup(t: { after: (fn: () => void | Promise<void>) => void }) {
       now: () => now,
       repos: [repoCi(FFU)!],
       trunkTestFailures: (_repo, runId) => trunkTestFailures.get(runId) ?? [],
+      linuxGpuSince: async () => '2026-12-28T08:42:52Z',
     }),
   } as unknown as BlockerWatchDeps);
   const run = async (from: number, to: number, each?: (m: number) => void) => {
@@ -280,6 +281,37 @@ test('w11362 watch: batch-merged PRs wait on pending trunk check (even after bui
   assert.match(w102Wake!.note, /full check on merged main passed at 8dff38b114 \(run 50\)/);
   assert.equal(s.store.work.get('w100')!.status, 'active');
   assert.equal(s.store.work.get('w102')!.status, 'active');
+});
+
+test('w11800 watch: a trunk check that left out the Linux graphics card tests says so wherever its red or green is shown', async (t) => {
+  const s = await setup(t);
+  const line = 'Linux graphics card tests not run (biscuit offline) since 2026-12-28 08:42Z';
+  s.store.putWork(s.item('w11800'));
+  s.waiter('w100', 's100', FFU, 3452, 'head100');
+  s.o.ciHold(s.handle(LOTH), { repo: FFU, request: 'w11800', why: 'mass merge batch 1', mode: 'mass-merge' });
+  await s.run(1, 2);
+  s.health[`${FFU}#3452`] = { state: 'merged', head: 'head3452' };
+  s.ci[`${FFU}#3452`] = { done: true, merged: true, text: `${FFU}#3452 is merged` };
+  await s.run(3, 6);
+  s.o.ciHold(s.handle(LOTH), { merged: 'w11800.h1' });
+  s.gh.tip = '8dff38b11482';
+  await s.run(7, 8);
+  const jobs = (id: number, windows: string) => [
+    { id: id * 10, name: 'linux-gpu', conclusion: 'success', steps: [] },
+    { id: id * 10 + 1, name: 'check (Windows)', conclusion: windows, steps: [] },
+  ];
+  const hold = () => s.o.allCiHolds().find(({ h }) => h.kind === 'mass-merge')!.h;
+  s.gh.run(60, { conclusion: 'failure', head_sha: '8dff38b11482', created_at: at(8 * MIN) });
+  s.gh.jobs.set(60, jobs(60, 'failure'));
+  await s.run(9, 12);
+  assert.equal(hold().trunkCheck?.state, 'red');
+  assert.ok(trunkHoldLine(hold()).includes(`failed (run 60), but ${line}; waiting for green`), trunkHoldLine(hold()));
+  s.gh.run(61, { conclusion: 'success', head_sha: '8dff38b11482', created_at: at(12 * MIN) });
+  s.gh.jobs.set(61, jobs(61, 'success'));
+  await s.run(13, 16);
+  assert.equal(hold().trunkCheck?.state, 'green');
+  assert.ok(hold().cleared?.why.endsWith(`passed (run 61 at 8dff38b114), but ${line}`), hold().cleared?.why ?? "not cleared");
+  assert.ok(s.wakes.find((w) => w.sid === 's100')?.note.includes(`passed at 8dff38b114 (run 61), but ${line}. This is your CI evidence`));
 });
 
 test('w11362 watch: red trunk check wakes only blamed merged PRs (never auto-closing merge-on-green); others wait until green', async (t) => {

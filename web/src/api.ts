@@ -46,7 +46,7 @@ import type {
 import type { ForMe } from '../../shared/forMe';
 import type { TranscribeRequest, TranscribeResult, VoiceStatus } from '../../shared/voice';
 import type { SpendReportReply, SpendRequestReply, SpendSummaryReply } from '../../shared/spend';
-import type { CiScoreboardReply, MainBreakSummary } from '../../shared/ciMetrics';
+import type { CiScoreboardReply, MainBreakSummary, MainRunState } from '../../shared/ciMetrics';
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -304,7 +304,7 @@ export const api = {
     return request<CiScoreboardReply>('GET', at(`/api/ci-metrics/scoreboard?${q.toString()}`));
   },
   ciBreaks: (repo = 'ffu', days = 7) =>
-    request<{ repo: string; days: number; breaks: MainBreakSummary[] }>('GET', at(`/api/ci-metrics/breaks?repo=${encodeURIComponent(repo)}&days=${days}`)),
+    request<{ repo: string; days: number; breaks: MainBreakSummary[]; mainRun?: MainRunState }>('GET', at(`/api/ci-metrics/breaks?repo=${encodeURIComponent(repo)}&days=${days}`)),
   ciAddMarker: (body: { repo: string; at?: string; pr?: number; request?: string; label: string }) =>
     request<{ id: number; repo: string; at: string; pr: number | null; request: string | null; label: string }>('POST', at('/api/ci-metrics/markers'), body),
   // FFBox, as its connector reported it (docs/ffbox-integration.md): newest first.
