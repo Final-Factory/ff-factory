@@ -37,16 +37,3 @@ export async function readGamePr(gh: Runner, repo: string, pr: number): Promise<
   return { head: p.head, title: p.title ?? '', body: p.body ?? '', files };
 }
 
-/** What the check answers. `hold`: do not merge; `wait`: a reviewer decides, so end the turn; no `wait`: a reviewer said no. */
-export interface GameMergeAnswer {
-  hold: boolean;
-  why: string;
-  wait?: boolean;
-}
-
-/** What a worker is told of a merge that was refused. */
-export const gameMergeSaid = (ref: string, a: Pick<GameMergeAnswer, 'why' | 'wait'>) =>
-  `${ref} is held by the game review (w11793): ${a.why}. ` +
-  (a.wait
-    ? 'Do not work around it: end your turn with your report and "still open: waiting on a reviewer to approve the game change" (a reviewer approves it in the Intake tab). You are told when it is decided; run the merge again then.'
-    : 'See docs/game-review.md.');

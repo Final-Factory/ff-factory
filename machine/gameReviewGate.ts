@@ -4,10 +4,9 @@
  * repository with a game review (server/repoCi.ts) is asked about, and only from an agent's process: a person's own shell
  * has no daemon token. A portal that cannot be asked holds the merge for another try; one from before the check lets it through.
  */
-import { gameMergeSaid, type GameMergeAnswer } from '../server/gameReviewMerge.ts';
+import { gameMergeSaid, type GameMergeAnswer } from '../shared/gameHold.ts';
 import { repoCi } from '../server/repoCi.ts';
-import { CLASH_OP } from './clashGate.ts';
-import { rpcCall, TOKEN_ENV } from './daemonRpc.ts';
+import { CLASH_OP, rpcCall, TOKEN_ENV } from './daemonRpc.ts';
 
 export const GAME_REVIEW_OP = 'game-review';
 

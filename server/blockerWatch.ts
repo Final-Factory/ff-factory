@@ -16,7 +16,7 @@
 // It also flags requests queued for capacity while a computer that could take them has room (flagQueuedWithRoom).
 // A deploy blocker the ledger cleanup set itself (a merged request whose only step left is a deploy) is the cleanup's:
 // it closes the request when the deploy runs the merge (server/ledgerSweep.ts), so this watch leaves it alone.
-import { gameMergeSaid } from './gameReviewMerge.ts';
+import { gameMergeSaid } from '../shared/gameHold.ts';
 import { heldForGame } from '../shared/gameHold.ts';
 import fs from 'node:fs';
 import type { Store } from './store.ts';

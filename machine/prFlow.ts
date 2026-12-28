@@ -14,7 +14,7 @@
 // land, no PR and no title), 2 usage, 3 CI still running (wait with blocked_on, then run it again) or, once per pull request,
 // held for one more gate run because a type it uses, or the same source files, changed on the base (machine/clashGate.ts, w11479, w11697).
 import { asksGameReview, GAME_REVIEW_OP, gameGate } from './gameReviewGate.ts';
-import type { GameMergeAnswer } from '../server/gameReviewMerge.ts';
+import type { GameMergeAnswer } from '../shared/gameHold.ts';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
