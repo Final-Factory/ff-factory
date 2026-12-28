@@ -16,6 +16,7 @@ import { benchLockDir, readBenchLock } from '../machine/benchLock.ts';
 import { benchQueueDir } from '../machine/benchQueue.ts';
 import { insideRoots, scanBuild, timedRunFromMachine } from '../machine/timedRunPack.ts';
 import type { Machine } from '../shared/types.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w1946: a play-only timing machine. The worker's daemon sends the pieces of its builds the portal lacks, the portal hands
@@ -271,7 +272,7 @@ test('end to end: two builds made on one computer are timed on a play-only one u
     },
     savesDir: path.join(d, 'saves'),
     pollMs: 5,
-    spawnPlayer: (_exe, args, cwd) => spawn(process.execPath, [fake, ...args], { cwd, stdio: 'ignore', env: { ...process.env, FAKE_LOCK: path.join(deskRoot, 'daemon', 'bench.lock') } }),
+    spawnPlayer: (_exe, args, cwd) => spawn(process.execPath, [fake, ...args], { cwd, stdio: 'ignore', env: testChildEnv({ FAKE_LOCK: path.join(deskRoot, 'daemon', 'bench.lock') }) }),
   };
   runs.runner = new TimedRunner(deskDeps);
 

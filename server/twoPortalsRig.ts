@@ -25,6 +25,7 @@ import { testRepos } from './testMachine.ts';
 import { removeTmp, tmpDir } from './testTmp.ts';
 import { hostAlive, hostFiles } from '../machine/agentHost.ts';
 import { childRootOf } from '../machine/childDaemons.ts';
+import { lifelineEnv } from './testChildEnv.ts';
 
 export const MACHINE = 'mx';
 export const PROJECT = 'game';
@@ -223,6 +224,8 @@ export class Rig {
     const tmp = at('rigtmp');
     Object.assign(env, { HOME: at('home'), USERPROFILE: at('home'), LOCALAPPDATA: at('home', 'local'), APPDATA: at('home', 'roaming'), RIG_TMP: tmp, ...(this.hosts ? { RIG_HOSTS: '1' } : {}), TMP: tmp, TEMP: tmp, TMPDIR: tmp });
     Object.assign(env, { FF_REAL_PROCS: 'off', FF_KEEP_AWAKE: 'off', GIT_CONFIG_GLOBAL: at('home', '.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', ...this.env });
+    // w11783: both daemons and their detached agent hosts end with the test, also when the run is stopped half way.
+    Object.assign(env, lifelineEnv());
     fs.writeFileSync(at('home', '.gitconfig'), '[user]\n\tname = test\n\temail = test@example.com\n[protocol "file"]\n\tallow = always\n');
     fs.rmSync(this.rigFile('hub'), { force: true });
     this.parent = spawn(process.execPath, ['--no-warnings', DAEMON, path.join(this.root, 'daemon', 'daemon.json')], { env, stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });

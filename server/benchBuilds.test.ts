@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { BenchTurn, BUILD_LOOK_MS, type BenchTurnDeps, type Holder, type TurnBuild } from '../machine/benchTurn.ts';
 import { EXIT_NO_TICKET, EXIT_NO_TIMED_RUNS, EXIT_REVOKED, main, stopTree } from '../machine/unitySlots.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w1860 (lothsahn, 2026-10-23: "Make the shutdown of builds for the exclusive lock urgent"): while another worker's exclusive
@@ -115,7 +116,7 @@ test('w1860: unity-slot run ends its command and exits 75 when its bench ticket 
   );
   const started = Date.now();
   const code = await main(['run', '--label', 'test build', '--', process.execPath, '-e', 'setInterval(() => {}, 1000)'], {
-    ...process.env,
+    ...testChildEnv(),
     FF_PYTHON: process.execPath,
     FF_SANDBOX_PATH: checkout,
     FF_WORKER_ROOT: root,
@@ -137,7 +138,7 @@ function fakeQueue(t: { after: (f: () => void) => void }, helper?: string) {
   fs.mkdirSync(path.join(checkout, 'scripts', 'bench'), { recursive: true });
   if (helper !== undefined) fs.writeFileSync(path.join(checkout, 'scripts', 'bench', 'bench_queue.py'), helper);
   const ran = path.join(root, 'ran.txt');
-  const env = { ...process.env, FF_PYTHON: process.execPath, FF_SANDBOX_PATH: checkout, FF_WORKER_ROOT: root, FF_UNITY_SLOTS: path.join(root, 'slots'), BENCH_LOCK: path.join(root, 'daemon', 'bench.lock'), FF_BENCH_TICKET: '', FF_UNITY_SLOT_HELD: '', FF_BENCH_TICKETS: '', FF_UNITY_SLOT_BENCH: '' };
+  const env = testChildEnv({ FF_PYTHON: process.execPath, FF_SANDBOX_PATH: checkout, FF_WORKER_ROOT: root, FF_UNITY_SLOTS: path.join(root, 'slots'), BENCH_LOCK: path.join(root, 'daemon', 'bench.lock'), FF_BENCH_TICKET: '', FF_UNITY_SLOT_HELD: '', FF_BENCH_TICKETS: '', FF_UNITY_SLOT_BENCH: '' });
   // The command writes a file when it runs: it must not, without a ticket.
   const cmd = [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(ran)}, 'ran')`];
   return { root, env, cmd, ran, cwd: checkout };

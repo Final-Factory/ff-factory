@@ -6,6 +6,7 @@ import path from 'node:path';
 import { BenchTicket, findBenchQueueScript, sandboxBenchQueueScript, type TicketState } from '../machine/benchQueue.ts';
 import { editorBenchGate, editorBenchGateFor, GATE_FORGET_MS, GATE_GRANTED_UNUSED_MS, GATE_IDLE_MS, GATE_KEEP_PLACE_MS } from '../machine/editorBenchGate.ts';
 import { checkRawUnityBatch } from './guard.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w1628, lothsahn: "Won't builds use a ton of cpu and invalidate runs?" A sandbox editor's compiles, imports and test
@@ -170,7 +171,7 @@ async function removeWhenFree(dir: string): Promise<void> {
 }
 test('w1628: against the real bench_queue.py, an editor compile waits for the timed leg that holds the lock and goes when it ends', { skip: !GAME || !findBenchQueueScript([GAME]) ? 'FF_GAME_REPO not set to a checkout with scripts/bench/bench_queue.py' : false }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w1628-'));
-  const env: NodeJS.ProcessEnv = { ...process.env, BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0', BENCH_LOCK: path.join(dir, 'bench.lock') };
+  const env: NodeJS.ProcessEnv = testChildEnv({ BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0', BENCH_LOCK: path.join(dir, 'bench.lock') });
   delete env.FF_BENCH_TICKET;
   delete env.FF_SESSION_ID;
   delete env.FF_BENCH_SESSION;
@@ -198,7 +199,7 @@ test('w1628: against the real bench_queue.py, an editor compile waits for the ti
 test("w2605: against the real bench_queue.py, the timed leg's own session runs its tests at once while another session's compile waits", { skip: !GAME || !findBenchQueueScript([GAME]) ? 'FF_GAME_REPO not set to a checkout with scripts/bench/bench_queue.py' : false }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w2605-'));
   // the daemon reads the queue under <root>/daemon/bench.lock (machine/benchLock.ts), where the tickets are taken
-  const env: NodeJS.ProcessEnv = { ...process.env, BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0', BENCH_LOCK: path.join(dir, 'daemon', 'bench.lock'), FF_SESSION_ID: 'aaaa0001' };
+  const env: NodeJS.ProcessEnv = testChildEnv({ BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0', BENCH_LOCK: path.join(dir, 'daemon', 'bench.lock'), FF_SESSION_ID: 'aaaa0001' });
   fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
   delete env.FF_BENCH_TICKET;
   delete env.FF_BENCH_SESSION;

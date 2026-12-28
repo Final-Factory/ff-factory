@@ -326,6 +326,13 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q bubblewrap; fi
           node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/opsReadOnly.test.ts server/opsReadOnlyRun.test.ts 2>&1 | tee read-only.txt
           grep -E '^ℹ skipped 0' read-only.txt >/dev/null || { echo '::error::the live limit was skipped'; exit 1; }
+      - name: A test run without the guard, or stopped half way, leaves nothing behind (w11783)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node --import ./scripts/testEnv.ts --no-warnings --test --test-reporter=spec server/w11783BareTestRun.test.ts 2>&1 | tee bare-run.txt
+          grep -E '^ℹ skipped 0' bare-run.txt >/dev/null || { echo '::error::a case was skipped'; exit 1; }
 
   coverage:
     # The shards' coverage added up (scripts/lcov-merge.ts): the table one run of the whole suite printed before w5679.

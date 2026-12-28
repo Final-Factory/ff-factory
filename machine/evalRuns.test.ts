@@ -14,6 +14,7 @@ import { pathToFileURL } from 'node:url';
 import { DaemonRpc, RPC_ENV, RpcRefused, TOKEN_ENV, makeToken, type Caller } from './daemonRpc.ts';
 import { CEILING_USD, DEFAULT_MAX_USD, EVAL_BODY_LIMIT, credentialOf, evalEnv, evalRunsRpcHandlers, maskSecret, readEvalRequest, type EvalResult } from './evalRuns.ts';
 import { parseEvalArgs } from './evalCli.ts';
+import { testChildEnv } from '../server/testChildEnv.ts';
 
 const HERE = import.meta.dirname;
 const REPO = path.resolve(HERE, '..');
@@ -123,7 +124,7 @@ async function harness(t: { after: (f: () => void) => void }, o: { maxRunMs?: nu
     root,
     credential: (s) => (s === 'worker-1' && o.credential !== null ? credentialOf({ CLAUDE_CODE_OAUTH_TOKEN: o.credential ?? secret }) : undefined),
     charge: (caller, r) => charged.push({ caller, r }),
-    env: { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: secret, ANTHROPIC_API_KEY: secret },
+    env: testChildEnv({ CLAUDE_CODE_OAUTH_TOKEN: secret, ANTHROPIC_API_KEY: secret }),
     ...(o.maxRunMs ? { maxRunMs: o.maxRunMs } : {}),
   });
   const key = randomBytes(32);

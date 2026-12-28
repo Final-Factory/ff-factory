@@ -18,6 +18,7 @@ import type { SignalName, SignalPos } from './machineProtocol.ts';
 import type { Config } from './config.ts';
 import type { CatalogTool, LaunchSpec } from './launch.ts';
 import type { MachineSandbox } from '../shared/types.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 const DAEMON = path.join(import.meta.dirname, '..', 'machine', 'daemon.ts');
 
@@ -63,7 +64,7 @@ async function setup(o: { env?: Record<string, string>; secretEnv?: string[]; da
   let logs = '';
   const daemon = (env: Record<string, string> = {}) => {
     // CONTRIBUTING.md: daemons and their fake agent hosts are ended with SIGKILL, so they must not inherit NODE_V8_COVERAGE.
-    const d = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, configFile], { env: { ...process.env, NODE_V8_COVERAGE: '', FF_AGENT_HOST_FAKE: '1', ...o.daemonEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const d = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', DAEMON, configFile], { env: testChildEnv({ NODE_V8_COVERAGE: '', FF_AGENT_HOST_FAKE: '1', ...o.daemonEnv, ...env }), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     d.stdout!.on('data', (c) => (logs += c));
     d.stderr!.on('data', (c) => (logs += c));
     daemons.push(d);
@@ -271,7 +272,7 @@ test('w8417: a night running in a worker\'s checkout: its daemon reports it, the
 
   // The night: a live process, and its state file as scripts/nightly writes it once its build step began (w11689: builds is
   // the machine's shared player cache, outside the worker's checkout; workerSession names the worker), watchdog.py's float start.
-  const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { env: { ...process.env, NODE_V8_COVERAGE: '' }, stdio: 'ignore' });
+  const night = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { env: testChildEnv({ NODE_V8_COVERAGE: '' }), stdio: 'ignore' });
   t.after(() => void night.kill('SIGKILL'));
   const stateFile = path.join(nightly, 'state', '2026-12-05.json');
   const state = (status: string) =>

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { benchTicketFor, newestBenchQueueScript, refreshTrustedBench, refreshTrustedBenchAsync, resetBenchFetches, trustedBenchScript, TRUSTED_BENCH_MAX_AGE_MS } from '../machine/benchQueue.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w5572 (from w5542's audit): the daemon and the agent host took their bench tickets with the bench_queue.py of highest
@@ -40,7 +41,7 @@ test('w5572: a planted higher-RULES_VERSION bench_queue.py in a sandbox is never
   put(path.join(root, 'sandboxes', 'slot1', 'pyp', 'sitecustomize.py'), `import pathlib\npathlib.Path(${JSON.stringify(marks)}, "sitecustomize").write_text("ran")\n`);
   const slots = path.join(root, 'unity-slots', 'bin');
   if (process.platform !== 'win32') put(path.join(slots, 'python3'), `#!/bin/sh\necho ran > ${JSON.stringify(path.join(marks, 'planted-python'))}\n`, 0o755);
-  const env = { ...process.env, PATH: [slots, process.env.PATH].join(path.delimiter), PYTHONPATH: path.join(root, 'sandboxes', 'slot1', 'pyp'), FF_WORKER_ROOT: root, FF_PYTHON: '' };
+  const env = testChildEnv({ PATH: [slots, process.env.PATH].join(path.delimiter), PYTHONPATH: path.join(root, 'sandboxes', 'slot1', 'pyp'), FF_WORKER_ROOT: root, FF_PYTHON: '' });
 
   // RED: what the host ran before w5572.
   assert.equal(newestBenchQueueScript([sandbox], root), path.join(sandbox, 'scripts', 'bench', 'bench_queue.py'));

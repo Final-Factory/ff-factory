@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { readBenchLock } from '../machine/benchLock.ts';
 import { slotOwnedTop } from '../machine/slotFence.ts';
 import { BenchTicket, benchQueueDir, benchStatusDir, benchTicketFor, sessionTempOf, sweepBenchStatus, findBenchQueueScript, heldTicket, newestBenchQueueScript, queueTickets, rulesVersion } from '../machine/benchQueue.ts';
+import { testChildEnv } from './testChildEnv.ts';
 
 /**
  * w1615: the bench queue is the game repo's scripts/bench/bench_queue.py (its own tests kill holders and waiters with
@@ -116,7 +117,7 @@ test('w1615: BenchTicket runs the helper for this process, hears its place, its 
   while (fs.existsSync(k.status) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
   assert.equal(fs.existsSync(k.status), false, 'the status file is removed once the helper exits');
   assert.equal(fs.existsSync(`${k.status}.release`), false, 'and the release file with it');
-  const bad = new BenchTicket({ script, lock: path.join(dir, 'bench.lock'), mode: 'shared', what: 'x', python: process.execPath, tempDir: dir, env: { ...process.env, FAKE_FAIL: '1' } }).take();
+  const bad = new BenchTicket({ script, lock: path.join(dir, 'bench.lock'), mode: 'shared', what: 'x', python: process.execPath, tempDir: dir, env: testChildEnv({ FAKE_FAIL: '1' }) }).take();
   assert.equal((await bad.wait(10_000)).kind, 'failed', 'a helper that dies before its grant fails the ticket: the caller goes on without');
   const none = new BenchTicket({ script, lock: 'x', mode: 'shared', what: 'x', python: path.join(dir, 'no-such-python'), tempDir: dir }).take();
   assert.equal((await none.wait(10_000)).kind, 'failed', 'no python: fails open');
@@ -141,7 +142,7 @@ test('w5834: a ticket\'s status file goes inside the worker root, and a folder t
   assert.equal(r.why, undefined, 'unity-slot run reads any why as a refusal');
   assert.equal(path.dirname(r.ticket!.status), path.join(dir, 'tmp', 'bench-status'));
   const own2 = path.join(dir, 'tmp', 'ffa-feedc0de');
-  const r2 = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath, env: { ...process.env, TMPDIR: own2 } });
+  const r2 = benchTicketFor({ mode: 'shared', what: 'x', checkouts: [dir], root: dir, python: process.execPath, env: testChildEnv({ TMPDIR: own2 }) });
   assert.equal(path.dirname(r2.ticket!.status), path.join(own2, 'bench-status'), 'benchTicketFor reads the session temp from its env option');
   r2.ticket!.release();
   r.ticket!.release();
@@ -178,7 +179,7 @@ test('w1615: against the real bench_queue.py, a shared ticket waits for an exclu
   const dir = tmp(t);
   const lock = path.join(dir, 'bench.lock');
   const script = findBenchQueueScript([GAME])!;
-  const env: NodeJS.ProcessEnv = { ...process.env, BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' };
+  const env: NodeJS.ProcessEnv = testChildEnv({ BENCH_POLL_S: '0.1', BENCH_LEGACY_GRACE_S: '0' });
   delete env.FF_BENCH_TICKET;
   // w5974: run inside a worker, the tickets would carry its session, and since w2605 (the game repo's own_turn) a
   // session's shared ticket rides its own running exclusive turn: granted at once, not waiting. Take them as nobody's.
