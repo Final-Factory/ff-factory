@@ -4,12 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { hostEnv } from '../machine/agentHost.ts';
+import { daemonRawGit } from '../machine/sandboxes.ts';
 import { fenced } from '../machine/fencedTestKit.ts';
 import { ownGithub, useVaultGithub } from '../machine/vaultGithub.ts';
 import { guardFiles } from './fenceGuard.ts';
 import { ownGhEnv, setOwnGhEnv } from './ownGh.ts';
 import { claudeDirNow, inProject, projectEnv, projectNow, type ProjectRun, setProjectToken } from './projectRun.ts';
+import { launchTurn } from './sessions.ts';
 import { gitFence, gitFenceSync, launchedProgram, ownGitEnvNow, setGitLauncher, setOwnGitEnv, workersReach } from './safeGit.ts';
+import { endSpawnThreadForTest, execFileOffThread, useSpawnThread } from './spawnThread.ts';
 
 const STARTED_WITH = 'this-is-no-token';
 /** This process as a child daemon starts: a GH_TOKEN that is none. */
@@ -101,4 +104,33 @@ test("two projects' file calls each go through their own fence, side by side", a
   inProject(pa, () => assert.equal(workersReach(path.join(b.inside, 'f0')), false));
   assert.equal(projectNow().gitLauncher, undefined);
   assert.equal(fs.readFileSync(path.join(b.inside, 'f2'), 'utf8'), 'x');
+});
+
+test("the spawn thread, made by one project's call, answers another's call and tells its pid in that one's own work", async (t) => {
+  useSpawnThread(true);
+  t.after(async () => {
+    useSpawnThread(false);
+    await endSpawnThreadForTest();
+  });
+  const seen = (name: string) =>
+    inProject({ name }, () =>
+      new Promise<unknown>((resolve) => {
+        let pid: string | undefined;
+        execFileOffThread(process.execPath, ['-e', ''], { onPid: () => (pid = projectNow().name) }, (err) => resolve([err, pid, projectNow().name]));
+      }));
+  assert.deepEqual(await seen('first'), [null, 'first', 'first']);
+  assert.deepEqual(await Promise.all([seen('a'), seen('b')]), [[null, 'a', 'a'], [null, 'b', 'b']]);
+});
+
+test("an agent's launch that waited for its turn starts in its own project's work, whoever's launch let it go", async () => {
+  const launch = (name: string) => inProject({ name }, () => launchTurn(async () => (await tick(), projectNow().name)));
+  assert.deepEqual(await Promise.all([launch('a'), launch('b'), launch('c')]), ['a', 'b', 'c']);
+});
+
+test('git gets the environment as it is at the call, not as it was when the file was loaded', async (t) => {
+  const had = process.env.GIT_AUTHOR_NAME;
+  t.after(() => (had === undefined ? delete process.env.GIT_AUTHOR_NAME : (process.env.GIT_AUTHOR_NAME = had)));
+  process.env.GIT_AUTHOR_NAME = 'Late';
+  const r = await daemonRawGit(['-c', 'user.email=t@example.com', 'var', 'GIT_AUTHOR_IDENT']);
+  assert.match(r.stdout, /^Late </, r.stderr);
 });

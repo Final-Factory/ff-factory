@@ -57,7 +57,7 @@ export const LIBRARY_REIMPORT_GB = 18;
  * nothing, and the next editor start imports what changed since the seed.
  */
 export const RESEED_IDLE_DAYS = 3;
-const ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+const gitEnv = () => ({ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
 
 /**
  * A sandbox whose editor a timed run's turn closed (w1829, machine/benchTurn.ts), kept in sandboxes.json so a daemon restart
@@ -460,7 +460,7 @@ export function editorLaunchEnv(env: Record<string, string>, f: { mkdirSync: typ
 }
 
 /** w7790: the daemon's git, no repository bound (every call names its folder): the store's fetch runs in a folder of its own. */
-export const daemonRawGit: RawGit = (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...ENV, ...opts.env } }));
+export const daemonRawGit: RawGit = (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: { ...gitEnv(), ...opts.env } }));
 
 /** The real machine: git in the main clone, robocopy/cp for the Library, the daemon's Unity code. */
 export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: string, where: UnityLocation = {}, log: (line: string) => void = () => undefined, fence?: (sandbox?: string) => EditorFence | undefined, root?: string, editorTmpdir = false, sharedLock: () => SharedLockSetting = () => 'off', gitPackagesMode: () => GitPackagesMode = () => 'warn'): PoolDeps {
@@ -470,7 +470,7 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
     root,
     platform,
     log,
-    git: (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, env: ENV })),
+    git: (args, opts = {}) => daemonGit(run('git', args, { timeoutMs: opts.timeoutMs ?? 120_000, env: gitEnv() })),
   });
   const lowFenced = () => platform === 'win32' && lowFenceWanted(fence);
   // One process listing serves every sandbox's watch in a look (a CIM query costs seconds on Windows).
@@ -498,7 +498,7 @@ export function realPoolDeps(platform: 'darwin' | 'win32' | 'linux', repoPath: s
   const shared: UnityDeps = { ...base, procs };
   return {
     // w5614: daemonGit marks the daemon's own git calls, which the store lock's warning leaves out (machine/storeLock.ts).
-    git: (args, opts = {}) => daemonGit(run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: ENV })),
+    git: (args, opts = {}) => daemonGit(run('git', ['-C', repoPath, ...args], { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal, env: gitEnv() })),
     rawGit: daemonRawGit,
     gitPackagesAfterSwitch: (dir) => gitPackages.afterSwitch(dir, lowFenced()),
     copyTree: (src, dst, signal, mode, exclude) => copyTree(src, dst, { signal, mode, exclude }),
