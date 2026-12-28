@@ -7390,7 +7390,7 @@ export class Daemon {
     this.baselineRereading = true;
     try {
       await this.lookAtPinnedTools();
-      const baseline = await probeBaseline({ run, env: process.env, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
+      const baseline = await probeBaseline({ run, agentGitStart: await this.agentGitStart(), env: process.env, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null, helperWaitMs: 120_000, helpers });
       await this.addProjectTools(baseline);
       if (baseline.flags['install.helpers'] === 'pending') return;
       if (this.helloProbes) this.helloProbes = { ...this.helloProbes, baseline };
@@ -7657,7 +7657,7 @@ export class Daemon {
       // not wait for that, and the baseline follows it.
       let probedBaseline = false;
       const probing = this.lookAtPinnedTools()
-        .then(async () => probeBaseline({ run, env: process.env, agentGitStart: await this.agentGitStart(), cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
+        .then(async () => probeBaseline({ run, agentGitStart: await this.agentGitStart(), env: process.env, cfg: this.cfg as unknown as Record<string, unknown>, root: this.cfg.root, appDir: appDirOfConfig(this.cfg), ...this.pinnedToolParents(), home: HOME, claude: this.agentClaude(), agentPython: this.agentPythonDir() ?? null, rust: this.pinnedRustDecision() ?? null, node: this.pinnedNodeDecision() ?? null }))
         .then((b) => this.addProjectTools(b))
         .catch((e: Error) => {
           log(`machine baseline (w6603): ${e.message}`);

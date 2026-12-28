@@ -17,11 +17,13 @@ import { drainHold, drainOf } from './machineDrain.ts';
 import { issueMachineToken, MachineManager, revokeMachineToken } from './machines.ts';
 import { PlaceAgain } from './placeAgain.ts';
 import { gitSpawnSync } from './safeGit.ts';
+import { killTree } from './proc.ts';
 import { SessionManager } from './sessions.ts';
 import { staleContextOf } from './staleOutput.ts';
 import { Store } from './store.ts';
 import { testRepos } from './testMachine.ts';
 import { removeTmp, tmpDir } from './testTmp.ts';
+import { hostAlive, hostFiles } from '../machine/agentHost.ts';
 import { childRootOf } from '../machine/childDaemons.ts';
 
 export const MACHINE = 'mx';
@@ -559,8 +561,18 @@ export class Rig {
     return this.op<number[]>(side, 'reap', { list });
   }
 
+  /** An agent's host outlives its daemon: left running it would stay on the computer, and Windows removes no folder a program still runs in. */
+  private async endHosts(): Promise<void> {
+    const dirs = (['hub', 'cell'] as const).flatMap((s) => {
+      const hosts = path.join(this.appDir(s), 'hosts');
+      return fs.existsSync(hosts) ? fs.readdirSync(hosts).map((id) => path.join(hosts, id)) : [];
+    });
+    await Promise.all(dirs.filter((dir) => hostAlive(dir)).map((dir) => killTree((JSON.parse(fs.readFileSync(hostFiles(dir).host, 'utf8')) as { pid: number }).pid, 1000)));
+  }
+
   async stop(): Promise<void> {
     await this.stopParent();
+    await this.endHosts();
     for (const j of this.jobs.filter((x) => x.exitCode === null && !x.signalCode)) {
       const gone = new Promise((r) => j.once('exit', r));
       j.stdin!.end();
