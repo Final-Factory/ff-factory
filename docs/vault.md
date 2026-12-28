@@ -2201,7 +2201,11 @@ the model (the tool result) and Claude Code's own transcript on the worker's mac
   Each daemon, and the portal for its orchestrators, watches that folder and overwrites every known value, in all its forms,
   with a mask of the same length (`[redacted*****]`), so the line stays valid JSON, nothing moves and the CLI appending at
   that moment loses nothing; each agent temp folder's `claude` folder (background task output) is swept every 2 minutes.
-  A value learnt that was not known is looked for in every file once (a GitHub App token minted just now is not). Each pass
+  A value learnt that was not known is looked for in every file once (a GitHub App token minted just now is not). A daemon
+  keeps which bytes were already searched for which values in `scrub-record.jsonl` in its folder (`server/scrubRecord.ts`,
+  w11779), since its values are in memory only: after a restart it reads what was written since, and for a value an agent
+  brings back, from where the search for that value ended. The record holds an HMAC of each value under the machine's
+  credential, never a value; deleting it, or changing the credential, costs one full read. Each pass
   that masked something is logged by path and count, and a daemon's goes to the portal's clean-up log (`portal_logs`
   source cleanup, that machine, `"kind":"secret-scrub"`). `FF_CLI_SCRUB=off` turns it off (the tests).
 

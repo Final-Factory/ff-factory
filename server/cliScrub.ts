@@ -11,7 +11,8 @@ import path from 'node:path';
 import { isDeadWatchName } from './fsLink.ts';
 import { fileId, scrubInPlace } from './scrubInPlace.ts';
 import { ScrubThread } from './scrubInPlaceClient.ts';
-import { secretBytesMatcher, secretValuesSince, secretValuesVersion } from './secrets.ts';
+import { ScrubRecord, trustedUpTo, type Scanned } from './scrubRecord.ts';
+import { knownSecretValues, secretBytesMatcher, secretValuesSince, secretValuesVersion } from './secrets.ts';
 
 export { inPlaceMask, scrubInPlace } from './scrubInPlace.ts';
 
@@ -51,8 +52,8 @@ function textFiles(root: string, ids?: Map<string, string>): Map<string, number>
  * The same, by the thread pool (w6479): the 2-minute sweep's walk (beast's 2,000 transcript files, lstat and readdir) ran
  * on the daemon's loop. One folder's entries at a time, so the loop only takes each answer.
  */
-async function textFilesAsync(root: string, ids?: Map<string, string>): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+async function textFilesAsync(root: string): Promise<Map<string, Scanned>> {
+  const out = new Map<string, Scanned>();
   const walk = async (p: string): Promise<void> => {
     let st: fs.Stats;
     try {
@@ -70,8 +71,7 @@ async function textFilesAsync(root: string, ids?: Map<string, string>): Promise<
       }
       for (const n of names) await walk(path.join(p, n));
     } else if (st.isFile() && TEXT.test(p)) {
-      out.set(p, st.size);
-      ids?.set(p, fileId(st));
+      out.set(p, { id: fileId(st), size: st.size, mtimeMs: st.mtimeMs });
     }
   };
   await walk(root);
@@ -114,7 +114,15 @@ export interface CliScrubOptions {
    * they took 10-19 s of each minute for the first 6-8 minutes after a restart. The daemons do too (w9235). Off by default.
    */
   thread?: boolean;
+  /**
+   * w11779: where to keep which bytes were already searched for which values (server/scrubRecord.ts), and the secret its MACs are
+   * made with: a restart, and a value learnt again after it, then read only what was written since. None: every file, each time.
+   */
+  record?: { file: string; key: string };
 }
+
+/** How often the record is written while nothing but new writes were scanned: a restart reads at most that much again. */
+const RECORD_EVERY_MS = 30 * 60_000;
 
 /**
  * Keeps a Claude Code projects folder free of known secret values (server/secrets.ts), in place. start() watches it; each
@@ -126,6 +134,14 @@ export class CliScrubber {
   private read = new Map<string, number>();
   /** w6479: each scanned file's identity (scrubInPlace's id), so a file made again under its name is scanned whole. */
   private ids = new Map<string, string>();
+  /** w11779: each file's time of change at its last scan, for the record. */
+  private times = new Map<string, number>();
+  private record: ScrubRecord | undefined;
+  private recordLoaded = false;
+  /** A pass over every file has ended, so `read` holds only bytes this process (or the record) vouches for. */
+  private complete = false;
+  private recordSavedAt = 0;
+  private recordStale = false;
   private version = secretValuesVersion();
   private dirty = new Set<string>();
   private watcher: fs.FSWatcher | undefined;
@@ -136,6 +152,7 @@ export class CliScrubber {
   private o: CliScrubOptions;
   constructor(o: CliScrubOptions) {
     this.o = o;
+    if (o.record) this.record = new ScrubRecord(o.record);
   }
 
   /**
@@ -216,9 +233,9 @@ export class CliScrubber {
   }
 
   /** The same by the thread pool (w6479), for the sweep and the back-scan, which run while the daemon serves. */
-  private async filesAsync(ids?: Map<string, string>): Promise<Map<string, number>> {
-    const out = await textFilesAsync(this.o.root, ids);
-    for (const r of this.o.extraRoots?.() ?? []) for (const [f, size] of await textFilesAsync(r, ids)) out.set(f, size);
+  private async filesAsync(): Promise<Map<string, Scanned>> {
+    const out = await textFilesAsync(this.o.root);
+    for (const r of this.o.extraRoots?.() ?? []) for (const [f, st] of await textFilesAsync(r)) out.set(f, st);
     return out;
   }
 
@@ -232,22 +249,28 @@ export class CliScrubber {
     if (this.o.paused?.()) return;
     this.watch();
     // w6494: a file made again under its name at the same size is a new file too (its identity differs), scanned whole
-    const nowIds = new Map<string, string>();
-    const now = await this.filesAsync(nowIds);
-    for (const [f, size] of now) {
+    const now = await this.filesAsync();
+    for (const [f, { size, id }] of now) {
       const was = this.ids.get(f);
-      if ((this.read.get(f) ?? -1) !== size || (was !== undefined && nowIds.get(f) !== was)) this.dirty.add(f);
+      if ((this.read.get(f) ?? -1) !== size || (was !== undefined && id !== was)) this.dirty.add(f);
     }
     for (const f of [...this.read.keys()]) {
       if (now.has(f)) continue;
       try {
         await fs.promises.access(f);
       } catch {
-        this.read.delete(f);
-        this.ids.delete(f);
+        this.forget(f);
       }
     }
     await this.pass('sweep');
+  }
+
+  private forget(f: string) {
+    this.read.delete(f);
+    this.ids.delete(f);
+    this.times.delete(f);
+    this.record?.forget(f);
+    this.recordStale = true;
   }
 
   /** Scan what changed (and, after a new value, every file for it); one pass at a time. */
@@ -272,37 +295,86 @@ export class CliScrubber {
   private async once(trigger: 'watch' | 'sweep') {
     const all = secretBytesMatcher();
     const now = secretValuesVersion();
-    let back: { re: RegExp; maxLen: number } | undefined;
+    /** The values to look for in the bytes already read too; with `backAll`, every known one. */
+    let back: readonly string[] = [];
     let backAll = false;
+    const known = knownSecretValues();
     if (now !== this.version) {
       const since = this.version < 0 ? undefined : secretValuesSince(this.version);
       if (!since) backAll = true;
-      else if (!since.recent && since.values.length) back = secretBytesMatcher(since.values);
+      else back = since.values;
       this.version = now;
     }
+    if (backAll) back = known;
+    const wide = back.length > 0;
     if (!all) {
       this.dirty.clear();
       return;
     }
-    const report: CliScrubReport = { kind: 'secret-scrub', at: new Date().toISOString(), root: this.o.root, trigger: back || backAll ? 'back-scan' : trigger, scanned: 0, files: [], total: 0, errors: [] };
-    const files = back || backAll ? await this.filesAsync() : new Map([...this.dirty].map((f) => [f, 0]));
+    const report: CliScrubReport = { kind: 'secret-scrub', at: new Date().toISOString(), root: this.o.root, trigger: wide ? 'back-scan' : trigger, scanned: 0, files: [], total: 0, errors: [] };
+    if (wide && this.record && !this.recordLoaded) {
+      this.recordLoaded = true;
+      const why = await this.record.load();
+      if (why) this.o.log(`secrets: the record of the transcripts already searched ${why}: every one is searched again`);
+    }
+    const files: Map<string, Scanned | undefined> = wide ? await this.filesAsync() : new Map([...this.dirty].map((f) => [f, undefined]));
     this.dirty.clear();
-    const thread = this.o.thread && (back || backAll) ? new ScrubThread((why) => this.o.log(`secrets: the scan's thread ${why}; the scan goes on without it`)) : undefined;
+    const thread = this.o.thread && wide ? new ScrubThread((why) => this.o.log(`secrets: the scan's thread ${why}; the scan goes on without it`)) : undefined;
     const scan = (f: string, m: { re: RegExp; maxLen: number }, from: number) => (thread ? thread.scrub(f, m, from) : scrubInPlace(f, m, from));
-    for (const f of files.keys()) {
+    const parts = wide ? this.parts(back, known, backAll) : [];
+    // one matcher for each set of parts met: most files need the same one
+    const matchers = new Map<string, { re: RegExp; maxLen: number }>();
+    const matcherOf = (which: number[]) => {
+      if (which.length === parts.length) return all;
+      const key = which.join();
+      let m = matchers.get(key);
+      if (!m) matchers.set(key, (m = secretBytesMatcher(which.flatMap((i) => parts[i].values))!));
+      return m;
+    };
+    for (const [f, st] of files) {
       try {
         const prev = backAll ? 0 : (this.read.get(f) ?? 0);
         let count = 0;
-        // values learnt now: every byte already read, for them only; then the new bytes for every value
-        if (back && prev > 0) count += (await scan(f, back, 0)).count;
-        let r = await scan(f, all, prev);
+        let r: Awaited<ReturnType<typeof scan>> | undefined;
+        if (!wide) {
+          r = await scan(f, all, prev);
+          count += r.count;
+        } else {
+          // what each part of the values still needs of this file, the parts that start at the same byte in one read
+          const from = new Map<number, number[]>();
+          for (const [i, p] of parts.entries()) {
+            const at = p.live ? prev : trustedUpTo(f, p.seen?.get(f), st);
+            // searched to its end, and untouched since: not even opened
+            const whole = p.live ? at === st!.size && this.ids.get(f) === st!.id && this.times.get(f) === st!.mtimeMs : at === st!.size && p.seen?.get(f)?.mtimeMs === st!.mtimeMs;
+            if (!whole) from.set(at, [...(from.get(at) ?? []), i]);
+          }
+          for (const [at, which] of from) {
+            const x = await scan(f, matcherOf(which), at);
+            count += x.count;
+            // not the file the walk saw (made again, or cut, in between): nothing searched before counts
+            if (x.id !== st!.id || x.size < st!.size || (r && x.id !== r.id)) {
+              r = await scan(f, all, 0);
+              count += r.count;
+              this.record?.forget(f);
+              break;
+            }
+            // searched for every value only as far as the first of the reads went
+            if (!r || x.size < r.size) r = x;
+          }
+          r ??= { count: 0, ...st! };
+        }
         // w6479: shorter than what was read, or not the file read (made again under its name, which is forgotten only at the
         // next sweep now, or never seen gone in an unwatched folder): all of it
         const was = this.ids.get(f);
-        if (prev > 0 && (r.size < prev || (was !== undefined && r.id !== was))) r = await scan(f, all, 0);
-        count += r.count;
+        if (prev > 0 && (r.size < prev || (was !== undefined && r.id !== was))) {
+          r = await scan(f, all, 0);
+          count += r.count;
+          this.record?.forget(f);
+        }
         this.read.set(f, r.size);
         this.ids.set(f, r.id);
+        this.times.set(f, r.mtimeMs);
+        this.recordStale = true;
         report.scanned++;
         if (count) {
           report.files.push({ file: f, count });
@@ -310,11 +382,9 @@ export class CliScrubber {
         }
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') {
-          this.read.delete(f);
-          this.ids.delete(f);
-        }
-        else report.errors.push({ file: f, error: code ?? (e as Error).name });
+        // w11779: one a value could not be looked for in is read whole the next time, never recorded as searched
+        if (code === 'ENOENT' || wide) this.forget(f);
+        if (code !== 'ENOENT') report.errors.push({ file: f, error: code ?? (e as Error).name });
       }
     }
     thread?.end();
@@ -322,6 +392,42 @@ export class CliScrubber {
       for (const x of report.files) this.o.log(`secrets: ${x.file}: masked ${x.count} secret value(s) in place (${report.trigger})`);
       for (const x of report.errors) this.o.log(`secrets: ${x.file}: not scrubbed (${x.error})`);
       this.o.report?.(report);
+    }
+    if (backAll) this.complete = true;
+    await this.keep(known, wide);
+  }
+
+  /** The values to look for, by what was already searched for them: none of it, a group of the record, or `read` (`live`). */
+  private parts(back: readonly string[], known: readonly string[], backAll: boolean): { values: string[]; seen?: Map<string, Scanned>; live?: boolean }[] {
+    const groups = this.record?.groups ?? [];
+    const by = new Map<Map<string, Scanned> | undefined, string[]>();
+    for (const v of back) {
+      const mac = groups.length ? this.record!.mac(v) : '';
+      const seen = groups.find((g) => g.macs.has(mac))?.files;
+      by.set(seen, [...(by.get(seen) ?? []), v]);
+    }
+    const looked = new Set(back);
+    const live = backAll ? [] : known.filter((v) => !looked.has(v));
+    return [...[...by].map(([seen, values]) => ({ values, seen })), ...(live.length ? [{ values: live, live: true }] : [])];
+  }
+
+  /** Write the record after a look back through every file, and now and then for what was written since. */
+  private async keep(known: readonly string[], wide: boolean) {
+    if (!this.record || !this.complete || !this.recordStale) return;
+    if (!wide && Date.now() - this.recordSavedAt < RECORD_EVERY_MS) return;
+    this.recordSavedAt = Date.now();
+    this.recordStale = false;
+    const files = new Map<string, Scanned>();
+    for (const [f, size] of this.read) {
+      const [id, mtimeMs] = [this.ids.get(f), this.times.get(f)];
+      if (id !== undefined && mtimeMs !== undefined) files.set(f, { id, size, mtimeMs });
+    }
+    this.record.note(known, files);
+    try {
+      await this.record.save();
+    } catch (e) {
+      this.recordStale = true;
+      this.o.log(`secrets: the record of the transcripts already searched could not be written (${(e as NodeJS.ErrnoException).code ?? (e as Error).name}): a restart searches every one again`);
     }
   }
 }
