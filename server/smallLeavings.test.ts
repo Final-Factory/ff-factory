@@ -155,8 +155,12 @@ test('w11175: what is not known keeps: no sandboxes, no requests, no sessions, n
   assert.ok(!(await named({ closed: new Set(['w604']) })).includes('tmp/w605-e2e'));
   assert.ok(!(await named({ sessions: undefined })).some((p) => p.startsWith('sccache-sock')));
   assert.ok(!(await named({ procs: undefined })).some((p) => p.endsWith('.lock')));
-  assert.ok(!(await named({ timedBusy: () => 'a run' })).some((p) => p.startsWith('timing')));
-  assert.ok(!(await named({ timedBusy: undefined })).some((p) => p.startsWith('timing')));
+  // The timed runs' folder is then named once as a whole, with why, and none of its runs is.
+  for (const [timedBusy, why] of [[() => 'a run', /^a run$/], [undefined, /not known/]] as const) {
+    const timing = (await smallLeavings(ask(root, { timedBusy }))).filter((l) => rel(root, l.path).startsWith('timing'));
+    assert.deepEqual(timing.map((l) => rel(root, l.path)), ['timing/runs']);
+    assert.match(timing[0].held ?? '', why);
+  }
   // A process list that cannot be read keeps everything but the links.
   assert.deepEqual(await named({ procs: undefined, places: async () => undefined }), ['claude/ff-slots/sb1']);
   // A session waiting to resume names its sandbox, whatever case the name has.
@@ -228,7 +232,7 @@ test('w11175: after the rename, its owner is asked for again by name: back or no
   assert.match((await moved('tmp/editor-agent9', { slots: ['agent9'] })) ?? '', /agent9 exists again/);
   assert.match((await moved('tmp/w605-e2e', { closed: undefined })) ?? '', /not known/);
   assert.match((await moved('sccache-sock/0123456789ab', { sessions: undefined })) ?? '', /not known/);
-  assert.match((await moved('timing/runs/tr_0a1b2c', { timedBusy: () => 'a run' })) ?? '', /in flight/);
+  assert.match((await moved('timing/runs/tr_0a1b2c', { timedBusy: () => 'a run' })) ?? '', /^a run$/);
   put(path.join(root, `player-cache/.staging-${KEY}-mac-1/x`));
   assert.match((await moved(`player-cache/${KEY}-mac.lock`)) ?? '', /there again/);
   // The whole way: the sandbox is made again while its home is renamed, and the home is back whole.
@@ -338,7 +342,7 @@ test('w11175, w11366: smallLeavingsMode defaults to on everywhere except m5 (war
   assert.match(smallLeavingsModeLine({ smallLeavingsMode: 'yes' }), /: warn \(daemon\.json smallLeavingsMode "yes" is not/);
 });
 
-test('w11366: smallLeavingsMode skips timing/runs while a full-profile child daemon shares this root (childSlots)', async (t) => {
+test('w11366, w11175: timing/runs beside a full-profile child daemon (childSlots): kept and named until the child says it plays no timed run', async (t) => {
   const root = made(t);
   const runDir = path.join(root, 'timing', 'runs', 'tr_child1');
   put(path.join(runDir, 'out.json'), '{}');
@@ -356,6 +360,24 @@ test('w11366: smallLeavingsMode skips timing/runs while a full-profile child dae
   };
   const withChild = await planInstallLeftovers({ ...base, childSlots: true });
   assert.deepEqual(withChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')), []);
+  assert.deepEqual(withChild.listed.filter((l) => l.path.includes('timing')).map((l) => rel(root, l.path)), ['timing/runs']);
+  assert.match(withChild.listed.find((l) => l.path.includes('timing'))!.why, /3 older than 7 days\), not judged in this pass, kept: another daemon uses this root and has not said/);
+  const plays = await planInstallLeftovers({ ...base, childSlots: true, peerTimed: () => "project x's daemon plays a timed run" });
+  assert.deepEqual(plays.items.filter((i) => i.path.includes('timing')), []);
+  assert.match(plays.listed.find((l) => l.path.includes('timing'))!.why, /kept: project x's daemon plays a timed run/);
+  const idle = await planInstallLeftovers({ ...base, childSlots: true, peerTimed: () => undefined });
+  assert.deepEqual(idle.items.filter((i) => i.path.includes('timing')).map((i) => path.basename(i.path)), ['tr_child1']);
+  // The results only this computer may have stay, child or not.
+  const unsent = await planInstallLeftovers({ ...base, childSlots: true, peerTimed: () => undefined, timedSent: new Set() });
+  assert.deepEqual(unsent.items.filter((i) => i.path.includes('timing')), []);
+  assert.match(unsent.listed.find((l) => l.path.endsWith('tr_child1'))!.why, /may exist only here/);
+  // A timing ticket in the computer's one bench queue holds them too, whichever daemon took it.
+  const ticket = path.join(root, 'daemon', 'bench.queue', 't00000001');
+  put(path.join(ticket, 'info.json'), JSON.stringify({ pid: process.pid, reason: 'timing', timed_run: true, what: 'x', created: new Date().toISOString() }));
+  const queued = await planInstallLeftovers({ ...base, childSlots: true, peerTimed: () => undefined, alive: () => true });
+  assert.deepEqual(queued.items.filter((i) => i.path.includes('timing')), []);
+  assert.match(queued.listed.find((l) => rel(root, l.path) === 'timing/runs')!.why, /bench ticket t00000001/);
+  fs.rmSync(ticket, { recursive: true });
   const withoutChild = await planInstallLeftovers(base);
   assert.deepEqual(withoutChild.items.filter((i) => i.rule === SMALL_LEAVING_RULE && i.path.includes('timing')).map((i) => path.basename(i.path)), ['tr_child1']);
 });

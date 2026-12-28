@@ -81,6 +81,8 @@ export interface SharedRootFacts {
   /** w11584: its Unity starts and its bench marks, for the limits that are one per computer. Absent: an older daemon, or none yet. */
   unity?: PeerUnity;
   bench?: BenchWord;
+  /** w11175: whether it plays a timed run now. Absent: an older daemon, which cannot say. */
+  timedRun?: boolean;
   /** The requests its portal holds queued for an FFU slot (server/cleanupFolders.ts ffuQueued). */
   ffuQueued?: number[];
   /** Its portal has never said anything to it, and it has run no worker here: it holds only what is listed above. */
@@ -248,6 +250,8 @@ export interface PeerView {
   /** Their bench marks, however old: a daemon that restarts still has its workers. */
   bench: BenchWord[];
   ffuQueued: number[];
+  /** w11175: why the timed runs' results here stay for now: one of them plays a timed run, or has not said lately that it plays none. */
+  timedHold?: string;
 }
 
 export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file: string) => SharedRootFacts | undefined = readSharedRootFacts): PeerView {
@@ -285,6 +289,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
       if (!p.retired) {
         v.silent ??= v.unknown;
         v.madeUnknown ??= v.unknown;
+        v.timedHold ??= v.unknown;
       }
       v.poolUnknown ??= v.unknown;
       continue;
@@ -338,6 +343,7 @@ export function peerView(peers: SharedRootPeer[], now = Date.now(), read: (file:
       v.ffuQueued.push(...(f.ffuQueued ?? []));
       if (f.unity) v.unity.push({ ...f.unity, project: f.project });
     }
+    if (f.timedRun !== false || !fresh) v.timedHold ??= f.timedRun && fresh ? `project ${f.project}'s daemon plays a timed run` : `project ${f.project}'s daemon has not said lately whether it plays a timed run`;
     v.at = Math.min(v.at ?? Infinity, noLater(at, now));
     v.ownersAt = Math.min(v.ownersAt ?? Infinity, noLater(Date.parse(f.ownersAt ?? '') || 0, now));
     const clock = at - now > SHARED_ROOT.AHEAD_MS ? ` (its last word ${ageSaid(at, now)})` : '';

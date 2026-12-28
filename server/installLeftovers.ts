@@ -1902,6 +1902,8 @@ export async function planInstallLeftovers(o: {
   /** w11175: a child daemon of another project runs on this root (its requests are not in ctx), and one that owns the sandboxes here. */
   childProjects?: boolean;
   childSlots?: boolean;
+  /** w11175: why the timed runs' results stay for another daemon's sake (it plays a timed run, or has not said), asked where childSlots is set. */
+  peerTimed?: () => string | undefined;
   /** Each ffu slot's target size this pass measured (w5912): the daemon caches it for its status, so a report never runs a du. */
   ffuSized?: (slot: string, bytes: number) => void;
   /**
@@ -3362,7 +3364,10 @@ export async function planInstallLeftovers(o: {
 
   // ---- w11175: the small leavings no other rule judges (smallLeavings.ts)
   if (s.smallLeavingsMode !== 'off') {
-    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy: o.childSlots ? undefined : o.timedBusy, timedSent: o.timedSent };
+    // Another daemon's timed runs count too: by their bench ticket, which is one queue per computer, and by its own word.
+    const peerTimed = () => (o.peerTimed ? o.peerTimed() : o.childSlots ? 'another daemon uses this root and has not said whether it plays a timed run' : undefined);
+    const timedBusy = o.timedBusy && (() => timingHeld(root, o.timedBusy!(), o.alive) ?? peerTimed());
+    const ask = { root, now, slots: o.slotIds?.(), closed: o.childProjects ? undefined : ctx && new Set(ctx.closed.filter((id) => !open.has(id))), sessions: o.childSlots ? undefined : o.sessions?.(), procs: o.procs, places, timedBusy, timedSent: o.timedSent };
     for (const l of await smallLeavings(ask)) {
       if (items.has(l.path)) continue;
       // A link has nothing of its own to judge; what it leads to is not looked at.
