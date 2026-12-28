@@ -20,13 +20,18 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, refreshTrustedBenchAsync, supportsKeep, supportsPlace, trustedBenchRun, trustedBenchScript, type BenchMode, type HelperLoss, type TrustedBench } from './benchQueue.ts';
 import { clearBenchRefusal, recordBenchRefusal } from './benchLock.ts';
-import { RpcRefused, type Caller } from './daemonRpc.ts';
+import { RpcRefused, type Caller, type RpcHandler } from './daemonRpc.ts';
 
 const HANDLE = /^h[0-9a-f]{16}$/;
 /** A finished handle's files go this long after its helper ended (the client has read its last line by then). */
 export const DONE_KEEP_MS = 30 * 60_000;
 /** w10523: the wait before another try to put a helper on a kept ticket, doubled at each one up to the second number. */
 export const RESTORE_RETRY_MS = [5_000, 10 * 60_000] as const;
+/**
+ * w100208: a taken ticket whose caller has not asked for its state for this long has no owner that knows of it: the caller's
+ * bench/take timed out before the answer came. Every client asks at once, then every second or faster.
+ */
+export const UNASKED_MS = 60_000;
 /** bench_queue.py EXIT_NO_RESUME: the queue has nothing to hold again (revoked, asked back, its owner ended). */
 const EXIT_NO_RESUME = 80;
 /** A helper starts within this long of its record's `pidAt`; a process that started later has a reused pid. */
@@ -82,12 +87,19 @@ export class BenchProxy {
   /** Helpers whose pid another process has now ("<handle> <pid>", w10523). */
   private readonly reused = new Set<string>();
   private readonly restoring = new Set<string>();
+  /** Handles whose caller has asked about them since this daemon started (w100208). */
+  private readonly asked = new Set<string>();
+  /** When this daemon started. */
+  private readonly since: number;
   constructor(d: BenchProxyDeps) {
     this.d = d;
+    this.since = this.now();
   }
 
   private rec = (h: string) => path.join(this.d.dir, `${h}.json`);
   private status = (h: string) => path.join(this.d.dir, h);
+  /** There from bench/take until its caller's first ask (w100208). Its own file: restore() rewrites the record. */
+  private unasked = (h: string) => path.join(this.d.dir, `${h}.unasked`);
 
   private read(h: string): BenchHandleRecord | undefined {
     try {
@@ -144,7 +156,7 @@ export class BenchProxy {
   }
 
   /** Take a ticket for the caller: the daemon's helper holds it, following `ownerPid` (the caller's process). */
-  async take(c: Caller, b: Record<string, unknown>): Promise<{ handle: string; ownerKind: 'script' | 'service' }> {
+  async take(c: Caller, b: Record<string, unknown>, signal?: AbortSignal): Promise<{ handle: string; ownerKind: 'script' | 'service' }> {
     const mode = b.mode === 'exclusive' ? 'exclusive' : b.mode === 'shared' ? 'shared' : undefined;
     if (!mode) throw new RpcRefused('mode: "shared" or "exclusive"');
     const ownerPid = Number(b.ownerPid);
@@ -164,6 +176,11 @@ export class BenchProxy {
     if (ownerKind === 'script') {
       const of = await this.d.sessionOf(winpidGiven ? ownerWinpid : ownerPid).catch(() => undefined);
       if (of !== c.session) ownerKind = 'service';
+    }
+    // w100208: the caller hung up (its call timed out) while the script was fetched: a ticket now would be nobody's.
+    if (signal?.aborted) {
+      this.d.log?.(`bench proxy: no ${mode} ticket "${str(b.what, 200)}" for ${c.session}: its caller hung up before it was taken (w100208)`);
+      throw new RpcRefused('the caller hung up before the ticket was taken');
     }
     this.sweep();
     fs.mkdirSync(this.d.dir, { recursive: true });
@@ -206,6 +223,8 @@ export class BenchProxy {
       void this.restore(rec.handle);
     });
     this.d.log?.(`bench proxy: ${handle} ${mode} "${rec.what}" for ${c.session}${c.sandbox ? ` (${c.sandbox})` : ''}, owner ${ownerPid} (${ownerKind}), helper ${child.pid}`);
+    // A failed write must not lose the caller its handle: the ticket is then only as safe as before w100208.
+    await fs.promises.writeFile(this.unasked(handle), '').catch((e: Error) => this.d.log?.(`bench proxy: ${handle}: ${e.message}`));
     return { handle, ownerKind };
   }
 
@@ -322,6 +341,7 @@ export class BenchProxy {
     } catch {
       return 0;
     }
+    await this.dropUnasked(names);
     const recs = names.flatMap((n) => {
       const r = /^h[0-9a-f]{16}\.json$/.test(n) ? this.read(n.slice(0, -5)) : undefined;
       return r?.keep ? [r] : [];
@@ -336,9 +356,41 @@ export class BenchProxy {
     return n;
   }
 
+  /**
+   * w100208: let go of every ticket nobody has asked about since it was taken. On 2026-12-28 the nightly's bench/take timed
+   * out, the daemon took the ticket all the same, and the night, not knowing of it, held it for hours: every exclusive
+   * ticket waited. The hang-up alone does not show it: a busy loop can send its answer before it reads that the caller left.
+   * A restart starts the time anew: nobody could ask while the daemon was down.
+   */
+  private async dropUnasked(names: string[]) {
+    for (const n of names) {
+      const h = /^(h[0-9a-f]{16})\.unasked$/.exec(n)?.[1];
+      if (!h || this.asked.has(h)) continue;
+      const r = await this.readAsync(h);
+      if (r && this.now() - Math.max(Date.parse(r.createdAt), this.since) < UNASKED_MS) continue;
+      try {
+        if (this.asked.has(h)) continue; // it asked while its record was read
+        if (r) await fs.promises.writeFile(`${this.status(h)}.release`, '');
+        await fs.promises.rm(this.unasked(h), { force: true });
+      } catch {
+        continue; // tried again in a minute
+      }
+      if (r) this.d.log?.(`bench proxy: ${h} ${r.mode} "${r.what}" for ${r.session} let go: its caller never asked about it, so its bench/take had timed out (w100208)`);
+    }
+  }
+
+  /** The caller knows its handle (w100208). */
+  private async noteAsked(h: string) {
+    if (this.asked.has(h)) return;
+    this.asked.add(h);
+    await fs.promises.rm(this.unasked(h), { force: true }).catch(() => undefined);
+  }
+
   /** What the helper says now (the lines BenchTicket.state reads), and its warning line. */
   async state(c: Caller, b: Record<string, unknown>): Promise<ProxyState> {
-    return this.stateOf(await this.ownAsync(c, b));
+    const r = await this.ownAsync(c, b);
+    await this.noteAsked(r.handle);
+    return this.stateOf(r);
   }
 
   /** w6595: its three small files read off the loop (on a busy disk these reads held the daemon's loop up to 8.5 s). */
@@ -408,7 +460,7 @@ export class BenchProxy {
     // ticket must be granted, live and taken for the caller's own session (its info.json says whose, as its helper wrote it).
     let ticket: string | undefined;
     if (b.handle !== undefined) {
-      const s = await this.stateOf(await this.ownAsync(c, b));
+      const s = await this.state(c, b);
       if (s.kind !== 'granted' || !s.ticket) throw new RpcRefused(`bench handle ${String(b.handle)} holds no ticket (${s.line})`);
       ticket = s.ticket;
     } else {
@@ -461,7 +513,8 @@ export class BenchProxy {
       const st = fs.statSync(this.rec(m[1]), { throwIfNoEntry: false });
       const done = !r || (r.pid !== undefined && !this.helperRuns(r) && !this.keptTicket(r));
       if (!done || !st || now - st.mtimeMs < DONE_KEEP_MS) continue;
-      for (const f of [this.rec(m[1]), this.status(m[1]), `${this.status(m[1])}.warn`, `${this.status(m[1])}.release`, `${this.status(m[1])}.exit`, `${this.status(m[1])}.tmp`]) fs.rmSync(f, { force: true });
+      for (const f of [this.rec(m[1]), this.status(m[1]), `${this.status(m[1])}.warn`, `${this.status(m[1])}.release`, `${this.status(m[1])}.exit`, `${this.status(m[1])}.tmp`, this.unasked(m[1])]) fs.rmSync(f, { force: true });
+      this.asked.delete(m[1]);
     }
   }
 
@@ -469,9 +522,9 @@ export class BenchProxy {
     return (this.d.now ?? Date.now)();
   }
 
-  handlers(): Record<string, (c: Caller, b: Record<string, unknown>) => unknown> {
+  handlers(): Record<string, RpcHandler> {
     return {
-      'bench/take': (c, b) => this.take(c, b),
+      'bench/take': (c, b, signal) => this.take(c, b, signal),
       'bench/state': (c, b) => this.state(c, b),
       'bench/release': (c, b) => this.release(c, b),
       'bench/register': (c, b) => this.register(c, b),
