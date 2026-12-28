@@ -216,14 +216,14 @@ const COMMON = set(
 );
 const WHOLE_PORTAL = 'release build builds version ship rollout crash crashes broken portal everything deploy restart live server';
 /** What a text is about: its longer words (roughly, without their endings) and names like m3 or w5. */
-const subjects = (s: string) => new Set(tokensOf(s).filter((t) => !COMMON.has(t) && (t.length >= 4 || /^[a-z]+\d+$/.test(t))).map((t) => t.replace(/'?s$/, '').slice(0, 5)));
+const topicsOf = (s: string) => new Set(tokensOf(s).filter((t) => !COMMON.has(t) && (t.length >= 4 || /^[a-z]+\d+$/.test(t))).map((t) => t.replace(/'?s$/, '').slice(0, 5)));
 
 /** Whether a text shares a word with the answer that allowed `need`: `given` is what that card asked and what its chosen answer says. */
 function shares(text: string, need: GateNeed, given: string, except: readonly string[] = []): boolean {
   const whole = need.verb === 'deploy' || need.verb === 'restart' ? WHOLE_PORTAL : '';
-  const mine = subjects(`${given} ${need.text ?? ''} ${(need.refs ?? []).join(' ')} ${(need.also ?? []).join(' ')} ${whole}`);
+  const mine = topicsOf(`${given} ${need.text ?? ''} ${(need.refs ?? []).join(' ')} ${(need.also ?? []).join(' ')} ${whole}`);
   if (whole) mine.add('live').add('ship');
-  return [...subjects(text)].some((t) => mine.has(t) && !except.includes(t));
+  return [...topicsOf(text)].some((t) => mine.has(t) && !except.includes(t));
 }
 
 /**
