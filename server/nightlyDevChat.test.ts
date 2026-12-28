@@ -65,13 +65,14 @@ test('nightlyQuietHolder activates only while a granted nightly battery ticket i
     undefined,
   );
   const h = nightlyQuietHolder(
-    [{ ticket: 't2', what: 'nightly battery 2026-12-26', pid: 200, session: 's1', granted: { at: 'now', ts: 1 } }],
+    [{ ticket: 't2', what: 'nightly battery 2026-12-26', pid: 200, session: 's1', sandbox: 'slot2', granted: { at: 'now', ts: 1 } }],
     (pid) => pid === 200,
   );
   assert.ok(h);
   assert.equal(h.ticket, 't2');
   assert.equal(h.session, 's1');
   assert.equal(h.ownerPid, 200);
+  assert.deepEqual(h.sandboxes, ['slot2']);
   // Dead pid or revoked ticket yields undefined
   assert.equal(
     nightlyQuietHolder(

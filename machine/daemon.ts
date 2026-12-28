@@ -3779,6 +3779,7 @@ export class Daemon {
     this.nightlyPlayers = new NightlyPlayers({
       enabled: machineReal && process.platform === 'win32',
       holder: () => this.nightlyQuietHolderHere(),
+      playersDir: this.cfg.root ? path.join(this.cfg.root, 'players') : undefined,
       procs: () => pd.procs(),
       priorityOf: (pid) => priorityOf(pid),
       setPriority: (pid, priority) => setPriorityOf(pid, priority),
@@ -8483,9 +8484,14 @@ export class Daemon {
   private timedHolderHere(): Holder | undefined {
     const t = this.cfg.root ? timedHolder(this.cfg.root, Date.now(), pidAlive, this.benchTickets(this.cfg.root)) : undefined;
     if (!t) return undefined;
-    const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
-    const own = holderSandboxes(t, this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })), placed);
+    const own = this.ticketSandboxes(t);
     return own.length ? { ...t, own } : t;
+  }
+
+  /** The sandboxes a ticket's holder works in, besides the one the ticket names (w2412, holderSandboxes). */
+  private ticketSandboxes(t: Parameters<typeof holderSandboxes>[0]): string[] {
+    const placed = [...this.entries].map(([session, e]) => ({ session, sandbox: e.spec?.sandbox }));
+    return holderSandboxes(t, this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })), placed);
   }
 
   /** w11514: the timed holder as BenchQuiet pauses for it: nothing while its machine's CI jobs drain (its clock waits too). */
@@ -8496,7 +8502,11 @@ export class Daemon {
 
   /** w11425: yield other agents' heavy build tools via BenchQuiet while a nightly e2e battery runs its play tests. */
   private nightlyQuietHolderHere(): QuietHolder | undefined {
-    return this.cfg.root ? nightlyQuietHolder(this.benchTickets(this.cfg.root), pidAlive) : undefined;
+    if (!this.cfg.root) return undefined;
+    const tickets = this.benchTickets(this.cfg.root);
+    const h = nightlyQuietHolder(tickets, pidAlive);
+    const t = h && tickets.find((x) => x.ticket === h.ticket);
+    return h && t ? { ...h, sandboxes: [...(h.sandboxes ?? []), ...this.ticketSandboxes(t)] } : h;
   }
 
   /** w1894: the turn a person's game holds while they play here (and through the grace after), or undefined. */

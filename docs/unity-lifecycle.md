@@ -622,8 +622,10 @@ w1832), the daemon:
   w7664's turn on LothDesktop other sessions' cargo, clippy, a build.sh and a release ffu-server ran beside the timing
   (w7719); BEAST's log-only day (2026-12-03) would have paused up to 67 processes of 10 sessions in one turn.
 - **The nightly play tests' players go first** (w11662, `machine/nightlyPlayers.ts`, Windows only). While a "nightly battery"
-  ticket is held, the daemon raises the `finalfactory.exe` processes below that ticket's owner from Normal to AboveNormal,
-  looking every 5 s, and puts any that outlive the night back to Normal. It touches no other process: builds stay at
+  ticket is held, the daemon raises the battery's own `finalfactory.exe` processes from Normal to AboveNormal, looking
+  every 5 s, and puts any that outlive the night back to Normal. Its own are those in its sandbox's player slots
+  (`<root>/players/<sandbox>-0/` and `-1/`) or below the ticket's owner: the players broker starts them through a launcher
+  that exits, so they have no living parent (looking only below the owner raised none in the night of 2026-12-28). It touches no other process: builds stay at
   Normal (lothsahn, w10397), the 15-minute cap is unchanged, CI goes on. Why priority and not longer pauses, measured on
   LothDesktop, 2026-12-27 04:34 to 07:14Z (17 ten-minute samples, 15 with a process list): CPU 86% busy on average;
   the players 10.8% of the machine, Defender 8.0%, Unity and bcl 7.4%, dwm 4.1%, Rust build tools 4.5%, PowerShell 3.2%,
@@ -631,7 +633,7 @@ w1832), the daemon:
   processes, CI's among them). At least one build tool was paused for the whole 167 minutes, and four
   sessions had one paused for 110 to 166 of them, so longer pauses would cost builds more and leave most of the load.
   Priority does not help a player that waits for the disk. When the ticket ends, daemon.log says "nightly players:
-  <ticket>: over after N min", how many it raised, and how long each session had a build tool paused.
+  <ticket>: over after N min", how many of the players it saw it raised, and how long each session had a build tool paused.
 - **writes down what ran beside a timed turn (w11514)**: `machine/benchOverlap.ts` keeps
   `<root>/daemon/bench.queue/<ticket>/overlap.json`: the builds that ran (past the cap, or a person's, which is never
   paused), the CI jobs that ran, each with its times and why, and the times nobody looked (over 60 s, a daemon restart).
