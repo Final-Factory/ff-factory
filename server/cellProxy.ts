@@ -407,7 +407,7 @@ export class CellProxy {
   /**
    * w8946: forward an already-authorized HTTP request to a cell using the exact same header-stripping, HMAC-signing,
    * peopleFirst, notReady, response-sanitizing, and sweep() code paths as `/p/<id>/*`.
-   * With `onlyIfFound` (w11647) a refusal or no answer from the cell sends nothing and is false: the hub answers itself.
+   * With `onlyIfFound` (w11647) a cell without the file (404, 410), or no answer, sends nothing and is false: the hub answers itself.
    */
   async proxyAs(
     req: http.IncomingMessage,
@@ -452,9 +452,9 @@ export class CellProxy {
       slow.unref?.();
       out.on('response', (cr) => {
         clearTimeout(slow);
-        if (opts.onlyIfFound && (cr.statusCode ?? 500) >= 400) {
-          cr.resume();
+        if (opts.onlyIfFound && (cr.statusCode === 404 || cr.statusCode === 410)) {
           answered = false;
+          out.destroy();
           resolve();
           return;
         }
@@ -487,6 +487,7 @@ export class CellProxy {
       });
       out.on('error', (e) => {
         clearTimeout(slow);
+        if (!answered) return; // the hub answers this one itself by now
         if (res.headersSent) res.destroy();
         else if (opts.onlyIfFound) answered = false;
         else this.d.send(res, 502, NOT_REACHABLE);

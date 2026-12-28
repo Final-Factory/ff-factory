@@ -80,6 +80,13 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
         return sendJson(res, 200, { ok: true, scope: who.scope });
       }
       cellHits.push(`${url.pathname}:${v.user}`);
+      if (url.href.includes('cutoff')) {
+        // Half a 404, then the connection breaks
+        res.writeHead(404, { 'content-length': '1000' });
+        res.write('half');
+        return void setTimeout(() => res.socket?.resetAndDestroy(), 20);
+      }
+      if (url.href.includes('broken')) return sendJson(res, 500, { cell: true, path: url.pathname });
       if (url.href.includes('nowhere')) return sendJson(res, 404, { cell: true, path: url.pathname, user: v.user });
       return sendJson(res, 200, { cell: true, path: url.pathname, user: v.user });
     });
@@ -135,6 +142,11 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (await proxy.handle(req, res, url)) return;
       if (await fwd.handle(req, res, url)) return;
+      if (url.href.includes('cutoff')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"hub":');
+        return void setTimeout(() => res.end('true}'), 80); // still being sent when the cell breaks off
+      }
       return sendJson(res, 200, { hub: true, path: url.pathname, query: url.search });
     });
 
@@ -226,6 +238,10 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       assert.equal((await get('/api/uploads/s1/nowhere', benCookie)).hub, true);
       assert.equal((await get('/api/uploads/s1/nowhere', miaCookie)).cell, true);
       assert.ok(cellHits.includes('/api/uploads/s1/nowhere:ben'));
+      // A cell that breaks off after its 404 does not cut this portal's own answer; one that fails does not count as "no file"
+      const cut = await fetch(`${base}/api/uploads/s1/cutoff`, { headers: { cookie: benCookie } });
+      assert.equal(((await cut.json()) as { hub?: boolean }).hub, true);
+      assert.equal((await fetch(`${base}/api/uploads/s1/broken`, { headers: { cookie: benCookie } })).status, 500);
       // No Final Factory grant, signed out, a file outside the review folder, a write: this portal's own answer
       for (const p of [...gone, ...here]) for (const c of [scottCookie, '']) assert.equal((await get(p, c)).hub, true, p);
       const outside = ['/etc/gone.png', path.join(dir, 'review/../gone.png'), path.join(dir, 'review/.uploads/gone.png')];
