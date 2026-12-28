@@ -90,6 +90,31 @@ test('portal reads: off, gh runs on the portal\'s own login; on, on the request 
   assert.deepEqual(loth.lastUse, { at: new Date(NOW).toISOString(), what: 'CI on #1' });
 });
 
+test('w11641: the runner tells its caller which token or login each try is made on, by name and owner, never the token', async (t) => {
+  const { vault } = setup(t);
+  const PORTAL = "the portal's own gh login (D7)";
+  let heard: string[] = [];
+  const ask = async (g: GithubTokens, person: string) => {
+    heard = [];
+    return g.runner(person, 'x', (name) => heard.push(name))('gh', ['pr', 'view', '1']);
+  };
+  const fine = fakeGh(() => [0, '{}', '']);
+  await ask(tokens(vault, {}, fine.run), 'lothsahn');
+  assert.deepEqual(heard, [PORTAL], 'the vault is off');
+  const on = tokens(vault, { githubFromVault: true }, fine.run);
+  await ask(on, 'lothsahn');
+  assert.deepEqual(heard, [`vault-lothsahn-github …${LOTH.slice(-4)} (lothsahn's)`]);
+  await ask(on, 'mate');
+  assert.deepEqual(heard, [PORTAL], 'nobody has a token for them');
+  const refusing = fakeGh((token) => (token === LOTH ? [1, '', 'HTTP 401: Bad credentials'] : [0, '{}', '']));
+  assert.equal((await ask(tokens(vault, { githubFromVault: true }, refusing.run), 'lothsahn')).code, 0);
+  assert.deepEqual(heard, [`vault-lothsahn-github …${LOTH.slice(-4)} (lothsahn's)`, PORTAL], 'refused: the last one heard gave the answer');
+  // Only the vault is allowed: no call is made, so none is named.
+  const calls = fine.calls.length;
+  assert.equal((await ask(tokens(vault, { githubFromVault: true, githubVaultOnly: true }, fine.run), 'mate')).code, 1);
+  assert.deepEqual([heard, fine.calls.length], [[], calls]);
+});
+
 test('portal reads: a 401 marks the token bad and the call is made again on the portal login; a 403 is noted; a refused statusCheckRollup is not the token\'s fault', async (t) => {
   const { vault } = setup(t);
   const logged: string[] = [];
