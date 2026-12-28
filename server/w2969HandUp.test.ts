@@ -46,6 +46,33 @@ test('w2969: reports that file nothing are not read as follow-ups', () => {
   ]) assert.equal(unfiledFollowUpsIn(text), undefined, text);
 });
 
+// w11803: w100257's report (2026-12-28) handed up nothing; its "open" meant read, and it was counted as three to file.
+test('w11803: requests that exist and could not be opened are not follow-ups', () => {
+  for (const text of [
+    "I couldn't open those three requests",
+    "The brief points at earlier work. I couldn't open those three requests, so I read the code instead.",
+    "I couldn't open the two requests above.",
+    'I was unable to open the three requests the brief names.',
+    'I cannot open requests w12 and w13 from here.',
+    "I can't open the transcripts of these two requests.",
+  ]) assert.equal(unfiledFollowUpsIn(text), undefined, text);
+});
+
+test('w11803: near misses that are follow-ups to file are still counted', () => {
+  const cases: [string, number][] = [
+    ["I couldn't file those three requests.", 3],
+    ["I couldn't create the two requests above.", 2],
+    ["I couldn't open three requests for the remaining stages.", 3],
+    ["I couldn't open two requests.", 2],
+    ["I couldn't open those three follow-up requests.", 3],
+    ["I couldn't open those three requests, so the briefs are below.", 3],
+    ["I couldn't open those three requests, because none of my tools can create a request.", 3],
+    ["I couldn't open a request w12 needs.", 1],
+    ["I couldn't open the two requests above. I can't file the four build requests.", 4],
+  ];
+  for (const [text, n] of cases) assert.equal(unfiledFollowUpsIn(text)?.count, n, text);
+});
+
 // w2977: w2969's own DONE report (2026-11-03), which describes the feature and quotes the dragon worker; it was read as
 // one follow-up to file, sent Ben's orchestrator [follow-ups to file] and refused the DONE.
 const W2969_REPORT = `**TL;DR:** The fix for the dragon work never starting is merged and live. A worker that can't file a follow-up request now hands it up to the requester's orchestrator with a new \`hand_up_requests\` tool, and its DONE waits until those requests are filed.
