@@ -572,8 +572,8 @@ folder and flags it, refusing nothing. It logs paths and the reading program onl
   elevated test makes it; anyone may make a pipe of a free name, but only they can own one so), with an
   identification-only token, and otherwise says `no-pipe` and why (a squatter by its pid and image); the daemon then runs
   its own child (`read log: running (the elevated helper, FFFactoryReadLog)` says which, and `running (its own helper:
-  <why>)` the fallback). A pipe that drops is tried again in a minute, and in an hour after three drops in a row each
-  within ten minutes of its start; a helper that ran ten minutes before dropping starts the count again. A helper that says
+  <why>)` the fallback). On Windows a pipe that drops is tried again in a minute, and in an hour after three drops in a row each
+  within ten minutes of its start (macOS and Linux stay on the minute, with a `WARNING`, w11752); a helper that ran ten minutes before dropping starts the count again. A helper that says
   hello but not `ready` within a minute is let go and tried again (w7351, every OS).
   **Every client at once (w7351).** BEAST runs five daemons of one account (`F:\ffw` and four factories), each a client of
   the one task. The server used to relay one client at a time: from 2026-11-30 17:44Z, the first try after an unclean reboot,
@@ -761,7 +761,8 @@ which needs Full Disk Access (eslogger(1)). So, as on Windows, only a small help
   A worker of the same account is therefore refused even unfenced: it is never the daemon's job. One client is served at
   a time. A refused peer is told `{"event":"refused"}` and closed; the refusal goes to `helper.log` at most once a minute
   (with a count of the rest), and `helper.log` is cut back once it passes 1 MB (F2). The daemon logs a refusal, or a
-  close before the hello, as a WARNING and tries again in a minute. A write to the daemon that fails or times out closes
+  close before the hello, as a WARNING and tries again in a minute, as it does every other failure of the socket (no
+  helper, no answer in 10 s, a drop, another protocol; w11752), writing the same reason once an hour. A write to the daemon that fails or times out closes
   it and stops eslogger, so no half line is ever followed by more (F4). `ffreadlog --daemon-pid <uid> <label>` prints the
   pid the helper would take, for a check by anyone. A fenced worker's Seatbelt profile also denies a connect to the
   socket (`READ_LOG_SOCKET_RULES`). The daemon trusts the socket only when it is root's and every folder up to `/` is
@@ -847,7 +848,8 @@ Same records, caps, files and off switch as Windows above; only the helper diffe
   (`--deny-unix`; biscuit has ABI 8, so there the peer check alone holds). Node cannot read peer credentials, so the
   daemon trusts the socket only when the socket's folder and every folder above it are root's, written by nobody
   else, and not links (`socketDirProblem`). There is no own-child fallback, since fanotify needs root. Without the
-  unit the daemon logs `read log: off for now, ffw-readlog.service is not serving (...)` and tries again hourly.
+  unit the daemon logs `WARNING: read log: off for now, ffw-readlog.service is not serving (...)` and tries again
+  every minute, writing the same reason once an hour (w11752; the same holds for the macOS helper's socket).
 - **The install** (`scripts/worker/readLogUnit.sh`, run by `readLogUnit.ts`) is part of the installer's one sudo
   prompt, and only at a terminal: an unattended update, or a run with no terminal or inside an agent, never runs
   sudo. It reports the unit as helper drift, `readLogUnit missing`, which the next install at a terminal puts right.

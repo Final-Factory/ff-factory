@@ -467,6 +467,8 @@ export class ReadLog {
   /** Elevated pipe drops in a row, each within PIPE_STEADY_MS of its `ready` (or before one). */
   private drops = 0;
   private readyAt = 0;
+  /** w11752: when each line a failing socket repeats was last written; emptied by a steady run. */
+  private readonly said = new Map<string, number>();
   private firstStat = true;
   private day = '';
   private rules: ReadAllowRules = { win: false, pathDirs: [], execExts: [] };
@@ -547,27 +549,25 @@ export class ReadLog {
       if (this.d.mode === 'off' || !this.d.root) return;
       const sock = this.d.macSocket ?? this.instance.macSocket;
       const untrusted = (this.d.macTrust ?? macSocketTrust)(sock);
-      if (untrusted) return this.later(`the root helper is not installed (${untrusted}; an install or update adds it in its administrator prompt)`);
+      if (untrusted) return this.pipeLater(`the root helper is not installed (${untrusted}; an install or update adds it in its administrator prompt)`);
       this.trying = true;
       const conn = net.createConnection(sock);
       let done = false;
       const rl = readline.createInterface({ input: conn });
       rl.on('error', () => undefined);
-      const give = (why: string, ms = RETRY_MS, warn = false) => {
+      const give = (why: string) => {
         if (done) return;
         done = true;
         this.trying = false;
         clearTimeout(timer);
         rl.close();
         conn.destroy();
-        this.later(why, ms, warn);
+        this.pipeLater(why);
       };
       const timer = setTimeout(() => give('the root helper did not answer in 10 s'), 10_000);
       timer.unref?.();
       conn.on('error', (e) => give(`the root helper's socket: ${e.message}`));
-      // review w7103 F1: a refusal (another client holds the one place, or this daemon is not the job it serves) is a WARNING
-      // and tried again in a minute: something else on this Mac may be holding the log off
-      conn.on('close', () => give(`the root helper ${this.instance.macLabel} closed the socket before its hello (${MAC_READ_LOG_DIR}/helper.log says why)`, PIPE_RETRY_MS, true));
+      conn.on('close', () => give(`the root helper ${this.instance.macLabel} closed the socket before its hello (${MAC_READ_LOG_DIR}/helper.log says why)`));
       rl.once('line', (line) => {
         let m: { event?: string; protocol?: number; why?: string } = {};
         try {
@@ -575,7 +575,7 @@ export class ReadLog {
         } catch {
           // not a hello
         }
-        if (m.event === 'refused') return give(`the root helper ${this.instance.macLabel} refused this daemon: ${String(m.why ?? '?').slice(0, 300)}`, PIPE_RETRY_MS, true);
+        if (m.event === 'refused') return give(`the root helper ${this.instance.macLabel} refused this daemon: ${String(m.why ?? '?').slice(0, 300)}`);
         if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return give(`the root helper ${this.instance.macLabel} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update refreshes it)`);
         if (done) return;
         done = true;
@@ -594,7 +594,7 @@ export class ReadLog {
       });
     } catch (e) {
       this.trying = false;
-      this.later(`it failed to start: ${(e as Error).message}`);
+      this.pipeLater(`it failed to start: ${(e as Error).message}`);
     }
   }
 
@@ -606,17 +606,17 @@ export class ReadLog {
       if (this.d.mode === 'off' || !this.d.root) return;
       const sock = this.d.socket ?? this.instance.linuxSocket;
       const bad = (this.d.socketProblem ?? socketDirProblem)(sock);
-      if (bad) return this.later(`${this.instance.linuxUnit} is not serving (${bad}): an install or update run at a terminal adds it in its sudo step`);
+      if (bad) return this.pipeLater(`${this.instance.linuxUnit} is not serving (${bad}): an install or update run at a terminal adds it in its sudo step`);
       this.trying = true;
       const conn = (this.d.connect ?? ((p) => net.createConnection(p)))(sock);
       let done = false;
-      const fail = (why: string, ms?: number) => {
+      const fail = (why: string) => {
         if (done) return;
         done = true;
         this.trying = false;
         clearTimeout(timer);
         conn.destroy();
-        this.later(why, ms);
+        this.pipeLater(why);
       };
       const timer = setTimeout(() => fail(`${this.instance.linuxUnit} did not answer in 10 s`), 10_000);
       timer.unref?.();
@@ -632,8 +632,8 @@ export class ReadLog {
           // not a hello
         }
         // w7106 L1: the helper serves one client and refuses the next while it runs; this daemon's own last connection may
-        // not have closed yet, so it is asked again in a minute, loudly: another process of this account may hold it
-        if (m.event === 'refused' && m.why === 'busy') return fail(`${this.instance.linuxUnit} is serving another client of this account (WARNING: if this repeats, a process in this daemon's unit holds the read log; journalctl -u ${this.instance.linuxUnit} names its pid)`, PIPE_RETRY_MS);
+        // not have closed yet, or another process of this account may hold it
+        if (m.event === 'refused' && m.why === 'busy') return fail(`${this.instance.linuxUnit} is serving another client of this account (if this repeats, a process in this daemon's unit holds the read log; journalctl -u ${this.instance.linuxUnit} names its pid)`);
         if (m.event === 'refused') return fail(`${this.instance.linuxUnit} refused this daemon (its uid, no_new_privs or unit did not match the installed one)`);
         if (m.event !== 'hello' || m.protocol !== READ_LOG_PROTOCOL) return fail(`${this.instance.linuxUnit} speaks protocol ${m.protocol ?? '?'}, this daemon ${READ_LOG_PROTOCOL} (the next install or update at a terminal refreshes it)`);
         if (done) return;
@@ -648,10 +648,27 @@ export class ReadLog {
       });
     } catch (e) {
       this.trying = false;
-      this.later(`it failed to start: ${(e as Error).message}`);
+      this.pipeLater(`it failed to start: ${(e as Error).message}`);
     }
   }
 
+
+  /**
+   * w11752 (review w7103): a lost or unopened root helper socket (macOS, Linux) is tried again in a minute with a WARNING,
+   * never left off for an hour. The same reason is written once an hour, so a socket that stays broken does not fill the log.
+   */
+  private pipeLater(why: string): void {
+    this.later(why, PIPE_RETRY_MS, true);
+  }
+
+  /** Whether `line` was already written this hour; if not, it counts as written now. */
+  private saidThisHour(line: string): boolean {
+    const now = this.now().getTime();
+    const at = this.said.get(line);
+    if (at !== undefined && now - at < RETRY_MS) return true;
+    this.said.set(line, now);
+    return false;
+  }
 
   private later(why: string, ms = RETRY_MS, warn = false): void {
     // w6599: an unelevated daemon's own child is refused the kernel providers; say what would make it run
@@ -663,7 +680,8 @@ export class ReadLog {
       warn = true;
     }
     const hint = stuck ? ' (a helper from before w7351 serves one daemon of this account at a time, and another daemon on this machine may hold it; the next install or elevated update replaces it)' : !this.elevated && this.noPipe && /access denied/.test(why) ? ` (${this.noPipe}: an install or update adds it in its administrator prompt)` : '';
-    this.d.log(`${warn ? 'WARNING: ' : ''}read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : ms === STUCK_RETRY_MS ? 'ten minutes' : 'a minute'} (warn only: nothing is refused either way)`);
+    const repeat = warn && ms === PIPE_RETRY_MS && this.saidThisHour(why);
+    if (!repeat) this.d.log(`${warn ? 'WARNING: ' : ''}read log: off for now, ${why}${hint}; tried again in ${ms === RETRY_MS ? 'an hour' : ms === STUCK_RETRY_MS ? 'ten minutes' : 'a minute'} (warn only: nothing is refused either way)`);
     if (this.stopped) return;
     clearTimeout(this.retry);
     this.retry = setTimeout(() => this.start(), ms);
@@ -800,7 +818,7 @@ export class ReadLog {
       }
       if (m.event === 'ready') this.readyAt = this.now().getTime();
       // w7029: a fallback says why, or a test (and a person) cannot tell what kept the elevated helper out
-      if (m.event === 'ready') this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${this.instance.macLabel})` : this.platform === 'linux' ? ` (the root helper, ${this.instance.linuxUnit})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
+      if (m.event === 'ready' && !(this.drops >= PIPE_DROPS && this.saidThisHour('running'))) this.d.log(`read log: running${this.elevated ? (this.platform === 'darwin' ? ` (the root helper, ${this.instance.macLabel})` : this.platform === 'linux' ? ` (the root helper, ${this.instance.linuxUnit})` : ` (the elevated helper, ${READ_LOG_TASK})`) : this.noPipe ? ` (its own helper: ${this.noPipe})` : ''} (warn only: it records what workers open outside ${this.d.root} and refuses nothing)`);
       else if (m.event === 'error') error = String(m.why);
       else if (m.event === 'read') this.onRead(m as unknown as ReadLine);
       else if (m.event === 'over') this.onOver(m as unknown as ReadOver);
@@ -814,12 +832,19 @@ export class ReadLog {
       if (this.stopped) return;
       // the elevated helper's pipe dropped (its task restarted, a new helper installed): tried again in a minute, not an hour,
       // unless it keeps dropping before it is ready (w7008 L4: a helper that fails at once is not retried every minute)
-      if (this.readyAt && this.now().getTime() - this.readyAt >= PIPE_STEADY_MS) this.drops = 0;
-      // w7106 L1: on Linux the helper ends a client only when it stops or restarts (it never hands the socket to another)
-      if (this.platform === 'linux' && this.elevated && this.readyAt && !error) this.d.log(`read log: WARNING: ${this.instance.linuxUnit} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${this.instance.linuxUnit} says why)`);
+      if (this.readyAt && this.now().getTime() - this.readyAt >= PIPE_STEADY_MS) {
+        this.drops = 0;
+        this.said.clear();
+      }
+      const ran = this.readyAt > 0;
       this.readyAt = 0;
       const soon = this.elevated && ++this.drops < PIPE_DROPS;
-      this.later(error ?? (this.elevated ? `${this.platform === 'linux' ? `${this.instance.linuxUnit} closed its socket` : 'the elevated helper closed its pipe'}${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
+      if (this.elevated && this.platform !== 'win32') {
+        // w7106 L1: on Linux the helper ends a client only when it stops or restarts (it never hands the socket to another)
+        const closed = this.platform === 'linux' ? `${this.instance.linuxUnit} closed its socket${ran ? ` while it ran (the unit stopped or restarted; journalctl -u ${this.instance.linuxUnit} says why)` : ''}` : 'the elevated helper closed its pipe';
+        return this.pipeLater(error ?? closed);
+      }
+      this.later(error ?? (this.elevated ? `the elevated helper closed its pipe${soon ? '' : ` ${this.drops} times in a row within ten minutes of starting`}` : `its helper ended (exit ${code})`), soon ? PIPE_RETRY_MS : RETRY_MS);
     });
   }
 
@@ -946,7 +971,7 @@ export class ReadLog {
     if (this.firstStat) {
       this.firstStat = false;
       const source = this.platform === 'darwin' ? 'eslogger' : this.platform === 'linux' ? 'fanotify' : 'Kernel-File';
-      this.d.log(`read log: its first minute saw ${s.fileEvents} file opens on the machine and ${s.procEvents} process events, followed ${s.tracked} worker processes, reported ${s.reported}${s.fileEvents === 0 ? `. WARNING: no file opens at all: the session runs but ${source} gives it nothing` : ''}`);
+      if (!(this.drops >= PIPE_DROPS && this.saidThisHour('first minute'))) this.d.log(`read log: its first minute saw ${s.fileEvents} file opens on the machine and ${s.procEvents} process events, followed ${s.tracked} worker processes, reported ${s.reported}${s.fileEvents === 0 ? `. WARNING: no file opens at all: the session runs but ${source} gives it nothing` : ''}`);
     }
     const overflow = s.overflow ?? 0;
     const lostBy = this.platform === 'darwin' ? 'Endpoint Security' : this.platform === 'linux' ? 'the kernel (fanotify or proc connector overflows)' : 'ETW';
