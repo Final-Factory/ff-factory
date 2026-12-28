@@ -109,7 +109,7 @@ export const LOG_SOURCES: Record<string, SourceDef> = {
   // w9269: ci first lowered or bench quiet suspended an agent session's processes; surfaced so timed runs and hang investigations see external pauses.
   process_throttle: { kind: 'process_throttle', what: "when a machine's daemon lowered (ci first) or suspended/resumed (bench quiet) an agent session's processes (w9269; data/throttle/<machine>/throttle-log.jsonl; machine: one machine, absent for all; grep a session id or process name)" },
   // w9691: 10-minute machine usage-stats history (CPU, RAM, disk free/IO, GPU, thermal, load, top procs, busy CI runners + job ids, agents, Unity, Windows terminal count; 14 days kept).
-  usage_history: { kind: 'usage_history', what: "10-minute machine usage samples (w9691; data/usage-history/<machine>/usage-history.jsonl, 14 days kept): CPU, RAM, per-drive disk free & I/O, GPU, thermal/throttling, load avg, top CPU/RAM procs, busy CI runners & job ids, agents, Unity, visible Windows terminals (machine: one machine, absent for all; since/until match GitHub job times)" },
+  usage_history: { kind: 'usage_history', what: "10-minute machine usage samples (w9691; data/usage-history/<machine>/usage-history.jsonl, 14 days kept): CPU, RAM, per-drive disk free & I/O, top disk I/O procs (Windows), GPU, thermal/throttling, load avg, top CPU/RAM procs, busy CI runners & job ids, agents, Unity, visible Windows terminals (machine: one machine, absent for all; since/until match GitHub job times)" },
 };
 export const LOG_SOURCE_NAMES = Object.keys(LOG_SOURCES);
 

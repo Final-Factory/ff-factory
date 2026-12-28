@@ -151,6 +151,11 @@ export interface CleanupGuard {
   unlock?: Unlock;
   /** Gives this account the right to read what is locked in a closed worker's temp folder, so that it can be judged (w11194, machine/shutFolders.ts openShut); whether it may be worth another look. */
   openWhole?: (dir: string) => Promise<boolean>;
+  /**
+   * w11763: only tests set it: the folder their made-up install lies in. A worker runs the tests inside its own `ffa-<session>`
+   * folder, so whether an item lies in a worker's temp folder is read from its path below this one (inWorkerTemp).
+   */
+  testRoot?: string;
 }
 
 export interface WorkerTemps {
@@ -2993,7 +2998,7 @@ export async function runCleanup(items: CleanupItem[], guard: CleanupGuard, inUs
     // w11194: asked again once it is renamed, when no new clone can borrow from it under its name any more; the size walk took time.
     const ask: BusyNow | undefined = !it.saidDone ? busyNow : async (x) => (x.movedTo ? (await guard.borrowers?.of(x.movedTo, x.path))?.why : undefined) ?? (await busyNow?.(x));
     const gone = await guard.deleting?.(it).catch(() => undefined);
-    if (await removeRenamed(it, out, failedLeftovers, ask, guard.unlock)) gone?.();
+    if (await removeRenamed(it, out, failedLeftovers, ask, guard.unlock, guard.testRoot)) gone?.();
   });
   failedLeftovers?.save();
   return out;
@@ -3014,7 +3019,7 @@ const atOrInside = (p: string, dir: string) => p === dir || p.startsWith(dir.end
  * flight waits for that one and counts nothing (neither removed nor failed); a removal of a folder that holds one in flight waits
  * for it first. The check and the claim are one synchronous step, so a third removal at the same moment sees the first.
  */
-export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock): Promise<boolean> {
+export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock, testRoot?: string): Promise<boolean> {
   const key = removalKey(it.path);
   for (const [k, p] of removing) {
     if (!atOrInside(key, k)) continue;
@@ -3024,7 +3029,7 @@ export async function removeRenamed(it: CleanupItem, out: CleanupRun, failedLeft
   const below = [...removing].filter(([k]) => atOrInside(k, key)).map(([, p]) => p);
   const run = (async () => {
     await Promise.allSettled(below);
-    return removeRenamedNow(it, out, failedLeftovers, busyNow, unlock);
+    return removeRenamedNow(it, out, failedLeftovers, busyNow, unlock, testRoot);
   })();
   removing.set(key, run);
   try {
@@ -3042,7 +3047,13 @@ const RECHECK_RULES = new Set([NESTED_RULE, 'ffu-runner-temp', 'ffu-slot-gone-ta
  * w11194: in the temp folder of a worker that may come back while a pass works through its list, whatever the rule. Not what a rule
  * takes from a running or waiting worker by design (inSession), but for the bulk of a finished one. An ffu slot lies in none: it has its own checks.
  */
-const inWorkerTemp = (it: CleanupItem) => !it.ffuSlot && (!it.inSession || it.rule === 'finished-session-bulk') && /(^|[\\/])ffa-[^\\/]/i.test(it.path);
+const inWorkerTemp = (it: CleanupItem, testRoot?: string) => !it.ffuSlot && (!it.inSession || it.rule === 'finished-session-bulk') && /(^|[\\/])ffa-[^\\/]/i.test(belowTestRoot(it.path, testRoot));
+/** `p` below the tests' folder (CleanupGuard.testRoot); whole without one, or outside it. */
+function belowTestRoot(p: string, testRoot?: string): string {
+  if (testRoot === undefined) return p;
+  const [n, r] = [norm(p), norm(testRoot)];
+  return n.startsWith(r + '/') ? n.slice(r.length + 1) : p;
+}
 /** What the clean-up says of a worker that has not counted as closed for long enough (w11194), before the minutes. */
 export const CLOSED_LATELY = 'its worker counts as closed for less than';
 const askAgain = async (it: CleanupItem, busyNow?: BusyNow) => (busyNow ? await busyNow(it).catch((e) => `the re-check failed (${(e as Error).message})`) : undefined);
@@ -3082,9 +3093,9 @@ export async function putBackInto(p: string, doomed: string): Promise<string | u
  * it back under its name. One that starts later finds no folder and builds its own. Why it was kept, or undefined when the renamed
  * copy may go.
  */
-async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow): Promise<string | undefined> {
+async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow, testRoot?: string): Promise<string | undefined> {
   if (doomed === it.path) return undefined;
-  const mayHoldFiles = inWorkerTemp(it) || PLAYER_BUILD_RULES.has(it.rule);
+  const mayHoldFiles = inWorkerTemp(it, testRoot) || PLAYER_BUILD_RULES.has(it.rule);
   const busy = await askAgain({ ...it, movedTo: doomed }, busyNow);
   if (!busy) return undefined;
   // w11194: a scanner may hold a file in it for a moment, so it is tried a few times.
@@ -3107,8 +3118,8 @@ async function putBackIfUsed(it: CleanupItem, doomed: string, busyNow?: BusyNow)
   }
 }
 
-async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock): Promise<boolean> {
-  if (it.members) return removeMembers(it, out, busyNow);
+async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftovers?: FailedLeftoverCache, busyNow?: BusyNow, unlock?: Unlock, testRoot?: string): Promise<boolean> {
+  if (it.members) return removeMembers(it, out, busyNow, MEMBERS_RECHECK_MS, testRoot);
   // A dead FUSE mount inside comes off first (EBUSY otherwise); a live one refuses the entry whole (w5276).
   const mounts = await clearDeadMounts(it.path);
   if (mounts.live) {
@@ -3117,7 +3128,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
   }
   const bytes = await sizeOf(it.path);
   const nested = it.rule === NESTED_RULE;
-  const recheck = RECHECK_RULES.has(it.rule) || inWorkerTemp(it) || !!it.ffuSlot || !!it.saidDone;
+  const recheck = RECHECK_RULES.has(it.rule) || inWorkerTemp(it, testRoot) || !!it.ffuSlot || !!it.saidDone;
   const busy = recheck ? await askAgain(it, busyNow) : undefined;
   if (busy) {
     out.failed.push({ path: it.path, why: `kept: ${busy}` });
@@ -3155,7 +3166,7 @@ async function removeRenamedNow(it: CleanupItem, out: CleanupRun, failedLeftover
     out.failed.push({ path: it.path, why: `in use${/^(?:EPERM|EACCES)$/.test((e as NodeJS.ErrnoException).code ?? '') ? ', or its rights refuse it' : ''} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` });
     return false;
   }
-  const used = recheck ? await putBackIfUsed(it, doomed, busyNow) : undefined;
+  const used = recheck ? await putBackIfUsed(it, doomed, busyNow, testRoot) : undefined;
   if (used) {
     if (nested) {
       await noteOurDelete(it.path, times);
@@ -3216,7 +3227,7 @@ export const MEMBERS_RECHECK_MS = 1_000;
 const RECHECK_REST = 5;
 
 /** removeRenamed for an item with members: each member inside `it.path` goes on its own; one entry for the lot. */
-export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow, recheckMs = MEMBERS_RECHECK_MS): Promise<boolean> {
+export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: BusyNow, recheckMs = MEMBERS_RECHECK_MS, testRoot?: string): Promise<boolean> {
   let bytes = 0;
   let skipped = 0;
   let first = '';
@@ -3250,7 +3261,7 @@ export async function removeMembers(it: CleanupItem, out: CleanupRun, busyNow?: 
         const busy = it.recheck?.includes(m) ? await askAgain({ path: m, rule: NESTED_RULE, why: it.why }, busyNow) : undefined;
         if (busy) throw new Error(`kept: ${busy}`);
         const doomed = await renameAway(m);
-        const used = it.recheck?.includes(m) ? await putBackIfUsed({ path: m, rule: NESTED_RULE, why: it.why }, doomed, busyNow) : undefined;
+        const used = it.recheck?.includes(m) ? await putBackIfUsed({ path: m, rule: NESTED_RULE, why: it.why }, doomed, busyNow, testRoot) : undefined;
         if (used) {
           await noteOurDelete(m, times);
           throw new Error(used);

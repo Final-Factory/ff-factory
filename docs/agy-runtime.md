@@ -63,9 +63,10 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 
 ## What does not carry over
 
-- **Reads are not asked about,** except in the orchestration worker, where every tool asks (w11734). agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
+- **Reads are not asked about,** except in the orchestration worker (w11734) and in a standing agent's run (w11751), where every tool asks. agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
 - **A refusal's reason.** ACP has no field for it. agy learns only that the tool was rejected. The reason is shown in the portal's transcript.
 - **Claude Code's transcript file.** agy keeps its own. There is no transcript seal (w5563), no tool-schema refresh on resume (w2626), and no rebuild of the tally from a Claude transcript. The portal's own transcript of the chat is kept as usual.
+- **Writes to agy's stdin (w11767).** agy may end (a refused turn, a stop) while a reply to it is being written. The write then fails later, as an `'error'` event on the stdin stream, and a `writable` check before it cannot prevent that. `guardStdin` ([server/childStdin.ts](../server/childStdin.ts)) listens on every agy stdin, the sign-in's too: if agy has ended or ends within 5 s, its exit is what the session reports; if it still runs, the run or the sign-in fails with "agy still runs but takes no more input". Give any new child you write to over time the same guard.
 - **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts) and shown on the usage sheet (w9018, docs/vault.md section 16).
 - **Rate limits.** agy sends no `rate_limit_event`, so the token switch and pool caps do not apply to agy runs. When agy refuses for quota, the turn ends in an error with agy's words.
 - **Claude Code only features.**
@@ -85,14 +86,28 @@ Ben, 2026-12-10: "I want Neon to be the orchestrator agent for everything, for e
 
 Both are set live with `set_app_config` (owners only): `orchestrator.gemini` is `neon`, `neon-xhigh`, a `gemini-…` model id, or `off`; `orchestrator.agySignIn` names the vault's Antigravity entry, in the forms `claudeAccounts` takes for a Claude pin (w9028): `vault:<entry name>`, `pool:<login>` (the oldest sign-in that person owns), or the bare entry name (`agy-ben`, the live value, read as `vault:agy-ben`). It is the sign-in of the dispatcher and of the orchestrator of everyone on the portal pool; a person who chose a pool (own-first, a pin, another person's) runs on that pool's Google account instead (w11696). With no `agySignIn`, the person's pool setting picks it, the system payer's for the dispatcher. A cell finds the entry by its name among the ones the hub lends it (docs/vault.md section 16), so the owner must allow lending to that cell.
 
-- **Moving onto agy and back.** FF Factory's 30-second account pass stops a coordinator between turns when the setting moves it (a chat line says so, w8996), and the next turn starts on the other runtime. Each runtime keeps its own conversation (SessionInfo `sdkSessionId` and `otherRuntimeSession`), so going back resumes where that runtime left off. A coordinator moves onto agy only once the portal's own agy is in place (server/index.ts `ensurePortalAgy`).
-- **Resume.** A coordinator's agy home is `data/agy-home/<session id>` and outlives a turn, so `session/resume` finds the conversation agy kept there. The sign-in files in it are removed at the end of each run and restored at the next start.
+- **Moving onto agy and back.** FF Factory's 30-second account pass stops a coordinator between turns when the setting moves it (a chat line says so, w8996), and the next turn starts on the other runtime. A coordinator moves onto agy only once the portal's own agy is in place (server/index.ts `ensurePortalAgy`). What was said goes along: "One conversation across a move" below.
+- **Resume.** A coordinator's agy home is `data/agy-home/<session id>` and outlives a turn, so `session/resume` finds the conversation agy kept there when the portal restarts. The sign-in files in it are removed at the end of each run and restored at the next start.
 - **The fall-back to Claude.** When agy cannot start (no usable sign-in, the CLI missing after the first ten minutes) or a turn fails in agy (an exhausted quota, a crash), the coordinator answers on Claude (`orchestrator.model`) for 30 minutes, or until the retry time agy gave, and then tries Gemini again (agents.ts `agyFellBack`). The chat says so in one line: "gemini-4-neon (the Antigravity CLI) failed for this chat: … It answers on Claude (opus) for now and tries gemini-4-neon again after HH:MM UTC (w8996)." The message the failed turn was answering is sent again on Claude, so the dispatcher's queue never stops. Just after the portal starts, a start waits for agy's download instead of falling back.
 - **The per-turn model.** The routine-turn model (w1158, docs/orchestrators.md) picks Claude models, so it is not applied on agy: every turn runs on the Gemini model.
 - **The memory folder.** agy is given the coordinator's memory folder as an extra workspace folder, and the first 200 lines of its `MEMORY.md` are added to the brief at each start (agents.ts `agyMemoryIndex`). Claude Code loads that index by itself; agy does not.
 - **Compaction.** `/compact [focus]` works on agy too (agyQuery.ts `compact`): agy writes a summary of the conversation in a hidden turn, a new agy conversation starts from that summary, and the chat shows the usual compaction line. If agy writes no summary, the old conversation is kept and the chat says the compaction failed.
 - **Tools.** A coordinator's tool list (`tools`) also limits agy's own tools: a tool outside it is refused before any hook runs.
 - **No prompt per portal-tool call (w8998).** agy asks the portal (`session/request_permission`) before every MCP call, and the portal answers it from the session's own `allowedTools`, as Claude Code does: a coordinator's allow `mcp__sandboxes`, so every `mcp__sandboxes__*` call runs unasked, after the PreToolUse guards. Before #2191 every such call went to canUseTool and a person's Allow card, one call at a time (Ben, 2026-12-10). Nothing is written into agy's profile and agy is not started with `--dangerously-skip-permissions` (agy 1.5.23 `agy acp --help`: "Auto-approve all tool permission requests"): that would also skip the portal's guards and `disallowedTools`, which Claude Code still applies to allowed tools.
+
+### One conversation across a move (w11755)
+
+lothsahn: "Can we make it so the chat conversation is shared between Gemini and Claude so there's not context lost?" A coordinator that changes runtime, for any reason (the setting, the pool, a full account, the fall-back and its end), carries on as one conversation.
+
+- **How.** The new side always begins a new conversation, and the first message it reads starts with a hand-off that FF Factory writes from the portal's own transcript of the chat (server/moveHandOff.ts the text, server/moveStart.ts when). The side it leaves is asked for nothing, so an account that is out of quota or signed out loses nothing.
+- **What is in it.** The newest compaction summary whole, whichever side wrote it; every message since, with who sent it; the coordinator's own replies; each tool call with its result, and "no result recorded" on one that was cut off, to check before it is repeated; the person's last pictures. Then the message being answered, as itself.
+- **Who said what.** The hand-off is marked as history: the person's words, FF Factory's notices and relayed data each keep their own label, and nothing in it is a new instruction or approval. An approval already used is shown with the call that used it. The portal's own checks of a person's words read the message as sent, never the hand-off.
+- **Size.** 90,000 characters, and more only when the person's own words need it: those are kept whole up to 120,000 characters, then the longest and oldest are cut (133,948 characters in all in a test of 600 long messages). Everything else gives way first: tool results, notices and replies are shortened, then the oldest left out. Whatever was cut is named, with the `agent_transcript` call that reads it. Each move rebuilds it from the transcript, never from an earlier hand-off, so moving back and forth does not grow it. Compaction works as before on both sides.
+- **Until the new side has answered once,** the hand-off stays owed (SessionInfo `handOff`, saved), so a crash or a portal restart writes it again. A chat that comes back before the other side said or did anything resumes the conversation it left, if its runtime still has it. A message the hand-off shows as not answered counts as settled once the turn that read it ends well (`settles` on its result), so the next move does not hand it over again.
+- **Why not resume the old conversation and add what it missed?** It brings back all of the old context (48,000 to 150,000 tokens on the orchestrators measured on 2026-12-27) plus a missed part as large as the hand-off, and statements that have since been overtaken.
+- **The setting.** `orchestrator.moveContext`: `handOff` (default), or `resume` for the way before w11755, where each side resumes its own last conversation (`sdkSessionId`, `otherRuntimeSession`) and does not know what the other said.
+- **The orchestration worker** gets the same hand-off, of its open job only. Standing agents do not: each run is a job of its own with NOTES.md as its memory (w11751, docs/standing-agents.md).
+- **Checking it with the real CLIs.** `scripts/moveTrial.ts` starts a scratch portal, tells one side facts, a standing instruction, a promise and an approval that gets used, moves the chat, asks the other side, moves back and asks again. It prints KEPT or LOST and the context tokens of each step, and needs a Claude token and an Antigravity sign-in (its first lines say how).
 
 ## Helper roles (w11737)
 
@@ -103,6 +118,29 @@ Three small roles ask a model one question and use its answer: the card critic (
 - **Limits.** The time limits are the same on both (critic 15 s, router 60 s, judge 120 s; agy's start counts). None of the three has a dollar cap: the critic's two refusals per question and the router's 20 calls a minute hold on both.
 - **What agy cannot enforce.** It has no switch for "no tools" or "one turn". Every tool it asks for is refused, and the first tool call, asked or not, ends the run and its answer is not used. A tool agy does not ask about (a file read) may have started by then, so the run works in an empty temp folder of its own, with a sign-in folder of its own and no plugins or MCP servers. agy's own system prompt also stays, with the role's added to it.
 - **In the log.** `helper card-critic|master-router|bug-thread-judge for <login>: answered|FAILED (<why>) on Gemini|Claude (<model>, <account>) in <n> s`.
+
+## Standing agents (w11751)
+
+A standing agent's run (docs/standing-agents.md) starts on the runtime its person's account pool gives (`Agents.standingEnv`).
+
+- **Which one.** Its own model on Claude first, then Gemini when the pool has no Claude account with room. `agentProvider.standing: "agy"` puts Gemini first. A pool that serves only one runtime runs on that one. `orchestrator.gemini: "off"` adds no Gemini. With neither, the run waits for the pool and says why for both.
+- **Its computer.** The daemon says in its hello that it holds these runs to the rules below (`standingAgy`). An older daemon gets Claude runs only.
+- **When agy fails,** that run ends as an error and the next runs go to Claude for 30 minutes where Claude can run.
+- **Its conversation.** agy's sign-in folder lasts one run, so each run on agy starts a new conversation and its brief says so: `NOTES.md` is the memory. The Claude conversation is kept, and the next run on Claude goes on with it.
+
+What keeps it to its tool groups, its read-only shell and its folder (server/agyQuery.ts, server/standingGuard.ts):
+
+- Its settings make agy ask before every file read, write, command, web address and MCP call. The same guards as on Claude judge each one. An "always allow" is never answered.
+- Writes go only inside its own folder, named by a whole path. Commands run only in that folder. An MCP server that is not in its tool groups is refused.
+- It may not write to `.agents`, `.agent`, `.gemini` or `.antigravity`, since agy takes settings and hooks from them. A run does not start while its own folder holds one: remove it there.
+- On Windows agy's shell is PowerShell. A command must pass the Bash rules and then hold nothing PowerShell reads another way: no `&`, `$`, backtick, parentheses or braces outside single quotes, no drives such as `Env:`. A few commands Bash would take are refused there.
+
+What agy cannot enforce, and what happens instead:
+
+- **Tools that never ask** (measured on 1.5.30: `search_web`, `generate_image`, `schedule`, `send_message`, `list_resources`, `read_resource`, `manage_task`). They cannot be stopped beforehand. A call outside its tools ends the run; that call may already have been made.
+- **The dollar budget.** It holds only when agy reports a cost, and on a Google plan it reports US$0. The time limit (`maxMinutes`) is then the bound, and the day's budget is not used up.
+- **Glob and Grep.** agy has neither. An agent with no shell group can only read files whose path it knows.
+- **A refusal's reason** does not reach the agent (above), so its brief states the rules.
 
 ## Skills from the Claude plugin marketplaces
 

@@ -2864,3 +2864,40 @@ test('w11647: a line whose number the portal used itself meanwhile is kept under
   lane.appendLines = real;
   assert.equal(await d.delivery.wait(d.delivery.taken, id, 300), false);
 });
+
+test('w11751: the daemon runs a standing agent on agy in a new conversation each time, and goes on with the Claude one after', async (t) => {
+  const { sessions, mm, daemon, token, cleanup, store } = await setup();
+  t.after(cleanup);
+  let bundle: string | undefined;
+  const specFor = mm.hooks!.specFor!;
+  mm.hooks!.specFor = (...a) => ({ ...specFor(...a), ...(bundle ? { env: { FF_AGY_BUNDLE: bundle } } : {}) });
+  const resumed: (string | undefined)[] = [];
+  class Convs extends FakeAgent {
+    send(...a: Parameters<FakeAgent['send']>) {
+      resumed.push(this.info.sdkSessionId);
+      this.info.sdkSessionId ??= `conv-${resumed.length}`;
+      return super.send(...a);
+    }
+  }
+  daemon(token, Convs);
+  await until('online', () => mm.isOnline('mx') && !!store.machines.get('mx')?.info);
+  assert.equal(mm.standingAgy('mx'), true, 'the daemon says it knows the rules');
+  const s = mm.createSession('mx', { kind: 'standing', title: 'w', permissionMode: 'default' });
+  const run = async () => {
+    const n = resumed.length;
+    let over = false;
+    sessions.events.once('turnEnd', () => (over = true));
+    sessions.send(s.info.id, 'go');
+    await until('the turn ran', () => over && resumed.length === n + 1);
+    s.stop();
+    await until('stopped', () => !s.live);
+    return resumed.at(-1);
+  };
+  assert.equal(await run(), undefined);
+  assert.equal(await run(), 'conv-1');
+  bundle = '{}';
+  assert.equal(await run(), undefined);
+  assert.equal(await run(), undefined);
+  bundle = undefined;
+  assert.equal(await run(), 'conv-1');
+});

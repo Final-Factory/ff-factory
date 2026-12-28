@@ -254,6 +254,8 @@ November), which was almost only reads:
   `server/protectedBranches.ts` (the same list as the sandbox workers'), a tag or another ref, any branch in a read-only
   diagnosis job, and a branch of FF Factory's own repository when someone the job is for has no portal grant
   ([github-authority.md](github-authority.md)). Each delete is a line in the portal's journal: `ops-worker: deleted the branch …`.
+- **Whose token**: every answer and every error from GitHub ends with `[asked GitHub on <name> …<last four> (<owner>'s)]`, or
+  the GitHub App or the portal's own login where that made the call; the journal's delete line names it too. Never the token.
 - **Not here**: a merge, a pull request change, a push and a clone are a sandbox worker's; the worker says in its report what
   is needed. A sandbox worker also deletes its own feature branches (w6815). A CI runner's registration token is a secret, so
   runners are set up by `ops_worker runner_adopt`. Deleting a protected branch is a person's own act on GitHub.

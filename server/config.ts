@@ -1020,6 +1020,12 @@ export interface Config {
      * entry name ("agy-ben", the live value) is still read as "vault:<name>".
      */
     agySignIn?: string | null;
+    /**
+     * w11755: what a coordinator's chat (and the ops worker's open job) goes on from when it moves between Claude Code and agy.
+     * "handOff" (default): a new conversation that starts from the portal's own record of the chat. "resume": as before w11755,
+     * each runtime resumes the conversation it last had there and knows nothing of what was said on the other.
+     */
+    moveContext?: 'handOff' | 'resume';
   };
   worker: {
     permissionMode: PermissionMode;

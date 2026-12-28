@@ -11,6 +11,7 @@ import {
   type UsageDaemon,
   type UsageDisk,
   type UsageProc,
+  type UsageProcIo,
   type UsageRunner,
   type UsageSample,
   type UsageThermal,
@@ -40,8 +41,8 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /**
  * w9700: each process's CPU read from the kernel's process table (NtQuerySystemInformation, SystemProcessInformation:
- * the list Task Manager reads), never WMI. One line a process, `pid|created|cpu|workingSet|name`, created and cpu in
- * 100 ns units. x64 offsets of SYSTEM_PROCESS_INFORMATION; anything else answers nothing and the probe falls back to WMI.
+ * the list Task Manager reads), never WMI. One line a process,
+ * `pid|created|cpu|workingSet|readBytes|writeBytes|reads|writes|name`, created and cpu in 100 ns units. x64 offsets of SYSTEM_PROCESS_INFORMATION; anything else answers nothing and the probe falls back to WMI.
  */
 const WIN_PROC_TABLE_CS = [
   '[DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int c, IntPtr b, int len, out int ret);',
@@ -69,7 +70,8 @@ const WIN_PROC_TABLE_CS = [
   '        long ws = Marshal.ReadIntPtr(p, 144).ToInt64();',
   '        string name = nbuf == IntPtr.Zero ? "" : Marshal.PtrToStringUni(nbuf, nlen / 2);',
   '        if (pid > 0 && pid == SelfPid) SelfOther = Marshal.ReadInt64(p, 224);',
-  '        if (pid > 0) list.Add(pid + "|" + created + "|" + cpu + "|" + ws + "|" + name.Replace("|", " "));',
+  '        string io = Marshal.ReadInt64(p, 232) + "|" + Marshal.ReadInt64(p, 240) + "|" + Marshal.ReadInt64(p, 208) + "|" + Marshal.ReadInt64(p, 216);',
+  '        if (pid > 0) list.Add(pid + "|" + created + "|" + cpu + "|" + ws + "|" + io + "|" + name.Replace("|", " "));',
   '        if (next == 0) break;',
   '        off += next;',
   '      }',
@@ -99,6 +101,10 @@ const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
  * the processes kept still come from WMI (Win32_Process filtered to those ids); WMI is the fallback when the table
  * cannot be read.
  *
+ * w11756: which processes read and write is taken over the 2 s right after the disks were read, so a drive at 100% stands
+ * beside the programs using it then. PercentDiskTime is the average queue length times 100, cut at 100: it says 100% as
+ * soon as one request is always waiting, so the drive's idle time and queue are kept beside it.
+ *
  * w9235: `selfPid`'s OtherOperationCount (opens, closes, queries: what a directory walk does) comes from the same table.
  */
 export function winUsageScript(statePath?: string, selfPid?: number): string {
@@ -113,7 +119,7 @@ export function winUsageScript(statePath?: string, selfPid?: number): string {
     '}',
     "foreach ($io in Get-CimInstance Win32_PerfFormattedData_PerfDisk_LogicalDisk) {",
     "  if ($io.Name -and $io.Name -ne '_Total' -and $io.Name -notmatch 'HarddiskVolume') {",
-    '    "diskio|$($io.Name)|$($io.PercentDiskTime)|$($io.DiskReadBytesPersec)|$($io.DiskWriteBytesPersec)"',
+    '    "diskio|$($io.Name)|$($io.PercentDiskTime)|$($io.DiskReadBytesPersec)|$($io.DiskWriteBytesPersec)|$($io.PercentIdleTime)|$($io.CurrentDiskQueueLength)"',
     '  }',
     '}',
     'foreach ($tz in Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation) {',
@@ -131,7 +137,7 @@ export function winUsageScript(statePath?: string, selfPid?: number): string {
     '} catch {}',
     '$procs = @()',
     'if ($table) {',
-    '  function Read-Table { $h = @{}; foreach ($l in [FFFactory.FFUsageTermCount]::Procs()) { $a = $l.Split([char]124, 5); if ($a.Count -eq 5) { $h["$($a[0])|$($a[1])"] = $a } }; $h }',
+    '  function Read-Table { $h = @{}; foreach ($l in [FFFactory.FFUsageTermCount]::Procs()) { $a = $l.Split([char]124, 9); if ($a.Count -eq 9) { $h["$($a[0])|$($a[1])"] = $a } }; $h }',
     '  $prev = @{}; $prevAt = [long]0',
     '  if ($statePath -and (Test-Path -LiteralPath $statePath)) {',
     '    foreach ($l in @(Get-Content -LiteralPath $statePath)) {',
@@ -156,9 +162,18 @@ export function winUsageScript(statePath?: string, selfPid?: number): string {
     '      $c = 0',
     '      if ($prev.ContainsKey($k)) { $from = $prevAt; $c0 = $prev[$k] } elseif ($created -gt $prevAt) { $from = $created; $c0 = 0 } else { $from = $nowT; $c0 = $cpuT }',
     '      if ($nowT -gt $from) { $c = [math]::Round(100.0 * ($cpuT - $c0) / ($nowT - $from), 1) }',
-    '      [PSCustomObject]@{ pid = [int]$a[0]; name = $a[4]; cpu = $(if ($c -gt 0) { $c } else { 0 }); rss = [double]$a[3]; cmd = $null }',
+    '      [PSCustomObject]@{ pid = [int]$a[0]; name = $a[8]; cpu = $(if ($c -gt 0) { $c } else { 0 }); rss = [double]$a[3]; cmd = $null }',
     '    })',
     '    if ($statePath) { Set-Content -LiteralPath $statePath -Value $state -Encoding ASCII }',
+    '    Start-Sleep -Seconds 2',
+    '    $after = Read-Table; $s = ([DateTime]::UtcNow.ToFileTimeUtc() - $nowT) / 1e7',
+    '    $io = @(foreach ($k in $after.Keys) {',
+    '      $a = $after[$k]; $b = $cur[$k]',
+    '      if (-not $b) { if ([long]$a[1] -lt $nowT) { continue }; $b = @(0) * 9 }',
+    '      $d = @(foreach ($i in 4..7) { [math]::Round([math]::Max(0, [double]$a[$i] - [double]$b[$i]) / $s) })',
+    '      if (($d[2] + $d[3]) -gt 0) { [PSCustomObject]@{ bytes = $d[0] + $d[1]; ops = $d[2] + $d[3]; line = "io|$($a[0])|$($d -join [char]124)|$($a[8])" } }',
+    '    })',
+    '    @($io | Sort-Object bytes -Descending | Select-Object -First 5) + @($io | Sort-Object ops -Descending | Select-Object -First 5) | ForEach-Object { $_.line } | Select-Object -Unique',
     '  }',
     '}',
     'if (-not $procs.Count) {',
@@ -195,6 +210,8 @@ export interface PlatformProbeData {
   thermal?: UsageThermal[];
   topCpu?: UsageProc[];
   topRam?: UsageProc[];
+  /** w11756: Windows only. */
+  topIo?: UsageProcIo[];
   visibleTerminals?: number;
   visibleConsoles?: number;
   /** w11317: total `OpenConsole.exe` and `conhost.exe` processes from the same process table. */
@@ -204,11 +221,19 @@ export interface PlatformProbeData {
   selfOtherOps?: number;
 }
 
+/** w11756: the three processes that move the most bytes, then those with the most operations: many small writes also fill a disk. */
+function pickTopIo(ios: UsageProcIo[]): UsageProcIo[] {
+  const bytes = [...ios].sort((a, b) => b.readBps + b.writeBps - a.readBps - a.writeBps).slice(0, 3);
+  const ops = [...ios].sort((a, b) => b.readsPerSec + b.writesPerSec - a.readsPerSec - a.writesPerSec).filter((p) => !bytes.includes(p));
+  return [...bytes, ...ops].slice(0, USAGE_HISTORY_TOP_N);
+}
+
 /** Parse winUsageScript() stdout into disks, thermal, terminal window counts, and top CPU/RAM processes. */
 export function parseWinUsageOut(out: string, redact: (s: string) => string = redactLogText): PlatformProbeData {
   const diskMap = new Map<string, UsageDisk>();
   const thermal: UsageThermal[] = [];
   const procs: UsageProc[] = [];
+  const ios: UsageProcIo[] = [];
   let visibleTerminals: number | undefined;
   let visibleConsoles: number | undefined;
   let openConsoleProcs: number | undefined;
@@ -249,6 +274,10 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
         if (Number.isFinite(busy)) d.busyPct = Math.min(100, round1(busy));
         if (Number.isFinite(r)) d.readBps = Math.round(r);
         if (Number.isFinite(w)) d.writeBps = Math.round(w);
+        const idle = Number(parts[5] || NaN);
+        const queue = Number(parts[6] || NaN);
+        if (Number.isFinite(idle)) d.idlePct = Math.min(100, round1(idle));
+        if (Number.isFinite(queue)) d.queue = Math.round(queue);
       }
     } else if (kind === 'therm' && parts.length >= 5) {
       const zone = parts[1].replace(/^.*[\\.]/, '').trim();
@@ -277,6 +306,12 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
     } else if (kind === 'self' && parts.length === 2) {
       const n = Number(parts[1]);
       if (parts[1] && Number.isInteger(n) && n >= 0) selfOtherOps = n;
+    } else if (kind === 'io' && parts.length >= 7) {
+      const [pid, readBps, writeBps, readsPerSec, writesPerSec] = parts.slice(1, 6).map(Number);
+      const name = parts.slice(6).join('|').trim();
+      if (Number.isInteger(pid) && pid > 0 && name && [readBps, writeBps, readsPerSec, writesPerSec].every((n) => Number.isFinite(n) && n >= 0)) {
+        ios.push({ pid, name: name.slice(0, 48), readBps, writeBps, readsPerSec, writesPerSec });
+      }
     } else if (kind === 'proc' && parts.length >= 6) {
       const pid = Number(parts[1]);
       const name = parts[2].trim();
@@ -303,6 +338,7 @@ export function parseWinUsageOut(out: string, redact: (s: string) => string = re
     ...(thermal.length ? { thermal } : {}),
     ...(topCpu.length ? { topCpu } : {}),
     ...(topRam.length ? { topRam } : {}),
+    ...(ios.length ? { topIo: pickTopIo(ios) } : {}),
     ...(visibleTerminals !== undefined ? { visibleTerminals } : {}),
     ...(visibleConsoles !== undefined ? { visibleConsoles } : {}),
     ...(openConsoleProcs !== undefined ? { openConsoleProcs } : {}),
@@ -741,6 +777,7 @@ export async function collectUsageSample(deps: CollectUsageDeps): Promise<UsageS
     ...(plat.thermal?.length ? { thermal: plat.thermal } : {}),
     ...(plat.topCpu?.length ? { topCpu: plat.topCpu } : {}),
     ...(plat.topRam?.length ? { topRam: plat.topRam } : {}),
+    ...(plat.topIo?.length ? { topIo: plat.topIo } : {}),
     ...(runners.length ? { runners } : {}),
     ...(agents ? { agents } : {}),
     ...(unity ? { unity } : {}),

@@ -1319,6 +1319,10 @@ export class OpsWorker {
   private readonly d: OpsDeps;
   private readonly now: () => number;
   private job?: OpsJob;
+  /** w11755: when the open job began: a move between runtimes hands over nothing older. */
+  get jobSince(): string | undefined {
+    return this.job?.at;
+  }
   private deploying?: OpsDeploy;
   /** A restart a person asked for (ops_worker restart, w974): reported after the portal's next start, like a deploy. */
   private restarting?: OpsDeploy;
@@ -1743,6 +1747,7 @@ export class OpsWorker {
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
       delete h.info.otherRuntimeSession; // w11734: nor what the other runtime holds of an earlier job
+      delete h.info.handOff;
       this.d.store.putSession(h.info);
       this.d.store.append(OPS_ID, { kind: 'system', text: `A new job from ${person.displayName}'s orchestrator: a fresh conversation.` });
     }
@@ -2185,6 +2190,7 @@ export class OpsWorker {
       if (g.h.live) g.h.stop(true);
       delete g.h.info.sdkSessionId;
       delete g.h.info.otherRuntimeSession;
+      delete g.h.info.handOff;
     }
     this.d.store.append(OPS_ID, { kind: 'system', text: `A new job (${label}) from ${g.person.displayName}'s orchestrator: a fresh conversation.` });
     g.h.info.requestedBy = g.person;
@@ -2329,6 +2335,7 @@ Report to ${person.displayName}, in plain words: whether the project's portal an
       if (h.live) h.stop(true);
       delete h.info.sdkSessionId;
       delete h.info.otherRuntimeSession; // w11734: nor what the other runtime holds of an earlier job
+      delete h.info.handOff;
       this.job = { by: person, at: new Date(this.now()).toISOString(), what: `a timer of ${person.displayName}'s job: ${text.split('\n')[0].slice(0, 100)}`, ...(open.length ? { workIds: open } : {}), ...(authority.readOnly ? { readOnly: true } : {}), ...(authority.callerSessionId ? { callerSessionId: authority.callerSessionId } : {}) };
       h.info.requestedBy = person;
       this.d.store.putSession(h.info);

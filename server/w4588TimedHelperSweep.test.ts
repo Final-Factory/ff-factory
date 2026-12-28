@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BenchTicket } from '../machine/benchQueue.ts';
-import { LEFTOVER, LeftoverReaper, envFrom, macEnvLine, readEnvs, sessionVerdict, type LeftoverDeps } from '../machine/leftovers.ts';
+import { LEFTOVER, LeftoverReaper, envFrom, macEnvLine, sessionVerdict, type LeftoverDeps } from '../machine/leftovers.ts';
 import { timedRunEnv } from '../machine/timedRunner.ts';
 import type { UnityPlatform } from '../machine/unity.ts';
 import { movedRequestsOf } from './resumable.ts';
+import { testReaders, testWorker } from './testProcs.ts';
 
 /**
  * w4588: the leftover sweep ended a live timed run's bench-queue helper. On lothdesktop, 2026-11-17, timed run
@@ -26,7 +27,8 @@ import { movedRequestsOf } from './resumable.ts';
 
 const MIN = 60_000;
 const RUN = 'tr_6b6935944b';
-const WORKER = '974429a3';
+/** The worker of that day; in a worker's own test run that worker, whose processes are all a fenced one may read (w11758). */
+const WORKER = testWorker?.session ?? '974429a3';
 const MACHINE = 'lothdesktop';
 
 /** The stand-in helper: writes a waiting line, and the granted line once `<status>.grant` exists; ends on `<status>.release`. */
@@ -59,7 +61,7 @@ async function scenario(o: { moved: string[]; runLive: () => boolean }) {
     root: dir,
     // Only the fixture child is listed, so nothing else can be judged, let alone signalled.
     procs: async () => ((child.exitCode === null && child.signalCode === null) ? [{ pid, ppid: process.pid, cmd: `${process.execPath} ${script} --lock ${dir}/bench.lock hold --mode exclusive --reason timing` }] : []),
-    envOf: (pids) => readEnvs(platform, pids.filter((p) => p === pid)),
+    envOf: (pids) => testReaders(platform).envs(pids.filter((p) => p === pid)),
     inspect: async (pids) => pids.filter((p) => p === pid).map((p) => ({ pid: p, startedAt: now - 9 * MIN, cpuMs: 0 })),
     sessionLive: () => false,
     sessionKnown: () => true,

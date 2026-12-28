@@ -25,6 +25,7 @@ import {
   type Vault,
   type VaultEntryMeta,
 } from "./vault.ts";
+import { guardStdin } from "./childStdin.ts";
 import { PINNED_AGY } from "./uvGhPin.ts";
 import type { AgyAccountHealth, AgyPlan, AgyQuotaGroup, AgySignInView, UsageMeter, VaultShare } from "../shared/types.ts";
 
@@ -49,6 +50,8 @@ export interface AgyDeps {
   /** Tests: the agy to run instead of the pinned download. */
   agyPath?: string;
   spawn?: AgySpawn;
+  /** Tests: how long a failed write waits for agy's exit before agy counts as still running (childStdin.ts). */
+  stdinGraceMs?: number;
   /**
    * w8628: the `--model` id agy runs with for an account's owner (their Settings, "Claude pool" > "Default Gemini model",
    * server/modelPrefs.ts geminiModelIdOf), or undefined for Auto: no --model, agy's own default (Neon).
@@ -836,6 +839,8 @@ export class AgySignIn {
     home: string;
     raw: string;
     exited?: boolean;
+    /** agy runs on but takes no input: why (w11767). */
+    deaf?: string;
   };
 
   readonly accounts: AgyAccounts;
@@ -938,11 +943,22 @@ export class AgySignIn {
       raw: string;
       proc?: ChildProcess;
       exited?: boolean;
+      deaf?: string;
     } = { view, home, raw: "" };
     this.cur = c;
     let chose = false;
     const proc = runner.pty(agy, [], home);
     c.proc = proc;
+    // w11767: agy may end while an answer to it is being written; its exit, below, says so. One that runs on but takes no
+    // input fails the sign-in (code() reads `deaf` once it has sent the code).
+    guardStdin(proc, (e) => {
+      c.deaf = `agy still runs but takes no more input: ${e.message}`;
+      if (
+        this.cur === c &&
+        (view.state === "starting" || view.state === "link")
+      )
+        this.end("failed", c.deaf);
+    }, this.d.stdinGraceMs);
     proc.stdout?.on("data", (b: Buffer) => {
       const s = b.toString("utf8");
       if (c.raw.length < OUT_MAX) c.raw += s;
@@ -1021,7 +1037,7 @@ export class AgySignIn {
         bundle = collectBundle(c.home);
         break;
       }
-      if (!c.proc || c.exited) {
+      if (!c.proc || c.exited || c.deaf) {
         bundle = collectBundle(c.home);
         break;
       }
@@ -1029,7 +1045,7 @@ export class AgySignIn {
     if (!hasToken(bundle)) {
       this.end(
         "failed",
-        `agy did not finish the sign-in: ${this.tail(c.raw.slice(before))}`,
+        `agy did not finish the sign-in: ${c.deaf ?? this.tail(c.raw.slice(before))}`,
       );
       return { view: { ...c.view } };
     }

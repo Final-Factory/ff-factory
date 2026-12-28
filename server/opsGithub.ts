@@ -108,7 +108,7 @@ export function jqProblem(jq: string): string | undefined {
 const shown = (text: string) => redactSecrets(text).replace(/([?&](?:token|sig|X-Amz-Signature)=)[^"'&\s]+/gi, '$1[redacted]');
 
 /** The last answer read, for its next page: one, for a few minutes, so paging costs no call. */
-let kept: { key: string; at: number; text: string } | undefined;
+let kept: { key: string; at: number; text: string; on: string } | undefined;
 
 function page(text: string, ask: OpsGithubAsk): string {
   let body = text;
@@ -130,7 +130,7 @@ const failed = (r: RunResult) => shown(`${r.stderr}\n${r.stdout}`.trim() || `gh 
 
 export interface OpsGithubDeps {
   /** ghRunner for this person: takes the vault token, and follows machines.githubVaultOnly when there is none. */
-  runner: (person: string, what: string) => Runner;
+  runner: (person: string, what: string, used: (name: string) => void) => Runner;
   /** Whether everyone this job is for may change FF Factory's own repository (githubAuthority, w8934). */
   mayChangeOwnerOnly: () => boolean;
   now?: () => number;
@@ -141,7 +141,10 @@ export interface OpsGithubDeps {
 export async function opsGithub(ask: OpsGithubAsk, job: OpsGithubJob, d: OpsGithubDeps): Promise<string> {
   const now = d.now ?? Date.now;
   const log = d.log ?? ((l: string) => console.log(l));
-  const gh = (args: string[]) => d.runner(job.person.userId, `an ops worker job's ${ask.action === 'read' ? 'read' : 'branch delete'}`)('gh', args, { timeoutMs: OPS_GITHUB_LIMITS.timeoutMs });
+  // Whose token GitHub was asked on, by name and owner, never the token: every answer and GitHub error ends with it.
+  let used: string | undefined;
+  const on = () => (used ? `\n[asked GitHub on ${used}]` : '');
+  const gh = (args: string[]) => d.runner(job.person.userId, `an ops worker job's ${ask.action === 'read' ? 'read' : 'branch delete'}`, (name) => { used = name; })('gh', args, { timeoutMs: OPS_GITHUB_LIMITS.timeoutMs });
 
   if (ask.action === 'read') {
     if (ask.repo || ask.branch || ask.expect_sha) throw new Error("read takes a path (repo, branch and expect_sha are delete_branch's)");
@@ -154,11 +157,11 @@ export async function opsGithub(ask: OpsGithubAsk, job: OpsGithubJob, d: OpsGith
     if (ask.paginate) args.push('--paginate');
     if (ask.jq) args.push(`--jq=${ask.jq}`);
     const key = JSON.stringify([job.person.userId, args]);
-    if (ask.offset && kept?.key === key && now() - kept.at < OPS_GITHUB_LIMITS.keepMs) return page(kept.text, ask);
+    if (ask.offset && kept?.key === key && now() - kept.at < OPS_GITHUB_LIMITS.keepMs) return page(kept.text, ask) + kept.on;
     const r = await gh(args);
-    if (r.code !== 0) throw new Error(`GitHub: ${failed(r)}`);
-    kept = { key, at: now(), text: shown(r.stdout.trimEnd()) };
-    return page(kept.text, ask);
+    if (r.code !== 0) throw new Error(`GitHub: ${failed(r)}${on()}`);
+    kept = { key, at: now(), text: shown(r.stdout.trimEnd()), on: on() };
+    return page(kept.text, ask) + kept.on;
   }
 
   if (ask.path || ask.jq || ask.paginate || ask.as || ask.match || ask.offset) throw new Error('delete_branch takes repo, branch and expect_sha only');
@@ -172,12 +175,12 @@ export async function opsGithub(ask: OpsGithubAsk, job: OpsGithubJob, d: OpsGith
   const name = branch.replace(/^refs\/heads\//i, '');
   const ref = `heads/${name.split('/').map(encodeURIComponent).join('/')}`;
   const head = await gh(['api', '--method', 'GET', `repos/${repo}/git/ref/${ref}`, '--jq=.object.sha']);
-  if (head.code !== 0) throw new Error(/HTTP 404/.test(`${head.stderr} ${head.stdout}`) ? `${repo} has no branch ${name} (or the token cannot see the repository): nothing was deleted` : `GitHub: ${failed(head)}. Nothing was deleted`);
+  if (head.code !== 0) throw new Error((/HTTP 404/.test(`${head.stderr} ${head.stdout}`) ? `${repo} has no branch ${name} (or the token cannot see the repository): nothing was deleted` : `GitHub: ${failed(head)}. Nothing was deleted`) + on());
   const sha = head.stdout.trim();
   if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error(`GitHub gave no commit for ${name}. Nothing was deleted`);
   if (ask.expect_sha && !sha.toLowerCase().startsWith(ask.expect_sha.toLowerCase())) throw new Error(`${name} is at ${sha}, not ${ask.expect_sha}: it has moved. Nothing was deleted`);
   const r = await gh(['api', '--method', 'DELETE', `repos/${repo}/git/refs/${ref}`]);
-  if (r.code !== 0) throw new Error(`GitHub did not confirm deleting ${name}: ${failed(r)}. Read the branch again before you report`);
-  log(`ops-worker: deleted the branch ${name} of ${repo} (it was at ${sha}) for ${job.person.userId}'s job`);
-  return `Deleted the branch ${name} of ${repo}. It was at ${sha} (put that in your report: a branch made at that commit restores it).`;
+  if (r.code !== 0) throw new Error(`GitHub did not confirm deleting ${name}: ${failed(r)}. Read the branch again before you report${on()}`);
+  log(`ops-worker: deleted the branch ${name} of ${repo} (it was at ${sha}) for ${job.person.userId}'s job${used ? `, on ${used}` : ''}`);
+  return `Deleted the branch ${name} of ${repo}. It was at ${sha} (put that in your report: a branch made at that commit restores it).${on()}`;
 }
