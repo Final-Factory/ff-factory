@@ -10,9 +10,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { hostFiles, pidAlive } from '../machine/agentHost.ts';
-import { MACHINE, PROJECT, Rig, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
+import { MACHINE, PROJECT, Rig, RIG_FOLDER, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
 import { killTree } from './proc.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
+import { fencedPs } from './testProcs.ts';
 
 const OPEN: Record<string, string> = {};
 
@@ -813,6 +814,7 @@ const only = new RegExp(process.env.RIG_ONLY ?? '');
 const elsewhere = process.env.CI && process.env.FF_TWO_PORTALS_TEST !== '1' ? 'its own CI job runs it (ci.yml, two-portals)' : false;
 
 void test('two portals on one computer', { concurrency: 4, skip: elsewhere }, async (t) => {
+  fencedPs(t, RIG_FOLDER);
   await Promise.all(
     computers.filter((c) => only.test(c.name)).map(({ name, o, fn }) =>
       t.test(name, async (c) => {

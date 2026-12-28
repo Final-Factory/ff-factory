@@ -9,6 +9,7 @@ import { capNotesHook, pushCapNote } from './workerCapNotes.ts';
 import { EventEmitter } from 'node:events';
 import { HostedSession, hostCommand, workerTempDir, type HostDeps, type HostStart } from '../machine/agentHost.ts';
 import type { SessionInfo } from '../shared/types.ts';
+import { fencedPs } from './testProcs.ts';
 
 // w5554: one worker's agent host and everything it starts are capped on memory, processes and temp disk, so a runaway or
 // hijacked worker cannot fill a machine. These tests run their runaways only inside their own process trees.
@@ -311,7 +312,8 @@ let app: string | undefined;
 const appDir = () => (app ??= fs.mkdtempSync(path.join(os.tmpdir(), 'w5554-app-')));
 after(() => app && fs.rmSync(app, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
 
-test('a temp folder over its cap ends the tools, not the host or its claude', { timeout: 120_000 }, async () => {
+test('a temp folder over its cap ends the tools, not the host or its claude', { timeout: 120_000 }, async (t) => {
+  fencedPs(t);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5554-'));
   const app = appDir();
   try {
@@ -362,7 +364,8 @@ test('a temp folder over its cap ends the tools, not the host or its claude', { 
 // One line: the stand-in host takes a line per command.
 const MARKED = `const { spawn } = require('child_process'); const env = (x) => { const e = { ...process.env, ...x }; for (const k of Object.keys(e)) if (e[k] === null) delete e[k]; return e; }; const go = (name, x) => { const p = spawn(process.execPath, ['-e', 'setInterval(() => 0, 1000)'], { stdio: 'ignore', env: env(x) }); console.log(name + ' ' + p.pid); }; go('tool', { FF_SESSION_ID: 'w5766-test' }); go('mcp', { FF_SESSION_ID: 'w5766-test', FF_UNITY_MCP: '1' }); go('person', { FF_SESSION_ID: null, FF_FOR_PERSON: 'w5766-test' }); setInterval(() => 0, 1000);`;
 
-test('w5766: an enforce temp stop ends the tools but spares the Unity MCP server and a program started for a person', { timeout: 180_000 }, async () => {
+test('w5766: an enforce temp stop ends the tools but spares the Unity MCP server and a program started for a person', { timeout: 180_000 }, async (t) => {
+  fencedPs(t);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5766-'));
   const app = appDir();
   try {
@@ -530,7 +533,8 @@ test("Windows: the job refuses memory past the tree's cap and the tools are ende
   }
 });
 
-test('a normal tree under the caps is left alone', { timeout: 120_000 }, async () => {
+test('a normal tree under the caps is left alone', { timeout: 120_000 }, async (t) => {
+  fencedPs(t);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5554-'));
   const app = appDir();
   try {
@@ -607,7 +611,8 @@ test('off starts nothing: no job, no watch, no temp stop', { timeout: 120_000 },
   }
 });
 
-test('warn: a temp folder over its cap is reported once as would-have-hit, and nothing is ended', { timeout: 120_000 }, async () => {
+test('warn: a temp folder over its cap is reported once as would-have-hit, and nothing is ended', { timeout: 120_000 }, async (t) => {
+  fencedPs(t);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5554-'));
   const app = appDir();
   try {
@@ -641,7 +646,8 @@ test('warn: a temp folder over its cap is reported once as would-have-hit, and n
   }
 });
 
-test('warn: a tool that starts past the process cap is allowed, counted and reported as would-have-hit', { timeout: 120_000 }, async () => {
+test('warn: a tool that starts past the process cap is allowed, counted and reported as would-have-hit', { timeout: 120_000 }, async (t) => {
+  fencedPs(t);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ffa-w5554-'));
   const app = appDir();
   try {

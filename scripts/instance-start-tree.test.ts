@@ -9,6 +9,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { agentGitBash } from '../server/agentGit.ts';
+import { fencedPs } from '../server/testProcs.ts';
 import { parseWhoamiGroups } from '../server/elevation.ts';
 import { type Cell, endProcs, endStart, listProcs, lookOf, type Proc, raiseStart, samePathForm, startOf, type TreeDeps, words } from './instance/startTree.ts';
 
@@ -73,6 +74,8 @@ after(async () => {
   await pause(500);
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 500 });
 });
+// For the whole file, and after the hook above, which lists the processes too. A portal outlives the shell that started it.
+fencedPs({ after }, base);
 
 const NEW = 'export const sleepsInLine = 1;\n';
 const OLD = 'export const other = 1;\n';

@@ -11,6 +11,7 @@ import { endLeftover, lastLine, LEFTOVER, lookQuery, parseLook, readRunning, rea
 import type { DaemonConfig } from '../machine/daemon.ts';
 import type { FromDaemon } from './machineProtocol.ts';
 import { tmpDir } from './testTmp.ts';
+import { fencedPs } from './testProcs.ts';
 
 Object.assign(LEFTOVER, { SELF_MS: 60, TERM_MS: 60, KILL_MS: 5_000, LOOK_MS: 5 });
 
@@ -96,6 +97,7 @@ test('a leftover is asked, then killed; another program, or one that only partly
 });
 
 test('this system, live: a hung process with a worker of its own is known by its record and ended alone', { timeout: 120_000 }, async (t) => {
+  fencedPs(t);
   const dir = tmpDir('w11614-live é-', t);
   const script = path.join(dir, 'hung daemon.mjs');
   const config = path.join(dir, 'daemon.json');

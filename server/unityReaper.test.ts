@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { REAP, UnityReaper, inspectProcs, isSlotWrapper, logFileOf, machineCpuIdle, ownerOf, parsePsClock, verdict, type Judged, type ProcFacts, type ReaperDeps } from '../machine/unityReaper.ts';
 import type { Proc, UnityPlatform } from '../machine/unity.ts';
+import { fencedPs } from './testProcs.ts';
 
 /**
  * Orphaned and hung batch builds (w791, machine/unityReaper.ts). The kill cases are the two of 2026-10-09: LothDesktop
@@ -358,7 +359,8 @@ test('w791: logFileOf and parsePsClock', () => {
   assert.equal(parsePsClock('garbage'), undefined);
 });
 
-test('w791: inspectProcs reads the real machine (this process: a start time in the past, some CPU)', async () => {
+test('w791: inspectProcs reads the real machine (this process: a start time in the past, some CPU)', async (t) => {
+  fencedPs(t);
   const platform: UnityPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin';
   const [f] = await inspectProcs(platform, [process.pid]);
   assert.equal(f.pid, process.pid);

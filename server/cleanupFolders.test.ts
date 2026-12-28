@@ -9,6 +9,7 @@ import { EMPTY_SLOT_WHY, FACTS_MAX_AGE_MS, factsProblem, gitKeeps, judgePath, ju
 import { ownersOf } from './resumable.ts';
 import { foldersMain, hostSessionsIn, installLeftoversShim, slotContext, slotPathOf } from '../machine/leftovers.ts';
 import type { WorkItem } from '../shared/types.ts';
+import { fencedPs } from './testProcs.ts';
 
 /**
  * w1379: a clean-up deletes only the folders of closed requests and orphans, judged by the ledger, never by a list in a
@@ -163,6 +164,7 @@ test('w1379: nothing is deleted on facts that are missing, old, offline, without
 });
 
 test('w1379: ff-leftovers folders and check read the daemon\'s facts file; check exits 1 when any path is to be kept', async (t) => {
+  fencedPs(t);
   const { tempRoot, facts } = world(t);
   const file = path.join(tempRoot, '..', 'cleanup-facts.json');
   fs.writeFileSync(file, JSON.stringify(facts));
@@ -478,6 +480,7 @@ test('w3180: localRemotePath tells a local remote from a network one', () => {
 });
 
 test('w1387: a folder the ledger frees stays KEEP while a git repo in it holds work on no remote; check exits 1 and says why', async (t) => {
+  fencedPs(t);
   const { root, tempRoot, facts } = world(t);
   const remotes = path.join(root, 'remotes');
   fs.mkdirSync(remotes);
@@ -638,6 +641,7 @@ test('w2796: a player slot is KEEP while leased, filling or played from, and DEL
  * own command line (node leftovers.ts check <slot>). Run as the real command, so the check's own process is in the list.
  */
 test('w3204: check, run as the command, judges an idle ready slot DELETE as folders does; its own command line plays from nothing', async (t) => {
+  fencedPs(t);
   const { root, facts } = world(t);
   const slotDir = (name: string, leases: object[] = []) => {
     const d = path.join(root, 'players', name);
@@ -821,6 +825,7 @@ test('w3217: check says whether a timed run plays or waits on this machine, for 
 // objects only (no HEAD, no refs). The daemon's pass judged it DELETE, `ff-leftovers check` KEEP ("its git state could not be
 // read"). check now judges a closed worker's folder as the pass does (w3707).
 test('w3707, w11545: ff-leftovers check keeps a closed worker folder whose .git git cannot read, frees it without one, and keeps unpushed commits', async (t) => {
+  fencedPs(t);
   const { root, tempRoot, facts } = world(t);
   const closed = path.join(tempRoot, 'ffa-b0b0b0b0');
   const objects = path.join(closed, 'build-player-restore-1', '.git', 'objects', 'ab');
@@ -878,6 +883,7 @@ function removeWorld(t: { after: (fn: () => void) => void }) {
 }
 
 test('w4394: remove deletes a DELETE folder, measures it and logs it', async (t) => {
+  fencedPs(t);
   const { tempRoot, log, out, remove } = removeWorld(t);
   const closed = path.join(tempRoot, 'ffa-b0b0b0b0');
   assert.equal(await remove(closed), 0, out.join(''));

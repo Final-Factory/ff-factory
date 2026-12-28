@@ -12,6 +12,7 @@ import { DAEMON_GIT_LFS_FOLDER, GIT_LFS } from '../../server/gitLfsPin.ts';
 import { DAEMON_RUST_FOLDER, PINNED_RUST, PINNED_RUSTUP } from '../../server/rustPin.ts';
 import { DAEMON_AGY_FOLDER, DAEMON_GH_FOLDER, DAEMON_GITLEAKS_FOLDER, DAEMON_SHELLCHECK_FOLDER, DAEMON_UV_FOLDER, PINNED_AGY, PINNED_GH, PINNED_GITLEAKS, PINNED_SHELLCHECK, PINNED_UV, type PinnedTool } from '../../server/uvGhPin.ts';
 import { FENCE_READ_ALLOW } from '../../server/daemonReads.ts';
+import { fencedPs } from '../../server/testProcs.ts';
 import { tmpDir } from '../../server/testTmp.ts';
 import { pathWithFirst, pinnedLfsDir, pinnedNode, pinnedNodeDir, placePinnedTools, toolsOnlyRoot, withoutGonePinned } from './unixTools.ts';
 
@@ -266,8 +267,9 @@ test('tools.sh clears a killed placement\'s stage folders, old copies and half d
   assert.ok(fs.existsSync(path.join(daemon, left[0]!)));
 });
 
-const psWorks = !isWin && spawnSync('ps', ['-A', '-ww', '-o', 'command=']).status === 0;
-test('tools.sh removes the copies of other versions once the pinned one is there, but not one a running process uses, and not the package folder', { skip: isWin && 'bash: Mac and Linux' }, async () => {
+const psWorks = () => !isWin && spawnSync('ps', ['-A', '-ww', '-o', 'command=']).status === 0;
+test('tools.sh removes the copies of other versions once the pinned one is there, but not one a running process uses, and not the package folder', { skip: isWin && 'bash: Mac and Linux' }, async (t) => {
+  fencedPs(t);
   const tmp = tmpDir('fftoolsprune-');
   const good = fakeTarball(tmp, V);
   const env = { TMPDIR: tmp, FF_TOOLS_NODE_BASE: path.join(tmp, `base-${V}`), FF_TOOLS_NODE_ASSET: `${good.name} ${good.sha}` };
@@ -289,7 +291,7 @@ test('tools.sh removes the copies of other versions once the pinned one is there
     await new Promise((r) => setTimeout(r, 300));
     const r = place(root, env);
     assert.equal(r.rc, 0, r.out);
-    if (!psWorks) {
+    if (!psWorks()) {
       // ps refused (an agent's sandbox): every copy counts as in use, and none goes.
       assert.match(r.out, /node-v22\.1\.0 \(another version\) is in use/);
       assert.ok(fs.existsSync(path.join(daemon, 'node-v22.1.0')));
@@ -310,14 +312,15 @@ test('tools.sh removes the copies of other versions once the pinned one is there
   assert.ok(!fs.existsSync(path.join(daemon, 'node-v23.0.0')), 'the next run removes it once nothing uses it');
 });
 
-test('tools.sh counts a pinned folder on its own PATH as in use (review r404 N1: git runs git-lfs from PATH, which ps does not show)', { skip: isWin && 'bash: Mac and Linux' }, () => {
+test('tools.sh counts a pinned folder on its own PATH as in use (review r404 N1: git runs git-lfs from PATH, which ps does not show)', { skip: isWin && 'bash: Mac and Linux' }, (t) => {
+  fencedPs(t);
   const tmp = tmpDir('fftoolsinuse-');
   const dir = path.join(tmp, 'daemon', 'git-lfs-3.0.0');
   fs.mkdirSync(dir, { recursive: true });
   const inUse = (pathValue: string) => spawnSync('bash', ['-c', 'source "$1" && ff_dir_in_use "$2"', 'ff-tools', TOOLS, dir], { env: { ...process.env, PATH: pathValue } }).status;
   assert.equal(inUse(`${dir}:${process.env.PATH}`), 0, 'on PATH: in use');
   assert.equal(inUse(`${process.env.PATH}:${dir}/bin`), 0, 'a folder under it on PATH: in use');
-  assert.equal(inUse(`${process.env.PATH}:${dir}0`), psWorks ? 1 : 0, 'a longer name is not it (and with ps refused, everything is in use)');
+  assert.equal(inUse(`${process.env.PATH}:${dir}0`), psWorks() ? 1 : 0, 'a longer name is not it (and with ps refused, everything is in use)');
 });
 
 test('withoutGonePinned: a pinned folder tools.sh removed leaves the PATH; folders still there, and the rest, keep their place', () => {
@@ -655,7 +658,8 @@ function fakeAgentUv(root: string, says: string): string {
   return dir;
 }
 
-test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes nothing (w7107 review); a placement marks its copy and removes other versions", { skip: isWin && 'bash: Mac and Linux' }, () => {
+test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes nothing (w7107 review); a placement marks its copy and removes other versions", { skip: isWin && 'bash: Mac and Linux' }, (t) => {
+  fencedPs(t);
   const tmp = tmpDir('fftoolsagentpy-');
   const root = path.join(tmp, 'root');
   const daemon = path.join(root, 'daemon');
@@ -681,7 +685,7 @@ test("tools.sh ff_place_agent_python: a dry or no-place run moves and removes no
   assert.match(r.out, /put at/);
   assert.equal(fs.readFileSync(path.join(dir, '.ff-pinned'), 'utf8').trim(), v, 'marked as the installer\'s');
   for (const n of left) assert.ok(!fs.existsSync(path.join(daemon, n)), `${n} is cleared`);
-  if (psWorks) {
+  if (psWorks()) {
     // Agents run it from their own PATH, which ps does not show (w7110 review): retired first, removed a grace later.
     assert.ok(fs.existsSync(other) && /^\d+$/.test(fs.readFileSync(path.join(other, '.ff-retired'), 'utf8').trim()), 'the other version is retired, not removed');
     assert.match(r.out, /is retired/);
