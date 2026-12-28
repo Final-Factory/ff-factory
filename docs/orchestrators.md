@@ -966,6 +966,7 @@ had room, which read as "LothDesktop can take more work but the queue isn't movi
 | `pr` (w754) | the pull request, "owner/repo#123" | it MERGED (`gh pr view`, at most every 2 minutes). Closed without merging: it asks its requester. For "wait for #1291 to merge"; `ci` also clears when the checks finish unmerged, and a request closes later than its PR merges | 7 days |
 | `steam` (w2459) | none | the fleet has as many pool computers signed in to different Steam accounts as the pair run has legs (busy and offline ones count), or the request is no pair run that needs Steam (`steamPairShort`, [machines.md](machines.md) "Pair runs"). Set by FF Factory itself, never asked for: a Steam pair run is Blocked on it, not Queued, when the fleet lacks the computers; the gate names each computer and what it lacks | 7 days |
 | `openprs` (w11690) | the repository | the repository has fewer open pull requests than `placement.openPrLimit` and it is the request's turn; only FF Factory sets it ("The open pull request limit", below) | never |
+| `group` (w11771) | the group's lead | the lead starts, and its worker does this one with it, or this one leaves the group; only `group_work` and automatic grouping set it ("Grouping small requests", below) | never |
 
 The stuck times are judgments (`shared/blockers.ts` `BLOCKER_STUCK_MS`): a CI run takes minutes to an hour; a lock held
 a day is a run that never ended; a machine away three days is down, not asleep; a weekly usage limit resets within 7
@@ -1788,6 +1789,57 @@ work lands before new work begins. `server/openPrLimit.ts` decides; `Orchestrato
   has no other gate: words given for another gate do not. "Start now" on a delegation passes it too.
 
 The 24 hours, 30 minutes, hour and 15 minutes are judgments, constants at the top of `server/openPrLimit.ts`.
+
+### Grouping small requests
+
+Small requests in the same area of one repository can be one job: one worker, one pull request, each request closing on
+its own (w11771, part 3 of 3 approved by lothsahn, who wants 3 to 5 small FFU requests for each worker and pull request).
+`server/requestGroups.ts` decides, from the requests' own words with no model call; `Orchestrators.groupPass` keeps the
+groups, each minute, before the open pull request limit.
+
+- **The setting** is `placement.grouping`, live through `set_app_config`, apart from every other limit. `"propose"` (the
+  default): FF Factory tells the dispatcher of likely groups, at most every 30 minutes, 6 at a time, each once; a proposal
+  holds and delays nothing, and is a group only when the dispatcher confirms it with `group_work`. `"auto"`: groups whose
+  members name the same uncommon file and share a title word are made with no confirmation. `"off"`: none are proposed or
+  made, every group not started is undone and its members take their own turns; a started one goes on, its worker has it.
+- **Small** is a brief and constraints of at most 3,000 characters and 7 list steps, with no word of large work (a design, a
+  spec, a plan, a refactor, a sweep, "part 2", several pull requests). These numbers are judgments.
+- **The same area** is one file both name, that few of the repository's requests of the last 14 days name, or uncommon
+  words both titles share. Every member must match every other.
+- **Never grouped**: urgent or frantic requests; crashes, hangs and desyncs; a fix for a broken or flaky main; large
+  requests; requests of different people; a request on any gate but the open pull request limit's, or whose words name a
+  date, a hold or a person's go; one that others wait for; one from a player or a bot; reports, pair runs, timed runs,
+  Live views, builds, clean-ups, a pinned computer; one that ever had a worker or has a pull request.
+- **A confirmed group**: the lead (highest priority, then oldest) takes its own turn. The others are Blocked on a `group`
+  gate, and the limit on open pull requests counts the group once. A member that stops fitting leaves by itself; "Start now"
+  starts that one alone. When the lead leaves, the next leads. The row and `list_work` show the group, its members and why.
+- **The start** gives the worker each member's request as filed, its notes, related requests and files, and links every
+  member to it. The pull request has one `Request:` line for each, and each one's `Discord:` and `Report:` lines, so links,
+  reports and notices reach every member as they do for one request.
+- **Closing** is each member's own: `DONE: w12` closes w12 only. A merged pull request that names a member no worker
+  reported done does not close it.
+- **Splitting**: `group_work split` before the start sends a member back to its own turn. After the start, by the
+  dispatcher or by the worker's own line `UNGROUP: w12: <why, branch>`, the member goes back to the queue with a note of who
+  had it, the shared pull request and branch, and the last report; the worker is told to move its commits to a branch of
+  their own, and keeps the others. Those split are never proposed together again.
+
+Why it proposes first: of ffu's pull requests filed within 12 hours of each other, two that name the same uncommon file
+changed a file in common 56% of the time (68% with a shared title word), two that share uncommon title words 41%, any two
+2% (measured, 1,110 pull requests). That is good enough to suggest and not to decide. A wrong group costs more than a wrong single: one
+failing member holds up the rest until it is taken out, and FFU's automatic revert of a merge that breaks main takes every
+member's fix out with it (reasoned, not measured).
+
+The replay (`scripts/replayRequestGroups.ts`) over ffu's 1,525 requests with a pull request from 2026-12-14 to 2026-12-28,
+the pull request standing in for the request as filed, which has no priority, hold or requester:
+
+| Longest wait | Groups | Requests in them | Pull requests fewer | Groups about the same files |
+|---|---|---|---|---|
+| 6 h | 136 | 321 | 185 (12%) | 79 (58%) |
+| 12 h | 178 | 421 | 243 (16%) | 111 (62%) |
+| 24 h | 201 | 501 | 300 (20%) | 123 (61%) |
+| 12 h, `auto` | 95 | 220 | 125 (8%) | 64 (67%) |
+
+These are upper bounds: holds, priorities and different people, which the pull requests do not show, only take groups away.
 
 ### A repo-wide CI hold (w7945)
 

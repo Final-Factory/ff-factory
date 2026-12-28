@@ -929,9 +929,10 @@ export interface Config {
    * does with a machine exclusion that cites no live reason (server/exclusionAudit.ts): warn (log it, the default), enforce
    * (drop it and re-queue) or off. Set with placement.exclusions. `openPrLimit` (w11690): repository to the open pull requests at
    * which no new request starts there, or "off"; unset: Final-Factory/ffu 25, every other repository none
-   * (server/openPrLimit.ts). Set with placement.openPrLimit.
+   * (server/openPrLimit.ts). Set with placement.openPrLimit. `grouping` (w11771): off, propose (the default) or auto: whether small
+   * related requests are grouped into one job (server/requestGroups.ts). Set with placement.grouping.
    */
-  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; openPrLimit?: Record<string, number | 'off'> };
+  placement?: { prefer?: string[]; avoid?: Record<string, string>; hold?: Record<string, string>; holdExcept?: Record<string, string[]>; live?: string[]; build?: string[]; minPriority?: Record<string, MinPriority>; spillAtPercent?: number; exclusions?: ExclusionMode; grouping?: 'off' | 'propose' | 'auto'; openPrLimit?: Record<string, number | 'off'> };
   /** Paths no sandbox agent may write to or mention in a shell command (e.g. the live co-op checkout). */
   protectedPaths: string[];
   limits: {

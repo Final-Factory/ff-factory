@@ -2850,6 +2850,24 @@ export const WORK_OPEN: readonly WorkStatus[] = ['new', 'question', 'queued', 'b
  * `release` to `frantic` (lothsahn: "Rename the "release" priority to frantic. Don't change any underlying logic, it should
  * still be higher priority than any other task"): `release` is still read and accepted as frantic (asWorkPriority).
  */
+/**
+ * A group of small related requests done as one job (w11771). `proposed`: named for the dispatcher, holds and starts nothing;
+ * `confirmed`: every member but the lead waits, and starts with it; `started`: one worker is on them all, and each closes alone.
+ */
+export interface WorkGroup {
+  id: string;
+  state: 'proposed' | 'confirmed' | 'started';
+  members: string[];
+  lead: string;
+  /** What they share, in words. */
+  why: string;
+  repo: string;
+  at: string;
+  /** Who made it: "FF Factory", or "dispatcher". */
+  by: string;
+  /** When the dispatcher was told of a proposed one. */
+  toldAt?: string;
+}
 export type WorkPriority = 'low' | 'normal' | 'high' | 'urgent' | 'frantic';
 export const WORK_PRIORITIES: readonly WorkPriority[] = ['low', 'normal', 'high', 'urgent', 'frantic'];
 /** w4710: the top priority's name before w4710 (w4620's `release`), read and accepted as frantic. */
@@ -3496,6 +3514,14 @@ export interface WorkItem {
   firstStartAt?: string;
   /** w11690: what the open pull request limit took it from, given back at its release: Queued, and the computers it was queued for. */
   openPrHeld?: { queued?: true; needs?: string[] };
+  /** w11771: the small related requests it shares one worker and one pull request with (server/requestGroups.ts). Every member carries it. */
+  group?: WorkGroup;
+  /** w11771: what its group's gate took it from, given back when it leaves the group unstarted (as openPrHeld). */
+  groupHeld?: { queued?: true; needs?: string[] };
+  /** w11771: the requests it was split from: never grouped with them again by FF Factory. */
+  groupApart?: string[];
+  /** w11771: split off a started group: the worker it left and that group's pull requests, which are no longer its own. */
+  groupLeft?: { at: string; worker?: string; prs: string[]; why: string };
   /** w11690: its log has its first hold on the limit and first turn; later ones are left out. */
   openPrTurnLogged?: boolean;
   /** w11690: one of its turns was passed to auto-dispatch, not held again at once: later ones do not wake the dispatcher for computers all away. */
@@ -3839,10 +3865,10 @@ export interface WorkPr {
  * (the nightly lab.lock), a time, the CI checks of a pull request, (w754) a pull request merging, or (w2459) enough
  * computers signed in to Steam for a pair run that needs it.
  */
-export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot' | 'openprs';
-export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot', 'openprs'];
-/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. `openprs` (w11690) only FF Factory sets. */
-export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot' && k !== 'openprs');
+export type WorkBlockerKind = 'request' | 'deploy' | 'machine' | 'usage' | 'lock' | 'time' | 'ci' | 'pr' | 'steam' | 'worker' | 'disk' | 'ffuslot' | 'openprs' | 'group';
+export const WORK_BLOCKER_KINDS: readonly WorkBlockerKind[] = ['request', 'deploy', 'machine', 'usage', 'lock', 'time', 'ci', 'pr', 'steam', 'worker', 'disk', 'ffuslot', 'openprs', 'group'];
+/** The kinds decide_work block may set: `steam` (w2459) and `worker` (w2476) only FF Factory sets, `ffuslot` (w10898) only a worker's blocked_on, so it stays out of the dispatcher's always-loaded schema. `openprs` (w11690) only FF Factory sets, `group` (w11771) only group_work. */
+export const SET_BLOCKER_KINDS: readonly WorkBlockerKind[] = WORK_BLOCKER_KINDS.filter((k) => k !== 'steam' && k !== 'worker' && k !== 'ffuslot' && k !== 'openprs' && k !== 'group');
 
 export interface SlotGrant {
   session: string;

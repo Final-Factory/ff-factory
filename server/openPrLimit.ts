@@ -170,6 +170,23 @@ export const firstStart = (w: WorkItem): number | undefined => {
 };
 
 /**
+ * How many pull requests `coming` stands for: the members of a started group open ONE between them (w11771), so once any of
+ * them has it the others add nothing, and before that they count as one. A request in no group counts as itself, as before.
+ */
+function comingPrs(of: readonly WorkItem[], coming: readonly WorkItem[], key: string, newest: number): number {
+  const jobs = new Set<string>();
+  const group = (w: WorkItem) => (w.group?.state === 'started' ? w.group.id : undefined);
+  // Its pull request is counted already: open ones up to `newest` are in the count, a merged one is behind it.
+  const counted = new Set(of.filter((w) => group(w) && prsIn(w, key).some((p) => p.state !== 'open' || p.number <= newest)).map((w) => group(w)!));
+  for (const w of coming) {
+    const g = group(w);
+    if (!g) jobs.add(w.id);
+    else if (!counted.has(g) || prsIn(w, key).some((p) => p.state === 'open' && p.number > newest)) jobs.add(g);
+  }
+  return jobs.size;
+}
+
+/**
  * What one repository may start now. `of` is every open request for it; `candidates` those of them the limit places (not
  * exempt); `turns` how long each has been free to start without starting; `last` when each had its turn or was last let go.
  */
@@ -199,7 +216,7 @@ export function planOpenPrs(x: {
       const since = firstStart(w);
       return since !== undefined && now - since < OPEN_PR_PENDING_MS;
     });
-    const pending = coming.length + starting.length;
+    const pending = comingPrs(x.of, coming, key, count.newest) + starting.length;
     room = Math.max(0, limit - count.open - pending);
     what = `${repo} has ${count.open} open pull requests${pending ? ` and ${pending} started request${pending === 1 ? '' : 's'} whose pull request is still to come` : ''}; no new work starts there at ${limit} or more (placement.openPrLimit)${room ? `; the ${room} free place${room === 1 ? ' goes' : 's go'} by priority, then age` : ''}`;
   } else {
