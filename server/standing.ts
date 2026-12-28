@@ -1,4 +1,5 @@
-import { machineRunEnv } from './secrets.ts';
+import { machineRunEnv, type MachineRunEnv } from './secrets.ts';
+import { isAgyEnv } from './agyQuery.ts';
 import { sdkExtras, toolsOf } from './toolManifest.ts';
 import { poolHeld } from './sessions.ts';
 import { NIGHTLY_SENTRY, unattributedPerson } from './vault.ts';
@@ -102,7 +103,20 @@ export interface StandingDeps {
     liveCount(id: string): number;
     createSession(machineId: string, opts: { kind: 'standing'; title: string; model?: string; permissionMode: PermissionMode; standingId?: string }): SessionLike;
   };
+  /** w11751: the environment and model a run starts on (Agents.standingEnv). Without it (tests): its own model on config's runtime. */
+  runEnv?: (run: StandingEnvAsk) => MachineRunEnv & { model: string };
+  /** w11751: a run on agy ended in an error. */
+  agyFailed?: (sessionId: string, why: string) => void;
   now?: () => Date;
+}
+
+/** w11751: whose run it is, where, and on which model by its own setting. */
+export interface StandingEnvAsk {
+  machine: Parameters<typeof machineRunEnv>[1];
+  model: string | undefined;
+  requestedBy?: Requester;
+  sessionId: string;
+  tokenUser?: string;
 }
 
 /** Its MCP tools' descriptions (with the 'delegate' group; which tools: server/toolManifest.ts, kind standing). */
@@ -111,6 +125,10 @@ const STANDING_TOOL_TEXT: Record<'request_delegation' | 'my_delegations', string
     "Ask for a worker agent to do a task you cannot do yourself (code changes, running the game, anything that writes to the repo). Approved (by your auto-approve rules, or by your owner), it is filed in the work ledger as your owner's request and the dispatcher queues and places it like any other. Write the task as a complete brief: goal, context, done-criteria. Anything that spends money, publishes, changes a setting or releases always waits for a person.",
   my_delegations: 'Your delegation requests, newest first: status, and for approved ones the ledger request they were filed as, its status and its last outcome.',
 };
+
+/** w11751: a run's tools on the Antigravity CLI. Its others never ask, so the guards would not see them: a call to one ends the run (server/agyQuery.ts). */
+const agyToolsLine = (shell: boolean) =>
+  `- read_file anywhere; write_file and edit_file only inside your folder. Name every file by its whole path. Your other tools are ${shell ? 'run_command (always in your folder), manage_task (never its send_input) and ' : ''}the MCP tools below, if any. A call to any other tool (search_web, read_url, schedule, generate_image, a subagent, …) ends the run at once: do not try one.`;
 
 const TOOL_GROUPS: StandingToolGroup[] = ['shell_read', 'github_comment', 'delegate'];
 const MAX_RUNS = 50;
@@ -130,6 +148,8 @@ interface ActiveRun {
   runId: string;
   capUsd: number;
   startCost: number;
+  /** w11751: its process runs on the Antigravity CLI. */
+  agy?: boolean;
   startedAt: number;
   /** Set when the server stops the run on purpose, so the 'ended' event records why. */
   stopReason?: { outcome: StandingRunOutcome; summary: string };
@@ -582,6 +602,7 @@ export class StandingAgents {
     a.spend = addSpend(a.spend, cost, now);
     a.state = a.pending ? 'waiting' : a.enabled ? 'asleep' : 'paused';
     this.store.putStanding(a);
+    if (act.agy && outcome === 'error') this.deps.agyFailed?.(a.sessionId, summary); // w11751: its next run goes to Claude where Claude can run
     if (run) this.events.emit('run', a, run);
   }
 
@@ -905,19 +926,19 @@ export class StandingAgents {
         // The vault's token and secrets for this run (docs/vault.md). The nightly regression sentry runs on the tokens config
         // vault.unattributed.nightly names ("Whose tokens").
         const tokenUser = a.id === NIGHTLY_SENTRY ? unattributedPerson(this.cfg, 'nightly') : undefined;
-        const run = machineRunEnv(this.cfg, m ?? a.machineId, { role: 'standing', requestedBy: this.currentRequester(a), sessionId: a.sessionId, tokenUser });
-        return { env: run.env, login: run.login, secretEnv: run.secretEnv };
+        const who = { requestedBy: this.currentRequester(a), sessionId: a.sessionId, tokenUser };
+        const run = this.deps.runEnv?.({ machine: m ?? a.machineId, model: a.model, ...who }) ?? { ...machineRunEnv(this.cfg, m ?? a.machineId, { role: 'standing', ...who }), model: a.model };
+        return { env: run.env, login: run.login, secretEnv: run.secretEnv, model: run.model, agy: isAgyEnv(run.env) };
       })(),
     };
   }
 
-  private brief(a: StandingAgent) {
+  private brief(a: StandingAgent, place: ReturnType<StandingAgents['place']>) {
     const groups = a.tools;
     const shell = groups.includes('shell_read') || groups.includes('github_comment');
-    const place = this.place(a);
     const tools = [
-      `- Read, Glob and Grep anywhere; Write and Edit only inside your folder.`,
-      shell ? `- Bash, limited to read-only commands: git (log, show, diff, fetch, clone, …), gh (pr/issue/repo/run view and list, gh api GET), and read utilities (cat, grep, ls, jq, …). No command substitution, heredocs or redirection to files: write files with the Write tool.` : '- No shell.',
+      place.agy ? agyToolsLine(shell) : `- Read, Glob and Grep anywhere; Write and Edit only inside your folder.`,
+      shell ? `- ${place.agy ? 'run_command' : 'Bash'}, limited to read-only commands: git (log, show, diff, fetch, clone, …), gh (pr/issue/repo/run view and list, gh api GET), and read utilities (cat, grep, ls, jq, …). No command substitution, heredocs or redirection to files: write files with the ${place.agy ? 'write_file' : 'Write'} tool.` : '- No shell.',
       groups.includes('github_comment') ? `- Posting comments: gh pr comment, gh issue comment (use --body-file with a file in your folder), gh pr review --comment, and gh api POSTs to comment/review endpoints. Only where your charter says to. Never approve, request changes, merge, close or edit.` : '',
       groups.includes('delegate') ? `- mcp__standing__request_delegation: ask for a worker agent to do real work, such as code changes. Approved (by your auto-approve rules or by your owner), it becomes your owner's request in the work ledger and the dispatcher queues and starts it. mcp__standing__my_delegations shows your requests and, once filed, how their ledger requests are doing.` : '',
     ].filter(Boolean);
@@ -929,14 +950,14 @@ You are "${a.name}", a long-lived agent with an ongoing job on ${place.where}, o
 ${ownerLine(this.cfg)}
 
 - Your folder: \`${a.folder}\`. It is your working directory and the only place you may write.
-- \`${NOTES}\` in your folder is your memory. Your conversation carries over between runs but gets compacted, so anything you must not forget (what you already handled, open threads, IDs you have seen) goes in ${NOTES}. Read it first in every run and update it before you finish.
+- \`${NOTES}\` in your folder is your memory. ${place.agy ? 'Each run is a new conversation that remembers nothing of the last' : 'Your conversation carries over between runs but gets compacted'}, so anything you must not forget (what you already handled, open threads, IDs you have seen) goes in ${NOTES}. Read it first in every run and update it before you finish.
 - Keep runs short and focused. The budget in the run message is a hard stop, as is the time limit.
 - ${place.repoNote}
 - Protected paths: ${prot}. Never touch them.
 
 ## Tools
 ${tools.join('\n')}
-${PREFER_TOOLS}
+${place.agy ? '' : PREFER_TOOLS}
 The harness blocks anything outside these, and the same rules as the sandbox workers apply (no direct pushes to the game repo's master/main, none to its retired develop, no force pushes, no killing processes). If you need something you do not have, say so in your summary.
 
 ## Ending a run
@@ -954,14 +975,15 @@ ${a.charter}
     const cap = act?.capUsd ?? runCap(a, this.now());
     const shell = a.tools.includes('shell_read') || a.tools.includes('github_comment');
     const place = this.place(a);
+    if (act) act.agy = place.agy;
     const connectors = wantsConnectors(this.cfg, 'standing', [a.name, a.charter]);
     return {
       cwd: a.folder,
-      model: a.model,
+      model: place.model,
       effort: this.cfg.worker.effort,
       // User settings bring the plugin skills (ff-agents, ff-discord). No project settings: the folder is not a repo.
       settingSources: ['user'],
-      append: this.brief(a),
+      append: this.brief(a, place),
       tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Skill', 'TodoWrite', ...(shell ? ['Bash'] : [])],
       strictMcp: true,
       ...mcpAllowOf(this.cfg, connectors),

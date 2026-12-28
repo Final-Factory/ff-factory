@@ -172,7 +172,7 @@ import { REPORT_FILTER, TEST_HISTORY_ARGS } from './launch.ts';
 import { REPORT_KINDS, questionFor, type HandUpItem, type ReportSummary } from '../shared/types.ts';
 import { INBOX_DIR, MAX_ATTACHMENTS, attachmentLine, fmtBytes, playerAttachmentOf, publishedAttachmentText } from '../shared/attachments.ts';
 import type { HelperDeps } from './helperRun.ts';
-import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, opsAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
+import { isSpecialPool, MACHINE_ACCOUNT, SECRET_KEYS, coordinatorAgyEnv, opsAgyEnv, dispatcherOwnAccount, dispatcherPoolPerson, machineRunEnv, type MachineRunEnv, pinnedDispatcherEntry, maskSecret, pinnedDispatcherEnv, poolRunEnv, redactSecrets } from './secrets.ts';
 import { isAgyEnv } from './agyQuery.ts';
 import { Identity, forLine } from './identity.ts';
 import { crossOwnerLine, DECISION_WORDS_HOURS, DECISION_WORDS_MIN, FOLLOW_UP_FILINGS_PER_MESSAGE, INVESTIGATE_AT, loopGuards, moveBeforeOf, type MoveBefore, Orchestrators, personsResume, OWNER_LOOP_MESSAGES_PER_HOUR, PERSON_MESSAGE_CHARS, timerFilings, unpushedText } from './orchestrators.ts';
@@ -240,7 +240,7 @@ import { exclusionText, lastNoteAllowing, textExclusions, type PinConflict, type
 import { notIdle, pinnedLegHold, pinnedLegStep, reachesBig, timedEligible, timedLegStep, timedRelocateStep, timedStartProblem, type LegStep, type Occupant, type PinnedLeg } from './timedLegPlace.ts';
 import { machineAskProblem, placementForkProblem } from '../shared/machineAsk.ts';
 import { releaseBranchAskProblem } from '../shared/releaseBranchAsk.ts';
-import { StandingAgents } from './standing.ts';
+import { StandingAgents, type StandingEnvAsk } from './standing.ts';
 import type { MachineManager } from './machines.ts';
 import type { CatalogTool, LaunchSpec } from './launch.ts';
 import { EFFORT_LEVELS, appDirOf, benchLockIn, machineKind, platformNoun, type EffortLevel, type Machine, type MachineSandbox } from '../shared/types.ts';
@@ -1797,6 +1797,9 @@ export class Agents {
         liveCount: (id) => machines.midTurnTotal(id),
         createSession: (id, opts) => machines.createSession(id, opts),
       },
+      // w11751: the runtime and model of a run, by its person's Account pool; an agy that failed leaves the next runs to Claude for a while.
+      runEnv: (run) => this.standingEnv(run),
+      agyFailed: (sessionId, why) => void this.agyFallback.set(sessionId, { until: Date.now() + AGY_FALLBACK_MS, why }),
     });
     machines.hooks = {
       accountOf: (id) => this.launchedAs.get(id),
@@ -15564,7 +15567,7 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
   }
 
   /** w11734: a pick's environment and model; a Google sign-in lost since the pick falls back to Claude, on `claudeModel`. */
-  private runtimeEnv(run: RuntimePick, claudeModel: string, agy: (() => PoolEnv) | undefined, claude: () => PoolEnv): PoolEnv & { model: string } {
+  private runtimeEnv<T extends Pick<PoolEnv, 'env'>>(run: RuntimePick, claudeModel: string, agy: (() => T) | undefined, claude: () => T): T & { model: string } {
     let geminiOut = run.geminiOut;
     if (run.engine === 'agy' && agy) {
       try {
@@ -15596,6 +15599,33 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
       () => coordinatorAgyEnv({ model: run.model, ...this.coordinatorAgyRun(person) }),
       () => poolRunEnv({ role: 'orchestrator', personId: person, claudeOnly: true }),
     );
+  }
+
+  /**
+   * w11751: what a standing agent's run starts on: its own model where its person's Account pool can serve that, else the other
+   * runtime (docs/agy-runtime.md "Standing agents"). Config agentProvider, when set, says which runtime is tried first.
+   */
+  standingEnv(run: StandingEnvAsk): MachineRunEnv & { model: string } {
+    const { machine, model, ...who } = run;
+    const start = (o: { geminiModel?: string; claudeOnly?: boolean }) => machineRunEnv(this.cfg, machine, { role: 'standing', ...who, ...o });
+    const claudeModel = [model, this.cfg.defaultModel].find((m) => m && engineOf(m) === 'claude') ?? OPS_LIMITS.model;
+    let models = this.withOtherRuntime([model ?? claudeModel], claudeModel);
+    if (this.cfg.agentProvider) models = byEngine(models, agentProviderFor(this.cfg, 'standing'));
+    const person = run.tokenUser ?? run.requestedBy?.userId ?? vaultContext()?.payer?.();
+    const id = typeof machine === 'string' ? machine : machine.id;
+    const geminiOut = !person
+      ? 'the run is for nobody'
+      : this.machines.standingAgy(id)
+        ? this.gemini({ person }).out
+        : `${id}'s daemon is older than standing agents on the Antigravity CLI`;
+    let claudeOut: string | undefined;
+    try {
+      start({ claudeOnly: true });
+    } catch (e) {
+      claudeOut = (e as Error).message;
+    }
+    const pick = this.firstThatRuns(models, geminiOut, claudeOut, run.sessionId);
+    return this.runtimeEnv(pick, claudeModel, () => start({ geminiModel: pick.model }), () => start({ claudeOnly: true }));
   }
 
   /** w11737: the helper roles' way to their runtime. An agy that failed for a person leaves their next turns to Claude for a while. */

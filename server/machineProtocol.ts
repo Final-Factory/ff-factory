@@ -715,6 +715,8 @@ export type FromDaemon =
       ghApp?: boolean;
       /** It starts no process from a spec marked `liveOnly` (w11735, launch.ts): the message then goes back. An older portal ignores it. */
       liveOnly?: boolean;
+      /** It holds a standing agent on the Antigravity CLI to its rules (w11751). Without it the portal starts standing agents there on Claude only. */
+      standingAgy?: boolean;
       /** Its own git and gh run on a vault token the portal sends (w11633, `own_github`). An older portal ignores it. */
       ownGithub?: boolean;
       /** It compacts an idle agent's conversation on request (w1469, `compact`) and says a compaction's turn end in `signal` `meta`. An older portal ignores it. */

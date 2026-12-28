@@ -63,7 +63,7 @@ The session talks to `agy acp` over stdio using the Agent Client Protocol (https
 
 ## What does not carry over
 
-- **Reads are not asked about,** except in the orchestration worker, where every tool asks (w11734). agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
+- **Reads are not asked about,** except in the orchestration worker (w11734) and in a standing agent's run (w11751), where every tool asks. agy's default mode (`toolPermission: request-review`) asks only before writes, shell commands, web access and MCP tools. So the portal's read fences (secretGuard on Read) do not see agy's own file reads. agy's own rule still applies: it does not read outside the workspace (`allowNonWorkspaceAccess` is false by default), and shell commands, the usual way out, are guarded.
 - **A refusal's reason.** ACP has no field for it. agy learns only that the tool was rejected. The reason is shown in the portal's transcript.
 - **Claude Code's transcript file.** agy keeps its own. There is no transcript seal (w5563), no tool-schema refresh on resume (w2626), and no rebuild of the tally from a Claude transcript. The portal's own transcript of the chat is kept as usual.
 - **Tokens and cost.** ACP reports context size and, when it has one, a cost. It reports no per-turn input/output counts. A Google AI plan has a quota, not a price per token, so spend shows US$0 and no tokens. The quota is read with `agy usage` by the daily sign-in check (agyAccounts.ts) and shown on the usage sheet (w9018, docs/vault.md section 16).
@@ -117,6 +117,29 @@ Three small roles ask a model one question and use its answer: the card critic (
 - **Limits.** The time limits are the same on both (critic 15 s, router 60 s, judge 120 s; agy's start counts). None of the three has a dollar cap: the critic's two refusals per question and the router's 20 calls a minute hold on both.
 - **What agy cannot enforce.** It has no switch for "no tools" or "one turn". Every tool it asks for is refused, and the first tool call, asked or not, ends the run and its answer is not used. A tool agy does not ask about (a file read) may have started by then, so the run works in an empty temp folder of its own, with a sign-in folder of its own and no plugins or MCP servers. agy's own system prompt also stays, with the role's added to it.
 - **In the log.** `helper card-critic|master-router|bug-thread-judge for <login>: answered|FAILED (<why>) on Gemini|Claude (<model>, <account>) in <n> s`.
+
+## Standing agents (w11751)
+
+A standing agent's run (docs/standing-agents.md) starts on the runtime its person's account pool gives (`Agents.standingEnv`).
+
+- **Which one.** Its own model on Claude first, then Gemini when the pool has no Claude account with room. `agentProvider.standing: "agy"` puts Gemini first. A pool that serves only one runtime runs on that one. `orchestrator.gemini: "off"` adds no Gemini. With neither, the run waits for the pool and says why for both.
+- **Its computer.** The daemon says in its hello that it holds these runs to the rules below (`standingAgy`). An older daemon gets Claude runs only.
+- **When agy fails,** that run ends as an error and the next runs go to Claude for 30 minutes where Claude can run.
+- **Its conversation.** agy's sign-in folder lasts one run, so each run on agy starts a new conversation and its brief says so: `NOTES.md` is the memory. The Claude conversation is kept, and the next run on Claude goes on with it.
+
+What keeps it to its tool groups, its read-only shell and its folder (server/agyQuery.ts, server/standingGuard.ts):
+
+- Its settings make agy ask before every file read, write, command, web address and MCP call. The same guards as on Claude judge each one. An "always allow" is never answered.
+- Writes go only inside its own folder, named by a whole path. Commands run only in that folder. An MCP server that is not in its tool groups is refused.
+- It may not write to `.agents`, `.agent`, `.gemini` or `.antigravity`, since agy takes settings and hooks from them. A run does not start while its own folder holds one: remove it there.
+- On Windows agy's shell is PowerShell. A command must pass the Bash rules and then hold nothing PowerShell reads another way: no `&`, `$`, backtick, parentheses or braces outside single quotes, no drives such as `Env:`. A few commands Bash would take are refused there.
+
+What agy cannot enforce, and what happens instead:
+
+- **Tools that never ask** (measured on 1.5.30: `search_web`, `generate_image`, `schedule`, `send_message`, `list_resources`, `read_resource`, `manage_task`). They cannot be stopped beforehand. A call outside its tools ends the run; that call may already have been made.
+- **The dollar budget.** It holds only when agy reports a cost, and on a Google plan it reports US$0. The time limit (`maxMinutes`) is then the bound, and the day's budget is not used up.
+- **Glob and Grep.** agy has neither. An agent with no shell group can only read files whose path it knows.
+- **A refusal's reason** does not reach the agent (above), so its brief states the rules.
 
 ## Skills from the Claude plugin marketplaces
 

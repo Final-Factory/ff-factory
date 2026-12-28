@@ -591,7 +591,7 @@ export interface MachineRunEnv {
 export function machineRunEnv(
   cfg: Pick<Config, 'machines'> & Partial<Pick<Config, 'claudeAccounts'>>,
   machine: MachineRef,
-  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; githubUser?: string; geminiModel?: string },
+  run: { role: VaultRole; requestedBy?: Requester; sessionId?: string; tokenUser?: string; githubUser?: string; geminiModel?: string; claudeOnly?: boolean },
   ctx: VaultContext | undefined = vaultContext(),
 ): MachineRunEnv {
   if (!ctx) throw new PoolHeldError(NO_VAULT);
@@ -606,7 +606,8 @@ export function machineRunEnv(
   const otherGithub = !!githubPerson && !isSamePerson(githubPerson, person);
   const wantGithub = githubFromVault(cfg, refId(machine));
   // w8946: a run started on a Gemini model runs on agy whatever its role's provider is (docs/agy-runtime.md "One worker on agy").
-  const agy = !!run.geminiModel || runsOnAgyNow(run.role, pool, ctx, person);
+  // w11751: `claudeOnly`: the caller picked Claude (Agents.standingEnv), so config agentProvider does not turn it back.
+  const agy = !!run.geminiModel || (!run.claudeOnly && runsOnAgyNow(run.role, pool, ctx, person));
   const s = ctx.vault.forRun(
     { machineId: refId(machine), role: run.role, userId: person, ...(claudeOwner ? { claudeOwner } : {}), ...(otherGithub ? { githubOwner: githubPerson } : {}), sessionId: run.sessionId },
     { claude: !agy, github: wantGithub, githubUsable: ctx.githubUsable, usageOf: ctx.usageOf, liveOn: ctx.liveOnNow?.() ?? ctx.liveOn, limits: ctx.limits, reservedFor: ctx.reservedFor, now: ctx.now },

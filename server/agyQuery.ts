@@ -452,6 +452,26 @@ function fileFieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
+/**
+ * w11751: agy's settings for a session whose every tool call the guards must judge: by default it asks before no read
+ * (docs/agy-runtime.md). An ask rule wins over any allow rule. deploy/vm/guest/fff-ops-launch writes the same for the ops worker.
+ */
+export const AGY_ASK_ALL = { permissions: { ask: ['read_file(*)', 'write_file(*)', 'command(*)', 'mcp(*)', 'read_url(*)'] }, toolPermission: 'request-review' };
+
+/** w11751: the folders agy takes settings, hooks, skills and MCP servers from in its working folder. Claude runs a standing agent without its folder's (settingSources). */
+const AGY_FOLDER_CONFIG = ['.agents', '.agent', '.gemini', '.antigravity'];
+
+/** w11751: why a standing agent's call is refused before its guards look at it, or undefined. */
+export function standingCallProblem(r: { name: string; input: Record<string, unknown>; cwd: string }, cwd: string, servers: readonly string[]): string | undefined {
+  if (r.name.startsWith('mcp__')) return servers.some((s) => r.name.startsWith(`mcp__${s}__`)) ? undefined : `${r.name} is not among this session's tools`;
+  if (r.name === 'Bash') return path.relative(cwd, r.cwd) ? `run it in your own folder (${cwd}); name other places by their whole path (git -C <folder>)` : undefined;
+  if (!['Read', 'Write', 'Edit'].includes(r.name)) return undefined; // the session's tool list judges the rest
+  const file = String(r.input.file_path ?? '');
+  if (!/^(\/|[a-z]:[\\/])/i.test(file) || /(^|[\\/])\.\.([\\/]|$)/.test(file)) return `${r.name}: name the file by its whole path, with no ".." in it`;
+  if (r.name !== 'Read' && file.split(/[\\/]/).some((seg) => AGY_FOLDER_CONFIG.includes(seg.toLowerCase().replace(/[. ]+$/, '')))) return `${file} is in a folder the Antigravity CLI takes settings from; a standing agent does not write those`;
+  return undefined;
+}
+
 /** Whether agy sent a command to the background: a daemon, or one it stops waiting for within seconds (it waits 0.5 to 10 s). */
 function backgrounded(raw: Record<string, unknown>): boolean {
   const wait = fieldsOf(raw, ['waitmsbeforeasync'])[0];
@@ -859,6 +879,15 @@ export function readAgyGenMetadata(dbPath: string, afterIdx: number): { lastIdx:
   }
 }
 
+/** w11751: AGY_ASK_ALL as the session's own settings; throws where it cannot be written, so no session starts without it. */
+async function writeAskAll(geminiDir: string): Promise<void> {
+  const file = path.join(geminiDir, 'antigravity-cli', 'settings.json');
+  const data = JSON.stringify(AGY_ASK_ALL);
+  if (await fencedFiles([{ op: 'file', path: file, data, mode: 0o600 }], 60_000)) return;
+  await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  await fs.promises.writeFile(file, data, { mode: 0o600 });
+}
+
 /** A `query()` that runs the session on agy over ACP. */
 export function agyQuery(deps: AgyQueryDeps = {}) {
   return ({ prompt, options }: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query => {
@@ -873,6 +902,9 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const runTmp = options?.env?.TMPDIR || options?.env?.TEMP;
     // w11734: the operations worker's agy has its home inside the fff-ops sandbox; nothing of the run is written here.
     const ops = isOpsSpawner(options?.spawnClaudeCodeProcess);
+    // w11751: a standing agent's (server/standing.ts names it in the spec's env, never the portal's own): the same strictness, on its machine.
+    const standing = !ops && !!options?.env?.FF_STANDING_AGENT;
+    const strict = ops || standing;
     const kept = ops ? undefined : env[AGY_HOME_ENV];
     if (kept) fs.mkdirSync(kept, { recursive: true, mode: 0o700 });
     const home = ops ? '' : kept ? path.resolve(kept) : fs.mkdtempSync(path.join(deps.tmpDir ?? runTmp ?? os.tmpdir(), 'ffagy-'));
@@ -1065,6 +1097,13 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
     const toolsSeen = new Set<string>();
     const done = new Set<string>();
 
+    /** Ends a run that passed its guards or its budget by. */
+    const endRun = (problem: string) => {
+      console.log(ops ? `ops-worker: ENDED on agy: ${problem} (w11734)` : `standing agent ${options?.env?.FF_STANDING_AGENT}: ENDED on agy: ${problem} (w11751)`);
+      push({ error: new Error(`FF Factory ended ${ops ? "the operations worker's" : "this standing agent's"} agy: ${problem}`) });
+      void cleanup();
+    };
+
     const onUpdate = (u: Json) => {
       switch (u.sessionUpdate) {
         case 'agent_message_chunk': {
@@ -1098,12 +1137,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         case 'tool_call':
         case 'tool_call_update': {
           const id = String(u.toolCallId);
-          const problem = ops ? opsCallProblem(u, allowedCalls) : undefined;
-          if (problem) {
-            console.log(`ops-worker: ENDED on agy: ${problem} (w11734)`);
-            push({ error: new Error(`FF Factory ended the operations worker's agy: ${problem}`) });
-            return void cleanup();
-          }
+          const problem = strict ? opsCallProblem(u, allowedCalls) : undefined;
+          if (problem) return endRun(problem);
           if (!toolsSeen.has(id) && (u.sessionUpdate === 'tool_call' || u.title || u.kind)) {
             toolsSeen.add(id);
             const inp = toolInputOf(u);
@@ -1133,6 +1168,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           if (counted && typeof counted === 'object') turnUsage = counted as Json;
           const cost = u.cost as { amount?: number; currency?: string } | null | undefined;
           if (cost && typeof cost.amount === 'number' && (!cost.currency || cost.currency === 'USD')) costUSD = cost.amount;
+          const cap = standing ? options?.maxBudgetUsd : undefined; // Claude Code holds it itself; agy has no such option
+          if (cap !== undefined && costUSD >= cap) endRun(`it reached the run's budget ($${costUSD.toFixed(2)} of $${cap.toFixed(2)})`);
           return;
         }
         default:
@@ -1163,7 +1200,8 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
       // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
       const outside = readings.find((r) => Array.isArray(options?.tools) && !r.name.startsWith('mcp__') && !(options.tools as string[]).includes(r.name))?.name;
-      const hook = unplaced ? { deny: `${unplaced.name}: name the file by its whole path, with no ".." in it` } : outside ? { deny: `${outside} is not among this session's tools` } : await judge();
+      const refused = standing ? readings.map((r) => standingCallProblem(r, cwd, servers)).find(Boolean) : undefined;
+      const hook = refused ? { deny: refused } : unplaced ? { deny: `${unplaced.name}: name the file by its whole path, with no ".." in it` } : outside ? { deny: `${outside} is not among this session's tools` } : await judge();
       const rules = readings.map((r) => permissionRule(r.name, options));
       const rule = hook.deny ? undefined : rules.includes('deny') ? 'deny' : rules.every((r) => r === 'allow') ? 'allow' : undefined;
       let decision: PermissionResult = hook.deny
@@ -1173,7 +1211,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           : { behavior: 'allow', updatedInput: input };
       if (!hook.deny && !rule && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
       if (decision.behavior === 'allow') {
-        const id = pick(ops ? ['allow_once'] : ['allow_once', 'allow_always']); // an "always" would answer the next call in the guards' place
+        const id = pick(strict ? ['allow_once'] : ['allow_once', 'allow_always']); // an "always" would answer the next call in the guards' place
         if (id) allowedCalls.add(toolUseID);
         return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
       }
@@ -1209,6 +1247,12 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         await (restoring = (async () => {
           await restoreBundle(home, bundle);
           await writePluginBridge(path.join(home, '.gemini'), await marketplacePluginLists(env), pluginsOffByMarketplace(options?.settings));
+          if (standing) {
+            const there = await Promise.all(AGY_FOLDER_CONFIG.map((d) => fs.promises.lstat(path.join(cwd, d)).then(() => true, (e: NodeJS.ErrnoException) => e.code !== 'ENOENT')));
+            const own = AGY_FOLDER_CONFIG.find((_d, i) => there[i]);
+            if (own) throw new Error(`${path.join(cwd, own)} is there: the Antigravity CLI would take settings and hooks from it, so a standing agent does not start beside it. Remove it`);
+            await writeAskAll(path.join(home, '.gemini'));
+          }
         })());
         stopped(); // nothing is awaited from here to the spawn: a stop finds the process, or there is none
         const agy = env[AGY_PATH_ENV] || 'agy';
