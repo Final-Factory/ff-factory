@@ -22,7 +22,7 @@ const DAY = 86_400_000;
 const NOW = Date.parse('2027-01-27T12:00:00Z');
 type Cfg = NonNullable<Parameters<typeof retentionSettings>[0]>;
 
-function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: string, moved?: MovedFiles) {
+function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: string, moved?: MovedFiles, splitAt?: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'large-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const data = path.join(root, 'data');
@@ -51,6 +51,7 @@ function portal(t: { after(fn: () => void): void }, cfg: Cfg = {}, other?: strin
       settings: () => retentionSettings(cfg),
       ...(other ? { other } : {}),
       ...(moved ? { moved } : {}),
+      ...(splitAt ? { splitAt: () => splitAt } : {}),
       log: (l) => lines.push(l),
       now: () => clock.now,
       readRate: 1e12,
@@ -826,4 +827,174 @@ test('w11647: a worker both portals know runs again: nothing goes until the othe
   await main.files.list();
   await main.files.batch();
   assert.deepEqual([fs.existsSync(named), fs.existsSync(other)], [true, false]);
+});
+
+/** Both halves after the split, 20 days ago, with every setting that could delete switched on. */
+function halves(t: { after(fn: () => void): void }) {
+  const split = NOW - 20 * DAY;
+  const on = () => ({ retention: { delete: true } });
+  const hub = portal(t, on(), 'the Final Factory portal', undefined, split);
+  const cell = portal(t, on(), 'the main portal', { splitAt: () => split, runs: () => [] });
+  const call = async (body: unknown) => {
+    const bad = await cell.files.take(body);
+    return bad ? { status: 400, body: JSON.stringify({ error: bad }) } : { status: 200, body: JSON.stringify((await cell.files.word()) ?? {}) };
+  };
+  const talk = async () => {
+    await cell.files.refresh();
+    await hub.files.refresh();
+    await swapWords(hub.files, call);
+    await cell.files.refresh();
+    await swapWords(hub.files, call);
+  };
+  const read = async () => {
+    await talk();
+    await cell.files.compare();
+    await hub.files.compare();
+    await talk();
+  };
+  const both = (rel: string, age: number, body = randomBytes(100)) => {
+    hub.put(rel, age, body);
+    return cell.put(rel, Math.min(age, 20), body);
+  };
+  const went = (l: { copies?: { files: { file: string }[] } }) => l.copies?.files.map((f) => path.basename(f.file)).sort();
+  return { hub, cell, talk, read, both, went };
+}
+
+test('w11647: copies: main lists a file only Final Factory uses and keeps, by content and place; no batch deletes it, and Final Factory lists none', async (t) => {
+  const { hub, cell, talk, read, both, went } = halves(t);
+  cell.use.sessions = [cell.worker('ff', 0, { status: 'running' }), cell.worker('shared', 0, { status: 'running' })];
+  // The split left main an old record of it, cut off in a turn.
+  hub.use.sessions = [hub.worker('shared', 21, { status: 'stopped', turnOpenSince: new Date(NOW - 21 * DAY).toISOString() }), hub.worker('mine', 90, { status: 'running' })];
+  for (const n of ['go', 'differs', 'gone-there']) both(`data/uploads/ff/${n}.png`, 25);
+  both('data/uploads/shared/shared.png', 25);
+  both('data/uploads/mine/mine.png', 60);
+  hub.put('data/uploads/ff/only-here.png', 25);
+  // The same name, size and date with other bytes; and the same bytes in another place.
+  cell.put('data/uploads/ff/differs.png', 20, randomBytes(100));
+  const moved = randomBytes(100);
+  hub.put('data/uploads/ff/elsewhere.png', 25, moved);
+  cell.put('data/uploads/ff/other-name.png', 20, moved);
+
+  let l = await hub.files.list();
+  assert.equal(l.copies, undefined, 'not before both have read their files');
+  await read();
+  assert.equal(hub.files.owesCopies, true);
+  fs.rmSync(path.join(cell.data, 'uploads/ff/gone-there.png'));
+  await talk();
+  l = await hub.files.list();
+  assert.equal(hub.files.owesCopies, false);
+  assert.deepEqual(went(l), ['go.png', 'shared.png']);
+  assert.deepEqual(l.copies!.go, { files: 2, bytes: 200 });
+  assert.deepEqual(l.copies!.inUseThere, { files: 2, bytes: 200 });
+  assert.deepEqual(l.copies!.stays, { 'in use here': { files: 1, bytes: 100 } });
+  assert.deepEqual(l.copies!.noCopy, { files: 4, bytes: 400 });
+  assert.match(describeList(l, retentionSettings(hub.cfg)).join('\n'), /copies the other portal keeps too \(list only, nothing deletes these\): 2 file\(s\)/);
+
+  // Deleting is on in both: nothing of this goes, and the other portal never lists what main has.
+  const before = [every(hub.root), every(cell.root)];
+  await hub.files.batch();
+  const c = await cell.files.list();
+  await cell.files.batch();
+  assert.deepEqual([every(hub.root), every(cell.root)], before);
+  assert.equal(c.copies, undefined);
+  assert.equal(cell.files.owesCopies, false);
+});
+
+test('w11647: copies: what main itself uses, used lately, owns, got since the split or cannot place stays', async (t) => {
+  const { hub, cell, read, both, went } = halves(t);
+  cell.use.sessions = [cell.worker('ff', 0, { status: 'running' })];
+  cell.use.work = [cell.request('w5', 'active', 0, { text: 'review/w5-x/a.png review/w5-x/b.png review/w5-x/c.png review/w5-x/d.png' })];
+  hub.use.work = [hub.request('w7', 'active', 0, { text: 'look at review/w5-x/a.png' }), hub.request('w8', 'done', 10, { text: 'x uploads/ff/lately.png' }), hub.request('w9', 'done', 25)];
+  both('review/w5-x/a.png', 25);
+  both('review/w6-gone/whose.png', 25);
+  both('review/w9-y/own.png', 25);
+  both('data/uploads/ff/lately.png', 25);
+  both('data/uploads/ff/free.png', 25);
+  both('data/uploads/ff/since.png', 5);
+  await read();
+  const l = await hub.files.list();
+  assert.deepEqual(went(l), ['free.png']);
+  assert.deepEqual(l.copies!.stays, {
+    'in use here': { files: 1, bytes: 100 },
+    'used here in the last days': { files: 3, bytes: 300 },
+    'whose it is not known': { files: 1, bytes: 100 },
+  });
+});
+
+test('w11647: copies: a use of main’s own that ended counts from its end, also after a restart; Final Factory’s does not', async (t) => {
+  const { hub, cell, talk, read, both, went } = halves(t);
+  cell.use.sessions = [cell.worker('ff', 0, { status: 'running' })];
+  both('data/uploads/ff/card.png', 25);
+  both('data/uploads/ff/shown.png', 25);
+  fs.mkdirSync(path.join(hub.data, 'transcripts'));
+  fs.writeFileSync(path.join(hub.data, 'transcripts', 'mine.jsonl'), '{"text":"uploads/ff/shown.png"}\n');
+  hub.use.sessions = [hub.worker('mine', 3, { status: 'stopped', saidDone: new Date(NOW).toISOString() })];
+  hub.use.standing = [{ brief: 'uploads/ff/card.png' }];
+  await read();
+  assert.deepEqual(went(await hub.files.list()), []);
+  hub.use.standing = [];
+  for (const p of [hub, cell]) p.clock.now += 10 * DAY;
+  hub.files = hub.make();
+  await hub.files.compare();
+  await talk();
+  assert.deepEqual(went(await hub.files.list()), []);
+  for (const p of [hub, cell]) p.clock.now += 18 * DAY;
+  await talk();
+  assert.deepEqual(went(await hub.files.list()), ['shown.png'], 'its worker ended 31 days ago, the card 28');
+});
+
+test('w11647: copies: a copy that Final Factory may delete, or that nothing vouches for lately, is no copy', async (t) => {
+  const { hub, cell, talk, read, both, went } = halves(t);
+  cell.use.sessions = [cell.worker('ff', 0, { status: 'running' })];
+  both('data/uploads/ff/a.png', 25);
+  await read();
+  assert.deepEqual(went(await hub.files.list()), ['a.png']);
+  // A day without its word.
+  hub.clock.now += 27 * 3_600_000;
+  assert.equal((await hub.files.list()).copies, undefined);
+  // It ended its use: both count the same days and neither waits for the other.
+  cell.clock.now = hub.clock.now;
+  cell.use.sessions = [cell.worker('ff', 0, { status: 'stopped', saidDone: 'x' })];
+  await talk();
+  assert.deepEqual(went(await hub.files.list()), ['a.png'], 'it keeps it 30 days more');
+  for (const p of [hub, cell]) p.clock.now += 40 * DAY;
+  await talk();
+  const l = await hub.files.list();
+  assert.deepEqual([went(l), names(l)], [[], ['a.png']], 'then it goes by its days, not as a copy');
+  // Something it cannot read: its word keeps everything.
+  fs.writeFileSync(path.join(cell.data, 'timers.json'), '{');
+  await talk();
+  assert.equal((await hub.files.list()).copies, undefined);
+});
+
+test('w11647: copies: an attachment needs every record there, and bytes that are what its name says', async (t) => {
+  const { hub, cell, read } = halves(t);
+  for (const p of [hub, cell]) p.clock.now = NOW - 25 * DAY;
+  const put = async (name: string) => {
+    const a = await hub.upload(name, randomBytes(80));
+    return a;
+  };
+  const [one, twice, bad] = [await put('one.zip'), await put('twice.zip'), await put('bad.zip')];
+  const again = await hub.upload('again.zip', fs.readFileSync(hub.attachments.blobPath(twice.sha256)));
+  assert.equal(again.sha256, twice.sha256);
+  // The move copies records and files as they are.
+  fs.cpSync(path.join(hub.data, 'attachments'), path.join(cell.data, 'attachments'), { recursive: true });
+  const index = path.join(cell.data, 'attachments', 'index.json');
+  const all = JSON.parse(fs.readFileSync(index, 'utf8'));
+  assert.ok(JSON.stringify(all).includes(again.id));
+  const without = Array.isArray(all) ? all.filter((r: { id: string }) => r.id !== again.id) : { ...all, records: (all.records ?? []).filter((r: { id: string }) => r.id !== again.id) };
+  fs.writeFileSync(index, JSON.stringify(without));
+  const cellStore = new AttachmentStore(cell.data, () => ({}), () => cell.clock.now);
+  Object.assign((cell.files as unknown as { d: { attachments: AttachmentStore } }).d, { attachments: cellStore });
+  assert.deepEqual(cellStore.all().map((r) => r.id).sort(), [one.id, twice.id, bad.id].sort());
+  fs.writeFileSync(cellStore.blobPath(bad.sha256), randomBytes(80));
+  for (const p of [hub, cell]) {
+    p.clock.now = NOW;
+    for (const r of p === hub ? hub.attachments.all() : cellStore.all()) fs.utimesSync((p === hub ? hub.attachments : cellStore).blobPath(r.sha256), new Date(NOW - 25 * DAY), new Date(NOW - 25 * DAY));
+  }
+  cell.use.work = [cell.request('w5', 'active', 0, { text: [one.id, twice.id, bad.id].join(' ') })];
+  await read();
+  const l = await hub.files.list();
+  assert.deepEqual(l.copies!.files.map((f) => f.sha256), [one.sha256]);
+  assert.equal(l.copies!.noCopy.files, 2);
 });

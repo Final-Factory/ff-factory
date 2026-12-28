@@ -98,6 +98,11 @@ export interface UseNow {
   unfinished: Set<string>;
   /** Finished workers: when their use ended, and their last activity. */
   finished: Map<string, { end: number; active: string }>;
+  /**
+   * The uses of this portal alone. Not in it: a worker the other portal knows too that runs not here and no request here names (the
+   * split left this portal an old record of it), and what only its transcript points at.
+   */
+  here: Uses;
 }
 
 const later = (uses: Uses, token: string, at: number) => {
@@ -154,14 +159,19 @@ const memoryTokens = new Map<string, { of: string; tokens: string[] }>();
 /**
  * Collects every use there is now. `elsewhere`: workers the other portal says are in use; what this portal's own transcript of one
  * points at is in use too (the split left workers both portals know). They get no `s:` of their own here, or each portal would hold
- * them for the other for good.
+ * them for the other for good. `known`: every worker the other portal knows.
  */
-export async function collectUses(src: UseSources, scans: TranscriptScans, elsewhere: Iterable<string> = []): Promise<UseNow> {
+export async function collectUses(src: UseSources, scans: TranscriptScans, elsewhere: Iterable<string> = [], known: ReadonlySet<string> = new Set()): Promise<UseNow> {
   const at = src.now();
   const uses: Uses = new Map();
+  const here: Uses = new Map();
   const unread: string[] = [];
+  const used = (token: string, end: number) => {
+    later(uses, token, end);
+    later(here, token, end);
+  };
   const hold = (text: string) => {
-    for (const t of pointers(text)) later(uses, t, IN_USE);
+    for (const t of pointers(text)) used(t, IN_USE);
   };
   const part = async (what: string, run: () => void | Promise<void>) => {
     try {
@@ -184,8 +194,8 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
       // A chat that never ends (an orchestrator, the ops worker, a standing agent) does not hold its old pictures: they count from
       // their own time.
       if (s.kind === 'worker' && (s.status === 'stopped' || s.status === 'error') && !s.stoppedOnPurpose && !s.saidDone && !s.requestsClosedAt) unsure.set(s.id, /^\s*(w\d+)\b/i.exec(s.title ?? '')?.[1].toLowerCase());
-      if (s.kind !== 'worker') later(uses, `s:${s.id}`, 0);
-      else active.set(s.id, s.lastActivityAt), later(uses, `s:${s.id}`, LIVE.has(s.status) || waits || cutOff(s) ? IN_USE : Math.max(Date.parse(s.lastActivityAt) || IN_USE, Date.parse(s.requestsClosedAt ?? '') || 0));
+      if (s.kind !== 'worker') used(`s:${s.id}`, 0);
+      else active.set(s.id, s.lastActivityAt), (known.has(s.id) && !LIVE.has(s.status) && !waits ? later.bind(null, uses) : used)(`s:${s.id}`, LIVE.has(s.status) || waits || cutOff(s) ? IN_USE : Math.max(Date.parse(s.lastActivityAt) || IN_USE, Date.parse(s.requestsClosedAt ?? '') || 0));
     }
   });
 
@@ -199,18 +209,18 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
       const id = w.id.toLowerCase();
       const end = endOf(w, byId);
       requestEnd.set(id, end);
-      later(uses, `w:${id}`, end);
+      used(`w:${id}`, end);
       newest = Math.max(newest, numberOf(id));
       // A worker it was moved off may be the one that goes on with it.
       for (const s of [...(w.sessionIds ?? []), ...Object.keys(w.movedOff ?? {})]) unsure.delete(s);
-      for (const s of [...(w.sessionIds ?? []), ...Object.keys(w.movedOff ?? {})]) if ((kinds.get(s) ?? 'worker') === 'worker') later(uses, `s:${s}`, end);
+      for (const s of [...(w.sessionIds ?? []), ...Object.keys(w.movedOff ?? {})]) if ((kinds.get(s) ?? 'worker') === 'worker') used(`s:${s}`, end);
       const text = end === IN_USE ? JSON.stringify(w) : undefined;
       const of = text ?? w.updatedAt;
       let tokens = requestTokens.get(w);
       if (tokens?.of !== of) requestTokens.set(w, (tokens = { of, tokens: [...pointers(text ?? JSON.stringify(w))] }));
-      for (const t of tokens!.tokens) later(uses, t, end);
+      for (const t of tokens!.tokens) used(t, end);
       // Review folders its workers published to under another name.
-      for (const t of w.reviewTopics ?? []) later(uses, `t:${t.toLowerCase()}`, end);
+      for (const t of w.reviewTopics ?? []) used(`t:${t.toLowerCase()}`, end);
     }
   });
 
@@ -218,20 +228,21 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
   // is in that portal's word.)
   for (const [s, id] of unsure) {
     const end = id && requestEnd.get(id);
-    if (end) later(uses, `s:${s}`, end);
-    else if (!id || numberOf(id) > newest) later(uses, `s:${s}`, IN_USE);
+    const say = known.has(s) ? later.bind(null, uses) : used;
+    if (end) say(`s:${s}`, end);
+    else if (!id || numberOf(id) > newest) say(`s:${s}`, IN_USE);
   }
 
   await part('reports', () => {
     for (const r of src.reports()) {
       const changed = Date.parse(r.updatedAt) || IN_USE;
-      later(uses, `r:${r.id.toLowerCase()}`, changed);
+      used(`r:${r.id.toLowerCase()}`, changed);
       const end = Math.max(changed, r.workId ? (requestEnd.get(r.workId.toLowerCase()) ?? 0) : 0);
-      for (const a of r.attachments ?? []) later(uses, `a:${a.id}`, end);
+      for (const a of r.attachments ?? []) used(`a:${a.id}`, end);
     }
   });
   await part('attachments in use', () => {
-    for (const id of src.keptAttachments()) later(uses, `a:${id}`, IN_USE);
+    for (const id of src.keptAttachments()) used(`a:${id}`, IN_USE);
   });
   await part('standing agents', () => {
     for (const a of src.standing()) hold(JSON.stringify(a));
@@ -244,7 +255,7 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
       const v: unknown = JSON.parse(text);
       hold(text);
       for (const [kind, id] of ids(v)) {
-        if (kind === 'w' || (kinds.get(id) ?? 'worker') === 'worker') later(uses, `${kind}:${kind === 'w' ? id.toLowerCase() : id}`, IN_USE);
+        if (kind === 'w' || (kinds.get(id) ?? 'worker') === 'worker') used(`${kind}:${kind === 'w' ? id.toLowerCase() : id}`, IN_USE);
       }
     });
   }
@@ -255,7 +266,7 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
         const of = `${st.size}:${st.mtimeMs}`;
         let had = memoryTokens.get(f);
         if (had?.of !== of) memoryTokens.set(f, (had = { of, tokens: [...pointers(await fsp.readFile(f, 'utf8'))] }));
-        for (const t of had!.tokens) later(uses, t, IN_USE);
+        for (const t of had!.tokens) used(t, IN_USE);
       }
     });
   }
@@ -265,7 +276,8 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
   const reading = new Set([...unfinished, ...elsewhere]);
   for (const id of reading) {
     await part(`the transcript of ${id}`, async () => {
-      for (const t of await scans.tokens(id, src.transcript(id))) later(uses, t, IN_USE);
+      const say = here.get(`s:${id}`) === IN_USE ? used : later.bind(null, uses);
+      for (const t of await scans.tokens(id, src.transcript(id))) say(t, IN_USE);
     });
   }
   const finished = new Map<string, { end: number; active: string }>();
@@ -273,7 +285,7 @@ export async function collectUses(src: UseSources, scans: TranscriptScans, elsew
     const end = uses.get(`s:${id}`)!;
     if (end !== IN_USE) finished.set(id, { end, active: last });
   }
-  return { at, uses, unread, unfinished: reading, finished };
+  return { at, uses, unread, unfinished: reading, finished, here };
 }
 
 /** A file's text; undefined when there is none. */
