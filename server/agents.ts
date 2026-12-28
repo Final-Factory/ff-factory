@@ -253,7 +253,7 @@ import { appVersion, formatVersion } from './version.ts';
 import { ffuSlotLines, type FfuHolder } from './ffuSlotsView.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
 import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
-import { EDITOR_AGENTS, needsUnityBridge, pluginsOff, taskConnectorEnv, wantsConnectors } from './sessionTools.ts';
+import { EDITOR_AGENTS, leftOffFor, needsUnityBridge, connectorEnv, mcpAllowOf, pluginsOff, wantsConnectors } from './sessionTools.ts';
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 /** What the MCP SDK passes a tool handler besides its arguments: enough to send a progress notice to a client that asked for them. */
@@ -5356,11 +5356,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return `its process started on FF Factory ${i.ranOn ? i.ranOn.slice(0, 7) : 'from before w1166'} and ${i.machineId} runs ${now.slice(0, 7)} now, so it restarts on the new code (its guard and system prompt) before this turn (w1166)`;
   }
 
-  /** The plugins a worker's process started without that its work needs now (w11747). */
+  /** The plugins (and the claude.ai connectors) a worker's process started without that its work needs now (w11747). */
   private missingPlugins(info: SessionInfo): string[] {
     const off = this.launchedPluginsOff.get(info.id);
     if (!off?.length) return [];
-    const now = pluginsOff(this.workTexts(info), this.cfg.sessionTools);
+    const now = leftOffFor(this.cfg, this.workTexts(info));
     return off.filter((p) => !now.includes(p));
   }
 
@@ -10449,9 +10449,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     // w11747: the plugins, connectors and Unity bridge its work needs (server/sessionTools.ts).
     const texts = this.workTexts(info);
     const off = pluginsOff(texts, this.cfg.sessionTools);
-    if (!had || !(had.live || this.machines.isStarting(had))) this.launchedPluginsOff.set(info.id, off);
+    if (!had || !(had.live || this.machines.isStarting(had))) this.launchedPluginsOff.set(info.id, leftOffFor(this.cfg, texts));
     const byTask = (this.cfg.sessionTools ?? 'task') === 'task';
-    // The connectors' own names in an allowlist are not tested, so work that has them runs without one, as before.
     const connectors = wantsConnectors(this.cfg, 'workers', texts);
     const works = this.workIdsOf(info).map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w);
     const bridge = !isLight(sb) && needsUnityBridge(works, this.cfg.repo.url, this.cfg.sessionTools);
@@ -10478,7 +10477,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       append: branded(withReadChainMark(withEarlyCompactMark(this.machineSandboxBrief(m, sb, run.account, run.github, clone, this.readGrantLines(info), publicGit), info.id, this.cfg), info.id, this.cfg), this.cfg),
       ...(inReadChainPilot(info.id, this.cfg) ? { readChainNudge: true } : {}),
       strictMcp: false,
-      ...(connectors ? {} : { mcpAllow: true }),
+      ...mcpAllowOf(this.cfg, connectors),
       // The Unity bridge of this sandbox's editor only (machine/unityMcp.ts): Claude Code has none registered for a new worktree.
       // A light agent folder (w5924) has no editor, so no bridge.
       // Nor work on other repositories only (w11747).
@@ -10581,7 +10580,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         SDL_AUDIO_DRIVER: 'dummy',
         // w5552: no FF_MAX_EVENTS. A sandbox agent posts as Max through post_as_max (the portal records it with its session);
         // the events file is the daemon's and no fence lets a worker write it (machine/maxEventsFence.ts).
-        ...taskConnectorEnv(this.cfg, 'workers', connectors),
+        ...connectorEnv(connectors),
         // The nightly run's worker (w864): FF Factory's URL and that night's nightly-scoped key, for the lab's report.
         // Redacted like every *_KEY of a launch spec (server/secrets.ts SECRET_ENV); never in a brief or a file.
         ...this.nightlyRunEnv(info, m),

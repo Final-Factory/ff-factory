@@ -1440,6 +1440,12 @@ VM shows its side, and `journalctl -u fff-ops.socket` any dropped connection.
 - `deploy/vm/test/fff-ops-socket.test.sh` (CI's unit-test job on Linux, w638): `fff-ops.socket`'s own settings under
   real systemd, the real launcher with a fake claude and the portal's `opsSpawner`: systemd drops a second connection
   while one is open, and a new process started right after a stop runs, the last one idle or mid-turn.
+- `deploy/vm/test/fff-ops-agy.test.sh` (`ops-socket.yml`, w11734): the shipped `fff-ops@.service`, scratch and socket under
+  real systemd, with the pinned Antigravity CLI that `fff-ops-agy` installs and the portal's own `agyQuery`, `opsSpawner`,
+  sign-in proxy and guard. It runs as `fff-ops` in the unit; the guard's refusals hold; agy lists the
+  portal's tools through the relay; the unit itself stops a write to the system, a program in the scratch and the network; no part of the sign-in is in
+  its files. Google is a stand-in there: a real sign-in, a real model, a
+  portal tool's call (agy offers the stand-in's model no MCP tool, in the unit or out) and the portal's choice of CLI are not covered.
 - `deploy/vm/test/fff-units.test.sh` and `fff-watchdog.test.sh` (run by `lint.sh`, w698): every critical unit is enabled by
   `install.sh` with the right `WantedBy`, a socket is never ordered after a service (and `systemd-analyze verify default.target`
   catches the old one), and the unit watchdog restarts a stopped `fff-ops.socket` with a back-off, a log line and a record.

@@ -10,7 +10,7 @@ import { MachineManager } from './machines.ts';
 import { Agents, FFBOX_BRIEF } from './agents.ts';
 import { Identity } from './identity.ts';
 import { deleteMemoryFile, memoryDeleteProblem, memoryDirFor, memoryGuard, memoryKey, memoryTrashDir, memoryWriteProblem, pruneMemoryTrash, secretIn, type GuardFs } from './orchestratorMemory.ts';
-import { connectorEnv, type Config } from './config.ts';
+import { claudeAiConnectorsFor, type Config } from './config.ts';
 import type { Requester, SessionInfo, UserInfo } from '../shared/types.ts';
 import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { useFakeVault } from './testVault.ts';
@@ -260,14 +260,14 @@ test('orchestrator options: each its own memory folder, Write and Edit behind th
   // The same folder after a fresh conversation (and after a restart: it depends only on who the chat is for).
   const again = opts(o.resetPersonal(BEN).info);
   assert.equal(again.settings.autoMemoryDirectory, dirs[0]);
-  // w516: no claude.ai connectors for people's orchestrators or the dispatcher by default; standing agents (on machines) keep theirs.
+  // w516: no claude.ai connectors for people's orchestrators or the dispatcher by default; standing agents (on machines) may have them.
   for (const x of [ben, loth, disp]) assert.equal((x.settings as { disableClaudeAiConnectors?: boolean }).disableClaudeAiConnectors, true);
-  assert.equal(connectorEnv(cfg, 'standing').ENABLE_CLAUDEAI_MCP_SERVERS, undefined);
+  assert.equal(claudeAiConnectorsFor(cfg, 'standing'), true);
   // Config claudeAiConnectors turns them on per role, and off for another role.
   cfg.claudeAiConnectors = { dispatcher: true, standing: false };
   assert.equal((opts(sessions.get(agents.dispatcherId!).info).settings as { disableClaudeAiConnectors?: boolean }).disableClaudeAiConnectors, undefined);
   assert.equal((opts(o.personalFor(BEN).info).settings as { disableClaudeAiConnectors?: boolean }).disableClaudeAiConnectors, true);
-  assert.equal(connectorEnv(cfg, 'standing').ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+  assert.equal(claudeAiConnectorsFor(cfg, 'standing'), false);
 });
 
 // ---------------------------------------------------------------- delete_memory (w1748)

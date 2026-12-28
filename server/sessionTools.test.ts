@@ -10,7 +10,8 @@ import { Agents, workerSettings } from './agents.ts';
 import { Identity } from './identity.ts';
 import { buildOptions, type LaunchSpec } from './launch.ts';
 import { writePluginBridge } from './agyQuery.ts';
-import { DISCORD_PLUGIN, MARKETING_PLUGIN, SPECKIT_PLUGIN, allowedServers, mcpAllowlist, needsUnityBridge, pluginsOff, pluginsOffByMarketplace, wantsConnectors } from './sessionTools.ts';
+import { DISCORD_PLUGIN, MARKETING_PLUGIN, SPECKIT_PLUGIN, allowedServers, mcpAllowlist, mcpListSettings, needsUnityBridge, pluginsOff, pluginsOffByMarketplace, wantsConnectors } from './sessionTools.ts';
+import { StandingAgents } from './standing.ts';
 import type { Config } from './config.ts';
 import type { SessionHandle } from './sessions.ts';
 import type { SessionInfo, UserInfo, WorkItem } from '../shared/types.ts';
@@ -36,10 +37,16 @@ test('w11747: each task plugin loads only for work that names it, and "all" is w
   assert.deepEqual(pluginsOff(['cut the trailer'], 'all'), []);
 });
 
-test('w11747: connectors only for work or a config that names them; the Unity bridge goes only when all work is elsewhere', () => {
+test('w11747: connectors only for work that names them, never by the config alone; the Unity bridge goes only when all work is elsewhere', () => {
   assert.equal(wantsConnectors({}, 'workers', ['fix the belts, see Inbox/a1-save.zip']), false);
   assert.equal(wantsConnectors({}, 'workers', ['creator outreach']), true);
-  assert.equal(wantsConnectors({ claudeAiConnectors: { workers: true } }, 'workers', ['fix']), true);
+  for (const role of ['workers', 'standing'] as const)
+    for (const on of [undefined, true, false]) {
+      const c = on === undefined ? {} : { claudeAiConnectors: { [role]: on } };
+      assert.equal(wantsConnectors(c, role, ['fix the belts']), false, `${role} ${on}, other work`);
+      assert.equal(wantsConnectors(c, role, ['creator outreach by Gmail']), on !== false, `${role} ${on}, outreach`);
+      assert.equal(wantsConnectors({ ...c, sessionTools: 'all' }, role, ['fix the belts']), on !== false, `${role} ${on}, all`);
+    }
   assert.equal(wantsConnectors({ sessionTools: 'all' }, 'standing', ['fix']), true);
   const ffu = { repo: 'Final-Factory/ffu', title: 'belts', brief: 'fix them' };
   assert.equal(needsUnityBridge([], GAME), true, 'nothing known: it gets it');
@@ -99,7 +106,15 @@ test("w11747: a worker's launch by repo and task, and the way back", (t) => {
   assert.ok(ffu.disallowedTools!.includes('Agent(ff-agents:build-verifier)'));
   assert.ok(!offIn(spec('w903')).includes(DISCORD_PLUGIN));
   const mail = spec('w904');
-  assert.deepEqual([mail.mcpAllow, mail.env?.ENABLE_CLAUDEAI_MCP_SERVERS], [undefined, undefined]);
+  assert.deepEqual([mail.mcpAllow, mail.env?.ENABLE_CLAUDEAI_MCP_SERVERS], ['connectors', undefined]);
+  // Whatever config claudeAiConnectors says, every worker has the list, and only outreach work has the connectors.
+  for (const on of [true, false]) {
+    cfg.claudeAiConnectors = { workers: on };
+    assert.deepEqual([spec('w901').mcpAllow, spec('w901').env?.ENABLE_CLAUDEAI_MCP_SERVERS], [true, 'false'], `${on}, a normal worker`);
+    const m = spec('w904');
+    assert.deepEqual([m.mcpAllow, m.env?.ENABLE_CLAUDEAI_MCP_SERVERS], on ? ['connectors', undefined] : [true, 'false'], `${on}, outreach`);
+  }
+  delete cfg.claudeAiConnectors;
   cfg.sessionTools = 'all';
   const back = spec('w902');
   assert.deepEqual(offIn(back), ['csharp-lsp@claude-plugins-official', MARKETING_PLUGIN]);
@@ -118,6 +133,35 @@ test('w11747: a worker handed work that needs a plugin it started without restar
   spec('w901');
   store.work.get('w901')!.brief = '';
   assert.equal(a.codeMove(s), undefined);
+  store.work.get('w901')!.brief = 'draft the e-mail in Gmail';
+  assert.match(a.codeMove(s) ?? '', /now needs the claude\.ai connectors, which its process started without/);
+});
+
+test('w11747: a standing agent has the list whatever the setting says, and the connectors only when its charter names their work', (t) => {
+  const { cfg, dir } = world(t);
+  const place = { protectedPaths: [], gameRepos: [], offLimits: [], secrets: [], env: {} };
+  const spec = (charter: string): LaunchSpec =>
+    StandingAgents.prototype.spec.call({ cfg, active: new Map([['a1', { capUsd: 1 }]]), now: () => new Date(), place: () => place, brief: () => '', notesSeed: () => '' } as never, { id: 'a1', name: 'Helper', charter, folder: dir, tools: [], sessionId: 's', model: 'opus' } as never);
+  const got = (charter: string) => { const s = spec(charter); return [s.strictMcp, s.mcpAllow, s.env?.ENABLE_CLAUDEAI_MCP_SERVERS]; };
+  for (const on of [undefined, true, false]) {
+    cfg.claudeAiConnectors = on === undefined ? undefined : { standing: on };
+    assert.deepEqual(got('Review open pull requests'), [true, true, 'false'], `${on}, other work`);
+    assert.deepEqual(got('Creator outreach by Gmail'), on === false ? [true, true, 'false'] : [true, 'connectors', undefined], `${on}, outreach`);
+  }
+  cfg.claudeAiConnectors = undefined;
+  cfg.sessionTools = 'all';
+  assert.deepEqual(got('Creator outreach'), [true, undefined, undefined]);
+});
+
+test('w11747: with the connectors the list still holds: the home\'s own servers are denied by name, https addresses pass', (t) => {
+  const { cwd, claude } = home(t);
+  fs.writeFileSync(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { projsrv: { command: 'x' }, projhttp: { type: 'http', url: 'http://127.0.0.1:8/mcp' } } }));
+  const list = mcpAllowlist(['machine'], cwd, { CLAUDE_CONFIG_DIR: claude });
+  assert.deepEqual(mcpListSettings(list, cwd, true), {
+    allowedMcpServers: [{ serverName: 'machine' }, { serverName: 'projsrv' }, { serverName: 'projhttp' }, { serverUrl: 'http://127.0.0.1:8/mcp' }, { serverUrl: 'https://*' }],
+    deniedMcpServers: [{ serverName: 'usersrv' }, { serverName: 'localsrv' }],
+  });
+  assert.deepEqual(mcpListSettings(list, cwd, false), { allowedMcpServers: list.allow.map((serverName) => ({ serverName })) });
 });
 
 /** A home whose user added a server, and a repository that ships one. */

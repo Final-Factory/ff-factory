@@ -728,7 +728,8 @@ export interface Config {
    * Whether each role's agents get the claude.ai connectors of the Claude account they run on (w516): Gmail, Google
    * Drive, Google Calendar, Claude Docs and any other connected on claude.ai, which Claude Code loads by itself on a
    * claude.ai login. Default: off for `orchestrator` (people's own) and `dispatcher`, on for `workers` and `standing`
-   * (claudeAiConnectorsFor). Off: Claude Code's `disableClaudeAiConnectors` setting for an orchestrator, its
+   * (claudeAiConnectorsFor). For those two on means only for work that names one (w11747, server/sessionTools.ts); `false`
+   * keeps them out of all of it. A `claude setup-token` token never loads them. Off: Claude Code's `disableClaudeAiConnectors` setting for an orchestrator, its
    * ENABLE_CLAUDEAI_MCP_SERVERS=false for any other process. docs/accounts.md, "claude.ai connectors".
    */
   claudeAiConnectors?: Partial<Record<ConnectorRole, boolean>>;
@@ -1672,7 +1673,8 @@ export function checkAccountConfig(cfg: Pick<Config, 'claudeAccounts' | 'machine
  * Whether a role's agents get the claude.ai connectors (config claudeAiConnectors, w516). Off by default for the
  * orchestrators and the dispatcher: their 58 connector tools (Gmail 30, Google Drive 11, Google Calendar 9, Claude Docs 8)
  * and Claude Docs' instructions were about 41,300 input tokens in every request (measured 2026-10-06), and orchestration
- * never uses them. On for workers and standing agents (Ben's creator outreach, w106 and w121, used Gmail).
+ * never uses them. Workers and standing agents may have them (Ben's creator outreach, w106 and w121, used Gmail), but only
+ * for work that names them (w11747, server/sessionTools.ts wantsConnectors).
  */
 /** The roles config claudeAiConnectors names: the account roles, and workers and standing agents (which run on machines, w510). */
 export type ConnectorRole = HostRole | 'workers' | 'standing';
@@ -1682,11 +1684,6 @@ export const CLAUDE_AI_CONNECTORS_DEFAULT: Readonly<Record<ConnectorRole, boolea
 export function claudeAiConnectorsFor(cfg: Pick<Config, 'claudeAiConnectors'>, role: ConnectorRole): boolean {
   const v = cfg.claudeAiConnectors?.[role];
   return typeof v === 'boolean' ? v : CLAUDE_AI_CONNECTORS_DEFAULT[role];
-}
-
-/** The environment that keeps a process's claude.ai connectors from loading when its role has them off (any machine). */
-export function connectorEnv(cfg: Pick<Config, 'claudeAiConnectors'>, role: ConnectorRole): Record<string, string> {
-  return claudeAiConnectorsFor(cfg, role) ? {} : { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' };
 }
 
 /** The agent runtimes config agentProvider names (w8912). */
