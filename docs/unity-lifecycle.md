@@ -695,6 +695,32 @@ machine (one exclusive ticket, then the waiting shared group, within a priority;
 Tests: `server/benchTurn.test.ts`, `server/benchBuilds.test.ts` (w1860), the w1829 cases in
 `server/machineSandboxes*.test.ts` and `server/macUnity.test.ts`.
 
+## CI runners and memory (w10285, w11788)
+
+Biscuit (26.5 GB of RAM, 8 GB of swap) had CI jobs ended by the kernel for want of memory, so its daemon suspends the
+idle `ffu-*` runners while memory is short (`machine/memGate.ts`; a runner with a job is never touched). The rule:
+
+| The gate | when |
+| --- | --- |
+| closes | under 13 GB available; or under 1 GB of swap free with under 15 GB available; or swap filled by 1 GB within 60 s |
+| opens | from 15 GB available with 1.5 GB of swap free, or from 16 GB whatever swap is free; never while swap still fills |
+
+- **Free swap alone decides nothing.** Linux leaves old pages in swap long after memory is free. Until w11788 the gate
+  needed 1.5 GB of free swap to open. On 2026-12-28 biscuit's CI job stayed parked from 09:13Z to 10:33Z with 17 to 22 GB available and
+  about 0.4 GB of swap free.
+- **Where the numbers come from.** 13, 15, 1 and 1.5 GB are w10285's. 16 GB lies between two measured points: 16.1 GB (2026-12-25
+  15:22Z, nothing wrong) and 15.7 GB (2026-12-24 12:36Z, two kills within two minutes). 1 GB in 60 s is under the 3 GB
+  that went in 2 minutes before the kill of 2026-12-23. The 60 s is a guess.
+- **Swap traffic and memory pressure are logged, not used.** `pswpin` is also high while memory recovers, `pswpout`
+  also counts a capped job turning over its own pages, and no history of either (or of `/proc/pressure/memory`) exists to set a
+  limit from. Each `ci mem gate:` line in daemon.log carries both for the last minute, and the opening line says how long it was shut.
+- **Unity starts** had the same fault (`SWAP_MIN_FREE_GB`, `machine/unitySlots.ts`): under 1 GB of free swap no editor started,
+  whatever memory was available. Now that holds only under 16 GB available; the room for the editor and the CI jobs is asked for as before.
+- **The numbers are a setting**, daemon.json `memGate`, any of `pauseBelowAvailGB`, `resumeAtAvailGB`, `pauseBelowSwapGB`,
+  `resumeAtSwapGB`, `plentyAvailGB`, `swapFillGB` and `swapFillMs`; a key left out keeps its default. Set on a computer
+  other than biscuit it gates that one too. It is read at the daemon's start. A wrong value is ignored whole, and daemon.log says so.
+  Where the machine config is enforced, set it in the config file's `daemon` section (docs/machine-config.md).
+
 ## CI runners on a loaded machine (w3305, off since w7010)
 
 **Off on every machine since w7010** (lothsahn, 2026-11-29: "Get rid of that rule. They should only be paused when the
