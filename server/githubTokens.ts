@@ -380,9 +380,10 @@ export class GithubTokens {
    * A gh runner for `person`'s work. With their token: a 401 marks it bad, and a 403 is noted as the token's last error (a
    * permission it lacks), except a refused statusCheckRollup, which no fine-grained token can read (the caller reads Actions
    * runs instead). Refused, or with no token at all, the call is made on the portal's own login only while
-   * machines.githubVaultOnly is off (ownLogin); on, it fails and says why.
+   * machines.githubVaultOnly is off (ownLogin); on, it fails and says why. `used` hears which token or login each try is
+   * made on (w11641), by name and owner, never the token: the last one it heard gave the answer.
    */
-  runner(person: string | undefined, what: string): Runner {
+  runner(person: string | undefined, what: string, used?: (name: string) => void): Runner {
     const raw = this.o.run ?? runProc;
     // w3758: every call counted by caller (server/ghBudget.ts), so the log says who spends the budget.
     // w9813: and every call on an account takes the fleet's throttle first (server/ghThrottleHub.ts), merges ahead of reads.
@@ -398,6 +399,7 @@ export class GithubTokens {
       // A repository a GitHub App is installed on (w1519): the app's token, where the portal's reads use the vault at all.
       const app = portalFromVault(this.o.cfg) ? this.o.apps?.forPortal(person ?? this.o.payer?.(), ghRepoOf(args, plain)) : undefined;
       if (app) {
+        used?.(`the GitHub App ${app.app}`);
         const r = await run(cmd, args, { ...opts, env: { ...plain, GH_TOKEN: app.token } });
         const said = `${r.stderr || r.stdout}`;
         if (r.code === 0) {
@@ -413,6 +415,7 @@ export class GithubTokens {
       if (!t) {
         if (cmd === 'gh' && portalFromVault(this.o.cfg) && !this.ownLogin(what)) return { code: 1, stdout: '', stderr: NO_VAULT_GITHUB };
         // The portal's own login: its rate limit is noted and cleared the same way (a successful call is the first good one).
+        used?.(PORTAL_LOGIN.name);
         const r = await run(cmd, args, { ...opts, env: plain });
         const login = this.health.get(PORTAL_LOGIN.fingerprint);
         const said = `${r.stderr || r.stdout}`;
@@ -425,6 +428,7 @@ export class GithubTokens {
         }
         return r;
       }
+      used?.(`${tokenName(t.entry)} (${t.entry.owner ? `${t.entry.owner}'s` : 'no owner recorded'})`);
       const r = await run(cmd, args, { ...opts, env: { ...plain, GH_TOKEN: t.token } });
       const said = `${r.stderr || r.stdout}`;
       if (r.code === 0) {
@@ -442,7 +446,9 @@ export class GithubTokens {
       if (!refused && !DENIED.test(said)) return r;
       const line = said.trim().split('\n')[0].slice(0, 160);
       this.noteError(t.entry, `${what}: ${refused ? 'refused (401), not used again until it is rotated or passes a probe' : 'a permission is missing (403)'}: ${line}`, refused);
-      return this.ownLogin(`${what} (GitHub refused ${tokenName(t.entry)})`) ? run(cmd, args, { ...opts, env: plain }) : r;
+      if (!this.ownLogin(`${what} (GitHub refused ${tokenName(t.entry)})`)) return r;
+      used?.(PORTAL_LOGIN.name);
+      return run(cmd, args, { ...opts, env: plain });
     };
   }
 
@@ -881,10 +887,11 @@ export const githubTokens = () => current;
  * The gh runner for the portal's calls on `person`'s work (`what` names the call for the token's last use). Without the
  * portal's GithubTokens (tests, the daemon), plain gh on the portal's own login.
  */
-export function ghRunner(person: string | undefined, what: string): Runner {
+export function ghRunner(person: string | undefined, what: string, used?: (name: string) => void): Runner {
   return current
-    ? current.runner(person, what)
+    ? current.runner(person, what, used)
     : async (cmd, args, opts = {}) => {
+        used?.(PORTAL_LOGIN.name);
         const go = () => runProc(cmd, args, { ...opts, env: { ...process.env, ...opts.env, GH_PROMPT_DISABLED: '1' } });
         const r = cmd === 'gh' ? await throttledRun(PORTAL_LOGIN.fingerprint, args, what, go) : await go();
         if (cmd === 'gh') noteGhCall(what, args, r);
