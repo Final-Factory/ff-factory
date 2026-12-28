@@ -774,6 +774,7 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   its next check. A refused take counts for 20 minutes, longer only while the disk is still short. Each trim is
   in the daemon's log ("ffu slot trim") and the clean-up log (trigger `steady-slot-trim`) with the slot, the GB and why.
   `machines.cleanup.steadySlotTrim: "off"` (`set_app_config`, for one machine or all) stops it, and so does `staleOutput` `off`.
+  Without `steady_ffu`, a low pass still takes the same entries under a `dry-run` hold (`machines.cleanup.rebuildableCaches`, docs/self-recovery.md).
 
 It does not change the slot count, the 40 GB a new slot needs, or the clean-up's own lines.
 

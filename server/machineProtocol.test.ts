@@ -411,7 +411,10 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11745 (no bump): `pending?` on `stop` (portal to daemon): a stop on purpose drops the messages still on their way to starting that
 // session, answered with `failed`. An older daemon ignores it and starts them, as before (the portal then settles the stray start);
 // an older portal never sends it.
-const DECIDED = { protocol: 9, fingerprint: 'db882fe01ef0e713' };
+// w11762 (no bump): `rebuildableCaches` on `cleanup_config` (portal to daemon) and `hold`/`keptBy` on `cleanup_log`, all optional. An
+// older daemon ignores the setting and clears nothing under a staleOutput hold, as before; an older portal never sends it (a new
+// daemon then reads `on`) and drops the two fields.
+const DECIDED = { protocol: 9, fingerprint: 'f6f6d7c3d22a327c' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -1184,6 +1184,11 @@ for people, agents and each dispatcher's first guess. It enforces nothing; the p
 
 ### As built (S4)
 
+The census also carries what a computer's main daemon does for every project there (`main`, w11762): the numbers of its last clean-up
+pass, never a path, and its values of the machine-wide switches (`PARENT_RUN_KEYS`, shared/machineBaseline.ts). A project's own daemon
+has those switches `off` by design and does not clean the shared disk, so a project's `list_machines` and computer pages show the
+main daemon's clean-up and values, and count none of these switches as drift.
+
 The code is in server/machineCensus.ts; the tests are in server/w8913MachineCensus.test.ts and machine/childDaemons.test.ts.
 
 - **The beat.** The parent daemon's `stats` carries `projects: ProjectOccupancy[]` (server/machineProtocol.ts) while any

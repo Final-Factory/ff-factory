@@ -167,6 +167,8 @@ test('w10337: old scene archives are removed by default; warn and off are the wa
 test('w10337: a worker removes only with the whole block on; the portal host never does', () => {
   assert.equal(workerSceneArchives(staleOutputSettings({})), 'on');
   assert.equal(workerSceneArchives(staleOutputSettings({ mode: 'dry-run' })), 'warn');
+  assert.equal(workerSceneArchives(staleOutputSettings({ mode: 'dry-run' }), 'on'), 'on', 'w11762: rebuildable');
+  assert.equal(workerSceneArchives(staleOutputSettings({ mode: 'dry-run', sceneArchives: 'warn' }), 'on'), 'warn');
   assert.equal(workerSceneArchives(staleOutputSettings({ mode: 'off', sceneArchives: 'off' })), 'off');
   for (const v of [undefined, 'on', 'warn', 'yes']) assert.equal(hostSceneArchives(staleOutputSettings({ sceneArchives: v })), 'warn');
   assert.equal(hostSceneArchives(staleOutputSettings({ sceneArchives: 'off' })), 'off');

@@ -480,6 +480,29 @@ test('w11633: list_machines says whether a computer has a working vault token, a
   assert.ok(!JSON.stringify(store.machines.get('pc')).includes('refused the login'));
 });
 
+test("w11762: on a project's page list_machines shows the main daemon's clean-up and switches, never the project daemon's", async (t) => {
+  const { machines, store, dispatcher, call } = await setupOnMachine(t);
+  const m = store.machines.get('pc')!;
+  const pass = (at: string) => ({ at, trigger: 'hourly' as const, removed: 0, freedBytes: 0, softFreeGB: 20 });
+  m.lastCleanup = pass('2026-12-25T10:00:00.000Z');
+  m.info = { ...m.info, baseline: { flags: { deadSlotCacheMode: '"off"' } } } as never;
+  const list = async () => (await call(dispatcher().info, 'list_machines', { detail: true })).text;
+  const alone = await list();
+  assert.match(alone, /last clean-up: .*2026-12-25/);
+  assert.ok(!alone.includes('main daemon'), 'the main portal reads as before');
+  machines.mainDaemon = () => ({ cleanup: { ...pass('2026-12-28T02:09:00.000Z'), by: 'main-daemon' }, modes: { deadSlotCacheMode: '"on"' } });
+  const cell = await list();
+  assert.match(cell, /last clean-up: by the computer's main daemon.*2026-12-28/);
+  assert.ok(!cell.includes('2026-12-25'));
+  assert.match(cell, /in force here: deadSlotCacheMode on \(this project's own daemon has them off by design\)/);
+  assert.ok(!/deadSlotCacheMode[^,\n]*off(?! by design)/.test(cell.replace(/ \(this project's own.*?\)/g, '')), cell);
+  machines.mainDaemon = () => undefined;
+  machines.isChildManaged = () => true;
+  const silent = await list();
+  assert.match(silent, /not known now/);
+  assert.ok(!silent.includes('2026-12-25'));
+});
+
 test('w1582: Agents.liveHold keeps a worker whose Live view is up while it waits on a person, never one waiting on a deploy, nor past the hold', async (t) => {
   const env = await setupOnMachine(t);
   const { store, agents, dispatcher, call } = env;

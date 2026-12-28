@@ -34,7 +34,7 @@ import { DEFAULT_USAGE_POLL_MINUTES, ROOT, type Config } from './config.ts';
 import { emit, type Store } from './store.ts';
 import { LET_GO, PLACES_SLICE, runSliced, type Steps } from './slices.ts';
 import { COMPACTING, isMidTurn, type AutoCompaction, type SessionHandle, type SessionManager } from './sessions.ts';
-import { Occupancy } from './machineCensus.ts';
+import { Occupancy, type MainDaemonFacts } from './machineCensus.ts';
 import { CENSUS_FRESH_MS, CensusWatch, censusOf, type PortalCounted, type PortalSeen } from './agentCensus.ts';
 import type { CatalogTool, LaunchSpec, ToolHandler } from './launch.ts';
 import type { RemoteVoiceStatus } from '../shared/voice.ts';
@@ -1014,6 +1014,8 @@ export class MachineManager {
   countOthers = true;
   /** w8913 S4, a cell: list_machines' lines on the machines its project is not on (CellCensusStore.elsewhereLines). */
   elsewhere?: () => string[];
+  /** w11762, a cell: what the computer's main daemon does there (CellCensusStore.mainOf); undefined when the hub has not said. */
+  mainDaemon?: (id: string) => MainDaemonFacts | undefined;
 
   /** w8417: each machine's last report of its live agents a night runs under (machine/longRunHold.ts), and when it came. */
   private readonly longRuns = new Map<string, { holds: LongRunHold[]; at: number; unknown?: string }>();
@@ -1715,7 +1717,7 @@ export class MachineManager {
   }
 
   /** A machine's clean-up settings (config machines.cleanup; wired by index.ts). */
-  cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: 'on' | 'off'; checkoutPin?: CheckoutPinMode };
+  cleanupFor?: (machineId: string) => { everyMinutes: number; softFreeGB: number; staleOutput?: unknown; steadySlotTrim?: 'on' | 'off'; rebuildableCaches?: 'on' | 'warn' | 'off'; checkoutPin?: CheckoutPinMode };
   /** w7722: what a machine's daemon audits the portal's ssh key against (ToDaemon portal_ssh), or undefined: no audit. */
   portalSshFor?: (machineId: string) => Promise<Extract<ToDaemon, { type: 'portal_ssh' }> | undefined>;
   /** w7722: each machine's last audit line, so the portal logs a line only when it changes (and every 24 h). */
