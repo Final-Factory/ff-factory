@@ -16,12 +16,14 @@ const ASKED: [string[], number[]][] = [
   [['worktree', 'list', '--porcelain'], [0]],
 ];
 
-/** Whether git sets the time of this file of a bare repository (its path in it) though nothing in it is new. */
+/** Whether git sets the time of this file of a bare repository (its path in it) when it is asked to write an object it has already. */
 function gitTouches([top, dir, name, ...deeper]: string[]): boolean {
-  if (!dir || !name || deeper.length) return false;
-  if (top === 'worktrees') return name === 'index';
-  return top === 'objects' && (dir === 'pack' ? /^pack-[0-9a-f]{40,64}\.(pack|idx|rev|mtimes|bitmap)$/.test(name) : /^[0-9a-f]{2}$/.test(dir) && LOOSE_OBJECT.test(name));
+  if (top !== 'objects' || !dir || !name || deeper.length) return false;
+  return dir === 'pack' ? /^pack-[0-9a-f]{40,64}\.pack$/.test(name) : /^[0-9a-f]{2}$/.test(dir) && LOOSE_OBJECT.test(name);
 }
+
+/** Whether `dir`, with a HEAD, objects and refs in it, is a repository and not a folder that only looks like one. */
+const isBare = async (dir: string) => /^([0-9a-f]{40,64}|ref: refs\/\S+)\s*$/.test(await fs.promises.readFile(path.join(dir, 'HEAD'), 'utf8').catch(() => ''));
 
 const size = (n: number): string => (n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`);
 
@@ -32,9 +34,9 @@ const size = (n: number): string => (n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n
  * marks mean nothing in the folder was added, changed, committed or taken away in between (an edit that keeps a file's size and
  * time is not seen).
  *
- * A bare repository's files are listed like any other, but for the time of what git itself touches as it only reads (w11526): an object
- * or a pack it has already, when it is asked to write the same one, and the index of a linked worktree, whose content that worktree is asked for.
- * Their names and sizes stay in, and an object's name is its content.
+ * A bare repository's files are listed like any other, but for the time of an object or a pack: git sets it when it is asked to write one
+ * it has already, as the checks do to compare content (w11526). Names and sizes stay in, and an object's name is its content. A linked
+ * worktree's index keeps its time: it can say what is staged in a worktree that is not in the folder.
  */
 export async function folderMark(dir: string, git: GitRun): Promise<string | undefined> {
   const h = createHash('sha256');
@@ -50,7 +52,7 @@ export async function folderMark(dir: string, git: GitRun): Promise<string | und
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') whole = false;
       return;
     }
-    if (!bare && ['HEAD', 'objects', 'refs'].every((n) => names.some((x) => x.name === n)) && !names.some((x) => x.name === '.git')) bare = d;
+    if (!bare && ['HEAD', 'objects', 'refs'].every((n) => names.some((x) => x.name === n)) && !names.some((x) => x.name === '.git') && (await isBare(d))) bare = d;
     names.sort((a, b) => (a.name < b.name ? -1 : 1));
     for (const n of names) {
       if (SYSTEM.has(n.name)) continue;

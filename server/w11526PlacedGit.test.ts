@@ -60,22 +60,23 @@ describe('w11526', SIDE_BY_SIDE, () => {
     assert.match(await goes(c), /dep/);
   });
 
-  test('w11526: the folder\'s mark stays when git only touches an object, a pack or a worktree\'s index of a bare repository, and changes with anything new', async (t) => {
+  test('w11526: the folder\'s mark stays when git only touches an object or a pack of a bare repository, and changes with anything new', async (t) => {
     const c = bareAndTrees(t);
     const mark = async () => (await folderMark(c.dir, c.git)) ?? assert.fail('unread');
     const blob = sh(c.bare, 'hash-object', '-w', path.join(c.w1, 'one'));
     const object = path.join(c.bare, 'objects', blob.slice(0, 2), blob.slice(2));
     if (!fs.existsSync(object)) gitExecFileSync(['-C', c.bare, 'unpack-objects', '-q'], { input: gitExecFileSync(['-C', c.far, 'pack-objects', '--all', '--stdout', '-q'], { input: '' }) as Buffer });
     const packs = path.join(c.bare, 'objects', 'pack');
-    fs.writeFileSync(path.join(packs, `pack-${'a'.repeat(40)}.idx`), 'x');
+    fs.writeFileSync(path.join(packs, `pack-${'a'.repeat(40)}.pack`), 'x');
     const [record] = fs.readdirSync(path.join(c.bare, 'worktrees'));
     const loose = fs.readdirSync(path.join(c.bare, 'objects')).filter((d) => d.length === 2).flatMap((d) => fs.readdirSync(path.join(c.bare, 'objects', d)).map((f) => path.join(c.bare, 'objects', d, f)));
     assert.ok(loose.length || fs.existsSync(object));
     const first = await mark();
-    for (const f of [...loose, path.join(packs, `pack-${'a'.repeat(40)}.idx`), path.join(c.bare, 'worktrees', record!, 'index')]) fs.utimesSync(f, new Date(), new Date());
+    for (const f of [...loose, path.join(packs, `pack-${'a'.repeat(40)}.pack`)]) fs.utimesSync(f, new Date(), new Date());
     assert.equal(await mark(), first);
     const changes: [string, () => void][] = [
       ['a new object', () => void gitExecFileSync(['-C', c.bare, 'hash-object', '-w', '--stdin'], { input: 'new' })],
+      ['a touched index of a worktree', () => fs.utimesSync(path.join(c.bare, 'worktrees', record!, 'index'), new Date(5e11), new Date(5e11))],
       ['a new ref', () => void sh(c.bare, 'branch', 'more', 'main')],
       ['a touched config', () => fs.utimesSync(path.join(c.bare, 'config'), new Date(5e11), new Date(5e11))],
       ['a touched file named as an object, elsewhere', () => (put(c.dir, 'f'.repeat(38)), undefined)],
@@ -89,5 +90,26 @@ describe('w11526', SIDE_BY_SIDE, () => {
       assert.notEqual(now, was, what);
       was = now;
     }
+  });
+
+  test('w11526: a mark a worker cleared does not count once something is staged in a worktree that was moved out of the folder', async (t) => {
+    const c = bareAndTrees(t);
+    const out = path.join(c.root, 'moved');
+    fs.renameSync(c.w1, out);
+    const saved = (await folderMark(c.dir, c.git))!;
+    sh(out, 'update-index', '--cacheinfo', `100644,${sh(out, 'rev-parse', 'HEAD:.gitignore')},one`);
+    assert.match(await kept(c, { over: true, saved }), /./);
+  });
+
+  test('w11526: a folder that only looks like a bare repository keeps every time in its mark', async (t) => {
+    const c = bareAndTrees(t);
+    const like = path.join(c.dir, 'like');
+    for (const d of ['refs', 'objects/ab']) fs.mkdirSync(path.join(like, d), { recursive: true });
+    put(like, 'HEAD');
+    const file = path.join(like, 'objects', 'ab', 'f'.repeat(38));
+    fs.writeFileSync(file, 'mine');
+    const was = await folderMark(c.dir, c.git);
+    fs.utimesSync(file, new Date(5e11), new Date(5e11));
+    assert.notEqual(await folderMark(c.dir, c.git), was);
   });
 });

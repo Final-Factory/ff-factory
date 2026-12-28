@@ -2588,7 +2588,7 @@ takes such work".
 
     The look ends with the check's 5 min and asks GitHub under a limit of its own (60 calls an hour), so it takes none from the
     checks that decide. With `"on"` the look for borrowing clones gets 3 min more; later than that the folder stays and is asked again. The mark that tells whether
-    a folder changed while it was checked leaves out the times of a bare repository's objects and packs and of its worktrees' indexes, which git sets as it only reads; their names and sizes stay in it.
+    a folder changed while it was checked leaves out the times of a bare repository's objects and packs, which git sets when it is asked to write one it has already; their names and sizes stay in it. A `git status` somebody runs in a bare repository's worktree writes its index, so it counts as a change, and the next check finds it settled.
     Tests: `server/w11491Placed*.test.ts`, `server/w11526Placed*.test.ts`, `server/w11705LightSweep.test.ts`.
   - The daemon renames the folder to `.trash-<id>-<time>` before it deletes anything in it, so a delete cut short never leaves
     half a folder under its name; the daemon removes the rest within 10 min or at its next start. Until the delete ends the id is listed as
