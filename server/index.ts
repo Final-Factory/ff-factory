@@ -196,7 +196,7 @@ import { MID_TRANSFER_CHECK_MS, TailscalePathProbe, slowBundleReason, slowRunnin
 import { checkMachineLink, isMachineLinkPath, machineLinkMode } from './machineLinkGate.ts';
 import { CellProxy, FILE_CSP } from './cellProxy.ts';
 import { checkCellProvider } from './cellProvider.ts';
-import { H4Forward } from './h4Forward.ts';
+import { H4Forward, hubMedia } from './h4Forward.ts';
 import { voiceOpenWithoutProject } from './hubVoice.ts';
 import { ClaudeLending, checkCellMachines, checkLentBody, lentFor } from './claudeLending.ts';
 import {
@@ -1290,6 +1290,7 @@ const h4Forward = cellProxy
       send,
       hasHubLiveView: (sid) => store.sessions.has(sid),
       hasHubReport: (id) => !!reports.get(id),
+      hubMedia: (url) => hubMedia(url, { store, attachments, review }),
       ownerUserId: () => identity.owner()?.userId,
     })
   : undefined;

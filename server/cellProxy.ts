@@ -407,6 +407,7 @@ export class CellProxy {
   /**
    * w8946: forward an already-authorized HTTP request to a cell using the exact same header-stripping, HMAC-signing,
    * peopleFirst, notReady, response-sanitizing, and sweep() code paths as `/p/<id>/*`.
+   * With `onlyIfFound` (w11647) a cell without the file (404, 410), or no answer, sends nothing and is false: the hub answers itself.
    */
   async proxyAs(
     req: http.IncomingMessage,
@@ -414,9 +415,10 @@ export class CellProxy {
     cellId: string,
     cellPath: string,
     kind: CellKind,
-    opts: { user?: string; extra?: Record<string, string>; passBearer?: PassBearer } = {},
+    opts: { user?: string; extra?: Record<string, string>; passBearer?: PassBearer; onlyIfFound?: boolean } = {},
   ): Promise<boolean> {
     const answer = (status: number, body: unknown) => {
+      if (opts.onlyIfFound) return false;
       this.d.send(res, status, body);
       return true;
     };
@@ -435,6 +437,7 @@ export class CellProxy {
       return answer(502, NOT_REACHABLE);
     }
     const noNotReady = kind === 'machine' || kind === 'join' || passBearer === 'intake';
+    let answered = true;
     await new Promise<void>((resolve0) => {
       const out = this.request(cell, req.method ?? 'GET', cellPath, headers);
       // An MCP call can run for minutes: the sweep ends it when its login or its grant goes (S2a review L4).
@@ -449,6 +452,12 @@ export class CellProxy {
       slow.unref?.();
       out.on('response', (cr) => {
         clearTimeout(slow);
+        if (opts.onlyIfFound && (cr.statusCode === 404 || cr.statusCode === 410)) {
+          answered = false;
+          out.destroy();
+          resolve();
+          return;
+        }
         if (cr.statusCode === 401 && !noNotReady) {
           cr.resume();
           this.notReady(cell, `${req.method} ${cellPath.slice(0, 80)}`);
@@ -478,8 +487,10 @@ export class CellProxy {
       });
       out.on('error', (e) => {
         clearTimeout(slow);
-        if (!res.headersSent) this.d.send(res, 502, NOT_REACHABLE);
-        else res.destroy();
+        if (!answered) return; // the hub answers this one itself by now
+        if (res.headersSent) res.destroy();
+        else if (opts.onlyIfFound) answered = false;
+        else this.d.send(res, 502, NOT_REACHABLE);
         this.log(`cell ${cell.id}: ${req.method} ${cellPath.slice(0, 80)} failed: ${e.message}`);
         resolve();
       });
@@ -488,7 +499,7 @@ export class CellProxy {
       });
       req.pipe(out);
     });
-    return true;
+    return answered;
   }
 
   /** An upgrade: true when the path is a cell's (answered or piped here), false to let the hub's own upgrade routes have it. */

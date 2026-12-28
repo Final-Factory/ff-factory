@@ -5,16 +5,44 @@
 // Preserves w8913 isolation: logins without a `final-factory` grant (e.g. Scott, Cassidy) get 404/403 and never reach
 // the `final-factory` cell. Shares CellProxy.proxyAs / upgradeAs for all header stripping, HMAC signing, peopleFirst,
 // notReady, response sanitization, and sweep() tracking.
+import fs from 'node:fs';
 import type http from 'node:http';
 import type stream from 'node:stream';
+import type { AttachmentStore } from './attachments.ts';
 import { HUB_PROJECT, type Auth } from './auth.ts';
 import type { CellProxy } from './cellProxy.ts';
 import { isPortalOnlyHub, type Config } from './config.ts';
 import type { Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
+import type { ReviewStore } from './review.ts';
+import type { Store } from './store.ts';
 
 /** Legacy Final-Factory-only authenticated /api/* paths forwarded during the grace period. */
 export const LEGACY_FF_API = /^\/api\/(providers\/ffbox|max|intake|review|reports\/r\d+|timed-runs|builds|test-history|ci-metrics)(\/|$)/;
+
+/** A picture, attachment or review file by its old link (w11647). */
+const MEDIA = /^\/api\/(?:uploads\/[\w-]+\/[\w-]+|attachments\/att_[a-z0-9]{12}(?:\/download)?|image)$/;
+
+/** The file of a link MEDIA names, looked for only when asked: undefined for a path outside the review folder, which no other portal has. */
+export function hubMedia(
+  url: URL,
+  d: { store: Pick<Store, 'imagePath'>; attachments: Pick<AttachmentStore, 'resolve' | 'pathOf'>; review: Pick<ReviewStore, 'here' | 'contains'> },
+): (() => boolean) | undefined {
+  const [, , kind, a, b] = url.pathname.split('/');
+  if (kind === 'uploads') return () => !!d.store.imagePath(a, b);
+  if (kind === 'attachments') {
+    return () => {
+      try {
+        return fs.existsSync(d.attachments.pathOf(d.attachments.resolve([a])[0]));
+      } catch {
+        return false; // no such record, or one the retention rule removed
+      }
+    };
+  }
+  const asked = url.searchParams.get('path');
+  const file = asked ? d.review.here(asked) : undefined;
+  return file && d.review.contains(file) ? () => fs.existsSync(file) : undefined;
+}
 
 const HIT_LOG_INTERVAL_MS = 10 * 60_000;
 const UNBOUND_LOG_INTERVAL_MS = 60 * 60_000;
@@ -27,6 +55,8 @@ export interface H4ForwardDeps {
   send: (res: http.ServerResponse, status: number, body: unknown) => void;
   hasHubLiveView: (sid: string) => boolean;
   hasHubReport: (id: string) => boolean;
+  /** hubMedia() of this portal. */
+  hubMedia?: (url: URL) => (() => boolean) | undefined;
   ownerUserId: () => string | undefined;
   log?: (line: string) => void;
   now?: () => number;
@@ -143,6 +173,19 @@ export class H4Forward {
         user,
         extra: req.headers['x-ff-upload'] === '1' ? { 'x-ff-upload': '1' } : {},
       });
+    }
+
+    // 4. A file only the cell has any more. A login without Final Factory gets this portal's own answer, as before. One that may not
+    // open this portal's files is always sent on, so the answer never tells whether this portal has it. For one that may, a file the
+    // cell does not have either gets this portal's own answer: the "removed" words, or 404.
+    if (req.method === 'GET' && this.d.hubMedia && MEDIA.test(url.pathname)) {
+      const user = this.d.auth.user(req);
+      if (!user || !this.d.auth.roleIn(user, HUB_PROJECT)) return false;
+      const here = this.d.hubMedia(url);
+      const owner = this.d.auth.ownsPortal(user);
+      if (!here || (owner && here())) return false;
+      this.noteHit(`/api/${url.pathname.split('/')[2]}/*`);
+      return this.d.cellProxy.proxyAs(req, res, HUB_PROJECT, `${url.pathname}${url.search}`, 'api', { user, onlyIfFound: owner });
     }
 
     return false;

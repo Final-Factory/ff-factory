@@ -7,7 +7,8 @@ import path from 'node:path';
 import { Auth, HUB_PROJECT } from './auth.ts';
 import { CellIdentity } from './cellIdentity.ts';
 import { CellProxy, matchCellPath } from './cellProxy.ts';
-import { H4Forward, LEGACY_FF_API } from './h4Forward.ts';
+import { H4Forward, hubMedia, LEGACY_FF_API } from './h4Forward.ts';
+import { REVIEW_DEFAULTS, ReviewStore } from './review.ts';
 import { Projects, cellSecret } from './projects.ts';
 
 function tmpDir(prefix: string): string {
@@ -51,6 +52,8 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
     await hubAuth.setUser('ben', 'password-123456', { displayName: 'Ben' }, { admin: true, portal: true, projects: { [HUB_PROJECT]: 'owner' } });
     await hubAuth.setUser('scott', 'password-123456', { displayName: 'Scott' }, { portal: false, projects: { wingman: 'owner' } });
 
+    await hubAuth.setUser('mia', 'password-123456', { displayName: 'Mia' }, { portal: false, projects: { [HUB_PROJECT]: 'member' } });
+
     const benKey = hubAuth.createApiKey('ben-mcp', 'ben');
     const scottKey = hubAuth.createApiKey('scott-mcp', 'scott');
 
@@ -62,7 +65,7 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
     cellAuth.writeHubPeople([{ userId: 'ben', displayName: 'Ben', role: 'owner' }]);
     const nightlyKey = cellAuth.createApiKey('nightly', undefined, 'nightly');
 
-    const cellId = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile: cellSecretFile }, (u) => u === 'ben');
+    const cellId = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile: cellSecretFile }, (u) => u === 'ben' || u === 'mia');
     const cellHits: string[] = [];
 
     const cellServer = http.createServer((req, res) => {
@@ -77,6 +80,14 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
         return sendJson(res, 200, { ok: true, scope: who.scope });
       }
       cellHits.push(`${url.pathname}:${v.user}`);
+      if (url.href.includes('cutoff')) {
+        // Half a 404, then the connection breaks
+        res.writeHead(404, { 'content-length': '1000' });
+        res.write('half');
+        return void setTimeout(() => res.socket?.resetAndDestroy(), 20);
+      }
+      if (url.href.includes('broken')) return sendJson(res, 500, { cell: true, path: url.pathname });
+      if (url.href.includes('nowhere')) return sendJson(res, 404, { cell: true, path: url.pathname, user: v.user });
       return sendJson(res, 200, { cell: true, path: url.pathname, user: v.user });
     });
 
@@ -98,6 +109,11 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       publicUrl: () => 'http://127.0.0.1',
     });
 
+    const review = new ReviewStore(() => ({ ...REVIEW_DEFAULTS, root: path.join(dir, 'review') }));
+    const shown = path.join(dir, 'review', 'w1', 'here.png');
+    fs.mkdirSync(path.dirname(shown), { recursive: true });
+    fs.writeFileSync(shown, 'x');
+
     const fwd = new H4Forward({
       cfg: () => ({ hub: { finalFactoryCell: true, forwardLegacyFinalFactory: true, forwardUnboundMcp: true } }),
       auth: hubAuth,
@@ -106,6 +122,18 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       send: sendJson,
       hasHubLiveView: () => false,
       hasHubReport: (id) => id === 'r100',
+      hubMedia: (url) =>
+        hubMedia(url, {
+          store: { imagePath: (_s, id) => (id === 'here' ? shown : undefined) },
+          attachments: {
+            resolve: (ids) => {
+              if (String(ids).includes('gone')) throw new Error('removed');
+              return [{ sha256: String(ids) }] as any;
+            },
+            pathOf: (r) => (r.sha256.includes('here') ? shown : path.join(dir, 'no-such-file')),
+          },
+          review,
+        }),
       ownerUserId: () => 'ben',
       log: () => {},
     });
@@ -114,6 +142,11 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (await proxy.handle(req, res, url)) return;
       if (await fwd.handle(req, res, url)) return;
+      if (url.href.includes('cutoff')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"hub":');
+        return void setTimeout(() => res.end('true}'), 80); // still being sent when the cell breaks off
+      }
       return sendJson(res, 200, { hub: true, path: url.pathname, query: url.search });
     });
 
@@ -188,6 +221,38 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       const rRepCell = await fetch(`${base}/api/reports/r441`, { headers: { cookie: benCookie } });
       assert.equal(rRepCell.status, 200);
       assert.deepEqual(await rRepCell.json(), { cell: true, path: '/api/reports/r441', user: 'ben' });
+
+      // 8. w11647: an old link to a file this portal no longer has leads to the cell's; one it has stays here
+      const miaLogin = await hubAuth.login({ headers: {}, socket: { remoteAddress: '127.0.0.1' } } as any, 'mia', 'password-123456');
+      const miaCookie = miaLogin.ok ? miaLogin.cookie.split(';')[0] : '';
+      assert.ok(miaCookie);
+      const get = async (p: string, cookie: string, init: RequestInit = {}) =>
+        (await (await fetch(`${base}${p}`, { ...init, headers: { cookie } })).json()) as { cell?: boolean; hub?: boolean; path: string; user?: string };
+      const gone = ['/api/uploads/s1/gone', '/api/attachments/att_gonegonegone', '/api/attachments/att_gonegonegone/download', '/api/attachments/att_lostlostlost', `/api/image?path=${path.join(dir, 'review/w1/gone.png')}`, '/api/image?path=/srv/fff/review/w1/gone.png'];
+      const here = ['/api/uploads/s1/here', '/api/attachments/att_herehereher1', `/api/image?path=${shown}`, '/api/image?path=/srv/fff/review/w1/here.png'];
+      for (const p of gone) assert.deepEqual(await get(p, benCookie), { cell: true, path: p.split('?')[0], user: 'ben' }, p);
+      for (const p of here) assert.equal((await get(p, benCookie)).hub, true, p);
+      // A member who may not open this portal's files gets the cell's answer either way, so it does not tell what is here
+      for (const p of [...gone, ...here]) assert.equal((await get(p, miaCookie)).user, 'mia', p);
+      // Neither portal has it: an owner gets this portal's own words, a member the cell's
+      assert.equal((await get('/api/uploads/s1/nowhere', benCookie)).hub, true);
+      assert.equal((await get('/api/uploads/s1/nowhere', miaCookie)).cell, true);
+      assert.ok(cellHits.includes('/api/uploads/s1/nowhere:ben'));
+      // A cell that breaks off after its 404 does not cut this portal's own answer; one that fails does not count as "no file"
+      const cut = await fetch(`${base}/api/uploads/s1/cutoff`, { headers: { cookie: benCookie } });
+      assert.equal(((await cut.json()) as { hub?: boolean }).hub, true);
+      assert.equal((await fetch(`${base}/api/uploads/s1/broken`, { headers: { cookie: benCookie } })).status, 500);
+      // No Final Factory grant, signed out, a file outside the review folder, a write: this portal's own answer
+      for (const p of [...gone, ...here]) for (const c of [scottCookie, '']) assert.equal((await get(p, c)).hub, true, p);
+      const outside = ['/etc/gone.png', path.join(dir, 'review/../gone.png'), path.join(dir, 'review/.uploads/gone.png')];
+      for (const p of outside) for (const c of [benCookie, miaCookie]) assert.equal((await get(`/api/image?path=${p}`, c)).hub, true, p);
+      assert.equal((await get(gone[0], benCookie, { method: 'DELETE' })).hub, true);
+
+      // The cell is down: an owner still gets this portal's own answer
+      cellServer.closeAllConnections();
+      await new Promise((r) => cellServer.close(r));
+      assert.equal((await get(gone[0], benCookie)).hub, true);
+      assert.equal((await fetch(`${base}${gone[0]}`, { headers: { cookie: miaCookie } })).status, 502);
 
       // Scott never reached the cell at all
       assert.equal(cellHits.some((h) => h.includes('scott')), false);
