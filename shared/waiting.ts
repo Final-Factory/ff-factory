@@ -71,7 +71,7 @@ export function describe(w: WorkItem, live: WorkLive): { ask: WaitingAsk; text: 
   if (w.approval?.state === 'pending') {
     return {
       ask: 'approve',
-      text: `Nothing is worked on this ${w.source ? 'report' : 'request'} until it is approved${w.approval.why ? ` (not approved automatically: ${w.approval.why})` : ''}.`,
+      text: w.gameReview?.merge ? `Its pull request ${w.gameReview.merge.ref} changes the game and does not merge until it is approved (${w.approval.why}).` : `Nothing is worked on this ${w.source ? 'report' : 'request'} until it is approved${w.approval.why ? ` (not approved automatically: ${w.approval.why})` : ''}.`,
       since: w.createdAt,
       recommendation: intakeRecommendation(w),
     };

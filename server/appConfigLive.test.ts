@@ -120,6 +120,7 @@ const SAMPLES: Record<SettableKey, unknown> = {
   'intake.nightly.autoApprove': { enabled: true, maxPerDay: 2 },
   'masterBatch.enabled': true,
   'masterBatch.autoApprove': { enabled: true, maxPerDay: 2 },
+  gameReview: { 'Final-Factory/FinalFactory': { mode: 'on', exempt: { desync: false } } },
   'autoDeploy.enabled': false,
   'live.enabled': true,
   'live.idleCloseMinutes': 30,

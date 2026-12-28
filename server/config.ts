@@ -467,6 +467,8 @@ export interface Config {
    * other side's new code costs one more gate run (unset = "on"; "off" turns it off at once on both routes). Read live.
    */
   ciClashCheck?: 'off' | 'on';
+  /** w11793: functional changes to a game wait for a reviewer, per repository: off, warn (logged only) or on, and which kinds are exempt (server/gameReview.ts; docs/game-review.md). Absent: the default in server/repoCi.ts. */
+  gameReview?: import('./gameReview.ts').GameReviewConfig;
   /**
    * w11697 (server/staleFiles.ts, machine/clashGate.ts): before an ffu merge, a trunk that took 3 or more merges since the
    * green gate and changed 2 or more of the pull request's own source files costs one more gate run (unset = "on"; "off"
