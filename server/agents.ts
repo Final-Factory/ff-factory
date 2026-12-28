@@ -16094,6 +16094,11 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // w10922: the request's claim, taken in startAgentHeld before its first await. However that ends, it is let go here,
     // but for a start that goes on after the answer (w5278), which lets it go itself (`later`).
     const claim: StartClaim = { release: () => {}, later: false };
+    // w11801: a computer that has just connected is judged after its first hello, before any check or claim. One that takes no
+    // new work (paused, held) is not waited for: the checks refuse it now. No await without a missing hello: the claim is then
+    // taken in the caller's own run (w10922).
+    const on = this.machineOf(a.sandbox, a.machine);
+    if (on && this.machines.isOnline(on) && !this.machines.hasHello(on) && !this.awayProblem(on, a.work_id ? this.store.work.get(a.work_id.trim().toLowerCase()) : undefined)) await this.machines.awaitHello(on);
     try {
       return await this.startAgentHeld(a, opts, claim);
     } finally {

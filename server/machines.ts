@@ -212,6 +212,11 @@ export const HOST_DIED_RESUME_MS = { value: 3000 };
 const HOST_DIED_AGAIN_MS = 60 * 60_000;
 /** How long the portal waits for a daemon's answer to an interrupt (its own wait is 20 s, w3673); tests shorten it. */
 export const INTERRUPT_ANSWER_MS = { value: 30_000 };
+/**
+ * w11801: how long after its link comes up a computer's first hello is waited for by a start. Measured in the portal's journal
+ * on 2026-12-28: beast, lothdesktop and lothlaptop said hello 8 to 25 s after they connected.
+ */
+const HELLO_WAIT_MS = 60_000;
 /** How long after a daemon's hello the resume messages go out. */
 export const RESUME_DELAY_MS = { value: 3000 };
 
@@ -2548,6 +2553,42 @@ export class MachineManager {
     return this.isOnline(id) && this.hellos.has(id);
   }
 
+  /** The starts waiting for a computer's first hello (awaitHello): woken by its hello, or by its link going down. */
+  private readonly helloWaits = new Map<string, Set<() => void>>();
+  /** How long after a link comes up its first hello is waited for (a field so tests can shorten it). */
+  helloWaitMs = HELLO_WAIT_MS;
+
+  /**
+   * w11801: wait for the first hello of a computer whose link is up, since what it can do (light folders, say) is unknown until
+   * then. Returns at once for one that is offline or has said hello: the start's own checks judge it. Throws when its link goes
+   * down meanwhile, or when no hello came within helloWaitMs of the link coming up.
+   */
+  async awaitHello(id: string): Promise<void> {
+    const link = this.links.get(id);
+    if (!link || this.hellos.has(id)) return;
+    const left = link.since + this.helloWaitMs - Date.now();
+    if (left > 0) {
+      const waits = this.helloWaits.get(id) ?? new Set();
+      this.helloWaits.set(id, waits);
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          waits.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, left);
+        waits.add(done);
+      });
+    }
+    if (this.hasHello(id)) return;
+    if (!this.isOnline(id)) throw new Error(`${id} went offline before its daemon said hello: nothing was started`);
+    throw new Error(`${id}'s daemon is connected but has not said hello within ${Math.round(this.helloWaitMs / 1000)} s of connecting, so what it can run is unknown: nothing was started`);
+  }
+
+  private wakeHelloWaits(id: string) {
+    for (const done of [...(this.helloWaits.get(id) ?? [])]) done();
+  }
+
   /** The portal hosts its daemon follows and what pinning would have refused (w5576), from its hello; undefined from an older daemon. */
   portalPinOf(id: string): PortalPinStatus | undefined {
     return this.isOnline(id) ? this.hellos.get(id)?.portalPin : undefined;
@@ -4492,6 +4533,7 @@ export class MachineManager {
     this.daemonOnly.delete(id);
     this.liveCountsChanged();
     this.hellos.delete(id);
+    this.wakeHelloWaits(id);
     this.projectLeavings.delete(id);
     this.voices.delete(id);
     this.voiceDown.delete(id);
@@ -4704,6 +4746,7 @@ export class MachineManager {
     switch (msg.type) {
       case 'hello': {
         this.hellos.set(id, { protocol: msg.protocol, ...(msg.oldestPortal !== undefined ? { oldestPortal: msg.oldestPortal } : {}), daemon: msg.info?.daemon, catalog: msg.catalog, ...(msg.guard ? { guard: true } : {}), ...(msg.ownGithub ? { ownGithub: true } : {}), ...(msg.liveOnly ? { liveOnly: true } : {}), ...(msg.standingAgy ? { standingAgy: true } : {}), ...(msg.agentHosts ? { agentHosts: true } : {}), ...(msg.saveWork ? { saveWork: true } : {}), ...(msg.moveRescue ? { moveRescue: true } : {}), ...(msg.moveRescueSave ? { moveRescueSave: true } : {}), ...(msg.liveView ? { liveView: true } : {}), ...(msg.liveIdleClose ? { liveIdleClose: true } : {}), ...(msg.liveRestage ? { liveRestage: true } : {}), ...(msg.liveKeep ? { liveKeep: true } : {}), ...(msg.compact ? { compact: true } : {}), ...(msg.timedRuns ? { timedRuns: true } : {}), ...(msg.labFixtures ? { labFixtures: true } : {}), ...(msg.steamUpload ? { steamUpload: true } : {}), ...(msg.steamInstall ? { steamInstall: true } : {}), ...(msg.steamStart ? { steamStart: true } : {}), ...(msg.runnerAdopt ? { runnerAdopt: true } : {}), ...(msg.claudeSmoke ? { claudeSmoke: true } : {}), ...(msg.ghApp ? { ghApp: true } : {}), ...(typeof msg.selfUpdate === 'number' ? { selfUpdate: msg.selfUpdate } : {}), ...(msg.portalPin && typeof msg.portalPin === 'object' ? { portalPin: msg.portalPin } : {}), ...(msg.readFenceSwitch ? { readFenceSwitch: true } : {}), ...(msg.lightFolders ? { lightFolders: true } : {}), ...(msg.renameSandbox ? { renameSandbox: true } : {}), ...(msg.lightRetire ? { lightRetire: true } : {}), ...(msg.childDaemons ? { childDaemons: true } : {}), ...(msg.childManaged ? { childManaged: true } : {}), ...(msg.fullProfileChild ? { fullProfileChild: true } : {}), ...(msg.fullProfileShared ? { fullProfileShared: true } : {}), ...(msg.projectForce ? { projectForce: true } : {}), ...(msg.cellSecrets ? { cellSecrets: true } : {}) });
+        this.wakeHelloWaits(id); // they go on once this hello is handled whole: a promise's continuation runs after it
         // GitHub App tokens (w1519): a daemon that keeps them gets the current set at once.
         if (msg.ghApp) this.pushGhAppTokens(id);
         // And one that runs its own git and gh on the vault its token (w11633).
