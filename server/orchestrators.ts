@@ -95,7 +95,7 @@ import { repoSlug } from './ciReadHealth.ts';
 import { BENCH_GRANT_DAYS, BENCH_TURN_MIN, grantLine, grantProblem } from './benchGrants.ts';
 import { afterHoldText, cancelledNote, cancelledRefs, crossHoldNote, heldNote, holdWaitsFor, numOfRef, ownHoldNote, repoOfRef, holderOf, trunkOf, waitsForTrunk, CI_HOLD_MAX_MS, CI_HOLD_STAGGER_MS, ciHoldClears, ciHoldLine, ciHoldProblem, ciHoldTold, heldBy, holdRefs, prList } from './ciHold.ts';
 import { repoCi, type RepoCi } from './repoCi.ts';
-import { allowed, allowsRefusal, answered, cardCovers, cardRevokes, cardWords, needKey, revokes, touches, withoutAllows } from '../shared/cardGrant.ts';
+import { allowed, allowsRefusal, answered, cardCovers, cardRevokes, cardWords, didIt, needKey, revokes, touches, unsays, withoutAllows } from '../shared/cardGrant.ts';
 import { FIX_MARK, isRevertBranch, MASS_MERGE_MAX_MS, massMergeEndedText, massMergeGreenText, testNameNeedles } from './trunkHold.ts';
 import type { PrState } from './blockerWatch.ts';
 import { actionName, CONDITIONAL_DAYS, CONDITIONAL_MAX_DAYS, CONDITIONAL_PER_REQUEST, conditionalLine, conditionName, CARDS_MARK, HELD_MARK, inPersonWords, NOTE_MARKS, personPart, parseCondition, type ConditionInput } from '../shared/conditional.ts';
@@ -333,6 +333,9 @@ const GATE_STATUSES: ReadonlySet<WorkItem['status']> = new Set(['blocked', 'ques
  */
 class GateRefused extends Error {}
 
+/** How long a click on a question also answers the same one asked again (w11794): facts beside it move on. */
+const ASKED_AGAIN_MS = 30 * 60_000;
+
 /** One turn's filings (w1867): when it started, what started it, how many, and what they were about. */
 /** Words of the person's after a card answer (w11794): `about` the card or question they answer, `gives` what that answer allows, `could` what any answer of that card did. */
 interface LaterWords {
@@ -340,6 +343,10 @@ interface LaterWords {
   about?: string;
   gives?: GateNeed;
   could?: GateNeed[];
+  /** Typed in answer to another card, rather than one of its answers chosen: read as strictly as any message. */
+  typed?: boolean;
+  /** Written in the person's other orchestrator chat. */
+  elsewhere?: boolean;
 }
 
 interface TurnFilings {
@@ -1490,18 +1497,22 @@ export class Orchestrators {
     const flat = (s: string) => (s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(' ');
     const seen = new Set<string>();
     const others: string[] = [];
-    const about: GateNeed = { verb: 'job', refs: [w.id] };
+    /** What they typed after it, newest first. */
+    const typed: string[] = [];
     for (const e of this.store.personMessagesBack(chat.info.id, this.now().getTime() - GRANT_MS)) {
       if (e.standsFor?.length || e.relay || !e.requestedBy || !same(e.requestedBy.userId, owner.userId)) continue;
       const said = personPart(e.text).trim();
       const c = clicked(said);
       if (!c) {
-        // Words of theirs after the click that may take it back: what they say now is for the orchestrator to read and quote.
         const card = this.cardUnder(chat.info.id, e, said);
-        if (card ? cardRevokes(card.ask.question, said, about) : revokes(said, about)) break;
+        // An answer to another card is about that card, unless it names this request or this question's subject.
+        typed.push(card && answered(card.ask, said) !== undefined ? card.ask.question : said);
+        continue;
       }
-      if (c?.id !== w.id || seen.has(flat(c.asked))) continue;
+      if (c.id !== w.id || seen.has(flat(c.asked))) continue;
       seen.add(flat(c.asked));
+      // Words of theirs after the click that may take it back: what they say now is for the orchestrator to read and quote.
+      if (typed.some((s) => unsays(s, w.id, c.asked))) continue;
       if (this.clickUsed(chat, w, c.asked, e.t)) continue;
       if (flat(c.answer) && ` ${flat(note)} `.includes(` ${flat(c.answer)} `)) return { at: e.t, message: e.text, answer: c.answer };
       others.push(`"${clip(c.answer, 80)}"`);
@@ -1527,7 +1538,7 @@ export class Orchestrators {
       const c = m.click;
       if (c?.id !== w.id) continue;
       // w11794: or a click on the same question's earlier card, unless it answered that one already.
-      const before = (o: OpenFor) => !!o.r?.earlierSince && Date.parse(o.r.earlierSince) < Date.parse(m.at) && this.now().getTime() - Date.parse(m.at) < GRANT_MS && !usedBy(c.asked, m.at);
+      const before = (o: OpenFor) => !!o.r?.earlierSince && Date.parse(o.r.earlierSince) < Date.parse(m.at) && this.now().getTime() - Date.parse(m.at) < ASKED_AGAIN_MS && !usedBy(c.asked, m.at);
       const on = open.find((o) => (had(o, m.at) || before(o)) && clickedOn(c.asked, !o.r || o.r === w.needsYou ? w : { ...w, question: undefined, flag: undefined, needsYou: o.r }));
       if (!on) continue;
       const n = (on.r?.asks?.length ?? 0) > 1 ? on.r!.asks!.findIndex((a) => quotes(c.asked, a.question)) : -1;
@@ -2613,7 +2624,7 @@ It is for your part of the work, not an answer to another worker's question.`;
       const ids = mine.map((x) => x.id).join(' and ');
       const what = to !== asker ? `worker ${asker} asked before ${ids} moved to you` : 'you waited on';
       const where = mine.length > 1 ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids}: it answers it on all of them` : mine[0] !== w ? `, which ${to !== asker ? 'it' : 'you'} asked on ${ids} as well: it answers it there` : '';
-      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}"${(r.asks ?? []).map((a) => `\n${a.question === r.question ? '' : `"${clip(a.question, 600)}" `}with the answers ${a.options.map((o) => `"${o.label}"${o.description ? ` (${clip(o.description, 300)})` : ''}`).join(' or ')}`).join('')}. An answer means what it meant there, not in your own wording. If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
+      return `${said(`${w.id} "${clip(w.title, 100)}"`)}\n\nIt answers what ${what}: "${clip(r.asWritten ?? r.question, 300)}"${where}.${r.earlierSince ? ' They may have clicked it on your card before this one, which asked the same with other words around it: if a fact you gave changed since, ask again and say what changed.' : ''}${r.asWritten ? ` The project's orchestrator had reworded it, and this is what was asked of them: "${clip(r.question, 600)}"${(r.asks ?? []).map((a) => `\n${a.question === r.question ? '' : `"${clip(a.question, 600)}" `}with the answers ${a.options.map((o) => `"${o.label}"${o.description ? ` (${clip(o.description, 300)})` : ''}`).join(' or ')}`).join('')}. An answer means what it meant there, not in your own wording. If the answer does not fit what you need, ask again.` : ''} Carry on with it.`;
     };
     // The other workers (not `w`'s), each resumed with the answer tagged with a request it holds; what became of each is said.
     const others = (): string => {
@@ -5666,14 +5677,17 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * loses none. Only a message the harness stored as the chat's own person's, whose quote is exactly the one FF Factory
    * makes of that card: words that claim or quote an answer are none. `later` is what they wrote after it.
    */
-  private cardAnswers(chat: SessionHandle): { seq: number; ask: Ask; toolUseId: string; said: string; at: string; later: LaterWords[] }[] {
+  private cardAnswers(chat: SessionHandle): { seq: number; ask: Ask; toolUseId: string; said: string; at: string; answerSeq: number; later: LaterWords[] }[] {
     const id = chat.info.id;
     const owner = this.ownerOf(chat.info);
     if (!owner || chat.info.kind !== 'orchestrator' || this.isDispatcher(chat.info)) return [];
     const out: ReturnType<Orchestrators['cardAnswers']> = [];
     const seen = new Set<number>();
     const later: LaterWords[] = [];
-    for (const e of this.store.personMessagesBack(id, this.now().getTime() - GRANT_MS)) {
+    const since = this.now().getTime() - GRANT_MS;
+    // A person has two orchestrator chats (their projects' and the portal's): a "stop" in the other one counts too.
+    const all = [chat, ...this.chatsOf(owner.userId).filter((c) => c.info.id !== id)].flatMap((c) => [...this.store.personMessagesBack(c.info.id, since)].map((e) => ({ e, elsewhere: c.info.id !== id })));
+    for (const { e, elsewhere } of all.sort((a, b) => Date.parse(b.e.t) - Date.parse(a.e.t))) {
       // A message sent again (w11755) is in the transcript at its own time too.
       if (e.standsFor?.length) continue;
       const said = personPart(e.text).trim();
@@ -5682,15 +5696,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
         later.unshift({ said: click.answer, about: `${click.id} ${click.asked}` });
         continue;
       }
+      if (elsewhere) {
+        later.unshift({ said, elsewhere });
+        continue;
+      }
       const card = e.requestedBy && same(e.requestedBy.userId, owner.userId) && !e.relay && !e.text.includes(SENT_MARK) ? this.cardUnder(id, e, said) : undefined;
       if (!card) {
         later.unshift({ said });
         continue;
       }
-      if (!seen.has(card.seq)) out.push({ ...card, said, at: e.t, later: [...later] });
+      if (!seen.has(card.seq)) out.push({ ...card, said, at: e.t, answerSeq: e.seq, later: [...later] });
       seen.add(card.seq);
       const chose = card.ask.options[answered(card.ask, said) ?? -1];
-      later.unshift({ said, about: card.ask.question, gives: allowed(chose), could: card.ask.options.flatMap((o) => allowed(o) ?? []) });
+      later.unshift({ said, about: `${splitMedia(card.ask.question).text}\n${card.ask.about ?? ''}`, ...(chose ? {} : { typed: true }), gives: allowed(chose), could: card.ask.options.flatMap((o) => allowed(o) ?? []) });
     }
     return out;
   }
@@ -5716,11 +5734,40 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       (c) =>
         !chat.info.cardUsed?.some((u) => u.key === `${c.seq} ${needKey(need)}`) &&
         cardCovers(c.ask, c.said, need) &&
-        !c.later.some((l) => (l.about === undefined ? revokes(l.said, need) : cardRevokes(l.about, l.said, need, l.gives, l.could))) &&
+        !this.takenBack(c, need) &&
         !this.saidNo(chat, c, need) &&
-        // A card the harness refused was never before them.
-        !this.store.readTranscriptFrom(chat.info.id, c.seq).some((x) => x.kind === 'tool_result' && x.toolUseId === c.toolUseId && x.isError),
+        this.stands(chat, c, need),
     );
+  }
+
+  /** What a card and the answer chosen on it are about. */
+  private givenBy(c: { ask: Ask; said: string }): string {
+    return [splitMedia(c.ask.question).text, c.ask.about ?? '', c.ask.options[answered(c.ask, c.said) ?? -1]?.label ?? ''].join('\n');
+  }
+
+  /** Whether anything the person wrote after answer `c` takes it back for `need`. */
+  private takenBack(c: { ask: Ask; said: string; later: LaterWords[] }, need: GateNeed): boolean {
+    const given = this.givenBy(c);
+    return c.later.some((l) => (l.about === undefined && !l.elsewhere) || l.typed ? revokes(l.said, need, given) : cardRevokes(l.about ?? '', l.said, need, given, l.gives, l.could));
+  }
+
+  /**
+   * Whether card `c` was before the person (one the harness refused never was), and since their answer no newer card that could
+   * allow `need` was, nor did words routed here from another of their chats stop it.
+   */
+  private stands(chat: SessionHandle, c: { seq: number; toolUseId: string; answerSeq: number; ask: Ask; said: string }, need: GateNeed): boolean {
+    const since = this.store.readTranscriptFrom(chat.info.id, c.seq);
+    const refused = new Set(since.flatMap((x) => (x.kind === 'tool_result' && x.isError ? [x.toolUseId] : [])));
+    if (refused.has(c.toolUseId)) return false;
+    return !since.some((x) => {
+      if (x.kind === 'user' && x.from !== 'human' && x.text.startsWith(ROUTED_TAG)) return x.seq > c.answerSeq && cardRevokes('', x.text.slice(x.text.indexOf('\n') + 1), need, this.givenBy(c));
+      if (x.kind !== 'tool_use' || !isAskTool(x.name) || x.toolUseId === c.toolUseId || refused.has(x.toolUseId) || x.seq < c.answerSeq) return false;
+      const k = checkAsk(x.input);
+      return 'ask' in k && k.ask.options.some((o) => {
+        const n = allowed(o);
+        return !!n && needKey(n) === needKey(need);
+      });
+    });
   }
 
   /** Whether the person put a 👎 or ❌ after answer `c` on its card, or on a message about what `need` is. */
@@ -5734,12 +5781,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
-   * `need` went through: every card answer that covers it has done it, so none does it again (kept on the session). A deploy
+   * `need` went through: every card answer that allows it (whatever fact it waited for) has done it, so none does it again (kept on the session). A deploy
    * and a restart are the whole portal's: done for one person, the answers in every orchestrator's chat have had theirs.
    */
-  private spendCards(chat: SessionHandle, need: GateNeed) {
+  private spendCards(chat: SessionHandle, need: GateNeed, own = false) {
     const chats = need.verb === 'deploy' || need.verb === 'restart' ? [...this.sessions.sessions.values()].filter((s) => s.info.kind === 'orchestrator') : [chat];
-    for (const c of chats) this.markCards(c, this.coveringCards(c, need).map((x) => `${x.seq} ${needKey(need)}`));
+    for (const c of chats) {
+      const keys = this.cardAnswers(c).flatMap((x) => {
+        const given = allowed(x.ask.options[answered(x.ask, x.said) ?? -1]);
+        // The turn their answer itself opened sent a job in other words than the card's: that was what the answer was for.
+        const same = given && (didIt(given, need) || (own && need.verb === 'job' && given.verb === 'job' && !x.later.length));
+        return same ? [`${x.seq} ${needKey(given)}`] : [];
+      });
+      this.markCards(c, keys);
+    }
   }
 
   private markCards(chat: SessionHandle, keys: readonly string[]) {
@@ -5752,7 +5807,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   /** The action of `need` went through on the person's own turn or words, at a gate that does not ask reactionTurn. */
   cardSpent(chatId: string, need: GateNeed) {
     const chat = this.sessions.sessions.get(chatId);
-    if (chat) this.spendCards(chat, need);
+    if (chat) this.spendCards(chat, need, true);
   }
 
   /** w11794: the ops worker refused `need` as busy: offered back when it is free (offerCards). Kept on the session, so a restart in between loses none. */

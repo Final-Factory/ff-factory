@@ -512,7 +512,7 @@ type AskedCard = Pick<WorkNeedsYou, 'question' | 'asks' | 'about' | 'after' | 'p
 /** Beside the same question, what may make it another decision: a number, a "not", and what cannot be taken back. */
 const NUMBERS = /\d[\d.,]*|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozens?|hundreds?|thousands?|millions?)\b/gi;
 const NOTS = /\b(?:not|no|never|none|nothing|without|cannot)\b|n['’]t\b/gi;
-const GRAVE = /[$€£%]|\b(?:delet|remov|wip|eras|destroy|overwrit|spend|pay|cost|pric|money|dollar|euro|live\b|production|releas|publish|public|deploy|restart|player|save|backup|backed|merg|secur|token|access|passw|secret|credential|account)/i;
+const GRAVE = /[$€£%]|\b(?:delet|remov|clear|reset|admin|role\b|wip|eras|destroy|overwrit|spend|pay|cost|pric|money|dollar|euro|live\b|production|releas|publish|public|deploy|restart|player|save|backup|backed|merg|secur|token|access|passw|secret|credential|account)/i;
 /** Words that point at what stands beside the question: with another text beside it, it may ask something else. */
 const POINTS = /\b(this|that|these|those|it|its|them|above|below|attached|following|proposed|plan|design|version|build|go ahead|proceed|continue)\b/i;
 /** A choice between named answers says by itself what is chosen, whatever the words around it. */

@@ -199,7 +199,6 @@ import { slimEvent, workTiming, type TimingArgs } from './workTiming.ts';
 import { dataGuardSettings, footprint, gzipRatioCached, renderFootprint } from './dataGuard.ts';
 import { REACTION_MEANINGS, REPLY_MARK } from '../shared/replies.ts';
 import { isProbeLogin, probeReply } from './probeChat.ts';
-import { ALLOWS_CHARS, ALLOWS_FORMS } from '../shared/cardGrant.ts';
 import { ASK_TOOL, CHAT_MORE_LABEL, DESCRIPTION_CHARS, LABEL_CHARS, LABEL_INPUT_CHARS, MAX_OPTIONS, MEDIA_CHARS, MIN_OPTIONS, QUESTION_CHARS, splitMedia } from '../shared/ask.ts';
 import { quietChatOn } from '../shared/quietTurns.ts';
 import { WAIT_LINE_CHARS, summaryBrief, summaryText, waitSummary } from '../shared/waitSummary.ts';
@@ -14498,7 +14497,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         ASK_TOOL,
         `Ask ONE decision with ${MIN_OPTIONS}-${MAX_OPTIONS} one-click answers (w1397, w9238), recommended first, plus "${CHAT_MORE_LABEL}". Never bundle two decisions. Plain short words (<=200 chars, no internals, w9137). Use stills ([{path, look_at, sides}] on /srv/fff/review/...) and option changes + cost. Stills in card only (w2664); design pick: still per option (<=4). Complete labels, not "Yes".`,
         {
-          question: z.string().min(1).max(QUESTION_CHARS + MEDIA_CHARS).describe('One decision in one short plain sentence (<=200 chars; no internals).'),
+          question: z.string().min(1).max(QUESTION_CHARS + MEDIA_CHARS).describe('One decision in a short plain sentence.'),
           stills: z
             .array(
               z.object({
@@ -14528,16 +14527,16 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                   .max(4)
                   .optional(),
                 recommended: z.boolean().optional().describe('true on ONE preferred option.'),
-                allows: z.string().max(ALLOWS_CHARS).optional().describe(`What this answer lets you do, once, within 2 h, in any later turn, as your person's own words: ${ALLOWS_FORMS}. Shown on the card. Without it the answer allows no such call.`),
+                allows: z.string().optional().describe('What it lets you do (w11794): deploy, restart, approve w5, job: <text>, ...'),
               }),
             )
             .min(MIN_OPTIONS)
             .max(MAX_OPTIONS),
           about: z.string().max(ABOUT_CHARS).optional().describe(`Required (w7369): what changed and why it matters now (${ABOUT_MIN_WORDS}+ plain words).`),
-          what_changed: z.string().max(ABOUT_CHARS).optional().describe('Alias for about (w9238).'),
+          what_changed: z.string().max(ABOUT_CHARS).optional().describe('Alias for about.'),
           request: z.string().max(16).optional().describe('The request it is about ("w1821").'),
-          after: z.string().max(WAIT_LINE_CHARS).optional().describe('What happens once they answer, in a line.'),
-          no_previews: z.string().max(300).optional().describe('Only for a question about nothing visual on a request that has review stills or clips (a plan, a cost, a merge order): why no preview applies, in a line. Logged on the request (w2478). Never for a design pick (w2664).'),
+          after: z.string().max(WAIT_LINE_CHARS).optional().describe('What happens once they answer.'),
+          no_previews: z.string().max(300).optional().describe('A question on nothing visual, on a request with review stills or clips: why no preview applies, in a line (w2478). Never for a design pick (w2664).'),
           notes_leave_open: z.string().max(300).optional().describe('After a w2756 refusal only: what their notes leave open.'),
         },
         wrap(async (a) => o.askWithButtons(chat(), a)),

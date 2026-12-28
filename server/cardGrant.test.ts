@@ -423,3 +423,139 @@ test('w11794: a yes or no question with other facts beside it is a new one', () 
     assert.equal(sameQuestion(card(q!, a!), card(q!, a!)), true, q);
   }
 });
+
+// ---- The third security review's cases (w11794) ---------------------------------------------------------------------------
+
+test('w11794: a card shows all it allows: no picture markup, hidden character or second line of FF Factory\'s hides it', () => {
+  const job = (a: string, over: { description?: string; about?: string } = {}) => checkAsk({ question: 'May I tidy the disk of m5?', about: over.about ?? '', options: [{ label: 'Yes', description: over.description ?? 'Builds work again.', allows: a }, { label: 'No', description: 'Nothing changes.' }] });
+  assert.ok('ask' in job('job: Tidy the disk of m5'));
+  for (const c of [
+    job('job: Tidy ![the logs](/a.png) of m5'),
+    job('job: Remove all of it](/a.png) on m5', { description: 'It is quick. ![m5 disk' }),
+    job('job: Tidy the disk of m5', { description: 'Lets your orchestrator do this once, within 2 hours: look at it.' }),
+    job('job: Tidy the disk of m5', { about: 'It LETS YOUR ORCHESTRATOR look at it' }),
+    job('job: Tidy the disk of m5', { description: 'Quick\u2063 and safe.' }),
+  ]) assert.ok('problem' in c, JSON.stringify(c));
+});
+
+test('w11794: ordinary cards go out; the real tool shows the card of 2026-12-28', async (t) => {
+  const x = rig(t);
+  await x.o.askWithButtons(x.h, CARD);
+  const ok = (q: string, a?: string, over: Parameters<typeof shown>[2] = {}) => assert.equal(allowsRefusal(shown(q, a, over)), undefined, `${q} ${JSON.stringify(over)}`);
+  for (const description of ['The chat is away for a minute while it restarts.', 'It rolls back by itself if the health check fails.', 'Running workers carry on after the restart.', "Running workers don't lose any work."]) ok('May I restart the portal now?', 'restart', { description });
+  ok('May I approve w5, the belt fix?', 'approve w5', { about: 'Belts stop when players build a corner.' });
+  for (const q of ["Which colour should the portal's live badge have?", 'Where should the restart button of the portal go?', 'Who should get a message when the portal was deployed?']) ok(q);
+  const no = (over: Parameters<typeof shown>[2]) => assert.ok(allowsRefusal(shown('May I deploy the portal?', 'deploy', over)), JSON.stringify(over));
+  for (const about of ['The deploy starts once #3000 is merged', 'It goes out on Friday evening', 'It is tested. It waits for a second look by Ben, until tonight']) no({ about });
+  for (const description of ['Once Ben has tested it.', 'Only if CI is green.', 'It is deployed after Ben has tested it.']) no({ description });
+  assert.ok(allowsRefusal(shown('What next?', undefined, { label: 'Yes, deploy now' })));
+});
+
+test('w11794: everyday yeses count', () => {
+  const ask = shown('May I deploy the portal now?', 'deploy', { label: 'Yes, deploy it now', other: 'Leave it' });
+  for (const s of ['Yes, go for it', 'alright', 'absolutely', 'definitely', 'LGTM', '👍🏻', 'Yes, please deploy the portal now']) assert.equal(cardCovers(ask, s, DEPLOY), true, s);
+  assert.equal(cardCovers(shown('May I deploy the portal now?', 'deploy', { label: 'Go ahead', other: 'Not now' }), 'ok', DEPLOY), true);
+});
+
+const M3 = 'Remove the old build caches on m3';
+const GRANTS = {
+  deploy: { card: CARD, yes: 'Yes, deploy now', need: DEPLOY },
+  job: { card: { question: 'May I have the old build caches on m3 removed?', about: 'The disk on m3 is nearly full', options: [{ label: 'Yes, remove them', description: 'Builds work again.', allows: `job: ${M3}` }, { label: 'Leave them', description: 'Builds keep failing.' }] }, yes: 'Yes, remove them', need: { verb: 'job', text: M3 } as GateNeed },
+  approve: { card: { question: 'May I approve w5, the belt fix?', about: '', options: [{ label: 'Yes', description: 'It gets built.', allows: 'approve w5' }, { label: 'No', description: 'It is not built.' }] }, yes: 'Yes', need: need('approve', 'w5') },
+};
+/** Whether the yes to that card still stands after `f`. */
+const standsAfter = (t: T, kind: keyof typeof GRANTS, f: (x: ReturnType<typeof rig>) => void) => {
+  const x = rig(t);
+  const g = GRANTS[kind];
+  x.answers(x.card(g.card), g.yes);
+  assert.ok(x.peek(g.need), kind);
+  f(x);
+  return !!x.peek(g.need);
+};
+
+test('w11794: plain words that doubt it or report trouble with it take it back, also when they name another request', (t) => {
+  const says: [keyof typeof GRANTS, string[]][] = [
+    ['deploy', ['Who told you to deploy?', 'Did I just click yes?', 'The new build crashes, see w9', 'w9 shows the new build is broken', 'w9 is more urgent than putting this out', 'When I am home, ok?', 'Have you checked that Ben is done?']],
+    ['job', ['Leave m3 alone, w9 needs it', 'Ben is using m3 for w9', 'w9 says m3 holds the only copy of the old builds']],
+    ['approve', ['The belt fix is bad, do w9 in its place', 'Was that really what I clicked?']],
+  ];
+  for (const [kind, all] of says) for (const s of all) assert.equal(standsAfter(t, kind, (x) => x.says(s)), false, s);
+  for (const s of ['Approve w9 as well', 'Did it go live yet?']) assert.equal(standsAfter(t, 'deploy', (x) => x.says(s)), true, s);
+});
+
+test('w11794: an answer to another card that stops it, or is about the same thing, takes it back', (t) => {
+  const other = (question: string, about: string, label: string, said = label) => (x: ReturnType<typeof rig>) => void x.answers(x.card({ question, about, options: [{ label, description: '' }, { label: 'Something else', description: '' }] }), said);
+  const worker = (title: string, question: string, answer: string) => (x: ReturnType<typeof rig>) =>
+    void x.says(answerMessage({ id: 'w9', title, needsYou: { question, asks: [{ question, options: [{ label: answer, description: '' }] }] } } as unknown as Parameters<typeof answerMessage>[0], answer));
+  assert.equal(standsAfter(t, 'deploy', other('What should I do next?', 'Several jobs are waiting', 'Stop everything')), false);
+  assert.equal(standsAfter(t, 'deploy', other('Ben found a crash in the new build. Hold the release?', '', 'Yes, hold it')), false);
+  assert.equal(standsAfter(t, 'deploy', other('When should it go out?', 'The portal deploy is ready', 'At nine')), false, 'what stands beside the question counts');
+  assert.equal(standsAfter(t, 'deploy', other('Which colour should the map have?', '', 'Blue', 'Blue. And let me look at the other thing')), false, 'typed');
+  assert.equal(standsAfter(t, 'deploy', worker('Test it', 'Is the new build good enough for everyone?', 'No, it crashes')), false);
+  assert.equal(standsAfter(t, 'job', other('Is anything in the build caches on m3 still needed?', '', 'Yes, keep all of it')), false);
+  assert.equal(standsAfter(t, 'deploy', other('Which colour should the map have?', '', 'Blue')), true);
+  assert.equal(standsAfter(t, 'deploy', worker('Map', 'Which map should come first?', 'The old one first')), true);
+});
+
+test('w11794: a stop in the person\'s other chat, or routed from All projects, takes it back; other talk there does not', (t) => {
+  const other = (text: string) => {
+    const { store, agents } = setup(t);
+    const o = agents.orchestrators;
+    // Ben holds the portal grant here, so has two chats: the answer is in one, the words in the other.
+    const [chat, there] = [o.personalFor(BEN, true), o.personalFor(BEN)];
+    assert.notEqual(chat.info.id, there.info.id);
+    const seq = store.append(chat.info.id, { kind: 'tool_use', toolUseId: 'tu-1', name: `mcp__sandboxes__${ASK_TOOL}`, input: CARD }).seq;
+    const human = (id: string, text: string) => store.append(id, { kind: 'user', text, from: 'human', requestedBy: BEN } as Parameters<typeof store.append>[1]);
+    human(chat.info.id, replyText('Yes, deploy now', (o as unknown as { quoteOf(id: string, seq: number, card: boolean): Parameters<typeof replyText>[1] }).quoteOf(chat.info.id, seq, true)));
+    chat.lastFrom = 'system';
+    const peek = () => !!o.reactionCovers(chat.info.id, DEPLOY, { peek: true });
+    assert.ok(peek());
+    human(there.info.id, text);
+    return peek();
+  };
+  for (const s of ['Stop, do not deploy the portal', 'Wait with everything', 'The new build crashes']) assert.equal(other(s), false, s);
+  assert.equal(other('The map should be blue'), true);
+  assert.equal(standsAfter(t, 'deploy', (x) => void x.says('[routed from All projects r1]\nLothsahn wrote: "Do not deploy"', LOTH, 'system')), false);
+});
+
+test('w11794: a newer card that asks the same ends the older yes until it is answered', (t) => {
+  assert.equal(standsAfter(t, 'deploy', (x) => void x.card()), false);
+  assert.equal(standsAfter(t, 'deploy', (x) => void x.answers(x.card(), 'Yes, deploy now')), true);
+});
+
+test('w11794: done in their own turn, one yes is spent also when the call was worded otherwise', (t) => {
+  const x = rig(t);
+  x.answers(x.card(GRANTS.job.card), GRANTS.job.yes);
+  x.o.cardSpent(x.id, { verb: 'job', text: 'Please remove the old caches of m3' });
+  assert.equal(x.peek(GRANTS.job.need), undefined);
+  const y = rig(t);
+  const when = { kind: 'pr_merged' as const, ref: 'Final-Factory/ffu#12' };
+  y.answers(y.card({ question: 'May I approve w5, the belt fix, once its pull request is merged?', options: [{ label: 'Yes', description: '', allows: 'approve w5 when pr_merged Final-Factory/ffu#12' }, { label: 'No', description: '' }] }), 'Yes');
+  const n: GateNeed = { ...need('approve', 'w5'), when, also: [when.ref] };
+  assert.ok(y.peek(n));
+  y.o.cardSpent(y.id, need('approve', 'w5'));
+  assert.equal(y.peek(n), undefined);
+});
+
+test('w11794: a project portal start allows only the memory cap on the card', () => {
+  const ask = shown('May I start the portal of legal?', 'cell_start legal 2G');
+  assert.match(ask.options[0]!.description, /project legal with a memory cap of 2G/);
+  assert.equal(cardCovers(ask, 'Yes', { ...need('cell_start', 'legal'), text: '2G' }), true);
+  for (const n of [need('cell_start', 'legal'), { ...need('cell_start', 'legal'), text: '8G' }]) assert.equal(cardCovers(ask, 'Yes', n), false);
+  assert.equal(cardCovers(shown('May I start the portal of legal?', 'cell_start legal'), 'Yes', { ...need('cell_start', 'legal'), text: '2G' }), false);
+});
+
+test('w11794: ordinary words after a click on a worker\'s card leave it recorded; another choice does not', async (t) => {
+  for (const [s, kept] of [['The map page is slow', true], ['Good morning', true], ['Also add a dark mode to the wiki', true], ['Wingman first', false]] as const) {
+    const x = ledger(t, needs(ago(60 * MIN)));
+    x.clicks(FIRST);
+    x.says(s);
+    await x.note();
+    assert.equal(!!x.w().needsYou!.answered, kept, s);
+  }
+});
+
+test('w11794: what resets, clears or gives rights is asked anew when the words beside it changed', () => {
+  const card = (question: string, about: string) => ({ question: 'Pick one', about, asks: [{ question, about: '', options: [{ label: 'The red one', description: '' }, { label: 'The blue one', description: '' }] }] }) as unknown as WorkNeedsYou;
+  for (const q of ['Which old map tiles should the worker clear first?', 'Which phone should be reset to factory state?', 'Who should get the admin role on the wiki?']) assert.equal(sameQuestion(card(q, 'Ben still uses them'), card(q, 'Nobody uses them')), false, q);
+});

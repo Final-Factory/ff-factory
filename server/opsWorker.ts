@@ -1765,12 +1765,13 @@ export class OpsWorker {
     // w7289: a read-only diagnosis job (diagnose) opens in any turn, a harness turn included: reading needs nobody's approval.
     const opening = fresh || diagnose || !jobOpen || (theirTurn && !followUp);
     if (opening && !theirTurn && !diagnose) throw new Error(`a new job for the orchestration worker needs a turn ${person.displayName} started with a message of their own, or their own words: ${need()}`);
+    // Told of when it is free, whether the answer came in this turn of theirs or an earlier one (a call no card covers marks nothing).
     if (opening && !fresh && jobOpen && (isMidTurn(h.info) || this.recovering)) {
-      if (covered) this.d.opsBusy?.(caller.id, job);
+      if (theirTurn) this.d.opsBusy?.(caller.id, job);
       throw new Error(`the orchestration worker is busy with your open job (${this.job!.what}), and a new job starts a fresh conversation, which would cut that turn off. Wait for its [ops worker] report, send follow_up: true to add to that job, ops_worker interrupt to end its turn, or fresh: true to cut it off and start over`);
     }
     if (this.job && this.job.by.userId.toLowerCase() !== person.userId.toLowerCase() && (isMidTurn(h.info) || this.recovering)) {
-      if (covered) this.d.opsBusy?.(caller.id, job);
+      if (theirTurn) this.d.opsBusy?.(caller.id, job);
       throw new Error(`the orchestration worker is busy with ${this.job.by.displayName}'s job (${this.job.what}); wait for its turn to end, or ask them`);
     }
     if (covered) this.d.reactionCovers?.(caller.id, job);
@@ -2207,23 +2208,26 @@ export class OpsWorker {
     // found in their own message in it.
     // w11544: a cell start takes no quote of an earlier turn: only this turn's own words, or their click on that start's proposal.
     const turn = o.noun === 'cell start' ? { thisTurn: true } : {};
-    const need: GateNeed = o.noun === 'cell start' ? { verb: 'cell_start', refs: [o.cell!.id] } : { verb: o.noun };
+    const need: GateNeed = o.noun === 'cell start' ? { verb: 'cell_start', refs: [o.cell!.id], ...(o.cell!.memoryMax ? { text: o.cell!.memoryMax } : {}) } : { verb: o.noun };
     const own = this.d.personTurn(caller.id, words, turn);
     // w11794: spent only once the worker can take it: an answer refused as busy still stands.
-    if (!own && !this.d.reactionCovers?.(caller.id, need, { peek: true })) throw new Error(`a ${o.noun === 'cell start' ? 'project portal start' : `portal ${o.noun}`} needs ${person.displayName}'s own words: ${this.d.personTurnNeed?.(caller.id, words, turn) ?? 'a turn they started with a message of their own, or their words quoted in words'}`);
+    const answer = own ? undefined : this.d.reactionCovers?.(caller.id, need, { peek: true });
+    if (!own && !answer) throw new Error(`a ${o.noun === 'cell start' ? 'project portal start' : `portal ${o.noun}`} needs ${person.displayName}'s own words: ${this.d.personTurnNeed?.(caller.id, words, turn) ?? 'a turn they started with a message of their own, or their words quoted in words'}`);
     const ids = this.workIdsOf(workIds);
+    const unseen = byCard(answer) ? ids.filter((id) => !new RegExp(`\\b${id}\\b`, 'i').test(answer)) : [];
+    if (unseen.length) throw new Error(`work_ids: the card ${person.displayName} answered does not name ${unseen.join(', ')}; send it without them`);
     const at = new Date(this.now());
     const h = this.handle();
     // A deploy or a restart is a new job too (w1133), so it never lands in a turn the worker is still in, anyone's.
     if (this.job && (isMidTurn(h.info) || this.recovering)) {
-      if (!own) this.d.opsBusy?.(caller.id, need);
+      this.d.opsBusy?.(caller.id, need);
       throw new Error(`the orchestration worker is busy with ${this.job.by.userId.toLowerCase() === person.userId.toLowerCase() ? 'your' : `${this.job.by.displayName}'s`} job (${this.job.what}); wait for its turn to end (an [ops worker] report), or ops_worker interrupt it, then ask again`);
     }
-    if (own) this.d.cardSpent?.(caller.id, need);
-    const answer = own ? undefined : this.d.reactionCovers?.(caller.id, need);
-    if (!own && !answer) throw new Error(`the answer that allowed this ${o.noun} no longer stands; ask ${person.displayName}`);
     const grant = { by: person.userId, name: person.displayName, at: at.toISOString(), expires: new Date(at.getTime() + o.ms).toISOString(), ...(o.cell ? { cell: o.cell.id, ...(o.cell.memoryMax ? { memoryMax: o.cell.memoryMax } : {}) } : {}) };
     fs.writeFileSync(path.join(path.dirname(this.d.file), o.file), `${JSON.stringify(grant)}\n`, { mode: 0o600 });
+    // Spent once the grant is written: a write that failed did nothing.
+    if (own) this.d.cardSpent?.(caller.id, need);
+    else this.d.reactionCovers?.(caller.id, need);
     return { person, ids, at, grant, h, callerSessionId: caller.id, ...(typeof answer === 'string' ? { answer } : {}) };
   }
 

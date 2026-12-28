@@ -11,7 +11,7 @@
 // server, so both and `node --test` load it.
 import { noteIndex, splitReply } from './replies.ts';
 import { MD_IMAGE } from './imagePaths.ts';
-import { allowsLine, parseAllows } from './cardGrant.ts';
+import { ALLOWS_LEAD, allowsLine, parseAllows } from './cardGrant.ts';
 
 /** The tool's name; the transcript shows it as `mcp__<server>__ask_person`. */
 export const ASK_TOOL = 'ask_person';
@@ -182,12 +182,20 @@ export function checkAsk(input: unknown): { ask: Ask; warnings: string[] } | { p
     const says = allows === undefined ? undefined : parseAllows(allows);
     if (says && 'problem' in says) return { problem: `option ${i + 1} ("${label}") ${says.problem}` };
     const lets = allowsLine(allows);
+    const shownText = lets ? `${description}${description ? ' ' : ''}${lets}` : description;
+    // The person must see FF Factory's line whole: a picture's markup before it or in it would swallow it.
+    if (lets && !splitMedia(shownText).text.endsWith(lets)) return { problem: `option ${i + 1} ("${label}"): what it allows would not show whole on the card; take the picture markup ("![") out of its description and its allows` };
     options.push({ label, description: lets ? `${description}${description ? ' ' : ''}${lets}` : description, ...(raw?.recommended === true ? { recommended: true } : {}), ...(allows ? { allows } : {}) });
+  }
+  const about = oneLine(o.about || o.what_changed, ABOUT_CHARS);
+  if (options.some((x) => x.allows)) {
+    const written = [question, about, ...options.flatMap((x) => [x.label, x.description.replace(allowsLine(x.allows), '')])].join('\n');
+    if (written.toLowerCase().includes(ALLOWS_LEAD.toLowerCase())) return { problem: `only FF Factory writes "${ALLOWS_LEAD} ..." on a card; leave it out, and say what an answer does in allows` };
+    if (/[^\P{Cf}\u200D]/u.test(written)) return { problem: 'the card has invisible characters in it; write it again without them' };
   }
   const picks = options.filter((x) => x.recommended);
   if (picks.length > 1) return { problem: 'mark ONE option recommended: the one you most prefer' };
   if (picks.length === 1) options.unshift(...options.splice(options.indexOf(picks[0]), 1));
-  const about = oneLine(o.about || o.what_changed, ABOUT_CHARS);
   return { ask: { question, ...(about ? { about } : {}), options }, warnings };
 }
 
