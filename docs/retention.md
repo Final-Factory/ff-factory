@@ -81,7 +81,8 @@ portal knows counts from the day that was first seen.
 
 **Several places, one file.** An attachment's stored file goes only when every record of it may. A file with another name on the same disk
 (a hard link) frees nothing until its last name goes, and is counted so. The copies the main and the Final Factory portal both have are
-separate files, not hard links (a second copy each): each portal judges its own, and each frees its own space.
+separate files, not hard links (a second copy each): each portal judges its own, and each frees its own space
+("Files both portals have" below).
 
 **The two halves of a split portal.** Requests, chats and files moved on 2026-12-25, so a file in one may belong to a request in the other.
 The main portal sends the other what it uses, and gets the same back, every hour (`POST /internal/large-files`, with the cell's secret). No
@@ -93,6 +94,30 @@ date of each of its files. Where it still has the same file (same place and path
 date counts instead. A file the main portal no longer has, one changed after the split and an attachment sent on, added again or copied more than once
 since keep the later date. Uses count as for any
 other file. The list says how much counts from which date. The main portal's own files kept their dates.
+
+## Files both portals have
+
+The main portal also lists which of its files it could remove early because Final Factory's portal has the same one (`copies` in its
+`list.json`, and the log line "large files: copies the other portal keeps too"). **It is a list only: no batch reads it, and no setting
+turns it into a deletion.** Final Factory's portal never makes this list, so the two can never each count on the other's copy.
+
+A file is on it only when all of this holds:
+
+- Final Factory's portal has a file in the same place with the same content. Both sides read the whole file and compare its SHA-256; name,
+  size and an attachment's recorded hash do not count. For an attachment every record of it must match.
+- That portal says it keeps its file, by its own rule and without looking at any copy elsewhere: it is in use there, or was within the
+  last 30 days. A file kept only because its use is not known, or one that comes due, does not count.
+- The main portal does not use the file itself, now or in the last 30 days. A request or worker of Final Factory's that the main portal
+  also still knows is not a use of the main portal's own.
+- Its owner is known, and it has one name on the disk.
+- The other portal's word is less than 26 hours old, and both portals could read all their sources.
+
+The line says how much could go, how much of that is in use in Final Factory's portal only, and how much stays for each reason.
+What the main portal's own 30-day rule would take now is left out, so the two numbers add up.
+
+Before anything may delete by this list: an old link to the main portal's copy must lead to the other one (`server/h4Forward.ts`), a
+file removed this way must not leave the "removed" words, which would stop that link, and Final Factory's portal must keep the date the
+main portal's copy gave it (without it the file counts from the move again: kept longer, never shorter).
 
 ## What it writes
 
