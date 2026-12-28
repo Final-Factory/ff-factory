@@ -100,6 +100,9 @@ import { cliTranscriptPath } from './cliTranscript.ts';
 /** w6998: how long after a computer's hello its pending move rescues run (its daemon settles first), and how often one is tried. */
 const RESCUE_AFTER_HELLO_MS = 20_000;
 const RESCUE_TRIES = 5;
+/** w11745: how long a worker that began after its stop has to end by itself before settleStray looks at it, and how often it looks. */
+export const STRAY_SETTLE_MS = { value: 10_000 };
+const STRAY_TRIES = 60;
 /** w6998, the w7016 review M3: how long a move waits for a "warn" rescue, which only reads (an "on" one has its five minutes). */
 const RESCUE_WARN_MS = 60_000;
 /** w6998, the w7016 review L5: a rescue still pending after this long is given up (its checkouts have long moved on). */
@@ -148,9 +151,9 @@ import { MachinePauses, PAUSE_TICK_MS, pauseHold, pauseHolds, type HandBack } fr
 import { drainOf, newDrain, heldOver, scopeOf, drainHold, drainHolds, drainWouldHold, EXCEPT_MAX, exceptProblem, holdReadback, isWorkerId, type HeldWorker, sameExcept } from './machineDrain.ts';
 import { runnerHoldText } from '../shared/runnerHold.ts';
 import { PAUSED_STATE } from '../shared/availability.ts';
-import { movedAwayMode, movedAwayVerdict, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
+import { movedAwayMode, movedAwayVerdict, startedHeir, type HeirFacts, type MovedAwayFacts } from './movedAwayEnforce.ts';
 import { moveRescueMode, pendingRescueText, rescueFoundWork, rescueText } from './moveRescue.ts';
-import { MOVE_AFTER_MS, MoveGuard, NONE_MARK, ROOM_WAIT, briefOf, holdMoves, homeWait, moveDecision, movedPrompt, stayLine, warmWait, type MoveFacts } from './resumeMove.ts';
+import { MOVE_AFTER_MS, MoveGuard, NONE_MARK, ROOM_WAIT, URGENT_MOVE_AGAIN_MS, briefOf, holdMoves, homeWait, moveDecision, movedPrompt, stayLine, warmWait, type MoveFacts } from './resumeMove.ts';
 import { playHolds, playLine } from '../shared/personPlay.ts';
 import { sandboxUseText, unitySlotsLine } from '../shared/fleet.ts';
 import { resumeWhereLine, stopWhereLine, type BeforeSend } from './resumeWhere.ts';
@@ -1186,6 +1189,7 @@ export class Agents {
     });
     sessions.pauseHeld = (s, text) => this.pauses.heldResume(s.info, text);
     sessions.roomMove = (s, q, hold, now) => this.roomMove(s, q, hold, now);
+    sessions.takenOff = (s, q, queued) => this.takenOff(s, q, queued);
     sessions.deployMove = (s, q, now) => this.deployMove(s, q, now);
     // w2043: a pilot worker whose pull request merged goes on in a fresh session at its next message (server/freshAfterMerge.ts).
     sessions.freshStart = (s, m) => this.freshStart(s, m);
@@ -1493,6 +1497,7 @@ export class Agents {
       this.moveGuard.startedOn(id);
       if (this.placeAgain.startTaken(id)) setImmediate(() => sessions.drainSliced());
     };
+    machines.strayBegan = (sid) => this.strayBegan(sid);
     // w5950: config movedAwayWorkers "on": moved-away workers stopped or not resumed, when a started new worker holds their work.
     machines.enforceMovedAway = (id, sids, how) => this.enforceMovedAway(id, sids, how);
     // w2884: a worker whose agent host died mid-turn, resumed by Machines: said on its requests' logs.
@@ -1589,6 +1594,11 @@ export class Agents {
       ffuSlots: (id) => machines.statsOf(id)?.ffuSlots,
       heavyYesChanged: (id) => machines.pushBenchPrioritiesTo(id),
       machineOfflineLong: (id) => this.longAwayOf(id)?.away.kind === 'offline',
+      startOnWay: (sid) => {
+        const h = sessions.sessions.get(sid);
+        return !!h && !h.live && machines.isStarting(h);
+      },
+      takeBack: (sid, w) => this.takeBackFor(sid, w),
       machineAway: (id) => this.longAwayOf(id)?.away.kind,
       machinePaused: (id) => {
         const p = store.machines.get(id.toLowerCase())?.pause;
@@ -7327,6 +7337,10 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       return true;
     }
     if (now - (Date.parse(q.at) || now) < MOVE_AFTER_MS || info.pendingPermissions.length || isMidTurn(info)) return undefined;
+    // w11745: its start is on its way to its computer: it begins there and keeps its request, or is refused and moves then. Its
+    // status says "stopped" until its daemon answers, so a second message waiting for room moved the request off a worker
+    // that then started all the same.
+    if (this.machines.isStarting(h)) return undefined;
     // w5260: an urgent or frantic resume never sits Queued for its own computer (w5186 waited 11:46Z-11:57Z on 2026-11-23 for
     // beast while normal work held every sandbox there): a sandbox there held by idle lower work is freed for it (the next
     // release pass, run soon; it keeps its warm conversation), else it moves at once to a computer with room (moveDecision),
@@ -7359,7 +7373,8 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // undoes the first (w5869 went biscuit → beast → biscuit → lothdesktop on 2026-11-25).
     // A worker that ran a turn keeps its conversation: it waits a while for a seat on its own computer first. Both come after
     // the w2079 hand-over, so an old worker whose requests went elsewhere never holds a message for them.
-    const lately = !urgent ? this.moveGuard.movedLately(reqs.map((w) => w.id), now) ?? warmWait(info.turns, hold, this.moveGuard.waitingSince(info.id, info.turns ?? 0, Date.parse(q.at) || now), now) : undefined;
+    // w11745: urgent work waits less, but it waits: a computer that refuses its new worker sends it on no sooner.
+    const lately = urgent ? this.moveGuard.movedLately(reqs.map((w) => w.id), now, URGENT_MOVE_AGAIN_MS) : this.moveGuard.movedLately(reqs.map((w) => w.id), now) ?? warmWait(info.turns, hold, this.moveGuard.waitingSince(info.id, info.turns ?? 0, Date.parse(q.at) || now), now);
     if (lately) {
       if (this.roomKept.get(info.id) !== lately) console.log(`room move: worker ${info.id} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => w.id).join(', ')}) waits: ${lately}`);
       this.roomKept.set(info.id, lately);
@@ -7393,6 +7408,167 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     console.log(`room move: worker ${info.id} on ${info.machineId}/${info.machineSandbox} (${reqs.map((w) => w.id).join(', ')}) moves to ${d.move.to} ${waited} s after its message was queued: ${hold}; ${d.move.why}`);
     this.unmemoized(() => void this.track(this.moveForRoom(info, reqs, d.move.to, d.move.why, hold, entry, q).finally(() => this.roomMoving.delete(info.id))));
     return true;
+  }
+
+  /**
+   * w11745 (SessionManager.takenOff): a message about to go to worker `h` while its requests move away goes with the move, held
+   * or not: sent now it would start the worker the move is taking them from. And one `queued` for a worker that never ran, with
+   * every request moved off it, goes to the workers that have them (leaveToOwners), so a slot coming free starts no second one.
+   */
+  private takenOff(h: SessionHandle, q: QueuedSend, queued: boolean): (() => void) | undefined {
+    const info = h.info;
+    if (info.kind !== 'worker') return undefined;
+    const moving = this.roomMoving.get(info.id);
+    if (moving) return () => this.absorbMoved(moving, q);
+    if (!queued || !neverRan(info) || h.live || isMidTurn(info)) return undefined;
+    // By the ledger's own record of the move, whatever its title names. One with an open request, or none ever moved, goes on.
+    const gone = (this.movedOffNow().get(info.id) ?? []).filter((w) => isOpen(w) && offSince(w, info.id));
+    if (!gone.length || [...this.store.work.values()].some((w) => isOpen(w) && onRequest(w, info.id))) return undefined;
+    return () => this.leaveToOwners(info, [], gone, 'it never began, and they moved off it', true, q);
+  }
+
+  /** The open requests moved off each worker, read once per change of the ledger: a drain asks for every message it holds. */
+  private movedOffNow(): Map<string, WorkItem[]> {
+    if (this.movedOffIndex?.rev !== this.store.workRev) {
+      const of = new Map<string, WorkItem[]>();
+      for (const w of this.store.work.values()) {
+        if (!w.movedOff || !isOpen(w)) continue;
+        for (const id of Object.keys(w.movedOff)) of.set(id, [...(of.get(id) ?? []), w]);
+      }
+      this.movedOffIndex = { rev: this.store.workRev, of };
+    }
+    return this.movedOffIndex.of;
+  }
+  private movedOffIndex?: { rev: number; of: Map<string, WorkItem[]> };
+
+  /**
+   * w11745: stops worker `h`, whose start is on its way to its computer, before its work moves to `to`, and waits for its
+   * daemon's answer (up to 10 s): caught before it began (then its undelivered messages go with the move), or begun and
+   * stopped (then the move saves its sandbox as any other's). A daemon that answers neither may start it later: strayBegan.
+   */
+  private async stopStarting(h: SessionHandle, to: string, hold: string, entry: { texts: string[]; sends?: QueuedSend[] }) {
+    const { info } = h;
+    const sends = this.machines.startSends(h);
+    this.store.append(info.id, { kind: 'system', text: `Stopped by FF Factory while its start was on its way: its work moves to ${to}, since ${hold} (w11745).` });
+    h.stop(true);
+    let began = false;
+    for (let n = 0; n < 40 && this.machines.isOnline(info.machineId!) && (h.live || this.machines.isStarting(h)); n++) {
+      began ||= h.live || isMidTurn(info);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (began) return;
+    const qs = sends.map(({ again: _a, queued: _q, at, ...m }): QueuedSend => ({ ...m, at: new Date(at).toISOString(), why: hold }));
+    // One send per text, or none (the entry's own rule): an entry without them takes none of these either.
+    if ((entry.sends?.length ?? 0) === entry.texts.length) entry.sends = [...qs, ...(entry.sends ?? [])];
+    entry.texts.unshift(...qs.map(movedText));
+  }
+
+  /** w11745: workers that began after they were stopped on purpose, looked at once their stop has had time to end them. */
+  private readonly strays = new Set<string>();
+
+  /** Machines.strayBegan (w11745): `sid` began a turn although it was stopped on purpose and sent nothing since. */
+  private strayBegan(sid: string, tries = 0) {
+    if (this.strays.has(sid) || this.closed) return;
+    this.strays.add(sid);
+    setTimeout(() => {
+      this.strays.delete(sid);
+      if (!this.closed) this.settleStray(sid, tries);
+    }, STRAY_SETTLE_MS.value).unref();
+  }
+
+  /**
+   * w11745: the start that was on its way when `sid` was taken off its requests ran after all (a daemon from before it could
+   * cancel one, or a race). Exactly one worker keeps the job: this one while the new one has not begun (takeBack), else the new
+   * one, and this one is stopped with its work saved to a side branch (retireMovedAway). While the new one's own start is on
+   * its way neither is known, so it is looked at again.
+   */
+  private settleStray(sid: string, tries: number) {
+    const h = this.sessions.sessions.get(sid);
+    const info = h?.info;
+    if (!h || !info?.machineId || !info.stoppedOnPurpose || !isMidTurn(info)) return;
+    if (this.retiring.has(sid)) return;
+    const r = this.roomMoving.has(sid) || this.timedMoving.has(sid) ? 'starting' : this.takeBack(info, `it began on ${info.machineId} as its request moved, and the new worker had not`);
+    if (r === 'back') return;
+    if (r === 'starting' && tries < STRAY_TRIES) return this.strayBegan(sid, tries + 1);
+    if (r === 'none' || r === 'starting') {
+      // On its own request still, or taken off by a person's choice: the stop that was asked for is asked again. Its sandbox's
+      // work is saved as any stopped worker's (releaseDue).
+      console.log(`stray start (w11745): worker ${sid} on ${info.machineId} began after it was stopped: stopped again`);
+      h.stop(true);
+      return;
+    }
+    console.log(`stray start (w11745): worker ${sid} on ${info.machineId} began after its requests moved to ${[...r.values()].join(', ')}, which began too: stopped, its work saved`);
+    const moved = [...r.keys()].map((id) => this.store.work.get(id)).filter((w): w is WorkItem => !!w);
+    this.retiring.set(sid, [...new Set(r.values())]);
+    void this.track(this.retireMovedAway(info, info.machineId, 'live', moved, r).finally(() => this.retiring.delete(sid)));
+  }
+
+  /**
+   * w11745: gives the requests a move took off worker `info` back to it, when none of their new workers has begun: each is taken
+   * off, stopped, and the messages that waited for it go to `info`. 'back' then; 'starting' while a new worker's start is under
+   * way; the workers that began, by request, when one has; 'none' when no move of FF Factory's took an open request off it.
+   */
+  private takeBack(info: SessionInfo, why: string): 'back' | 'starting' | 'none' | Map<string, string> {
+    if (!info.movedAway) return 'none';
+    const { facts, moved } = this.movedAwayFacts(info);
+    if (!moved.length) return 'none';
+    const began = new Map<string, string>();
+    for (const r of facts.moved) {
+      // One that ended in an error after a turn began too: its sandbox may hold work, so it keeps the request.
+      const x = r.heirs.find((h) => startedHeir(h) || h.turns > 0);
+      if (x) began.set(r.id, x.id);
+    }
+    if (began.size) return began;
+    const heirs = new Map(facts.moved.map((r) => [r.id, r.heirs.map((x) => x.id)]));
+    const onWay = (id: string) => {
+      const x = this.sessions.sessions.get(id);
+      return this.roomMoving.has(id) || (!!x && this.machines.isStarting(x));
+    };
+    if (facts.moving || moved.some((w) => !!this.startUnderWay(w.id) || heirs.get(w.id)!.some(onWay))) return 'starting';
+    const old = [...new Set([...heirs.values()].flat())];
+    for (const w of moved) for (const id of heirs.get(w.id)!) this.orchestrators.moveOff(w, id, `given back to worker ${info.id}: ${why} (w11745)`);
+    const back = moved.filter((w) => this.orchestrators.moveUndone(w, info, { status: 'active' }, why));
+    delete info.movedAway;
+    delete info.stoppedOnPurpose;
+    delete info.releaseDue;
+    const inIt = (x: SessionInfo) => x.id !== info.id && x.machineId === info.machineId && x.machineSandbox === info.machineSandbox && !x.placeReleased && occupies(x, !!this.sessions.sessions.get(x.id)?.live);
+    if (info.placeReleased && ![...this.store.sessions.values()].some(inIt)) delete info.placeReleased;
+    this.store.putSession(info);
+    const ids = back.map((w) => w.id).join(', ');
+    this.store.append(info.id, { kind: 'system', text: `It is the worker of ${ids} again: ${why} (w11745).` });
+    console.log(`stray start (w11745): ${ids} given back to worker ${info.id} on ${info.machineId}${old.length ? `, taken off ${old.join(', ')}` : ''}: ${why}`);
+    for (const id of old) {
+      const x = this.store.sessions.get(id);
+      // One with another request in hand keeps its messages and goes on with that.
+      if (!x || this.orchestrators.handsOf(id).length) continue;
+      const waiting = this.sessions.takeQueued(id);
+      this.waker.cancel(id);
+      this.sessions.sessions.get(id)?.stop(true);
+      this.store.append(id, { kind: 'system', text: `It never began: ${ids} is with worker ${info.id} again, and so are the messages that waited here (w11745).` });
+      for (const q of waiting) {
+        const text = `[given back, w11745] ${ids} was moving to worker ${id} on ${x.machineId}, which never began, so you are its worker and go on here. This waited for that worker; what it says of moving to ${x.machineId} is void.\n\n${movedText(q)}`;
+        try {
+          this.sessions.send(info.id, text, q.from, q.images, { hold: true, ...(q.requestedBy ? { requestedBy: q.requestedBy } : {}) });
+        } catch (e) {
+          console.warn(`stray start (w11745): a message for worker ${id} could not go to worker ${info.id}: ${(e as Error).message}`);
+          this.sessions.putBack({ ...q, id: info.id, text }, 'it could not go yet');
+        }
+      }
+    }
+    return 'back';
+  }
+
+  /** w11745 (Orchestrators.workerRequest): worker `sid` calls blocked_on, hand_up_requests and the like on `w`, which moved off it. */
+  private takeBackFor(sid: string, w: WorkItem): 'back' | { no: string } | undefined {
+    const info = this.store.sessions.get(sid);
+    if (!info?.movedAway || !info.machineId) return undefined;
+    const r = this.takeBack(info, `it does the work on ${info.machineId}, and the new worker had not begun`);
+    if (r === 'back') return w.sessionIds.includes(sid) ? 'back' : undefined;
+    if (r === 'none') return undefined;
+    if (r === 'starting') return { no: `it moved to ${info.movedAway.to}, whose worker is starting now. Push your work, then call this again in a minute: you have it back if that worker does not begin` };
+    const at = r.get(w.id) ?? [...r.values()][0]!;
+    this.orchestrators.noteMove(w.id, `its old worker ${sid} on ${info.machineId} still worked on it after it moved to worker ${at}; it was told to push its work to a branch of its own and end (w11745)`);
+    return { no: `it moved to ${this.orchestrators.workerLine(at)}, which has begun, so that worker finishes it. Commit and push what you have to a branch of your own, name that branch and any pull request in your report, and end your turn` };
   }
 
   /**
@@ -8197,7 +8373,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       this.store.append(info.id, { kind: 'system', text: `Stopped by FF Factory: its work moves to ${to}, since ${hold} (w2046).` });
       h.stop(true);
       for (let n = 0; n < 40 && this.sessions.sessions.get(info.id)?.live; n++) await new Promise((r) => setTimeout(r, 250));
-    }
+    } else if (h && this.machines.isStarting(h)) await this.stopStarting(h, to, hold, entry);
     const view = await this.liveHub?.endFor(info.id);
     const released = info.placeReleased;
     const branch = released?.branch ?? this.branchNow(info);
