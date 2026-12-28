@@ -1,0 +1,1 @@
+- **Usage history keeps its days again (w11756):** a computer resends its last 6 hours of usage samples each time it reconnects, and the portal stored them again. The repeats filled the 4 MB file and pushed real history out: LothLaptop's went back about one day instead of up to two weeks. A sample already stored is now skipped, and one the portal missed is still added.
