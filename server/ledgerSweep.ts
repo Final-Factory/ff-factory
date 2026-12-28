@@ -69,10 +69,7 @@ import { holdsItsPlace } from '../shared/agentState.ts';
 import { appVersion } from './version.ts';
 import { baseCloneNone } from './baseClone.ts';
 import { repoSlug } from './ciReadHealth.ts';
-import { HUB_PROJECT } from './auth.ts';
-import { isPortalOnlyHub } from './config.ts';
-import { inNumbers, numberOfId } from './requestNumbers.ts';
-import { isPortalRepo } from '../shared/portalWork.ts';
+import { otherLedgers } from './otherLedger.ts';
 
 const prKey = (p: { repo: string; number: number }) => `${p.repo.toLowerCase()}#${p.number}`;
 
@@ -591,23 +588,13 @@ export class LedgerSweep {
    * main portal yet (they come soon after it starts) and has such a PR, so the PR step waits for a later pass.
    */
   private async otherLedgers(w: WorkItem, links: readonly (WorkPr | LinkedPr)[], opened: readonly OpenedPr[]): Promise<Set<string> | 'unknown'> {
-    const { cfg, store } = this.d;
-    const cell = !!cfg.cellMode;
-    const none = new Set<string>();
-    // One portal with one ledger: no number is used twice.
-    if (!cell && !isPortalOnlyHub(cfg)) return none;
-    const named = links.filter((p) => (p.via === 'line' || p.via === 'title') && isPortalRepo(p.repo) === cell);
-    if (!named.length) return none;
-    const rule = store.numberRule;
-    const own = rule && 'own' in rule ? rule.own : undefined;
-    if (cell && !own) return 'unknown';
-    const n = numberOfId(w.id);
-    // Final Factory's portal and the main one know which numbers both used; any other project counted from w1 before it had its own.
-    const shared = store.usedTwice?.(w.id) || (own && cfg.cellMode?.project !== HUB_PROJECT && (n === undefined || !inNumbers(own, n)));
-    if (!shared) return none;
+    const named = links.filter((p) => p.via === 'line' || p.via === 'title').map((p) => ({ key: prKey(p), other: otherLedgers(this.d, p.repo, w.id) }));
+    if (named.some((p) => p.other === 'unknown')) return 'unknown';
+    const others = named.filter((p) => p.other).map((p) => p.key);
+    if (!others.length) return new Set();
     // A worker the request was moved off opened its PRs for it too.
     const mine = new Set([...opened, ...(await this.openedBy(w, this.movedOffWorkers(w)))].map(prKey));
-    return new Set(named.map(prKey).filter((k) => !mine.has(k)));
+    return new Set(others.filter((k) => !mine.has(k)));
   }
 
   /** Link PRs, note what changed, close or leave open. True when the request was closed (it needs nothing more). */
