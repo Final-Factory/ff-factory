@@ -697,12 +697,11 @@ test('w7025: on Linux the daemon speaks to the root unit over its socket: the al
   // the unit restarted (an update): tried again in a minute
   u.conns.at(-1)!.destroy();
   await flush();
-  assert.ok(lines.includes(`read log: off for now, ${LINUX_READ_LOG_UNIT} closed its socket; tried again in a minute (warn only: nothing is refused either way)`), lines.join('\n'));
   // w7106 L1: and loudly, since the helper never hands its socket to another client
-  assert.ok(lines.includes(`read log: WARNING: ${LINUX_READ_LOG_UNIT} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${LINUX_READ_LOG_UNIT} says why)`), lines.join('\n'));
+  assert.ok(lines.includes(`WARNING: read log: off for now, ${LINUX_READ_LOG_UNIT} closed its socket while it ran (the unit stopped or restarted; journalctl -u ${LINUX_READ_LOG_UNIT} says why); tried again in a minute (warn only: nothing is refused either way)`), lines.join('\n'));
 });
 
-test('w7025: no unit, an untrusted socket folder, a refusal or another protocol: the read log is off for an hour and says why; there is no own child', { skip: process.platform === 'win32' }, async (t) => {
+test('w7025: no unit, an untrusted socket folder, a refusal or another protocol: the read log warns why and tries again in a minute; there is no own child', { skip: process.platform === 'win32' }, async (t) => {
   const appDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readlog-'));
   t.after(() => fs.rmSync(appDir, { recursive: true, force: true }));
   const run = async (o: { socket: string; socketProblem?: () => string | undefined }) => {
@@ -714,15 +713,15 @@ test('w7025: no unit, an untrusted socket folder, a refusal or another protocol:
     r.stop();
     return lines.join('\n');
   };
-  assert.match(await run({ socket: path.join(appDir, 'none.sock') }), /ffw-readlog\.service is not serving \(ENOENT\).*tried again in an hour/);
+  assert.match(await run({ socket: path.join(appDir, 'none.sock') }), /ffw-readlog\.service is not serving \(ENOENT\).*tried again in a minute/);
   assert.match(await run({ socket: '/x', socketProblem: () => '/run/ffw-readlog is not root\'s (uid 1000)' }), /not serving \(\/run\/ffw-readlog is not root's \(uid 1000\)\)/);
   const refused = await fakeUnit(t, { event: 'refused' });
-  assert.match(await run({ socket: refused.sock }), /refused this daemon.*tried again in an hour/);
+  assert.match(await run({ socket: refused.sock }), /^WARNING: .*refused this daemon.*tried again in a minute/);
   // w7106 L1: another client of the daemon's unit holds it: asked again in a minute, with a warning
   const busy = await fakeUnit(t, { event: 'refused', why: 'busy' });
-  assert.match(await run({ socket: busy.sock }), /is serving another client of this account \(WARNING: .*tried again in a minute/);
+  assert.match(await run({ socket: busy.sock }), /^WARNING: .*is serving another client of this account \(if this repeats.*tried again in a minute/);
   const other = await fakeUnit(t, { event: 'hello', protocol: 99 });
-  assert.match(await run({ socket: other.sock }), /speaks protocol 99, this daemon 1/);
+  assert.match(await run({ socket: other.sock }), /^WARNING: .*speaks protocol 99, this daemon 1.*tried again in a minute/);
 });
 
 test('w7025: linuxReadLog.py\'s pid rules, peer check and record parser, against made-up tables (no root needed)', { skip: process.platform === 'win32' }, () => {
