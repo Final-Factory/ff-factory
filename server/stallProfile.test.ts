@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Session } from 'node:inspector';
-import { blockPath, LoopTally, PROFILE_LONG_STALL_MS, SAMPLE_GAP_MS, StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
+import { blockPath, LoopTally, PROFILE_LONG_STALL_MS, SAMPLE_GAP_MS, stallProfileAllowed, StallProfiler, summarizeProfile, type CpuProfile } from './stallProfile.ts';
 
 function busyLoopForStallTest(ms: number) {
   const end = Date.now() + ms;
@@ -119,7 +119,7 @@ test('w6416: windows overlap, so a roll starts the next profile warm, and each w
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stall-w6416-'));
   const lines: string[] = [];
   let block: [number, number] = [0, 0];
-  const p = new StallProfiler({ dataDir: dir, worstLagSince: () => block[1], blocksSince: () => [block], log: (l) => lines.push(l) }).start();
+  const p = new StallProfiler({ dataDir: dir, worstLagSince: () => block[1], blocksSince: () => [block], log: (l) => lines.push(l), platform: 'linux' }).start();
   try {
     assert.equal(p.overlap, true, 'this Node gives console profiles back to the session');
     const t0 = Date.now();
@@ -176,7 +176,7 @@ test('w9235: the loop tally gives each busy sample to our nearest function and s
 test('w9235: the profiler hands over a window without a stall', async () => {
   const t = new LoopTally();
   const lines: string[] = [];
-  const s = new StallProfiler({ dataDir: '/nonexistent', worstLagSince: () => 0, log: (l) => lines.push(l), onWindow: (p) => t.add(p) }).start();
+  const s = new StallProfiler({ dataDir: '/nonexistent', worstLagSince: () => 0, log: (l) => lines.push(l), onWindow: (p) => t.add(p), platform: 'linux' }).start();
   try {
     busyLoopForStallTest(300);
     s.roll();
@@ -267,5 +267,21 @@ test('w11383: a stall profile of 10 s or more is kept apart from the last-6 rota
     assert.equal(normalFiles.length, 6, `normal stalls still cap at 6: ${JSON.stringify(files)}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('w11799: on a Mac the profiler never samples: its signals make macOS lose the lock every starting thread takes', () => {
+  assert.equal(stallProfileAllowed('darwin', undefined), false);
+  assert.equal(stallProfileAllowed('darwin', 'on'), true, 'only when asked for by name');
+  assert.equal(stallProfileAllowed('linux', undefined), true);
+  assert.equal(stallProfileAllowed('win32', undefined), true);
+  const lines: string[] = [];
+  const p = new StallProfiler({ dataDir: '.', worstLagSince: () => 0, log: (l) => lines.push(l), platform: 'darwin' }).start();
+  try {
+    assert.equal((p as unknown as { session?: unknown }).session, undefined, 'no profiler session was opened');
+    assert.deepEqual(lines.map((l) => l.split(',')[0]), ['stall profile: off on macOS']);
+    p.roll(); // nothing to end
+  } finally {
+    p.stop();
   }
 });

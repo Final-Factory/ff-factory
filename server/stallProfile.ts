@@ -10,6 +10,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Session } from 'node:inspector';
 
+/**
+ * w11799: whether the profiler may run on `platform`. Never on a Mac unless FF_STALL_PROFILE=on asks for it. V8 takes each sample
+ * by sending the main thread SIGPROF, and macOS loses a pthread_rwlock whose waiter gets a signal: "pthread_rwlock_t is broken on
+ * MacOS when signals are being sent to the process" (V8's src/base/platform/mutex.h, crbug.com/v8/11399, which moved V8's own locks
+ * off it). Node still keeps its built-in modules' code behind one (node_builtins.cc, code_cache_->mutex), taken by every thread that
+ * starts and every built-in module first used. So a daemon that starts threads while it is sampled can stop for good, every thread
+ * waiting for a lock nobody holds. Off macOS the lock is sound.
+ */
+export function stallProfileAllowed(platform: NodeJS.Platform = process.platform, set = process.env.FF_STALL_PROFILE): boolean {
+  return platform !== 'darwin' || set === 'on';
+}
+
 /** A profile window. */
 export const PROFILE_WINDOW_MS = 60_000;
 /** A window whose worst lag is at least this keeps its profile: the loop watch's line, the 1 s target (w2044). */
@@ -283,6 +295,8 @@ export class StallProfiler {
   private readonly stallMs: number;
   /** Whose functions the lines name: "the portal's" (default) or "the daemon's" (w6077). */
   private readonly whose: string;
+  /** The OS it runs on (w11799: stallProfileAllowed); tests name another. */
+  private readonly platform: NodeJS.Platform;
   /** Every window's profile, stall or none (w9235: LoopTally). */
   private readonly onWindow?: (p: CpuProfile) => void;
   /** Slow spans noted in this window (noteSpan): what, when it ended (epoch ms) and how long. */
@@ -295,17 +309,22 @@ export class StallProfiler {
   /** w6416: the last roll's cost in ms and its profile's size, for tests and the roll line. */
   lastRoll?: { startMs: number; endMs: number; summaryMs: number; totalMs: number; nodes: number; samples: number };
 
-  constructor(o: { dataDir: string; worstLagSince: (since: number) => number; blocksSince?: (since: number) => [number, number][]; log?: (line: string) => void; stallMs?: number; whose?: string; onWindow?: (p: CpuProfile) => void }) {
+  constructor(o: { dataDir: string; worstLagSince: (since: number) => number; blocksSince?: (since: number) => [number, number][]; log?: (line: string) => void; stallMs?: number; whose?: string; platform?: NodeJS.Platform; onWindow?: (p: CpuProfile) => void }) {
     this.dir = path.join(o.dataDir, 'profiles');
     this.worstLagSince = o.worstLagSince;
     this.blocksSince = o.blocksSince ?? (() => []);
     this.log = o.log ?? ((l) => console.warn(l));
     this.stallMs = o.stallMs ?? PROFILE_STALL_MS;
     this.whose = o.whose ?? "the portal's";
+    this.platform = o.platform ?? process.platform;
     this.onWindow = o.onWindow;
   }
 
   start() {
+    if (!stallProfileAllowed(this.platform)) {
+      this.log("stall profile: off on macOS, where sampling can stop the process for good (w11799); FF_STALL_PROFILE=on runs it anyway");
+      return this;
+    }
     try {
       this.session = new Session();
       this.session.connect();

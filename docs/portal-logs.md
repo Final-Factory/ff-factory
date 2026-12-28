@@ -291,6 +291,8 @@ is back, the same worker session's calls work again with nothing restarted. Read
    V8 rebuild its code map by walking the whole heap (1.1-1.7 s on the portal, once a minute, which the loop watch then
    called a stall the profiler named itself by). A roll of 250 ms or more says where its time went: `stall profile: the
    window's roll took … ms (next start … ms, end … ms, summaries … ms; N nodes, M samples)`.
+   On a Mac there are none (w11799): its log says `stall profile: off on macOS` at the start, since the samples' signals can
+   stop a daemon there for good. The `event loop: blocked` lines and the freeze watch still run.
 3. `regex: "review:|attachments:"` after that: a worker's publish landing (`publishes N file(s) … from <machine>`) is
    the proof that machine's path works again.
 
