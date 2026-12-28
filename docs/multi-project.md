@@ -1085,6 +1085,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     there and cannot be read is no longer replaced by a new one, which shut every running agent out for good: that project's agents
     get no token until the daemon starts again and can read it, and the others' go on. A project that moves inside brings its key file
     and its `rpc.json` with it, so its running agents' tokens stay good.
+  - **What is the whole process's** (w11567, `startDaemon`, `runDaemon` and `watchProcess` in `machine/daemon.ts`): `startDaemon` starts one
+    project's daemon and sets only what is that project's. The signals, the kept-running handlers and the parent's stdin are
+    `runDaemon`'s; the priority, the loop and freeze watches, the stall profiles, the supervisor's marks and the boot anchor are the
+    main daemon's. A project whose record has `inside` (`server/projectRun.ts`) starts none of those, names itself in each log line,
+    and where a daemon would end its process it calls `inside.end` with the exit code. Nothing sets `inside` yet.
   - **What a module remembers for a project** (w11567, `perProject` in `server/projectRun.ts`): the pinned `gh` of the evidence gate, the
     rule for a portal's redirects, the files that keep GitHub's and a comparison's answers, the mark on the daemon's git and the
     install flags its hello carries are kept per project. A project that has set none has none: it never gets another's. The threads

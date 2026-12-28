@@ -26,6 +26,8 @@ export interface ProjectRun {
   env?: NodeJS.ProcessEnv;
   /** The names its daemon.json gives in "env": its agent hosts get those whatever the list says (hostEnvList.ts). */
   envNames?: readonly string[];
+  /** Set where its daemon runs inside the main one's process: how it ends, for it may never end the process. */
+  inside?: { end: (code: number) => void };
 }
 
 const own: ProjectRun = {};
