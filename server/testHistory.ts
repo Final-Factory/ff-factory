@@ -164,9 +164,10 @@ export function pathKind(p: string): PathKind {
 /**
  * The label a failure earns from the files that changed between it and the next run where the test passed. No change: the
  * same code passed, so the failure was the run's (flaky, environment, timing). Only the tests (and files outside the game):
- * the test was what got fixed. Only game code: the test caught a real problem in it. Both: nobody can say which.
+ * the test was what got fixed. Only game code: the test caught a real problem in it. Both: nobody can say which. `test`: an
+ * ffu-lint test reads the repository's own files (workflows, tools, docs), so a change there may be what fixed it (w11789).
  */
-export function labelFromChange(paths: readonly string[] | undefined, again: string): { label: Label; reason: string } {
+export function labelFromChange(paths: readonly string[] | undefined, again: string, test?: string): { label: Label; reason: string } {
   if (!paths) return { label: 'unknown', reason: `passed ${again}, but what changed in between could not be read` };
   const kinds = new Set(paths.map(pathKind));
   const shown = (k: PathKind) => paths.filter((p) => pathKind(p) === k).slice(0, 3).join(', ');
@@ -174,6 +175,7 @@ export function labelFromChange(paths: readonly string[] | undefined, again: str
   if (kinds.has('test') && kinds.has('game')) return { label: 'unknown', reason: `passed ${again} after both tests and game code changed (${shown('test')}; ${shown('game')})` };
   if (kinds.has('game')) return { label: 'detect', reason: `passed ${again} after only game code changed (${shown('game')})` };
   if (kinds.has('test')) return { label: 'fp', reason: `passed ${again} after only the tests changed (${shown('test')}): the test was fixed, not the game` };
+  if (test?.startsWith('ffu-lint/')) return { label: 'unknown', reason: `passed ${again} after files this lint test may read changed (${shown('other')})` };
   return { label: 'fp', reason: `passed ${again} after only files outside the game changed (${shown('other')})` };
 }
 
@@ -1579,7 +1581,7 @@ export async function ciVerdict(
   const between = same ? { files: [], mainMoved: false } : await ask(f.repo, f.sha, p.sha, { mainLine: f.source === 'release', exactOnly: o.exactOnly });
   if (between === 'unread') return between;
   const again = same ? 'on a re-run at the same commit' : `in CI at ${p.sha.slice(0, 9)}`;
-  const v = labelFromChange(between?.files, again);
+  const v = labelFromChange(between?.files, again, f.test);
   const own = f.test.includes('::') ? ownRustSourceIn(f.test, between?.files ?? []).filter((x) => pathKind(x) === 'game') : [];
   if (v.label === 'detect' && own.length) return { label: 'unknown', reason: `passed ${again} after the file that holds both the test and the code it tests changed (${own.slice(0, 2).join(', ')})` };
   if (v.label !== 'fp') return v;
@@ -1593,12 +1595,14 @@ export async function ciVerdict(
 }
 
 /**
- * The one reason a local failure is not counted (w5457; lothsahn, w5467: "Flaky tests in local runs still matter! We want the
+ * The reasons a local failure is not counted: a run without its commit (a folder whose git could not be read) shows no change
+ * whatever was edited (w11789), and (w5457; lothsahn, w5467: "Flaky tests in local runs still matter! We want the
  * gents to go faster"): the worker was writing or editing that very test. Every other local failure stays as the change rules
  * label it, a stall (a test minutes slower than its median) included. `p` is the next pass; undefined when it is no local run.
  */
 export function notTheGame(f: PendingFailure, p: NextPass): { label: Label; reason: string } | undefined {
   if (f.source !== 'local' || p.source !== 'local') return undefined;
+  if (!f.base || !p.base) return { label: 'unknown', reason: 'passed again, but a run kept no record of its commit, so what changed cannot be told' };
   const fc = f.changes ? (JSON.parse(f.changes) as Record<string, string>) : undefined;
   const pc = p.changes ? (JSON.parse(p.changes) as Record<string, string>) : undefined;
   return beingWritten(f.test, fc, fc && pc && f.base === p.base ? changedBetween(fc, pc) : undefined);
@@ -1775,7 +1779,7 @@ async function labelPending(h: TestHistory, prDiff: PrDiff, now: number, limit: 
       if (f.sha && f.sha === p.sha && (f.changes ?? '') === (p.changes ?? '')) verdict = labelFromChange([], 'on a re-run');
       else if (!f.changes || !p.changes) verdict = { label: 'unknown', reason: 'passed again, but a run kept no record of its changes (too many changed files)' };
       else if (f.base !== p.base) verdict = { label: 'unknown', reason: "passed again after the branch's base moved (origin/master merged in), so the change cannot be told apart" };
-      else verdict = labelFromChange(changedBetween(JSON.parse(f.changes), JSON.parse(p.changes)), again);
+      else verdict = labelFromChange(changedBetween(JSON.parse(f.changes), JSON.parse(p.changes)), again, f.test);
     } else {
       const got = await ciVerdict(f, p, ask, read, { mayWait: ageDays(p.finished, now) < MAIN_WAIT_DAYS });
       if (got === 'unread') continue;
