@@ -5195,8 +5195,21 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     decline, close (done: "close", "handled", "done"; cancelled: "cancel", "drop", "duplicate"; a bare "close" means done
     unless the sentence says cancel), `main_clone`, deploy, restart, a delegation approval. For a decision for later
     (`when`) the fact it waits for (`w1037`, `#1314`) must be somewhere in the message. A click does each thing **once**.
+    **The sentence must plainly propose doing it** (w11808): an offer or a question whose own verb is the action, on the thing
+    the call names ("Shall I deploy?", "Should w5 be declined?", "I'll deploy once you agree", "Approve w5?"), or a statement that it is
+    ready or waits for the person ("w5 needs your approval.") with a go behind it ("Shall I go ahead?", "OK?"). What stands behind the action
+    must be known to leave it as it is (`goesOnPlainly`): "Should the deploy be called off?", "Shall I approve w5 for deletion?", "I'd
+    deploy, but CI is red", "Shall I deploy if the tests pass?" and "Shall I deploy, or nix it?" cover nothing, and the orchestrator asks
+    again. A condition anywhere in the sentence ("If Ben agrees, shall I approve w5?", "Shall I deploy (once w7 lands)?") covers nothing,
+    unless it is the person's own yes ("once you agree") or the fact the call itself waits for (`waitsFor`). A new way to say "call it off" in that sentence needs no new word in a list. Text the message quotes, strikes out or hides
+    proposes nothing (`ownWords`), nor does a reported question ("Ben asked: may I deploy?"). A deploy and a restart are the portal's own:
+    "Shall I restart the worker on w5?" is neither. The lists of ways to hold an action back still refuse as well.
+    A line behind another's label ("Ben: can we deploy?", "New request w7: Can we restart the server?") proposes nothing either.
+    Limit: a statement in a sentence of its own is read only for the ways to say no that the lists know ("No.", "Not yet.", "Only if CI goes
+    green.", "But CI is red.", "I think it is a bad idea."; `turnsIt`), so
+    an orchestrator that argues against its own question in other words can still be taken at the question.
     A 👎 or ❌ is no yes to anything: it covers only declining an intake request whose *approval* the message proposed
-    ("Shall I approve w5?" then 👎: `update_work decline`, the only other answer to it); on "decline w5?" it does nothing.
+    ("Shall I approve w5?" then 👎, with nothing else asked in that sentence: `update_work decline`, the only other answer to it); on "decline w5?" it does nothing.
     So "Once w1037 lands, I can close w983 as handled; say if you want that." and a 👍 let the orchestrator record
     `update_work w983 close done when request_done w1037`, and nothing about w984, a cancel, or a reopen.
     A message that asks or offers, in **any** sentence, to hold, cancel, skip, put off or decline covers none of the actions
@@ -5257,7 +5270,7 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     answer to another card, and words in the person's other orchestrator chat, take it back when they say stop, wait or
     "everything", or share a subject with it (`cardRevokes`). So do a yes to "should I hold it?" or "take back your last answer?", typed, clicked
     or as a 👍 (`holdsBack`; "park it", "shelve it", "put it off until Monday" and most other wordings of a hold count the
-    same, asked or in their own words; "drop it" elsewhere is about that chat or card, as "cancel it" is: `asksToHold`, `putsOff` in `shared/reactionGrant.ts`, w11806), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
+    same, asked or in their own words, and so does a question that tells it as off, "So no deploy today?", w11808; "drop it" elsewhere is about that chat or card, as "cancel it" is: `asksToHold`, `putsOff` in `shared/reactionGrant.ts`, w11806), a later 👎 in either chat unless its message is plainly on another request, and a newer card that
     asks the same. A yes or a 👍 approves or declines a request only when its card or message is newer than the hold it would end
     (`outdated`): one from before its worker proposed a game change answered something else. What was used is kept on the session (`cardUsed`),
     so a restart gives none back.
