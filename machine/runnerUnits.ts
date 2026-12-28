@@ -28,7 +28,7 @@
 // The units' names, labels and count are untouched: only the drop-ins are written, and only systemctl --user is run.
 import fs from 'node:fs';
 import path from 'node:path';
-import { daemonStateFile, readDaemonState, writeDaemonState } from './daemonState.ts';
+import { daemonStateFile, readDaemonState, writeDaemonState, writeDaemonStateLater } from './daemonState.ts';
 import type { RunnerCensus } from './benchRunners.ts';
 import { CPU_DROPIN, CPU_DROPIN_NAME, NORMAL_CPU_WEIGHT, type RunnerCpuDeps, applyWeight } from './runnerCpu.ts';
 import { execItems, pointedRoot } from './runnerPointer.ts';
@@ -219,7 +219,7 @@ export interface RunnerUnitsDeps {
    * memory and HEALS_PER_DAY hold over them as on macOS and Windows. Unset: in memory only.
    */
   readHeals?(): Record<string, HealMark[]> | undefined;
-  writeHeals?(h: Record<string, HealMark[]>): void;
+  writeHeals?(h: Record<string, HealMark[]>): void | Promise<void>;
   /** w11602: the runners' CPU share (machine/runnerCpu.ts); unset: left alone. */
   cpu?: RunnerCpuDeps;
   /** Runs `systemctl --user <args>`; answers its stdout, or throws. */
@@ -279,9 +279,9 @@ export class RunnerUnits {
     }
   }
 
-  private saveHeals() {
+  private async saveHeals() {
     try {
-      this.d.writeHeals?.(Object.fromEntries(this.tmpRestarted));
+      await this.d.writeHeals?.(Object.fromEntries(this.tmpRestarted));
     } catch (e) {
       this.d.log(`runner units: could not keep the restarts for runner environments (${(e as Error).message}) (w7013)`);
     }
@@ -421,7 +421,7 @@ export class RunnerUnits {
     const l = fresh.listeners.find((x) => x.pid === pid);
     if (!l || l.busy || fresh.workers.some((w) => flat(w.root) === r) || this.d.paused().has(pid) || busySince(this.d.diag(u.root)) !== undefined) return false;
     this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
-    this.saveHeals(); // before the restart: a daemon that dies in it does not restart it again for this change
+    await this.saveHeals(); // before the restart: a daemon that dies in it does not restart it again for this change
     this.last.set(u.unit, this.d.now());
     try {
       await this.d.systemctl(['restart', u.unit]);
@@ -571,7 +571,7 @@ export class RunnerUnits {
           if (!held && !ops && (first || this.healable(u.unit, u.root, want, l.pid, seen, key)) && (await this.tmpRestartable(u.unit, u.root, want, l.pid))) {
             this.firstDone.add(u.unit);
             this.tmpRestarted.set(u.unit, addMark(this.tmpRestarted.get(u.unit), key, this.d.now()));
-            this.saveHeals();
+            await this.saveHeals();
             await this.d.systemctl(['restart', u.unit]);
             this.last.set(u.unit, this.d.now());
             if (first) this.d.log(`runner units: ${u.unit} (${u.root}): idle listener pid ${l.pid} started with ${seen}: restarted for TMPDIR=${want} (w5834)`);
@@ -629,3 +629,6 @@ export function writeUnitHeals(workerRoot: string, h: Record<string, HealMark[]>
   // w8340: never through a link planted in the folder; w8348: in tmp-daemon (machine/daemonState.ts writeDaemonState)
   writeDaemonState(workerRoot, RUNNER_UNITS_STATE, JSON.stringify(h));
 }
+
+/** writeUnitHeals off the event loop (w11748): for the running daemon. */
+export const writeUnitHealsLater = (workerRoot: string, h: Record<string, HealMark[]>): Promise<void> => writeDaemonStateLater(workerRoot, RUNNER_UNITS_STATE, JSON.stringify(h));

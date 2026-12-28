@@ -12,22 +12,7 @@ import { tmpDir } from '../server/testTmp.ts';
 import { type PlacesInput, runPlaces } from './childGit.ts';
 import { lookLater, Remembered } from './diskLook.ts';
 import { Daemon } from './daemon.ts';
-
-/** Every synchronous look at a path from here on, until the test ends. */
-function syncLooks(t: TestContext): string[] {
-  const seen: string[] = [];
-  const count = <F extends (...a: any[]) => any>(name: string, f: F): F => Object.assign(((...a: unknown[]) => (seen.push(`${name} ${String(a[0])}`), f(...a))) as F, f);
-  const was = { real: fs.realpathSync, native: fs.realpathSync.native, lstat: fs.lstatSync, stat: fs.statSync, exists: fs.existsSync };
-  fs.realpathSync.native = count('realpath', was.native);
-  fs.lstatSync = count('lstat', was.lstat as never) as never;
-  fs.statSync = count('stat', was.stat as never) as never;
-  fs.existsSync = count('exists', was.exists);
-  t.after(() => {
-    fs.realpathSync.native = was.native;
-    Object.assign(fs, { lstatSync: was.lstat, statSync: was.stat, existsSync: was.exists });
-  });
-  return seen;
-}
+import { syncLooks } from './syncLooksTestKit.ts';
 
 function rootOf(t: TestContext): { dir: string; root: string; input: PlacesInput } {
   const dir = fs.realpathSync.native(tmpDir('w11743-', t));

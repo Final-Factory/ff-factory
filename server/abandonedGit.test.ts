@@ -173,7 +173,7 @@ test('w11147: by default a daemon only logs for its first day of looks, restarts
   await one.f.tick();
   assert.equal(count().read(), 2);
   // The daemon starts again a look before the day is full.
-  count().write(FIRST_DAY_LOOKS - 2);
+  await count().write(FIRST_DAY_LOOKS - 2);
   const two = finder('end', count());
   await two.f.tick();
   two.s.now += GRACE_MS;
@@ -564,7 +564,7 @@ test('w11147: files: only git\'s own unfinished pack files in the pack folder ma
 test('w11147: files: the first day only logs, has a count of its own, and starts only once the files were looked at', async (t) => {
   const { c, s, kept } = deleting(t);
   const count = lookCount({ root: c.root }, '.files');
-  lookCount({ root: c.root }).write(FIRST_DAY_LOOKS);
+  await lookCount({ root: c.root }).write(FIRST_DAY_LOOKS);
   assert.equal(count.read(), 0);
   s.filesCount = count;
   const { f } = finder('end', 'set', s);
@@ -573,7 +573,7 @@ test('w11147: files: the first day only logs, has a count of its own, and starts
   await f.tick();
   assert.equal(count.read(), 0);
   s.procs = quiet;
-  count.write(FIRST_DAY_LOOKS - 1);
+  await count.write(FIRST_DAY_LOOKS - 1);
   const next = finder('end', 'set', s).f;
   await next.tick();
   await kept();

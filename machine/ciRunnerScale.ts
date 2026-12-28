@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RunnerCensus } from './benchRunners.ts';
-import { readDaemonState, writeDaemonState } from './daemonState.ts';
+import { readDaemonState, writeDaemonStateLater } from './daemonState.ts';
 import type { LoadGateState } from './loadRunners.ts';
 import { readRegistration } from './runnerPlace.ts';
 import { ciRunnerPlanOf, type CiRunnerHealth, type CiRunnerLocal, type CiRunnerPlan, type CiRunnersReport } from '../shared/ciRunnerCounts.ts';
@@ -103,11 +103,8 @@ export class CiRunnerScale {
     this.kept = { plan, at: same && this.kept ? this.kept.at : new Date(this.d.now()).toISOString() };
     if (!same) {
       this.d.log(`ci runners: the ci_runners setting's plan: on ${plan.on.join(', ') || 'none'}; off ${plan.off.join(', ') || 'none'} (${plan.why || 'no reason given'}) (w9551)`);
-      try {
-        this.d.write(JSON.stringify(this.kept));
-      } catch (e) {
-        this.d.log(`ci runners: could not keep the plan: ${(e as Error).message}`);
-      }
+      const text = JSON.stringify(this.kept);
+      void (async () => this.d.write(text))().catch((e) => this.d.log(`ci runners: could not keep the plan: ${(e as Error).message}`));
     }
     this.refreshOff();
   }
@@ -237,6 +234,7 @@ export function readPlanFile(root: string, log: (line: string) => void): string 
   }
 }
 
-export function writePlanFile(root: string, text: string): void {
-  writeDaemonState(root, CI_RUNNER_PLAN_STATE, text);
+/** Off the event loop (w11748). */
+export function writePlanFile(root: string, text: string): Promise<void> {
+  return writeDaemonStateLater(root, CI_RUNNER_PLAN_STATE, text);
 }

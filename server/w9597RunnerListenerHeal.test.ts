@@ -267,7 +267,7 @@ test('w9597: simulated dead listener in sandbox is restarted and returns to heal
     await heal.tick();
     assert.equal(heal.healthOf(R1)?.status, 'healthy');
     assert.equal(heal.healthOf(R1)?.restarts24h, 1);
-    assert.equal(readListenerHealState(dir, () => {})?.restarts['ffu-sim']?.length, 1);
+    assert.equal((await readListenerHealState(dir, () => {}))?.restarts['ffu-sim']?.length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

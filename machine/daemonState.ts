@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
+import { offLoop } from '../server/fsChecks.ts';
 import { ownFolderUnder, readRegularText, writeFresh } from '../server/fsLink.ts';
 
 /** The state file `name` in the daemon's own temp folder. */
@@ -68,10 +69,42 @@ export function readDaemonState(root: string, name: string, log?: (line: string)
 
 /** Writes the state file in tmp-daemon, never through a link (the folder checked as a real one under the root), and closes the old place. */
 export function writeDaemonState(root: string, name: string, text: string): void {
-  const file = daemonStateFile(root, name);
+  writeOwnFile(root, daemonStateFile(root, name), text);
+  mark(root, name);
+}
+
+const underWay = new Set<Promise<void>>();
+
+/** `write` kept until it ends, for stateWritesDone. */
+function track(write: Promise<void>): Promise<void> {
+  underWay.add(write);
+  const done = () => void underWay.delete(write);
+  write.then(done, done);
+  return write;
+}
+
+/**
+ * writeDaemonState, the same checks and the same write, on the file-check thread (w11748: on the event loop its realpath held
+ * BEAST's daemon 19.5 s, 2026-12-27 22:41Z). For every write a running daemon makes. Writes land in the order they are asked
+ * for, each with the text it was given; a caller that acts on the state being kept waits for the promise first.
+ */
+export const writeDaemonStateLater = (root: string, name: string, text: string): Promise<void> => track(offLoop('writeDaemonState', root, name, text));
+
+/** The same for a state file whose module closes its old place itself (machine/runnerEnv.ts): the folder checked, the file written. */
+export const writeOwnFileLater = (root: string, file: string, text: string): Promise<void> => track(offLoop('writeOwnFile', root, file, text));
+
+/** Before the process exits: resolves once the state writes asked for so far have ended, written or not, or after capMs. */
+export async function stateWritesDone(capMs = 10_000): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const cap = new Promise<void>((r) => (timer = setTimeout(r, capMs)));
+  await Promise.race([Promise.allSettled([...underWay]), cap]);
+  clearTimeout(timer);
+}
+
+/** Writes `file` whole, never through a link: its folder is made and checked as a real one under `root`. */
+export function writeOwnFile(root: string, file: string, text: string): void {
   ownFolderUnder(root, path.dirname(file), { make: true });
   writeFresh(file, text, true);
-  mark(root, name);
 }
 
 /** Removes the state file (nothing to keep) and closes the old place, so a file a worker puts there later is never read. */
