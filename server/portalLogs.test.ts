@@ -483,3 +483,34 @@ test('w8603: the clean-up log says a pass was cut off, and a first step run alon
   assert.equal(aloneLines.length, 1, aloneLines.join('\n'));
   assert.match(aloneLines[0], /^\[2026-12-06T05:34:00Z\] .*\(low-space, the released ffu slots' first step alone beside a low pass\): 1 item\(s\), 30\.2 GB/);
 });
+
+// w11811: a project portal's account has no systemd-journal group and only the hub writes the update files, so its
+// list said "Journal check: FAILING now" (Final Factory's portal, 2026-12-28) about something working as designed.
+const HUB_ONLY = ['journal', 'portal', 'updater', 'health', 'tailscaled', 'base_refresh', 'migrate_h4', 'cell_oom', 'path_health', 'update_result', 'update_verified', 'update_prepared', 'update_verifying', 'auto_deploy', 'machine_rollout', 'unit_watchdog'];
+const IN_CELL = ['bench_hours', 'cleanup', 'coordinator_context', 'process_throttle', 'usage_history'];
+
+test('w11811: a project portal lists only what it can read and says where the rest is, with no failure', async (t) => {
+  const dataDir = tmpData(t);
+  fs.writeFileSync(path.join(dataDir, 'auto-deploy.json'), '{"left":"from before the split"}');
+  let reads = 0;
+  const d = { ...deps(dataDir, async () => (reads++, { lines: [], note: "the portal's account cannot read the journal" })), cell: 'nova' };
+  const list = await readPortalLogs(d, {});
+  assert.equal(reads, 0, 'the journal is not tried');
+  assert.doesNotMatch(list, /FAILING|cannot read the journal/);
+  assert.deepEqual([...list.matchAll(/^- (\w+):/gm)].map((m) => m[1]).sort(), IN_CELL);
+  assert.match(list, /Not readable from here, by design: .*nova.*main portal's journal/);
+  assert.match(list, /message_master/);
+  assert.match(list, /source "cell", project "nova"/);
+  assert.deepEqual([...HUB_ONLY, ...IN_CELL, 'cell', 'cell_agents'].sort(), [...LOG_SOURCE_NAMES].sort(), 'a new source is placed: hub only, or readable in a cell');
+  for (const source of HUB_ONLY) await assert.rejects(readPortalLogs(d, { source }), (e: Error) => e.message.startsWith(`${source}: `) && /by design/.test(e.message) && /message_master/.test(e.message), source);
+  assert.equal(reads, 0);
+  await assert.rejects(readPortalLogs(d, { source: 'cell', project: 'nova' }), /one project's log is not another/);
+  await assert.rejects(readPortalLogs(d, { source: 'nope' }), (e: Error) => /bench_hours/.test(e.message) && !/updater/.test(e.message));
+  assert.match(await readPortalLogs(d, { source: 'cleanup' }), /portal data, read-only/);
+});
+
+test('w11811: the main portal still reports a journal it cannot read as a failure', async (t) => {
+  const list = await readPortalLogs(deps(tmpData(t), journalOf([], "the portal's account cannot read the journal")), {});
+  assert.match(list, /Journal check: FAILING now .*cannot read the journal/);
+  assert.doesNotMatch(list, /by design/);
+});

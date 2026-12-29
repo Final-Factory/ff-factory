@@ -138,6 +138,9 @@ describe('portal_logs asks who is calling', () => {
     (cfg as { cellMode?: unknown }).cellMode = { project: 'nova' };
     try {
       for (const [, who] of ALLOWED) await assert.rejects(agents.portalLogsFor({ source: 'cell_agents', project: 'nova' }, who.id), /Nothing was read/);
+      const list = await agents.portalLogsFor({}, 's-worker');
+      assert.match(list, /Not readable from here, by design: .*project portal of nova/);
+      assert.doesNotMatch(list, /Journal check/);
     } finally {
       delete (cfg as { cellMode?: unknown }).cellMode;
     }

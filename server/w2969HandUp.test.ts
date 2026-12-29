@@ -73,6 +73,41 @@ test('w11803: near misses that are follow-ups to file are still counted', () => 
   for (const [text, n] of cases) assert.equal(unfiledFollowUpsIn(text)?.count, n, text);
 });
 
+// w11811: Final Factory's w100277 (2026-12-28) was held as "3 follow-up requests to file" for its first sentence here.
+test('w11811: opening a request to read it is not a follow-up', () => {
+  for (const text of [
+    'I could not open those three requests themselves.',
+    'I could not open the three requests themselves, so I worked from the pull requests that name them.',
+    'I could not open the three existing requests.',
+    "I couldn't open the other two requests to read them.",
+    'I could not open the two requests to see what they decided.',
+    'I could not open either request, because read_work refuses them.',
+    'I could not open the two requests: read_work refused both.',
+    'I could not open those three requests, so I read the file instead.',
+    'I could not open those three requests themselves. They were filed last week.',
+    'I could not read the open requests.',
+    'I could not read the file two requests name.',
+    'I could not make sense of the three requests.',
+  ]) assert.equal(unfiledFollowUpsIn(text), undefined, text);
+});
+
+test('w11811: "open" that means create, and every other verb, is still counted', () => {
+  const cases: [string, number][] = [
+    ["I couldn't file the five build requests myself, because none of my tools can create a request.", 5],
+    ["I couldn't open the five build requests myself.", 5],
+    ["I couldn't open the three requests.", 3],
+    ["I couldn't open the two requests to check the save format on Windows.", 2],
+    ["I couldn't open those three requests, so your orchestrator must file them.", 3],
+    ["I couldn't open those three requests, so someone else has to.", 3],
+    ["I couldn't open those three requests. Please file them.", 3],
+    ["I couldn't open the three requests themselves; they still need to be created.", 3],
+    ["I couldn't open those two requests:\n1. Port the belt fix.\n2. Port the save fix.", 2],
+    ["I couldn't file the three requests themselves.", 3],
+    ["I couldn't create the two requests to read them later.", 2],
+  ];
+  for (const [text, n] of cases) assert.equal(unfiledFollowUpsIn(text)?.count, n, text);
+});
+
 // w2977: w2969's own DONE report (2026-11-03), which describes the feature and quotes the dragon worker; it was read as
 // one follow-up to file, sent Ben's orchestrator [follow-ups to file] and refused the DONE.
 const W2969_REPORT = `**TL;DR:** The fix for the dragon work never starting is merged and live. A worker that can't file a follow-up request now hands it up to the requester's orchestrator with a new \`hand_up_requests\` tool, and its DONE waits until those requests are filed.
