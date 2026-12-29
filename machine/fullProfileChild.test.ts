@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CHILDREN, ChildDaemons, childEnv, childFiles, fullChildConfig, readChildren, childrenCopy, childrenFile, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childConfig, childEnv, childFiles, fullChildConfig, readChildren, childrenCopy, childrenFile, type ChildProc } from './childDaemons.ts';
+import { takeSweepModeOf } from './ffuSlotTakeSweep.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { peerView, sharedRootFactsFile, writeSharedRootFacts, type SharedRootFacts } from './sharedRoot.ts';
 
@@ -70,6 +71,15 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     assert.equal(cfg.rpcKeyFile, path.join(childDir, 'secrets', 'daemon-rpc.key'));
     assert.equal(cfg.tray, false);
     assert.equal(cfg.leftovers, true);
+    // w11648: the take does this sweep itself, so a project's takes follow the computer's setting (unset: the default, on).
+    assert.equal(takeSweepModeOf(cfg), 'on');
+    for (const mode of ['on', 'warn', 'off'] as const) {
+      assert.equal(fullChildConfig({ ...parent, ffuTakeSweepMode: mode }, 'final-factory', 6, childDir).ffuTakeSweepMode, mode);
+      assert.equal(childConfig({ ...parent, ffuTakeSweepMode: mode }, 'demo', 1, '/home/u/ff-demo').ffuTakeSweepMode, mode);
+    }
+    // The main daemon runs these two. Its growth stop still leaves a project worker's build running (w11563).
+    assert.equal(cfg.ffuFirstSweepMode, 'off');
+    assert.equal(cfg.slotGrowthStopMode, 'off');
     assert.deepEqual(cfg.cleanup, { everyMinutes: 0, softFreeGB: 0 }, "the shared disk is the parent's to clean (w11545)");
 
     // childEnv with sharedRoot=true keeps PATH intact while stripping per-daemon/session FF_* and TMP
