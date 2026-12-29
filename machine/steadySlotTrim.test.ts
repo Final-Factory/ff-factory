@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Daemon } from './daemon.ts';
-import { SteadySlotTrim, STEADY_TRIM_EVERY_MS, STEADY_TRIM_IDLE_MS, steadySlotTrimMode, trimItems, type SteadySlotTrimDeps } from './steadySlotTrim.ts';
+import { SteadySlotTrim, STEADY_TRIM_EVERY_MS, STEADY_TRIM_IDLE_MS, steadySlotTrimMode, trimItems, wholeItem, type SteadySlotTrimDeps } from './steadySlotTrim.ts';
 import { holdSlotsLock } from './ffuSlots.ts';
 import { runCleanup, type CleanupItem } from '../server/cleanup.ts';
 import { machineCleanupSettings, type Config } from '../server/config.ts';
@@ -351,4 +351,205 @@ test('the setting: on when unset, off for anything else, per machine, and never 
   const v = { everyMinutes: 60, softFreeGB: 20, steadySlotTrim: 'off' };
   assert.equal(portalValueProblem('cleanup', v), undefined);
   assert.deepEqual(portalStoredValue('cleanup', v), { everyMinutes: 60, softFreeGB: 20 });
+});
+
+/** A daemon with `free` GB free, a slot reported at `size` GB, and one old unit in it: once that is gone, what stands between it and a new build is the warm target itself. */
+function stuck(t: TestContext, o: { free?: number; size?: number; slot?: object; idleMin?: number; extra?: object } = {}) {
+  const GB = 1024 ** 3;
+  const ago = (min: number) => new Date(Date.now() - min * 60_000);
+  const root = rootOf(t, [{ id: 'slot1', usedAt: ago(o.idleMin ?? 60).toISOString(), ...o.slot }], []);
+  const age = (dir: string) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) if (e.isDirectory()) age(path.join(dir, e.name));
+      else fs.utimesSync(path.join(dir, e.name), ago(o.idleMin ?? 60), ago(o.idleMin ?? 60));
+    fs.utimesSync(dir, ago(o.idleMin ?? 60), ago(o.idleMin ?? 60));
+  };
+  const src = path.join(base(root), 'slot1', 'ffu', 'src.rs');
+  fs.mkdirSync(path.dirname(src), { recursive: true });
+  fs.writeFileSync(src, 'x');
+  const d = daemon(t, root, path.join(root, 'daemon'), o.extra);
+  Object.assign(d.pool, { diskWarnGB: 10 });
+  Object.assign(d.i, {
+    // The portal has said which stopped workers a request waits for; before that nothing whole goes.
+    welcomed: true,
+    owners: {},
+    ffuQueued: [1],
+    lastStats: { stats: { memPressure: 'normal' } },
+    procs: async () => d.i.freshProcs instanceof Function ? d.i.freshProcs() : undefined,
+    sandboxFree: async () => (o.free ?? 15.8) * GB,
+    ffuReport: { at: new Date().toISOString(), max: 1, slots: [{ id: 'slot1', free: true, stale: false, why: '', targetBytes: 13.8 * GB }], warmGB: 7 },
+  });
+  (d.i as unknown as { pool: { diskState(): object } }).pool.diskState = () => ({ level: 'ok' });
+  const trim = d.i.steadySlotTrim as unknown as { maybeTick(): Promise<{ removed: { why: string }[]; failed: { why: string }[] } | undefined>; nextAt: number; startNextAt: number; d: SteadySlotTrimDeps };
+  const realSize = trim.d.whole!.size;
+  trim.d.whole!.size = async () => (o.size ?? 13.8) * GB;
+  const said: string[] = [];
+  trim.d.log = (l) => void said.push(l);
+  /** Once for the old output, once more for what is left. */
+  const twice = async () => {
+    await trim.maybeTick();
+    const swept = fs.existsSync(target(root, 'slot1'));
+    trim.nextAt = trim.startNextAt = 0;
+    if (swept) age(target(root, 'slot1'));
+    return { swept, run: await trim.maybeTick() };
+  };
+  return { root, d, trim, realSize, said, twice, src, whole: () => fs.existsSync(path.join(target(root, 'slot1'), 'CACHEDIR.TAG')) };
+}
+
+test('m3, 2026-12-29: 15.8 GB free, 17 needed in the warm target, 24 without it: old output first, then the whole target of the released slot', async (t) => {
+  const s = stuck(t);
+  const { swept, run } = await s.twice();
+  assert.ok(swept, 'the first look takes old output alone: ' + s.said.join(' | '));
+  assert.match(s.said[0] ?? '', /slot1: [\d.]+ GB removed, because 15\.8 GB free is under/);
+  assert.equal(run?.removed.length, 1, JSON.stringify([run, s.said]));
+  assert.ok(!fs.existsSync(target(s.root, 'slot1')) && fs.existsSync(s.src), 'the checkout stays');
+  assert.match(s.said.join('\n'), /slot1: its whole target, [\d.]+ GB, removed, because 15\.8 GB free is under the 17 GB .*without it 29\.6 GB are free of the 24 GB a new build then needs/);
+  assert.deepEqual(s.d.i.cleanupSettings.staleOutput, { mode: 'dry-run' });
+  const hold = await holdSlotsLock(s.root, 'test', { waitMs: 50 });
+  assert.ok(!('why' in hold), 'the lock was given back');
+  await hold.release();
+});
+
+test('the whole target stays: room for a warm build, no room even without it, held, freed from a worker, just given back, in use, before the portal has said who waits, nothing waiting, memory pressure, sizes or writes not counted, a link, warn mode, its own setting off', async (t) => {
+  type S = ReturnType<typeof stuck>;
+  const now = new Date().toISOString();
+  const cases: [string, Parameters<typeof stuck>[1], ((s: S) => void)?][] = [
+    ['a warm build fits', { free: 17 }],
+    ['a cold build would not fit either', { size: 8.1 }],
+    ['no FFU work waits', {}, (s) => void Object.assign(s.d.i, { ffuQueued: [] })],
+    ...['warn', 'critical', undefined].map((memPressure): (typeof cases)[number] => [`memory pressure ${memPressure}`, {}, (s) => void Object.assign(s.d.i, { lastStats: { stats: { memPressure } } })]),
+    ['its size is not measured yet, 18 GB free, 17 needed if it is warm', { free: 18 }, (s) => void Object.assign(s.d.i, { ffuReport: { at: now, max: 1, slots: [{ id: 'slot1', free: true, stale: false, why: '' }], warmGB: 7 } })],
+    ['another build still writes 9 GB', {}, (s) => void Object.assign(s.d.i, { ffuReport: { at: now, max: 2, pendingGB: 9, slots: [{ id: 'slot1', free: true, stale: false, why: '', targetBytes: 13.8 * 1024 ** 3 }, { id: 'slot2', free: false, stale: false, why: '', targetBytes: 5 * 1024 ** 3 }], warmGB: 7 } })],
+    ['held', { slot: { holder: 'ffffffff', takenAt: now } }],
+    ['freed because others waited', { slot: { freedContended: true, freedFrom: 'aaaa1111', freedAt: now } }],
+    ['given back a moment ago', { slot: { usedAt: now } }],
+    ['a program runs from it', {}, (s) => void (s.d.i.freshProcs = async () => [ME, { pid: 999_999, ppid: 1, cmd: `${path.join(target(s.root, 'slot1'), 'debug', 'ffu-headless')} serve` }])],
+    ['the portal has not said yet who waits', {}, (s) => void Object.assign(s.d.i, { welcomed: false })],
+    ['processes unreadable', {}, (s) => void (s.d.i.freshProcs = async () => undefined)],
+    ['ffuFloorMode warn', { extra: { ffuFloorMode: 'warn' } }],
+    ['ffuFloorMode off', { extra: { ffuFloorMode: 'off' } }],
+    ['the trim is off', {}, (s) => void (s.d.i.cleanupSettings.steadySlotTrim = 'off')],
+    ['steady_ffu off', {}, (s) => void (s.d.pool.steadyFfu = false)],
+  ];
+  await Promise.all(cases.map(async ([name, o, set]) => {
+    const s = stuck(t, o);
+    set?.(s);
+    await s.twice();
+    assert.ok(s.whole(), `${name}: ${s.said.join(' | ')}`);
+  }));
+});
+
+test('what clearing frees counts a hard-linked output once', async (t) => {
+  const s = stuck(t);
+  const dir = path.join(s.root, 'links');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'a'), Buffer.alloc(1_000_000));
+  fs.linkSync(path.join(dir, 'a'), path.join(dir, 'b'));
+  const bytes = await s.realSize({ path: dir } as CleanupItem);
+  assert.ok(bytes >= 900_000 && bytes < 1_500_000, `${bytes}`);
+});
+
+test('a held slot beside the released one keeps its target', async (t) => {
+  const s = stuck(t);
+  unitTarget(s.root, 'slot2');
+  setSlots(s.root, [{ id: 'slot1', usedAt: new Date(Date.now() - 3_600_000).toISOString() }, { id: 'slot2', holder: 'ffffffff', takenAt: new Date().toISOString() }], []);
+  await s.twice();
+  assert.deepEqual([s.whole(), fs.existsSync(path.join(target(s.root, 'slot2'), 'CACHEDIR.TAG'))], [false, true], s.said.join(' | '));
+});
+
+test('a folder listed over the slot count, never measured, does not hold the clear up', async (t) => {
+  const s = stuck(t);
+  const r = (s.d.i as unknown as { ffuReport: { slots: object[] } }).ffuReport;
+  r.slots.push({ id: 'slot2', free: true, stale: false, why: 'lent to a clone' });
+  await s.twice();
+  assert.ok(!s.whole(), s.said.join(' | '));
+});
+
+test('a take the disk refused is demand enough with nothing queued; with neither, the next look is in 5 minutes', async (t) => {
+  const s = stuck(t);
+  Object.assign(s.d.i, { ffuQueued: [] });
+  await s.twice();
+  assert.ok(s.whole());
+  assert.ok(Math.max(s.trim.nextAt, s.trim.startNextAt) <= Date.now() + STEADY_TRIM_EVERY_MS);
+  setSlots(s.root, [{ id: 'slot1', usedAt: new Date(Date.now() - 3_600_000).toISOString() }], [{ ...ASK, since: new Date().toISOString(), seen: new Date().toISOString() }]);
+  s.trim.nextAt = s.trim.startNextAt = 0;
+  await s.trim.maybeTick();
+  assert.ok(!s.whole(), s.said.join(' | '));
+});
+
+test('a slot given back a moment ago is looked at again in 5 minutes, not 15', async (t) => {
+  const s = stuck(t, { slot: { usedAt: new Date().toISOString() } });
+  await s.twice();
+  assert.ok(s.whole());
+  assert.ok(Math.max(s.trim.nextAt, s.trim.startNextAt) <= Date.now() + STEADY_TRIM_EVERY_MS, s.said.join(' | '));
+});
+
+test('a target that is a link is left alone, and so is what it points at', async (t) => {
+  const s = stuck(t);
+  const away = path.join(s.root, 'away');
+  fs.renameSync(target(s.root, 'slot1'), away);
+  fs.symlinkSync(away, target(s.root, 'slot1'), 'junction');
+  const w = s.trim.d.whole!;
+  w.plan = async () => [{ path: target(s.root, 'slot1'), rule: 'ffu-slot-target', why: 'x', base: path.join(base(s.root), 'slot1'), ffuSlot: { id: 'slot1', mark: '', strict: true } } as CleanupItem];
+  s.trim.d.plan = async () => [];
+  await s.trim.maybeTick();
+  assert.ok(path.relative(fs.realpathSync.native(away), fs.realpathSync.native(target(s.root, 'slot1'))) === '' && fs.existsSync(path.join(away, 'CACHEDIR.TAG')), s.said.join(' | '));
+  assert.match(s.said.join(' '), /slot1: kept: .*link or junction/);
+});
+
+test('old output that could not be taken is not "none left": the whole target stays', async (t) => {
+  const s = stuck(t);
+  s.trim.d.busyNow = async (it) => (it.members ? 'something uses it' : undefined);
+  const run = await s.trim.maybeTick();
+  assert.deepEqual([run?.removed.length, run?.failed.length, s.whole()], [0, 1, true], s.said.join(' | '));
+});
+
+test('a slot taken between the plan of its whole target and the delete keeps it', async (t) => {
+  const s = stuck(t);
+  const w = s.trim.d.whole!;
+  const plan = w.plan;
+  let planned = 0;
+  w.plan = async () => {
+    const items = await plan();
+    planned += items.length;
+    if (items.length) setSlots(s.root, [{ id: 'slot1', holder: 'ffffffff', takenAt: new Date().toISOString() }], []);
+    return items;
+  };
+  const { run } = await s.twice();
+  assert.equal(planned, 1);
+  assert.ok(s.whole() && run?.failed.length, JSON.stringify(run));
+});
+
+test('only a whole target the strict re-check covers is ever taken whole', () => {
+  const T = path.join(path.resolve('/r'), 'ffu-sandboxes', 'slot1', 'target');
+  const it = (o: Partial<CleanupItem>): CleanupItem => ({ path: T, rule: 'ffu-slot-target', why: '', base: path.dirname(T), ffuSlot: { id: 'slot1', mark: 'm', strict: true }, ...o });
+  assert.ok(wholeItem([it({})], T, 'slot1'));
+  for (const bad of [it({ members: [path.join(T, 'x')] }), it({ path: path.dirname(T) }), it({ path: path.join(T, 'debug') }), it({ rule: 'session-temp' }), it({ ffuSlot: undefined }), it({ ffuSlot: { id: 'slot1', mark: 'm' } }), it({ ffuSlot: { id: 'slot2', mark: 'm', strict: true } })]) assert.equal(wholeItem([bad], T, 'slot1'), undefined, JSON.stringify(bad));
+});
+
+test("a whole target that holds a file somebody saved, or any git repo, is kept, also when it came after the plan or cannot be told", async (t) => {
+  const old = new Date(Date.now() - 3_600_000);
+  const put = (at: string, text = 'mine') => {
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.writeFileSync(at, text);
+    for (let p = at; path.basename(p) !== 'slot1'; p = path.dirname(p)) fs.utimesSync(p, old, old); // no "in use minutes ago" to hide behind
+  };
+  const cases: [string, (dir: string) => void, RegExp][] = [
+    ['a note', (dir) => put(path.join(dir, 'notes.md')), /files somebody saved in it \(notes\.md/],
+    ['a result in a folder', (dir) => put(path.join(dir, 'results', 'bench.csv')), /files somebody saved in it/],
+    ['a repo', (dir) => { put(path.join(dir, 'clone', '.git', 'HEAD'), 'ref: refs/heads/main\n'); put(path.join(dir, 'clone', '.env')); }, /git repo/],
+  ];
+  for (const [what, make, why] of cases) {
+    const s = stuck(t);
+    // Put there once the plan is made: the delete itself must ask.
+    const plan = s.trim.d.whole!.plan;
+    s.trim.d.whole!.plan = async () => {
+      const items = await plan();
+      if (items.length) make(target(s.root, 'slot1'));
+      return items;
+    };
+    const { run } = await s.twice();
+    assert.ok(s.whole(), what);
+    assert.equal(run?.removed.length, 0, what);
+    assert.match(s.said.join('\n'), why, `${what}: ${s.said.join(' | ')}`);
+  }
 });
