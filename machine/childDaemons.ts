@@ -97,8 +97,9 @@ export function childFiles(root: string) {
   };
 }
 
-/** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'memGate', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+/** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's.
+ * `ffuTakeSweepMode` is here because the take itself does that sweep: with it off, no slot was swept when a project's worker took it (w11648). */
+const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'ffuTakeAdmissionMode', 'ffuTakeSweepMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'memGate', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /**
  * w11579: what a full-profile child takes besides, since its workers are the computer's own kind: they share the main
@@ -169,7 +170,6 @@ export const MACHINE_WIDE_OFF = {
   ffuFirstSweepMode: 'off',
   helperHeal: 'off',
   liveRunGuard: 'off',
-  ffuTakeSweepMode: 'off',
   slotGrowthStopMode: 'off',
   deadSlotCacheMode: 'off',
   idleSlotCacheFloorMode: 'off',
