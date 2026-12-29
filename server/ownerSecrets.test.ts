@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ghConfigFolder, ghLoginStorage, machineGhStatusEnv, OWNER_LABEL_ON_SYSTEM_DRIVE, OWNER_LABEL_WARN_ONLY, OWNER_LABEL_GH_ONLY, ownerLabelMode, ownerLabelTargets, sayOwnerLabels, hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerReadMore, ownerRunWiring, ownerSecretPaths, ownerSecretPathsMore, ownerToolLegs, sayOwnerRules, ghLoginToFile, ghLoginToKeyring, ghLoginAccounts, ghKeyringTargets, OWNER_GH_MOVED_NOTE, type GhRun, type TokenRun } from '../machine/ownerSecrets.ts';
+import { ghConfigFolder, ghLoginStorage, machineGhStatusEnv, OWNER_LABEL_ON_SYSTEM_DRIVE, OWNER_LABEL_WARN_ONLY, OWNER_LABEL_GH_ONLY, ownerLabelMode, ownerLabelTargets, sayOwnerLabels, hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerReadMore, ownerRunWiring, ownerSecretPaths, ownerSecretPathsMore, ownerToolLegs, PUBLIC_PROBE_REPO, sayOwnerRules, ghLoginToFile, ghLoginToKeyring, ghLoginAccounts, ghKeyringTargets, OWNER_GH_MOVED_NOTE, type GhRun, type TokenRun } from '../machine/ownerSecrets.ts';
+import { NO_GITHUB_TOKEN } from '../shared/ghLogin.ts';
 import { NO_READ_UP } from '../machine/lowIntegrity.ts';
 
 const kinds = (l: { kind: string }[]) => new Set(l.map((x) => x.kind));
@@ -227,6 +228,66 @@ test('ownerToolLegs: gh and git ls-remote with the token and an empty gh folder;
   assert.equal(linux.skipped.length, 1, 'no token: gh and git are not run, and say so');
 });
 
+test('ownerToolLegs (w11556): when a rule withholds the computer login and there is no vault token, tests gh config, gh auth status refused, and public git ls-remote across OSes', () => {
+  for (const platform of ['darwin', 'linux', 'win32'] as const) {
+    const ghConfigDir = platform === 'win32' ? 'F:\\p\\gh-worker' : '/r/gh-worker';
+    const r = ownerToolLegs({ platform, gh: '/opt/gh', noMachineLogin: true, ghConfigDir, credentialEnv: { GIT_CONFIG_COUNT: '2' } });
+    assert.deepEqual(r.skipped, [], `${platform}: nothing skipped when noMachineLogin is true`);
+    const want = [
+      ['gh config', 'ok'],
+      ['gh auth status', 'refused'],
+      ['git ls-remote', 'ok'],
+      ...(platform === 'darwin' ? [['security', 'refused']] : []),
+    ];
+    assert.deepEqual(r.legs.map((l) => [l.name, l.expect]), want, platform);
+    assert.equal(r.legs[0].env.GH_CONFIG_DIR, ghConfigDir);
+    assert.equal(r.legs[0].env.GH_TOKEN, undefined, 'gh config runs without a token');
+    assert.equal(r.legs[1].env.GH_CONFIG_DIR, ghConfigDir);
+    assert.equal(r.legs[1].env.GH_TOKEN, undefined, 'gh auth status runs without GH_TOKEN so any leaked owner login would exit 0 and fail');
+    assert.ok(r.legs[2].args.includes(PUBLIC_PROBE_REPO), 'git ls-remote checks the public repo');
+    assert.equal(r.legs[2].env.GH_TOKEN, NO_GITHUB_TOKEN);
+    assert.equal(r.legs[2].env.GIT_CONFIG_COUNT, '2');
+  }
+  // A held Keychain leg on macOS still skips and blocks enforcing.
+  const held = ownerToolLegs({ platform: 'darwin', gh: 'gh', noMachineLogin: true, ghConfigDir: '/r/gh-worker', credentialEnv: {}, keychainHeld: 'let through' });
+  assert.equal(held.skipped.length, 1);
+  assert.match(held.skipped[0], /^security \(held:/);
+  // When a project brings its own vault token, gh api user and git ls-remote test that token (against the public repo when passed).
+  const withVault = ownerToolLegs({ platform: 'darwin', gh: 'gh', token: 'vault-token-value-xxxxxxxx', noMachineLogin: true, repo: PUBLIC_PROBE_REPO, ghConfigDir: '/r/gh-worker', credentialEnv: {} });
+  assert.deepEqual(withVault.skipped, []);
+  assert.deepEqual(withVault.legs.map((l) => [l.name, l.expect]), [['gh', 'ok'], ['git ls-remote', 'ok'], ['security', 'refused']]);
+  assert.ok(withVault.legs[1].args.includes(PUBLIC_PROBE_REPO));
+});
+
+test('ownerRunWiring (w11556): child rule (childGithubMode on) always wins over the machine login on Windows, macOS and Linux', () => {
+  for (const platform of ['win32', 'darwin', 'linux'] as const) {
+    let asked = 0;
+    const home = platform === 'win32' ? 'C:\\Users\\owner' : '/Users/owner';
+    const root = platform === 'win32' ? 'F:\\ffw\\p' : '/r/p';
+    const w = ownerRunWiring({
+      sandbox: true,
+      enforced: true,
+      platform,
+      home,
+      env: platform === 'win32' ? { APPDATA: 'C:\\Users\\owner\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\owner\\AppData\\Local' } : {},
+      specEnv: {},
+      root,
+      machineGh: () => {
+        asked++;
+        return { GH_TOKEN: 'machine-token-must-not-be-lent' };
+      },
+      child: true,
+      ghConfigDir: (r) => `${r}/gh-worker`,
+    });
+    assert.equal(asked, 0, `${platform}: machineGh is never even called`);
+    assert.deepEqual(w.ghMachine, { GH_TOKEN: NO_GITHUB_TOKEN }, `${platform}: no-vault run gets placeholder, never the machine login`);
+    assert.equal(w.ghLoginFolder, false, `${platform}: login folder is never lent`);
+    assert.deepEqual(w.ghOwn, { GH_CONFIG_DIR: `${root}/gh-worker` }, `${platform}: empty gh folder`);
+    if (platform === 'win32') assert.deepEqual(w.owner, []);
+    else assert.ok(w.owner.some((p) => p.includes('.config/gh')), `${platform}: owner gh folder closed even with no vault token`);
+  }
+});
+
 test('judgeToolLeg: ok legs must exit 0; the Keychain write must fail, at once; no token-looking line is quoted (w5747)', () => {
   assert.deepEqual(judgeToolLeg({ name: 'gh', expect: 'ok' }, { code: 0 }), { name: 'gh', ok: true, said: 'ok' });
   const bad = judgeToolLeg({ name: 'gh', expect: 'ok' }, { code: 1, stderr: 'failed to load config: operation not permitted\nGH_TOKEN ghp_abc' });
@@ -236,6 +297,8 @@ test('judgeToolLeg: ok legs must exit 0; the Keychain write must fail, at once; 
   assert.deepEqual(judgeToolLeg({ name: 'security', expect: 'refused' }, { code: 152 }), { name: 'security', ok: true, said: 'refused at once (exit 152)' });
   assert.equal(judgeToolLeg({ name: 'security', expect: 'refused' }, { code: 0 }).ok, false, 'the write got through');
   assert.equal(judgeToolLeg({ name: 'security', expect: 'refused' }, { code: -1, timedOut: true }).ok, false, 'hung on a dialog');
+  assert.deepEqual(judgeToolLeg({ name: 'gh auth status', expect: 'refused' }, { code: 1 }), { name: 'gh auth status', ok: true, said: 'refused at once (exit 1)' });
+  assert.deepEqual(judgeToolLeg({ name: 'gh auth status', expect: 'refused' }, { code: 0 }), { name: 'gh auth status', ok: false, said: 'exited 0: not refused' });
 });
 
 test('judgeToolLeg: a probe guard refusal is never a pass, since the tool never ran (w7440)', () => {

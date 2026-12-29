@@ -594,6 +594,21 @@ test('w11556: a rule in off changes nothing for a run and logs nothing, while th
   assert.ok(!said.some((l) => /childFenceMode/.test(l)), said.join('\n'));
 });
 
+test('w11556: a child daemon with childGithubMode on never reads the machine gh login, never logs the fallback start line, and gives a no-vault run NO_GITHUB_TOKEN', async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.join(' ')));
+  const c = childDaemon(t, { childFenceMode: 'off', childGithubMode: 'on', workerFence: undefined, writeLock: false, workerIntegrity: undefined });
+  const x = c.x as unknown as { readMachineGh(): Promise<void>; ghMemo?: { at: number; token?: string }; ghReading?: Promise<void>; childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  await x.readMachineGh();
+  assert.equal(x.ghReading, undefined, 'readMachineGh returned immediately without spawning gh auth token');
+  assert.equal(x.ghMemo, undefined, 'the machine gh token is never read into memory');
+  assert.ok(!lines.some((l) => l.includes('gets the machine gh login as GH_TOKEN')), `misleading start line must not be logged:\n${lines.join('\n')}`);
+  // Even if ghMemo held a token, childGithubMode "on" still wins for a run with no vault token.
+  x.ghMemo = { at: Date.now(), token: 'gho_machine_token_must_not_be_lent' };
+  const built = c.x.runSpec({ id: 's-no-vault' }, x.childSpec(specOf({ sandbox: 'agent1', cwd: path.join(c.root, 'sandboxes', 'agent-work', 'agent1') }), 's-no-vault'));
+  assert.equal(built.env?.GH_TOKEN, NO_GITHUB_TOKEN);
+});
+
 test("a real child's own git keeps the project's token when another run is sent without one", (t) => {
   const c = childDaemon(t, {});
   const x = c.x as unknown as { ownGitEnv: boolean; childSpec(s: LaunchSpec, id: string): LaunchSpec };
