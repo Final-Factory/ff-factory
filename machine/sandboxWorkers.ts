@@ -41,6 +41,8 @@ export interface SandboxWorkersDeps {
   stranger(id: string): string | undefined;
   /** Where the sandbox has no note: the workers this daemon remembers there, and when each was last known to be (ms). */
   remembered(sandbox: string): Map<string, number>;
+  /** w11820: the same, with what it needs from the disk read off the event loop. */
+  rememberedSoon?(): Promise<(sandbox: string) => Map<string, number>>;
   /** A process of an unknown worker other than `but` that runs in the sandbox, in words. */
   running(sandbox: string, but?: string): string | undefined;
   /** A process that names a path in the sandbox, in words, asked while an unknown worker is noted there. Throws when they cannot be read. */
@@ -126,6 +128,39 @@ export interface WorkerNotes {
 export function workerNotes(dir: string): WorkerNotes {
   const noted = workersNoted(dir);
   return { noted, clean: (noted ?? []).filter((w) => !!readNote(dir, w)?.clean) };
+}
+
+/** A JSON file as read: what it says, or that it is there and could not be read; neither when it is gone. */
+export interface Seen<T> {
+  is?: T;
+  bad?: true;
+}
+function seen<T extends object>(file: string): Seen<T> {
+  try {
+    const is = JSON.parse(fs.readFileSync(file, 'utf8')) as T | null;
+    return is && typeof is === 'object' ? { is } : { bad: true };
+  } catch (e) {
+    return codeOf(e) === 'ENOENT' || codeOf(e) === 'ENOTDIR' ? {} : { bad: true };
+  }
+}
+type HostPid = { pid?: number };
+const hostSeen = (note: Note) => seen<HostPid>(path.join(note.host!, 'host.json'));
+
+/** w11820: all that `unknown`, `running` and `kept` read of a sandbox, read at once off the event loop (SandboxWorkers.over). */
+export interface NotesLook extends WorkerNotes {
+  notes: Record<string, Seen<Note>>;
+  /** The host.json each note names, by worker. */
+  hosts: Record<string, Seen<HostPid>>;
+}
+export function notesLook(dir: string): NotesLook {
+  const noted = workersNoted(dir);
+  const notes = Object.fromEntries((noted ?? []).map((w) => [w, seen<Note>(noteFile(dir, w))]));
+  return {
+    noted,
+    clean: (noted ?? []).filter((w) => !!notes[w].is?.clean),
+    notes,
+    hosts: Object.fromEntries(Object.entries(notes).flatMap(([w, n]) => (n.is?.host ? [[w, hostSeen(n.is)]] : []))),
+  };
 }
 
 const isEmpty = (dir: string) => {
@@ -267,9 +302,54 @@ export class SandboxWorkers {
   /** The running workers whose note is being written again now (stillRuns). */
   private readonly renewing = new Set<string>();
   private looking?: Promise<void>;
+  /** w11820: the notes read off the event loop for the judgement that runs now (over), by folder. */
+  private read?: ReadonlyMap<string, NotesLook>;
+  private readRemembered?: (sandbox: string) => Map<string, number>;
+  /** Counts the times this daemon changed who is noted anywhere: notes read before the last one are read again. */
+  private changes = 0;
 
   constructor(d: SandboxWorkersDeps) {
     this.d = d;
+  }
+
+  /**
+   * w11820: run `f`, one synchronous step, over the notes at `dirs` as read off the event loop just now: `unknown`, `running`, `kept` and
+   * `notedIn` in it read nothing. Notes this daemon changed during the read are read again, twice at most; then `f` reads them itself.
+   * `also` is what else `f` needs read, each time anew.
+   */
+  async over<T>(dirs: () => string[], f: () => T, also?: () => Promise<unknown>): Promise<T> {
+    let read: Map<string, NotesLook> | undefined;
+    let remembered: ((sandbox: string) => Map<string, number>) | undefined;
+    try {
+      for (let tries = 0; tries < 3 && !read; tries++) {
+        await also?.();
+        const at = this.changes;
+        const got = await Promise.all([...new Set(dirs())].map(async (dir) => [dir, await startCheck('notes', 'notesLook', dir)] as const));
+        if (got.some(([, l]) => !l.noted)) remembered = await this.d.rememberedSoon?.();
+        if (at === this.changes) read = new Map(got);
+      }
+    } catch (e) {
+      this.d.log(`notes of workers: could not be read off the event loop, so they are read on it: ${(e as Error).message}`);
+    }
+    const was = [this.read, this.readRemembered] as const;
+    this.read = read;
+    this.readRemembered = remembered;
+    try {
+      return f();
+    } finally {
+      [this.read, this.readRemembered] = was;
+    }
+  }
+
+  /** workersNoted, of the read of `over` in one. */
+  notedIn(dir: string): string[] | undefined {
+    const r = this.read?.get(dir);
+    return r ? r.noted : workersNoted(dir);
+  }
+
+  private noteAt(dir: string, worker: string): Seen<Note> {
+    const r = this.read?.get(dir);
+    return r ? (r.notes[worker] ?? {}) : seen<Note>(noteFile(dir, worker));
   }
 
   private now() {
@@ -291,11 +371,11 @@ export class SandboxWorkers {
   unknown(id: string, gone = false, but?: string): string | undefined {
     const p = this.place(id);
     if (!p) return undefined;
-    return this.unknownOf(id, workerNotes(p.path), gone, but);
+    return this.unknownOf(id, this.read?.get(p.path) ?? workerNotes(p.path), gone, but);
   }
 
   private unknownOf(id: string, { noted, clean }: WorkerNotes, gone = false, but?: string): string | undefined {
-    const all = noted ?? [...this.d.remembered(id).keys()];
+    const all = noted ?? [...(this.readRemembered ?? this.d.remembered)(id).keys()];
     const who = all.filter((w) => w !== but && (gone || !noted || !this.strange(w) || !clean.includes(w)));
     const strange = who.filter((w) => w !== UNRECORDED && this.strange(w)).sort();
     if (strange.length) return `worker ${strange.join(', ')}, which this computer's portal does not know`;
@@ -307,20 +387,17 @@ export class SandboxWorkers {
     const seen = this.d.running(id, but);
     if (seen) return seen;
     const p = this.place(id);
-    const runs = p && workersNoted(p.path)?.find((w) => w !== UNRECORDED && w !== but && this.strange(w) && this.notedRunning(p.path, w));
+    const runs = p && this.notedIn(p.path)?.find((w) => w !== UNRECORDED && w !== but && this.strange(w) && this.notedRunning(p.path, w));
     return runs && `agent ${runs}, which this computer's portal does not know, runs there, or did minutes ago; it is left running (w11563)`;
   }
 
   private notedRunning(dir: string, worker: string): boolean {
-    try {
-      const note = JSON.parse(fs.readFileSync(noteFile(dir, worker), 'utf8')) as Note;
-      if (this.now() - note.at < LIVE_MS) return true;
-      if (!note.host) return false;
-      const { pid } = JSON.parse(fs.readFileSync(path.join(note.host, 'host.json'), 'utf8')) as { pid?: number };
-      return typeof pid !== 'number' || this.d.alive(pid);
-    } catch (e) {
-      return codeOf(e) !== 'ENOENT' && codeOf(e) !== 'ENOTDIR';
-    }
+    const { is: note, bad } = this.noteAt(dir, worker);
+    if (!note) return !!bad;
+    if (this.now() - note.at < LIVE_MS) return true;
+    if (!note.host) return false;
+    const host = this.read?.get(dir)?.hosts[worker] ?? hostSeen(note);
+    return host.is ? typeof host.is.pid !== 'number' || this.d.alive(host.is.pid) : !!host.bad;
   }
 
   /** Why the sandbox is not free, by the last look at it. A sandbox not looked at yet is kept. */
@@ -330,7 +407,8 @@ export class SandboxWorkers {
     const running = this.running(id);
     if (running) return running;
     const last = this.looks.get(id);
-    const back = last && workersNoted(this.place(id)!.path)?.some((w) => this.strange(w) && (readNote(this.place(id)!.path, w)?.at ?? 0) > last.at);
+    const dir = this.place(id)!.path;
+    const back = last && this.notedIn(dir)?.some((w) => this.strange(w) && (this.noteAt(dir, w).is?.at ?? 0) > last.at);
     return last?.who === who && !back ? last.why : `it may hold work of ${who}, and has not been looked at yet`;
   }
 
@@ -375,6 +453,7 @@ export class SandboxWorkers {
    * left what a delete would lose, so they are kept in mind for one.
    */
   private settle(id: string, dir: string, since: number, only: boolean): void {
+    this.changes++;
     if (!workersNoted(dir)) {
       return only ? this.note({ id, path: dir }, true) : writeWorkers(dir, []);
     }
@@ -439,6 +518,7 @@ export class SandboxWorkers {
     if (!p) return undefined;
     const before = readNote(p.path, session);
     const had = fs.existsSync(noteFile(p.path, session));
+    this.changes++;
     try {
       this.note(p);
       if (p.light && isEmpty(p.path)) for (const w of workersNoted(p.path)!) if (w === UNRECORDED || (this.strange(w) && w !== session && !this.notedRunning(p.path, w))) fs.rmSync(noteFile(p.path, w), { force: true });
@@ -504,6 +584,7 @@ export class SandboxWorkers {
 
   private note(p: Place, clean?: boolean): void {
     if (workersNoted(p.path)) return;
+    this.changes++;
     const who = this.d.remembered(p.id);
     writeWorkers(p.path, who.size ? [...who.keys()] : [UNRECORDED], (w) => ({ at: who.get(w) ?? this.now(), ...(clean ? { clean } : {}) }));
   }
@@ -602,6 +683,7 @@ export class SandboxWorkers {
 
   /** The sandbox at `dir` is new: nobody was there. */
   made(dir: string): void {
+    this.changes++;
     try {
       fs.rmSync(notesDir(dir), { recursive: true, force: true });
       writeWorkers(dir, []);
@@ -613,6 +695,7 @@ export class SandboxWorkers {
 
   /** The sandbox was renamed: its notes go with it. */
   moved(from: string, to: string): void {
+    this.changes++;
     try {
       fs.rmSync(notesDir(to), { recursive: true, force: true });
       if (workersNoted(from)) fs.renameSync(notesDir(from), notesDir(to));

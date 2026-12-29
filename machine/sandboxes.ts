@@ -172,9 +172,11 @@ export interface PoolOptions {
    */
   awaitConfigure?: boolean;
   /** Per sandbox, from the daemon's own sessions: an agent mid-turn, and when one there last did anything (ms). */
-  activity(id: string): { busy: boolean; lastActivityMs: number };
+  activity(id: string): Activity | Promise<Activity>;
   /** Something changed: send the portal a snapshot. */
   onChange(): void;
+  /** w11820: onChange for what the pool's own repeated look found: it may read the disk off the event loop first. */
+  onLook?(): unknown;
   /** w5614: the store lock holds (machine/storeLock.ts): new sandboxes are slot repos even with slot_repos off. */
   storeLocked?: () => boolean;
   /** w11600: where the files git ignores go before a delete. Unset: `backups/sandbox-files` beside the sandboxes' root. */
@@ -206,7 +208,7 @@ export interface PoolOptions {
   /** The trim itself (tests put a hung or failing one here). */
   trimmer?: typeof trimLibraryCaches;
   /** w11563: why the sandbox may hold work of a worker this portal does not know: its caches are not trimmed, nor its editor restarted. */
-  keptFor?(id: string): string | undefined;
+  keptFor?(id: string): string | undefined | Promise<string | undefined>;
   /** w11563: run `op` on the sandbox while no other daemon on this computer changes it or has a worker there; rejects otherwise. */
   alone?<T>(id: string, op: () => Promise<T>): Promise<T>;
   /**
@@ -373,8 +375,10 @@ export function agentLimitRefusal(counted: readonly CensusAgent[], limit: number
   return counted.length >= limit ? `already ${counted.length} agents mid-turn on this machine, in its sandboxes and standing agents together (its agent cap ${limit}); counted: ${describeCounted(counted)}` : undefined;
 }
 
+export type Activity = { busy: boolean; lastActivityMs: number };
+
 /** Running editors to stop for being idle: up, no agent mid-turn there, nothing done there for `idleMinutes`. Exported for tests. */
-export function idleSandboxEditors(sbs: { id: string; up: boolean; startedAt?: number }[], activity: PoolOptions['activity'], now: number, idleMinutes: number): string[] {
+export function idleSandboxEditors(sbs: { id: string; up: boolean; startedAt?: number }[], activity: (id: string) => Activity, now: number, idleMinutes: number): string[] {
   if (idleMinutes <= 0) return [];
   return sbs
     .filter((s) => s.up)
@@ -1637,7 +1641,7 @@ export class SandboxPool {
         res = await Promise.race([
           this.alone(id, async () => {
             // A warm sandbox keeps its caches (w1668); its LFS dedup and build-output sweep still run.
-            let t: TrimResult = this.o.warm?.includes(id) || this.o.keptFor?.(id) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
+            let t: TrimResult = this.o.warm?.includes(id) || (await this.o.keptFor?.(id)) ? { files: 0, removedBytes: 0, keptBytes: 0 } : await (this.o.trimmer ?? trimLibraryCaches)(r.path, policy, { signal: ac.signal });
             if (t.skipped || t.stopped || ac.signal.aborted) return t;
             // The LFS files a branch switch or merge smudged into full copies since, shared again (w1576); a clean worktree only.
             if (!projectOpen(r.path)) t = { ...t, lfs: await lfsDedup(this.d.git, r.path, ac.signal) };
@@ -1733,7 +1737,11 @@ export class SandboxPool {
         this.convertSkip.delete(r.id);
         continue;
       }
-      const why = this.convertBlocker(r) ?? this.o.keptFor?.(r.id) ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : this.o.activity(r.id).busy ? 'an agent is mid-turn there' : undefined);
+      const early = this.convertBlocker(r);
+      const kept = early ?? (await this.o.keptFor?.(r.id));
+      const busy = !kept && (await this.o.activity(r.id)).busy;
+      // Asked last, after the reads: what blocks it may have begun meanwhile.
+      const why = early ?? this.convertBlocker(r) ?? kept ?? ((this.o.liveAgents?.(r.id) ?? 0) > 0 ? 'an agent is live there' : busy ? 'an agent is mid-turn there' : undefined);
       if (why) {
         // Why a worktree is passed by (w5614: BEAST's slot3 never converted and its log never said why).
         if (this.convertSkip.get(r.id) !== why) this.o.log?.(`sandbox ${r.id}: not becoming a slot repo yet: ${why}; it converts when it is free, or when a worker is placed there`);
@@ -1853,13 +1861,13 @@ export class SandboxPool {
     this.lastReseedLookAt = now;
     if (!hasLibraryFiles(s.librarySeed)) return;
     for (const r of this.recs.values()) {
-      if (r.status !== 'ready' || this.busy.has(r.id) || this.trimming.has(r.id) || this.editorUp(r.id) || projectOpen(r.path)) continue;
-      if ((this.o.liveAgents?.(r.id) ?? 0) > 0) continue;
+      const inUse = () => r.status !== 'ready' || this.busy.has(r.id) || this.trimming.has(r.id) || this.editorUp(r.id) || projectOpen(r.path) || (this.o.liveAgents?.(r.id) ?? 0) > 0;
+      if (inUse()) continue;
       // The urgent release lane builds there (w1668, `warm`): its Library keeps the shaders every target compiled, which
       // the seed's does not (1.0.0.3: a Library that never built Mac and Linux cost about an hour more), however long it lies idle.
-      if (this.o.warm?.includes(r.id) || this.o.keptFor?.(r.id)) continue;
-      const a = this.o.activity(r.id);
-      if (a.busy || now - a.lastActivityMs < days * 86_400_000) continue;
+      if (this.o.warm?.includes(r.id) || (await this.o.keptFor?.(r.id))) continue;
+      const a = await this.o.activity(r.id);
+      if (inUse() || a.busy || now - a.lastActivityMs < days * 86_400_000) continue;
       const stale = await staleUnityLibraries([r.path], days, now, 0);
       if (!stale.length) continue;
       if (this.seedTrimming) return; // w8391: the daemon began trimming the seed during the look above
@@ -2462,7 +2470,7 @@ export class SandboxPool {
         else await this.d.restorePriority?.(pid).catch((e: Error) => this.o.log?.(`sandbox ${r.id}: could not read its editor's priority: ${e.message}`));
       }
       // The watch restarts a hung or crashed editor (within its budget) and reports through onEvent.
-      const verdict = this.o.keptFor?.(r.id) ? undefined : await ed.watch?.tick();
+      const verdict = (await this.o.keptFor?.(r.id)) ? undefined : await ed.watch?.tick();
       if (verdict === 'gave-up') {
         this.unityState.set(r.id, { ...(this.unityState.get(r.id) ?? { state: 'stopped' }), state: pid ? 'running' : 'crashed', detail: 'automatic restarts stopped; see the log' });
         dirty = true;
@@ -2485,7 +2493,7 @@ export class SandboxPool {
     const current = this.settings;
     if (current && this.settled) dirty = (await this.diskGuard(current)) || dirty;
     if (s) dirty = (await this.idleStop()) || dirty;
-    if (dirty) this.o.onChange();
+    if (dirty) await (this.o.onLook ?? this.o.onChange)();
   }
 
   private async diskGuard(s: SandboxPoolSettings): Promise<boolean> {
@@ -2504,7 +2512,8 @@ export class SandboxPool {
     }
     if (level === 'critical') {
       if (was !== 'critical') this.o.onEvent({ text: `disk space critical: ${gb} (below disk_critical_gb ${s.diskCriticalGB}); idle sandbox editors are stopped, and agents in sandboxes are asked to commit, push and end their turn`, checkpoint: true });
-      for (const id of this.runningEditors().filter((x) => !this.o.activity(x).busy)) {
+      const acts = await this.activities(this.runningEditors());
+      for (const id of this.runningEditors().filter((x) => acts.get(x)?.busy === false)) {
         await this.unity(id, 'stop').catch(() => undefined);
         this.o.onEvent({ text: `stopped the idle editor of sandbox ${id} (disk critical)`, sandbox: id });
       }
@@ -2512,10 +2521,15 @@ export class SandboxPool {
     return changed;
   }
 
+  private async activities(ids: string[]): Promise<Map<string, Activity>> {
+    return new Map(await Promise.all(ids.map(async (id) => [id, await this.o.activity(id)] as const)));
+  }
+
   private async idleStop(): Promise<boolean> {
     const minutes = this.o.idleStopMinutes ?? 120;
     const sbs = [...this.recs.values()].map((r) => ({ id: r.id, up: this.unityState.get(r.id)?.state === 'running', startedAt: this.unityState.get(r.id)?.startedAt }));
-    const idle = idleSandboxEditors(sbs, this.o.activity, this.d.now(), minutes);
+    const acts = await this.activities(minutes > 0 ? sbs.filter((s) => s.up).map((s) => s.id) : []);
+    const idle = idleSandboxEditors(sbs.filter((s) => acts.has(s.id)), (id) => acts.get(id)!, this.d.now(), minutes);
     for (const id of idle) {
       await this.unity(id, 'stop').catch(() => undefined);
       this.o.onEvent({ text: `stopped the editor of sandbox ${id}: no agent activity there for ${minutes} min`, sandbox: id });

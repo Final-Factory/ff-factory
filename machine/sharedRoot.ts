@@ -397,6 +397,16 @@ export class SharedRootPeers {
     return (this.reading ??= this.readSoon().finally(() => (this.reading = undefined)));
   }
 
+  /** w11820: reread and refresh in one: the views after it are of a read that began now. */
+  async readAgain(): Promise<void> {
+    for (let tries = 0; tries < 3; tries++) {
+      this.reread();
+      const gen = this.gen;
+      await this.readSoon();
+      if (gen === this.gen) return;
+    }
+  }
+
   /**
    * w11679: before a delete: the files read anew, by a read that began now, and why what they say cannot be gone by, or undefined.
    * The views that follow are of this read.
@@ -451,7 +461,12 @@ export class SharedRootPeers {
 
   private look(peers: SharedRootPeer[], key: string, now: number): PeerView {
     const k = this.kept;
-    if (k?.key === key && now >= k.at && now - k.at < (this.reading ? SHARED_ROOT.MAX_AGE_MS : SHARED_ROOT.LOOK_KEPT_MS)) return peerView(peers, now, (file) => k.facts.get(file));
+    if (k?.key === key && now >= k.at) {
+      // w11820: a late one is read again off the loop. Until then the facts read last answer, and peerView judges them by their own
+      // age: past MAX_AGE_MS the other daemon is unknown, so everything is kept, as when its file cannot be read.
+      if (now - k.at >= SHARED_ROOT.LOOK_KEPT_MS) void this.refresh();
+      return peerView(peers, now, (file) => k.facts.get(file));
+    }
     this.kept = undefined;
     return peerView(peers, now);
   }

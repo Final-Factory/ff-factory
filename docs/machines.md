@@ -83,6 +83,14 @@ once, within a minute. What could not be prepared is done by `runSpec` itself.
 The looks made every few seconds have a thread of their own (w10397, `server/fsChecks.ts` `quickLook`): the bench queue's
 tickets, read every 2 s for every timer that asks (`machine/ticketLook.ts`), and the Unity memory claims (`machine/memClaims.ts`).
 
+No repeating timer of the daemon reads or writes a file on its event loop, on any OS (w11816 for the Windows-only ones, w11820
+for the rest). A timer that decides from what is on disk (which agent host lives, which sandbox a worker holds, what a night run
+or an ffu slot keeps) reads all of it first, off the loop, and then decides in one step with nothing awaited in between. What must
+hold at the moment of a delete is asked again right before it, in the same step as the delete. A look that is late keeps the last
+answer; facts of another daemon keep their own age, so past `SHARED_ROOT.MAX_AGE_MS` everything it may use is kept.
+`machine/timersNoSync.test.ts` runs the timers and fails on a sync file call or child process in one: a new timer awaits
+`fs.promises` or a `startCheck` op, or says in that test's `KNOWN` why not (empty since w11820).
+
 The daemon's start-up steps that ask where a path really is run on threads too (w11127, `server/startChecks.ts` `startCheck`):
 the slot homes, the player lease sweep, what deleted light folders left, and the hello's tool probes. On BEAST (2026-12-24) a
 few such asks took 43 to 109 s each in the minutes after a restart, and the step that made one held the daemon as long. Each

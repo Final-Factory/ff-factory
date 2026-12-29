@@ -218,6 +218,12 @@ export function readShellGroups(dir: string, o: ReadShellGroupsOptions = {}): Sh
   return dirs.flatMap((d) => readShellGroupsIn(d.dir, o, d.sandbox));
 }
 
+/** readShellGroups with the sessions allowed in the sandbox subfolders as a list (`<sandbox>\0<session>`), for a check thread. */
+export function shellGroupsLook(dir: string, o: Omit<ReadShellGroupsOptions, 'allowSession'>, allowed: string[]): ShellGroup[] {
+  const ok = new Set(allowed);
+  return readShellGroups(dir, { ...o, allowSession: (sandbox, session) => ok.has(`${sandbox}\0${session}`) });
+}
+
 function readShellGroupsIn(dir: string, o: ReadShellGroupsOptions, folderSandbox?: string): ShellGroup[] {
   let names: string[];
   try {
@@ -310,6 +316,11 @@ export class ShellGroupTracker {
       if (this.verified.get(k)?.sandbox === sandbox) return true;
     }
     return false;
+  }
+
+  /** Each `<sandbox>\0<session>` hasVerified answers true for, for a read of the records off the event loop. */
+  verifiedNow(): string[] {
+    return [...new Set([...this.verified.values()].map((v) => `${v.sandbox}\0${v.session}`))];
   }
 
   /** Number of currently remembered verified leaders (for diagnostics/tests). */

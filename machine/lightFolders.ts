@@ -1517,12 +1517,12 @@ export class LightFolders {
       .sort((a, b) => Number(a.id.slice(5)) - Number(b.id.slice(5)));
   }
 
-  /** Read the folders off the loop, for the lists until the next one. Never throws. */
+  /** Read the folders off the loop, for the lists until the next one; again when one was made or deleted here meanwhile. Never throws. */
   refresh(): Promise<void> {
     return (this.reading ??= this.readSoon().finally(() => (this.reading = undefined)));
   }
 
-  private async readSoon(): Promise<void> {
+  private async readSoon(tries = 3): Promise<void> {
     const d = this.dir();
     if (!d) return;
     const gen = this.gen;
@@ -1530,7 +1530,7 @@ export class LightFolders {
       e.code === 'ENOENT' ? fs.promises.access(path.dirname(d)).then((): fs.Dirent[] => [], () => undefined) : undefined,
     );
     const now = names && (await Promise.all(this.lightOnes(names).map(async (id) => this.entry(d, id, await fs.promises.stat(path.join(d, id)).catch(() => undefined)))));
-    if (gen !== this.gen) return;
+    if (gen !== this.gen) return tries > 1 ? this.readSoon(tries - 1) : undefined;
     if (now) this.last = now;
     this.kept = { at: Date.now(), d };
     this.readAt = performance.now();

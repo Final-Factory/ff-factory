@@ -148,7 +148,8 @@ const TAILSCALE = ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', '/opt
 export function realDeps(): OutsideWatchDeps {
   return {
     ping: async (host) => {
-      const ts = TAILSCALE.find((p) => fs.existsSync(p));
+      let ts: string | undefined;
+      for (const p of TAILSCALE) if (!ts && (await fs.promises.access(p).then(() => true, () => false))) ts = p;
       if (ts) {
         const r = await run(ts, ['ping', '--c', '1', '--timeout', '5s', host], { timeoutMs: 15_000 });
         if (r.code === 0) return true;
