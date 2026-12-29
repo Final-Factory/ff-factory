@@ -30,12 +30,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { ACCOUNT_STATE_FILE, checkHubAccountState, mainCapsByName, type HubAccountStatePayload } from './accountBroker.ts';
 import { setAppConfig } from './appConfig.ts';
 import { configPath, loadConfig } from './config.ts';
 import { enrolledMachines, issueMachineToken, revokeMachineToken } from './machineTokens.ts';
 import type { PlanUsage } from '../shared/types.ts';
 import { liveOnAccount, reservedCredentials } from './secrets.ts';
-import { clock, poolLabel, poolLimits } from './tokenPool.ts';
+import { capText, clock, poolLabel, poolLimits, withMainCaps } from './tokenPool.ts';
 import { VAULT_FILE, Vault, fingerprintOf, keySource, newKeyText, type VaultEntryMeta, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 
 const { values: o, positionals: args } = parseArgs({
@@ -165,6 +166,17 @@ if (cmd === 'machine-credential') {
   process.exit(0);
 }
 
+/** What the main portal last sent this project (its weekly caps, w11814), read only; undefined on the main portal itself. */
+function hubState(): HubAccountStatePayload | undefined {
+  if (!cfg.cellMode) return undefined;
+  try {
+    const state = checkHubAccountState(JSON.parse(fs.readFileSync(path.join(cfg.dataDir, ACCOUNT_STATE_FILE), 'utf8')));
+    return typeof state === 'string' ? undefined : state;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Each person's Claude pool as the portal's rules read it (w739, docs/vault.md section 4): per token its last four
  * characters, the plan meters the portal last polled (data/usage.json) with their resets, the state (ok, held,
@@ -185,21 +197,21 @@ function poolSection() {
     // no state file
   }
   const live = (fp: string) => liveOnAccount(sessions, `token:${fp}`, undefined, vault.keyNow());
-  const pools = vault.pools({ usageOf: (fp) => usageFile.entries?.[`token:${fp}`]?.usage, liveOn: (fp) => live(fp), limits: () => poolLimits(cfg), reservedFor: (fp) => (reservedCredentials(cfg, { vault }).some((c) => c.key === `token:${fp}`) ? 'the dispatcher' : undefined) });
+  const lim = withMainCaps(poolLimits(cfg), mainCapsByName(hubState(), vault.list()));
+  const pools = vault.pools({ usageOf: (fp) => usageFile.entries?.[`token:${fp}`]?.usage, liveOn: (fp) => live(fp), limits: () => lim, reservedFor: (fp) => (reservedCredentials(cfg, { vault }).some((c) => c.key === `token:${fp}`) ? 'the dispatcher' : undefined) });
   // A Claude entry with no owner is in nobody's pool: the portal no longer hands out a shared Claude token (w739).
   const orphans = vault.list().filter((e) => e.kind === 'claude' && !e.disabled && !e.owner);
   if (orphans.length) console.log(`
 not in any pool (a Claude token with no owner is used by nobody; grant it to a person with --owner): ${orphans.map((e) => `${e.name} …${e.last4}`).join(', ')}`);
   agyPoolSection();
   if (!pools.size) return;
-  const lim = poolLimits(cfg);
   console.log(`
 Claude token pools (5-hour >= ${lim.sessionHold}%: held; weekly >= ${lim.onePerWeekly}%: one at a time; >= ${lim.retireWeekly}%: retired; the one a new job gets is marked priority):`);
   for (const [person, list] of [...pools].sort((a, b) => a[0].localeCompare(b[0]))) {
     console.log(`  ${person}`);
     for (const t of list) {
       const v = t.view;
-      console.log(`    ${t.entry.name.padEnd(24)} …${t.entry.last4}  ${poolLabel(v, t.priority).padEnd(28)} 5-hour ${v.known ? Math.round(v.session) + '%' : '?'}${v.sessionResetsAt ? ` (resets ${clock(v.sessionResetsAt)})` : ''}, weekly ${v.known ? Math.round(v.weekly) + '%' : '?'}${v.weeklyResetsAt ? ` (resets ${clock(v.weeklyResetsAt)})` : ''}; ${t.live} agent${t.live === 1 ? '' : 's'} running${v.state === 'ok' || v.state === 'one-at-a-time' ? '' : `
+      console.log(`    ${t.entry.name.padEnd(24)} …${t.entry.last4}  ${poolLabel(v, t.priority).padEnd(28)} 5-hour ${v.known ? Math.round(v.session) + '%' : '?'}${v.sessionResetsAt ? ` (resets ${clock(v.sessionResetsAt)})` : ''}, weekly ${v.known ? Math.round(v.weekly) + '%' : '?'}${capText(t.entry.name, lim)}${v.weeklyResetsAt ? ` (resets ${clock(v.weeklyResetsAt)})` : ''}; ${t.live} agent${t.live === 1 ? '' : 's'} running${v.state === 'ok' || v.state === 'one-at-a-time' ? '' : `
 ${' '.repeat(8)}${v.why}`}`);
     }
   }

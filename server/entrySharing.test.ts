@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { Auth } from './auth.ts';
 import { Vault, newKeyText, sharingChanges, type VaultEntryMeta } from './vault.ts';
@@ -127,7 +127,7 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   await auth.setUser('kim', PW, { role: 'member' });
   auth.setGrants('ben', { admin: true });
   auth.setGrants('loth', { portal: true }); // a portal owner with no role in gizmo
-  const hub = await startPortal(later, hubBase, {});
+  const hub = await startPortal(later, hubBase, { vault: { keyFile: path.join(hubBase, 'vault.key'), pool: { weeklyCapPercent: { 'vault-ben-1': 95, 'vault-loth-own': 80 } } } });
 
   const login = async (username: string) => {
     const r = await fetch(`${hub}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password: PW }) });
@@ -189,6 +189,12 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   };
   await until(() => `the usage of gizmo's accounts; it has ${known()}`, () => known().includes('vault-ben-1'));
   assert.ok(!known().includes('vault-loth-google'), "loth's own Google sign-in is not gizmo's to hear of");
+  // w11814: the main portal's weekly caps of the accounts gizmo gets, and of no other.
+  const capped = () => (JSON.parse(known()) as { weeklyCaps?: Record<string, number> }).weeklyCaps;
+  const benId = entriesOf(hubBase).find((e) => e.name === 'vault-ben-1')!.id;
+  assert.deepEqual(capped(), { [benId]: 95 });
+  const inGizmo = await (await fetch(`${hub}/p/gizmo/api/vault`, { headers: { cookie: ben, origin: hub } })).text();
+  assert.match(inGizmo, /\(cap 95%, set on the main portal\)/, 'the running project judges the account by it');
   fs.writeFileSync(path.join(hubBase, 'vault.key'), newKeyText(), { mode: 0o600 });
   const told = async () => {
     assert.equal((await send(loth, 'PUT', '/api/vault/lending', { project: 'gizmo', on: true })).status, 200); // pushes at once
@@ -196,4 +202,8 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   };
   for (const stop = Date.now() + 5_000; Date.now() < stop; await new Promise((r) => setTimeout(r, 250))) assert.ok(!(await told()), 'an account gizmo does not get was named to it');
   assert.equal(inCell(), 'vault-ben-1,vault-loth-1', 'and it keeps what it had');
+  assert.deepEqual(capped(), { [benId]: 95 }, 'the caps too');
+  const list = execFileSync(process.execPath, [path.join(import.meta.dirname, 'vaultCli.ts'), 'list'], { env: { ...process.env, FFSB_CONFIG: path.join(cellBase, 'config.json') }, encoding: 'utf8' });
+  assert.match(list, /vault-ben-1 .*weekly \?.* \(cap 95%, set on the main portal\)/);
+  assert.doesNotMatch(list, /vault-loth-1 .*\(cap/);
 });

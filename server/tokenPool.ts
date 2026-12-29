@@ -53,6 +53,8 @@ export interface PoolLimits {
   retireWeekly: number;
   /** Per-token weekly caps by vault entry name (w2785): at or above its own cap a token is retired and taken by nothing (`capped`). None: no cap. */
   weeklyCaps?: Readonly<Record<string, number>>;
+  /** w11814: in a project, the caps the main portal sent, by this vault's entry names; weeklyCaps holds the lower of both. */
+  mainCaps?: Readonly<Record<string, number>>;
   /** w11810: by vault entry name, the tokens this project reached its own limit on (server/projectLimits.ts): retired here as by a cap, while other projects go on. */
   holds?: Readonly<Record<string, { why: string; until?: string }>>;
   /** The dispatcher's token keeps this many percent of the weekly window per day left until that window resets. */
@@ -109,6 +111,33 @@ export function weeklyCapsProblem(v: unknown): string | undefined {
 
 /** A token's own weekly cap (w2785), or undefined: none set. */
 export const capOf = (name: string, limits: PoolLimits): number | undefined => limits.weeklyCaps?.[name];
+
+/** w11814: a project's limits with the main portal's caps beside its own: the lower of the two holds for each token. */
+export function withMainCaps(limits: PoolLimits, mainCaps: Readonly<Record<string, number>>): PoolLimits {
+  if (!Object.keys(mainCaps).length) return limits;
+  const own = limits.weeklyCaps ?? {};
+  const lower = Object.entries(mainCaps).map(([name, main]) => [name, Math.min(main, own[name] ?? main)] as const);
+  return { ...limits, weeklyCaps: { ...own, ...Object.fromEntries(lower) }, mainCaps };
+}
+
+/** w11814: whose cap holds, beside its percent; empty where the main portal sent none (the setting is this portal's own). */
+export function capSource(name: string, limits: PoolLimits): string {
+  const main = limits.mainCaps?.[name];
+  if (main === undefined) return '';
+  return main === capOf(name, limits) ? 'set on the main portal' : `set in this project; the main portal's is ${main}%`;
+}
+
+/** " (cap 95%, set on the main portal)" for a token with a weekly cap, else empty. */
+export function capText(name: string, limits: PoolLimits): string {
+  const cap = capOf(name, limits);
+  const source = capSource(name, limits);
+  return cap === undefined ? '' : ` (cap ${cap}%${source ? `, ${source}` : ''})`;
+}
+
+/** w11814: one line per cap the main portal sent this project, for system_status. */
+export function mainCapLines(limits: PoolLimits): string[] {
+  return Object.keys(limits.mainCaps ?? {}).map((name) => `Claude weekly cap: ${name} ${capOf(name, limits)}%, ${capSource(name, limits)}`);
+}
 
 export const POOL_CONFIG_KEYS = ['sessionHoldPercent', 'onePerWeeklyPercent', 'retireWeeklyPercent', 'reservePerDayPercent', 'reserveSessionPercent', 'dispatcherStopPercent', 'nearResetHours', 'nearResetFloorTokens', 'resetOffsetHours'] as const;
 export type PoolConfigKey = (typeof POOL_CONFIG_KEYS)[number];
@@ -273,9 +302,9 @@ export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now()
   // A reading this portal did not just take (the latest poll failed, or none has answered since it started) says so (w1041).
   const read = (x: UsageMeter | undefined, n: number) => (x ? `${pc(n)}%` : 'unknown (counted as 50%)');
   const cap = capOf(t.name, limits);
-  const capText = cap !== undefined ? ` (cap ${cap}%)` : '';
-  const numbers = `${m.noSessionLimit ? '' : `5-hour ${read(t.usage?.session, m.session)}, `}weekly ${read(t.usage?.weekly, m.weekly)}${capText}${t.usage?.reading ? ` [${t.usage.reading.kind} reading: ${t.usage.reading.why}]` : ''}`;
-  const meters = m.known ? numbers : `${NO_NUMBERS_YET}${capText}`;
+  const capped = capText(t.name, limits);
+  const numbers = `${m.noSessionLimit ? '' : `5-hour ${read(t.usage?.session, m.session)}, `}weekly ${read(t.usage?.weekly, m.weekly)}${capped}${t.usage?.reading ? ` [${t.usage.reading.kind} reading: ${t.usage.reading.why}]` : ''}`;
+  const meters = m.known ? numbers : `${NO_NUMBERS_YET}${capped}`;
   // w8924: refused by Claude itself (organization disabled, subscription revoked, token revoked): unusable whatever the meters say.
   if (t.usage?.refused) {
     const why = `refused by Claude since ${t.usage.refused.at.slice(0, 16).replace('T', ' ')}Z (${t.usage.refused.why}): unusable for every job until its owner renews the plan or rotates the token (FF Factory asks Claude again every few hours; Refresh usage or clear_token_mark clears it at once)`;
@@ -288,7 +317,7 @@ export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now()
   }
   // The token's own cap (w2785): a known weekly reading at or above it retires the token, near its reset too (the room is its person's).
   if (cap !== undefined && typeof t.usage?.weekly?.percent === 'number' && m.weekly >= cap) {
-    const why = `weekly ${pc(m.weekly)}% (cap ${cap}%): retired until ${clock(m.weeklyResetsAt)}`;
+    const why = `weekly ${pc(m.weekly)}%${capped}: retired until ${clock(m.weeklyResetsAt)}`;
     return { ...base, state: 'retired', capped: true, why, shown: why, ...(m.weeklyResetsAt ? { until: m.weeklyResetsAt } : {}) };
   }
   // w11810: this project's own limit on the token, near its reset too.
