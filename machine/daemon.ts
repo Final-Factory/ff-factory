@@ -187,7 +187,7 @@ import { CLOSED_LATELY, CleanupRunner, sizeOf, DEFAULT_CLEANUP, FailedLeftoverCa
 import { TAKE_SWEEP_VAR, takeSweepModeLine, takeSweepModeOf, writeTakeSweepFile } from './ffuSlotTakeSweep.ts';
 import { type RescueRefusals, leftOutText } from './rescueRefusal.ts';
 import { ADMISSION_CLEANUP_EVERY_MS, ADMISSION_VAR, admissionModeLine, admissionModeOf, liveAdmissionMode, writeAdmissionFile } from './ffuSlotAdmission.ts';
-import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuUntaggedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, smallLeavingsModeLine, timingHeld, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
+import { RELEASE_SETTINGS, anyBusyNow, deadLeftoversModeLine, ffuFirstSweepModeLine, ffuNestedTargetModeLine, ffuUntaggedTargetModeLine, ffuSlotBusyNow, ffuFloorModeLine, ffuSlotLowModeLine, mergePlans, oldToolsModeLine, playerCacheModeLine, playerCacheModeSaid, planInstallLeftovers, repoInCache, smallLeavingsModeLine, timingHeld, runnerBusyNow, runnerFirstModeLine, runnerFirstSettings, runnerTargetLinksNow, runnerTargetModeLine, runnerTempModeLine } from '../server/installLeftovers.ts';
 import { gitBashStrayRoot, gitBashStrayTop, sweepGitBashStray } from '../server/gitBashPath.ts';
 import { publishedFile, readPublished, recordPublished } from '../server/published.ts';
 import { Borrowers } from '../server/borrowers.ts';
@@ -4394,7 +4394,13 @@ export class Daemon {
       },
       remove: (items, busy) => {
         const own = this.cleanupBusyNow();
-        return runCleanup(items, this.cleanupGuard(), async (it) => (await busy(it)) ?? (await own(it)) ?? busy(it));
+        // A whole target goes only when nothing in it is anybody's: a file somebody saved or any git repo keeps it, and so does one that cannot be told.
+        const theirs = async (it: CleanupItem) => {
+          if (!it.ffuSlot?.strict) return undefined;
+          const p = it.movedTo ?? it.path;
+          return (await savedInBuildWhy(p, 'target')) ?? (await repoInCache(p, async () => true));
+        };
+        return runCleanup(items, this.cleanupGuard(), async (it) => (await busy(it)) ?? (await own(it)) ?? (await theirs(it)) ?? busy(it));
       },
       around: (folders, f) => asDaemonWrite(this.sharedWrites, root, [...folders, ...ffuSlotOwnedPaths(root)], f),
       record: (e) => {

@@ -525,3 +525,31 @@ test('only a whole target the strict re-check covers is ever taken whole', () =>
   assert.ok(wholeItem([it({})], T, 'slot1'));
   for (const bad of [it({ members: [path.join(T, 'x')] }), it({ path: path.dirname(T) }), it({ path: path.join(T, 'debug') }), it({ rule: 'session-temp' }), it({ ffuSlot: undefined }), it({ ffuSlot: { id: 'slot1', mark: 'm' } }), it({ ffuSlot: { id: 'slot2', mark: 'm', strict: true } })]) assert.equal(wholeItem([bad], T, 'slot1'), undefined, JSON.stringify(bad));
 });
+
+test("a whole target that holds a file somebody saved, or any git repo, is kept, also when it came after the plan or cannot be told", async (t) => {
+  const old = new Date(Date.now() - 3_600_000);
+  const put = (at: string, text = 'mine') => {
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.writeFileSync(at, text);
+    for (let p = at; path.basename(p) !== 'slot1'; p = path.dirname(p)) fs.utimesSync(p, old, old); // no "in use minutes ago" to hide behind
+  };
+  const cases: [string, (dir: string) => void, RegExp][] = [
+    ['a note', (dir) => put(path.join(dir, 'notes.md')), /files somebody saved in it \(notes\.md/],
+    ['a result in a folder', (dir) => put(path.join(dir, 'results', 'bench.csv')), /files somebody saved in it/],
+    ['a repo', (dir) => { put(path.join(dir, 'clone', '.git', 'HEAD'), 'ref: refs/heads/main\n'); put(path.join(dir, 'clone', '.env')); }, /git repo/],
+  ];
+  for (const [what, make, why] of cases) {
+    const s = stuck(t);
+    // Put there once the plan is made: the delete itself must ask.
+    const plan = s.trim.d.whole!.plan;
+    s.trim.d.whole!.plan = async () => {
+      const items = await plan();
+      if (items.length) make(target(s.root, 'slot1'));
+      return items;
+    };
+    const { run } = await s.twice();
+    assert.ok(s.whole(), what);
+    assert.equal(run?.removed.length, 0, what);
+    assert.match(s.said.join('\n'), why, `${what}: ${s.said.join(' | ')}`);
+  }
+});

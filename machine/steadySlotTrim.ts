@@ -157,9 +157,11 @@ export class SteadySlotTrim {
         out.bytes += run.bytes;
       }
       // One given back a moment ago is not settled yet, and work may be queued or the pressure pass: looked at again in 5 minutes, not 15.
-      const settling = (!!this.d.whole && !wanted) || (!!short && free.some((s) => now() - (Date.parse(s.usedAt ?? '') || 0) < STEADY_TRIM_IDLE_MS));
+      const unasked = !!this.d.whole && !wanted;
+      const settling = unasked || (!!short && free.some((s) => now() - (Date.parse(s.usedAt ?? '') || 0) < STEADY_TRIM_IDLE_MS));
       const idle = !out.removed.length && !out.failed.length && !settling;
       if (idle && forStart) this.startNextAt = now() + STEADY_TRIM_IDLE_MS;
+      else if (forStart && unasked && !out.removed.length && !out.failed.length) this.startNextAt = now() + STEADY_TRIM_EVERY_MS; // a take the disk refuses meanwhile is still seen within the minute
       else this.nextAt = now() + (idle ? STEADY_TRIM_IDLE_MS : STEADY_TRIM_EVERY_MS);
       if (out.removed.length) {
         this.said = '';
