@@ -137,7 +137,7 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   const [ben, loth, kim] = [await login('ben'), await login('loth'), await login('kim')];
   const send = async (cookie: string, method: string, p: string, body?: unknown) => {
     const r = await fetch(`${hub}${p}`, { method, headers: { cookie, origin: hub, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    return { status: r.status, body: (await r.json()) as { error?: string; person?: string; projects?: { project: string; name?: string; on: boolean; chosen: boolean; entries: string[]; changed?: { by: string; name?: string; at: string } }[]; accounts?: { name: string; projects: { project: string; percent?: number; changed?: { by: string; name?: string; at: string } }[] }[] } };
+    return { status: r.status, body: (await r.json()) as { error?: string; person?: string; told?: boolean; projects?: { project: string; name?: string; on: boolean; chosen: boolean; entries: string[]; changed?: { by: string; name?: string; at: string } }[]; accounts?: { name: string; projects: { project: string; percent?: number; changed?: { by: string; name?: string; at: string } }[] }[] } };
   };
   const inCell = () => entriesOf(cellBase).map((e) => e.name).sort().join();
   const settle = (want: string) => until(() => `the project's entries to be [${want}]; they are [${inCell()}]`, () => inCell() === want);
@@ -214,7 +214,7 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   assert.deepEqual([row.percent, row.changed?.by], [70, 'ben']);
   const on = await send(ben, 'PUT', lend, { person: 'loth', project: 'gizmo', on: true });
   assert.equal(on.status, 200, String(on.body.error));
-  assert.equal(on.body.person, 'loth');
+  assert.deepEqual([on.body.person, on.body.told], ['loth', true]);
   await settle('vault-ben-1,vault-loth-1');
   assert.equal((await send(ben, 'PUT', lend, { person: 'loth', project: 'gizmo', on: true })).status, 200); // the same again: no second notice
   const hers = (await send(loth, 'GET', lend)).body.projects![0];

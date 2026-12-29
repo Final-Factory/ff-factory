@@ -22,7 +22,7 @@ import type { Notice } from './notify.ts';
 import { checkMachineLink, type MachineLinkMode } from './machineLinkGate.ts';
 import { cellSecret, type CellTarget, type Projects } from './projects.ts';
 import { tailnetOnly } from './remoteChat.ts';
-import type { LentClaude } from './vault.ts';
+import { fingerprintOf, type LentClaude } from './vault.ts';
 import { checkCellMachines } from './claudeLending.ts';
 import type { UserRole } from '../shared/types.ts';
 import type { KeptPool, ProjectPool } from '../shared/poolChoices.ts';
@@ -899,6 +899,9 @@ export class CellProxy {
     return !!n && n.usedBefore === undefined;
   }
 
+  /** w11813: the hub ids of the lent entries each cell last took, to tell a newly lent one; absent until its first push. */
+  private readonly lentIds = new Map<string, Set<string>>();
+
   private async pushCell(cell: CellTarget, force: boolean): Promise<void> {
     const now = this.now();
     const people = this.peopleOf(cell.id);
@@ -906,6 +909,9 @@ export class CellProxy {
       ['/internal/people', { people }],
       ['/internal/project', this.settingsOf(cell.id)],
     ];
+    // w11813: the accounts this cell has a limit on, and whether the limits did not reach it in this push.
+    let limited: Set<string> | undefined;
+    let limitsLost = false;
     // w8926, w10805: the lent Claude/Antigravity entries carry their secrets; only their hash is kept, and the body is never logged.
     if (this.d.claude) {
       const entries = this.d.claude(cell);
@@ -923,6 +929,7 @@ export class CellProxy {
       const st = this.d.accountState(cell);
       // w11813: a project's limit goes before the account it is on, so the account never serves there without it.
       const at = st && [...st.claude, ...st.agy].some((a) => a.limit) ? bodies.findIndex(([p]) => p === '/internal/claude') : -1;
+      if (at >= 0) limited = new Set([...st!.claude.filter((a) => a.limit).map((a) => a.key), ...st!.agy.filter((a) => a.limit).map((a) => `agy:${a.name}`)]);
       if (st) bodies.splice(at < 0 ? bodies.length : at, 0, ['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
     }
     // w10805: per-user model lists & pool preferences for this cell's people.
@@ -1003,6 +1010,18 @@ export class CellProxy {
           }
         }
       }
+      if (p === '/internal/claude' && limitsLost) {
+        // w11813: the limits did not reach the cell, so an account with one is not newly lent in this push. What the cell has
+        // stays, and what is taken back still goes; the list differs from the whole one, so the next push sends that again.
+        const had = this.lentIds.get(cell.id);
+        const entries = (body as { entries: LentClaude[] }).entries;
+        const go = entries.filter((e) => !had || had.has(e.id) || !limited!.has(e.kind === 'antigravity' ? `agy:${e.name}` : `token:${fingerprintOf(e.value)}`));
+        if (go.length < entries.length) {
+          this.log(`cell ${cell.id}: ${entries.length - go.length} newly lent account(s) held back until their limit reaches it`);
+          body = { entries: go };
+          text = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+        }
+      }
       // Whole for the preferences: its answer lists every person's differing setting (w11685).
       const r = await this.call(cell, 'PUT', p, body, p === '/internal/user-prefs');
       if (r.status >= 200 && r.status < 300) {
@@ -1027,6 +1046,14 @@ export class CellProxy {
         if ('people' in body) this.delivered.set(cell.id, new Set((body as { people: { userId: string }[] }).people.map((x) => x.userId)));
         if (p === '/internal/claude') {
           this.noClaudeRoute.delete(cell.id);
+          this.lentIds.set(cell.id, new Set((body as { entries: LentClaude[] }).entries.map((e) => e.id)));
+          // w11813: sent before the accounts, the state gave a newly lent one its limit only: a cell drops the usage and marks of
+          // an account it does not have yet. So it goes once more, now that the cell has them.
+          const st = limited && this.d.accountState?.(cell);
+          if (st) {
+            this.sent.delete(`${cell.id} /internal/account-state`);
+            bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+          }
           const s = (() => {
             try {
               return JSON.parse(r.body) as { added?: unknown[]; adopted?: unknown[]; rotated?: unknown[]; updated?: unknown[]; removed?: unknown[]; problems?: unknown[] };
@@ -1048,6 +1075,7 @@ export class CellProxy {
         }
       } else {
         this.sent.delete(key);
+        if (p === '/internal/account-state') limitsLost = !!limited;
         // Asked again with a probe before the next token goes (a cell that lost its key, or went back to older code).
         if (p === '/internal/claude') this.claudeReady.delete(cell.id);
         // The cell's answer only (names, never a value): the body sent is never logged.

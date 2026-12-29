@@ -3863,15 +3863,24 @@ function vaultPerson(req: http.IncomingMessage, person: unknown): { me: string; 
   if (!who) throw new HttpError(404, `no login "${person.trim()}" on this portal`);
   return { me, who, other: true };
 }
-/** w11813: one plain line in the owner's own FF Factory chat, waking nobody, when the admin changed something of theirs. */
-function tellAccountOwner(who: string, text: string) {
+/**
+ * w11813: one plain line in the owner's own FF Factory chat, waking nobody, when the admin changed something of theirs. False
+ * when it reached nobody: a login without the portal has no chat here (nor a Settings page to change it back), so the admin's
+ * answer says `told: false`.
+ */
+function tellAccountOwner(who: string, text: string): boolean {
   try {
     const u = identity.requester(who);
-    if (!u) return;
+    if (!u) {
+      console.warn(`w11813: ${who} was not told of the admin's change: no access to this portal, so no chat here`);
+      return false;
+    }
     const to = agents.orchestrators.personalFor(u, true);
     if (!sessions.deliverDisplayOnly(to.info.id, text, text.slice(0, 200))) sessions.send(to.info.id, text, 'system');
+    return true;
   } catch (e) {
     console.warn(`w11813: ${who} could not be told of the admin's change: ${(e as Error).message}`);
+    return false;
   }
 }
 const projectName = (id: string) => (id === MAIN_WORK ? "the main portal's own work" : (projects.list().find((p) => p.id === id)?.name ?? id));
@@ -3896,16 +3905,17 @@ route('PUT', '/api/vault/lending', async (req) => {
   const project = typeof b.project === 'string' ? b.project : '';
   // w10948: any project, one they hold no role in included: their shared entries go there too (w10805).
   if (!projects.cells().some((c) => c.id === project)) throw new HttpError(404, 'no project with a cell by that id');
+  let told: boolean | undefined;
   const changed = claudeLending.set(who, project, typeof b.on === 'boolean' ? b.on : undefined, me);
   if (other) {
     console.log(`w11813: the admin ${me} ${typeof b.on === 'boolean' ? `switched ${b.on ? 'on' : 'off'}` : 'set back to the default'} the lending of ${who}'s Claude and Google entries to ${project}${changed ? '' : ' (it was so already)'}`);
     if (changed) {
       const did = typeof b.on === 'boolean' ? `switched ${b.on ? 'on' : 'off'}` : 'set back to the default (on)';
-      tellAccountOwner(who, `${namedChange({ by: me, at: '' }).name}, the portal's admin, ${did} the lending of your Claude and Google sign-ins to ${projectName(project)}. You can change it again at any time: Settings, Vault, on the main portal.`);
+      told = tellAccountOwner(who, `${namedChange({ by: me, at: '' }).name}, the portal's admin, ${did} the lending of your Claude and Google sign-ins to ${projectName(project)}. You can change it again at any time: Settings, Vault, on the main portal.`);
     }
   } else console.log(`w8926: ${me} ${typeof b.on === 'boolean' ? (b.on ? 'lends' : 'stopped lending') : 'reset to the default lending of'} their Claude entries ${typeof b.on === 'boolean' ? 'to' : 'for'} ${project}`);
   void cellProxy?.pushAll();
-  return { ...(other ? { person: who } : {}), projects: lendingView(who) };
+  return { ...(other ? { person: who, ...(told === undefined ? {} : { told }) } : {}), projects: lendingView(who) };
 });
 /** w11810: what each project may use of the signed-in person's own accounts, what it used, and whether it is held (server/projectLimits.ts). */
 const limitsView = (me: string) => {
@@ -3929,14 +3939,15 @@ route('PUT', '/api/vault/project-limits', async (req) => {
   const before = entry && projectLimits!.limit(entry.id, project);
   const refused = projectLimits!.setBy(who, account, project, b.percent, me);
   if (refused) throw new HttpError(refused.status, refused.error);
+  let told: boolean | undefined;
   if (other && (before ?? null) !== b.percent) {
     const did = b.percent === null ? `cleared the limit on what ${projectName(project)} may use of your account ${entry!.name}` : `set a limit on your account ${entry!.name}: ${projectName(project)} may use ${b.percent}% of its week`;
-    tellAccountOwner(who, `${namedChange({ by: me, at: '' }).name}, the portal's admin, ${did}. You can change it again at any time: Settings, Vault, on the main portal.`);
+    told = tellAccountOwner(who, `${namedChange({ by: me, at: '' }).name}, the portal's admin, ${did}. You can change it again at any time: Settings, Vault, on the main portal.`);
   }
   console.log(`w11810: ${me} ${b.percent === null ? 'cleared the limit of' : `set a limit of ${b.percent}% of the week for`} project ${project} on ${account}${other ? ` (the admin, for its owner ${who}; w11813)` : ''}`);
   void cellProxy?.pushAll();
   agents.applyAccountConfig('a project limit changed');
-  return { ...(other ? { person: who } : {}), ...limitsView(who) };
+  return { ...(other ? { person: who, ...(told === undefined ? {} : { told }) } : {}), ...limitsView(who) };
 });
 route('POST', '/api/vault/([a-z0-9._-]{1,40})/rotate', async (req, [name]) => {
   requireOwner(req);

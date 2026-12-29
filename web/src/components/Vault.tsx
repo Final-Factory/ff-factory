@@ -321,6 +321,7 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
 /** w11813: the two panels below, for the signed-in person's own accounts or, for the admin, another person's. */
 function AccountSharing({ people }: { people: VaultView['people'] }) {
   const admin = useStore((s) => !!s.tabsAdmin);
+  const me = useStore((s) => s.me?.username);
   const where = useContext(VaultWhere);
   const [person, setPerson] = useState('');
   const who = person ? (people.find((p) => p.userId === person)?.displayName ?? person) : undefined;
@@ -331,7 +332,7 @@ function AccountSharing({ people }: { people: VaultView['people'] }) {
           Whose accounts the projects may use{' '}
           <select className="input" value={person} onChange={(ev) => setPerson(ev.target.value)}>
             <option value="">Mine</option>
-            {people.map((p) => (
+            {people.filter((p) => p.userId !== me).map((p) => (
               <option key={p.userId} value={p.userId}>
                 {p.displayName}
               </option>

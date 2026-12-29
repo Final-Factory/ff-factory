@@ -8,7 +8,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { ClaudeLending, LENDING_FILE, checkCellMachines, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
 import { CellProxy } from './cellProxy.ts';
-import { Vault, newKeyText, type LentClaude } from './vault.ts';
+import { Vault, fingerprintOf, newKeyText, type LentClaude } from './vault.ts';
 import type { Auth } from './auth.ts';
 import { Projects } from './projects.ts';
 
@@ -640,17 +640,23 @@ test('w11813: who changed a choice and when, over an old file, and with the rele
   assert.equal(damaged.changed('ben', 'lens'), undefined);
 });
 
-test("w11813: a project's limit is sent before the account it is on; with no limit the order is as before", async (t) => {
+test("w11813: a project's limit is sent before the account it is on, and a new account waits while the limit does not arrive; with no limit the order is as before", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11813-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'cells'));
   fs.writeFileSync(path.join(dir, 'cells', 'factory'), `${randomBytes(32).toString('hex')}\n`);
   const order: string[] = [];
+  const took: string[] = [];
+  let refuse = false;
   const s = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c: Buffer) => (body += c));
     req.on('end', () => {
-      if (!body.includes('"probe"')) order.push(req.url ?? '');
+      if (!body.includes('"probe"')) {
+        order.push(req.url ?? '');
+        if (req.url === '/internal/claude') took.push((JSON.parse(body) as { entries: LentClaude[] }).entries.map((e) => e.name).join());
+      }
+      if (req.url === '/internal/account-state' && refuse) res.statusCode = 400;
       res.end('{}');
     });
   });
@@ -664,6 +670,7 @@ test("w11813: a project's limit is sent before the account it is on; with no lim
   const agy = (limited: boolean) => [{ name: 'g', fingerprint: 'f', ok: true, cap: { held: false, capped: false, capPercent: 100, line: '' }, otherLive: 0, ...(limited ? { limit: { percent: 70, used: 0, held: false, line: '' } } : {}) }];
   for (const limited of [true, false]) {
     order.length = 0;
+    let entries: LentClaude[] = [];
     const cell = { id: 'factory', protocol: 'http:', host: '127.0.0.1', port, remote: false };
     const proxy = new CellProxy({
       auth,
@@ -672,12 +679,27 @@ test("w11813: a project's limit is sent before the account it is on; with no lim
       machineLinkMode: () => 'tailnet' as never,
       send: () => undefined,
       log: () => {},
-      claude: () => [],
+      claude: () => entries,
       publicUrl: () => undefined,
-      accountState: () => ({ version: 1, asOf: 1, leaseExpiresAt: 2, claude: [], agy: agy(limited) }),
+      accountState: () => ({ version: 1, asOf: 1, leaseExpiresAt: 2, claude: limited ? [{ key: `token:${fingerprintOf(B)}`, limit: {} }] : [], agy: agy(limited) }),
     } as unknown as ConstructorParameters<typeof CellProxy>[0]);
     await proxy.pushAll();
     const sent = order.filter((u) => u === '/internal/claude' || u === '/internal/account-state');
-    assert.deepEqual(sent, limited ? ['/internal/account-state', '/internal/claude'] : ['/internal/claude', '/internal/account-state']);
+    assert.deepEqual(sent, limited ? ['/internal/account-state', '/internal/claude', '/internal/account-state'] : ['/internal/claude', '/internal/account-state']);
+    if (!limited) continue;
+    // The limits do not arrive: the new account with one waits, one without goes, and the next push sends both.
+    entries = [lent('h1', 'free', A), lent('h2', 'capped', B)];
+    took.length = 0;
+    refuse = true;
+    await proxy.pushAll(true);
+    assert.deepEqual(took, ['free']);
+    refuse = false;
+    await proxy.pushAll();
+    assert.deepEqual(took, ['free', 'free,capped']);
+    // An account the cell already has is not taken back by it, and one that is taken back still goes.
+    refuse = true;
+    entries = [lent('h2', 'capped', B)];
+    await proxy.pushAll(true);
+    assert.deepEqual(took.at(-1), 'capped');
   }
 });

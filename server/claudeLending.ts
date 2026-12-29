@@ -68,7 +68,8 @@ export class ClaudeLending {
 
   /** The person's own choice for the project, or undefined when they never made one (the default applies). */
   choice(person: string, project: string): boolean | undefined {
-    return this.read().choices[person]?.[project];
+    const mine = this.read().choices[person];
+    return mine && Object.hasOwn(mine, project) ? mine[project] : undefined; // a project may be called "constructor"
   }
 
   /**
@@ -94,7 +95,7 @@ export class ClaudeLending {
     if (!ID.test(person) || !ID.test(project) || !ID.test(by)) throw new Error('a malformed person or project');
     forgetKey(this.file); // a change starts from the file as it is now
     const f = structuredClone(this.read());
-    if (f.choices[person]?.[project] === on) return false;
+    if (this.choice(person, project) === on) return false;
     const mine = { ...(f.choices[person] ?? {}) };
     if (on === undefined) delete mine[project];
     else mine[project] = on;

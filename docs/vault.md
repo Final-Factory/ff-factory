@@ -2494,7 +2494,8 @@ carrying one (a bundle is over its 4096 limit) and keeps what it had until it up
   file, whose version stays 1. A file without it reads as before, and a release before w11813 ignores it and keeps it. A
   record is shown only while it is about the choice in force, so a choice changed by an older release shows no name. The owner
   sees "switched on by <name>, <time>" and gets one line in their own FF Factory chat when the admin changed it. The owner has
-  the last word: their next switch replaces the admin's.
+  the last word: their next switch replaces the admin's. A login without the portal has no chat or Settings page there: the
+  change is made, and the answer says `told: false`, for the admin to tell them.
 - **The default is on** (w10805). w8926 had it off for everyone, because the admin holds every project as owner and so a
   project added later on another machine would get his tokens with no click; ben chose that on 2026-12-23. A person's choice
   covers their own entries only.
@@ -2582,7 +2583,8 @@ always the caller's own accounts. There is no limit until one is set, and then n
 "vault-ben-gemini-1", "project": "final-factory", "percent": 70}`, or `GET ...?person=ben`; 403 for anyone else, the account must be
 that person's, who and when is kept (`changes` in `data/project-limits.json`) and shown, the owner gets one line in their
 chat, and the owner can change it again. A limit may be set before the project is lent the account: set it first, then switch
-the lending on. The cell then gets the limit before it gets the account (`CellProxy.pushCell`).
+the lending on. The cell then gets the limit before it gets the account (`CellProxy.pushCell`); when
+the limit does not reach it, a newly lent account with one waits for the next push.
 
 **At its limit** a project is held off that account until the account's weekly reset, wherever a run gets an account there:
 new and resumed workers, orchestrators, the dispatcher, standing agents and the ops worker. A running turn ends as it does at
