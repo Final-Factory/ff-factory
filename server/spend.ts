@@ -773,29 +773,33 @@ export class SpendStore {
       // w9202: a session that runs some turns on Claude and some on agy (the dispatcher, w8996) has two running totals; each
       // engine's turn is the rise of its own. Replacing them all dropped Claude's at every agy turn, and the next Claude turn
       // was billed its whole running total (about $2,580 a time in December).
-      s.cum = engineAware ? keepOtherEngines(prev, cum) : structuredClone(cum);
+      const pricedCum = priceGeminiModels(cum);
+      s.cum = engineAware ? keepOtherEngines(prev, pricedCum) : structuredClone(pricedCum);
       if (cost !== undefined) s.lastCost = cost;
       if (!prev) {
         // The first result this store saw for the session. A session that had no result before it started from zero: exact.
-        if (fromStart || this.ctx.priorResults(id) <= 1) return { models: priceGeminiModels(structuredClone(cum)), estimated: false };
+        if (fromStart || this.ctx.priorResults(id) <= 1) return { models: structuredClone(pricedCum), estimated: false };
         // One that ran before: its earlier turns are in the totals. This turn alone is the main loop's own usage, priced at list.
         const m = u?.main;
         if (!m) return { models: {}, estimated: true };
         return { models: { [fallbackModel]: { in: m.in, out: m.out, cr: m.cr, cw: m.cw, usd: listUsd(fallbackModel, m) } }, estimated: true };
       }
+      // w11826: price zero-USD Gemini entries in prev too (from pre-w11826 spend.json or un-updated daemons) so c.usd - p.usd
+      // never double-counts prior turns when the session transitions to a priced cumulative total.
+      const pricedPrev = priceGeminiModels(prev);
       // Totals below the last ones that are not this turn alone: the CLI resumed from an older save and carries the whole running
       // total (w2007, carriedTotals). The turn is its own main loop's usage, priced at list; the running total is never a turn.
       const m = u?.main;
-      if (!legacy && carriedAware && m && !Object.entries(cum).every(([k, c]) => grewFrom(c, prev[k] ?? zeroTok()))) {
-        const now = sumTok(Object.values(cum));
-        const engines = new Set(Object.keys(cum).map(engineOfModel));
-        if (carriedTotals(now.in + now.cr + now.cw, m.in + m.cr + m.cw, now.usd, sumTok(Object.entries(prev).filter(([k]) => engines.has(engineOfModel(k))).map(([, t]) => t)).usd)) {
+      if (!legacy && carriedAware && m && !Object.entries(pricedCum).every(([k, c]) => grewFrom(c, pricedPrev[k] ?? zeroTok()))) {
+        const now = sumTok(Object.values(pricedCum));
+        const engines = new Set(Object.keys(pricedCum).map(engineOfModel));
+        if (carriedTotals(now.in + now.cr + now.cw, m.in + m.cr + m.cw, now.usd, sumTok(Object.entries(pricedPrev).filter(([k]) => engines.has(engineOfModel(k))).map(([, t]) => t)).usd)) {
           return { models: { [fallbackModel]: { in: m.in, out: m.out, cr: m.cr, cw: m.cw, usd: listUsd(fallbackModel, m) } }, estimated: true };
         }
       }
       const out: ModelTok = {};
-      for (const [model, c] of Object.entries(cum)) {
-        const p = prev[model] ?? zeroTok();
+      for (const [model, c] of Object.entries(pricedCum)) {
+        const p = pricedPrev[model] ?? zeroTok();
         // Totals that grew on every count since the last result continued (a resumed process carries its saved totals, w1161):
         // the difference is the turn, whatever the restarted flag says (a portal before w1161 set it on every resume once
         // its own figure ran ahead, and each portal restart then counted the whole running total again).
@@ -1182,6 +1186,7 @@ export class SpendStore {
     let requestsFixed = 0;
     let totalUsd = 0;
     for (const s of this.sessions.values()) {
+      if (s.cum) s.cum = priceGeminiModels(s.cum);
       let sessAdd = 0;
       let gemTok = 0;
       for (const [m, t] of Object.entries(s.models)) {

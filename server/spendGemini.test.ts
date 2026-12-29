@@ -301,3 +301,66 @@ test('w11826: repriceGemini prices existing zero-USD Gemini records in spend.jso
   const csv = spendExport(reloaded, { view: 'turns', group_by: 'model', since: '2026-12-14', until: '2026-12-15' }, T0 + 3_600_000);
   assert.match(csv, /gemini-4-neon,1,1,1000000,100000,10000000,0,6,0/);
 });
+
+test('w11826: delta does not double-count prior Gemini USD when transitioning from zero-USD cum to priced cum', () => {
+  const dir = tmpDir('spend-gem-transition-');
+  const w1 = { ...item('w1'), sessionIds: ['wkr1'], links: { wkr1: { at: iso(T0), how: 'sent' as const } } } as unknown as WorkItem;
+  const wkr1 = { id: 'wkr1', kind: 'worker', title: 'w1: Neon', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, requestedBy: LOTH, ranAs: 'Antigravity sign-in vault-ben-gemini-1' } as unknown as SessionInfo;
+  const ctx: SpendContext = { work: () => [w1], session: (id) => (id === 'wkr1' ? wkr1 : undefined), priorResults: () => 1, now: () => T0 + 3_600_000 };
+
+  const prevTok = { in: 0, out: 2_239, cr: 32_831, cw: 0, usd: 0 };
+  const prevUsd = listUsd(NEON, prevTok); // $0.03850965
+  const preSpend = {
+    version: 1,
+    geminiPriced: true,
+    requests: {
+      w1: {
+        id: 'w1',
+        title: 'Request w1',
+        kind: 'other',
+        firstAt: iso(T0),
+        lastAt: iso(T0),
+        turns: 1,
+        total: { ...prevTok, usd: prevUsd },
+        models: { [NEON]: { ...prevTok, usd: prevUsd } },
+        estimated: zeroTok(),
+        sessions: { wkr1: { role: 'worker', total: { ...prevTok, usd: prevUsd }, models: { [NEON]: { ...prevTok, usd: prevUsd } }, turns: 1, how: { link: 1 } } },
+        cats: {},
+        calls: 0,
+        compactions: 0,
+        days: { '2026-12-14': { ...prevTok, usd: prevUsd } },
+      },
+    },
+    sessions: {
+      wkr1: {
+        id: 'wkr1',
+        role: 'worker',
+        title: 'w1: Neon',
+        firstAt: iso(T0),
+        lastAt: iso(T0),
+        turns: 1,
+        total: { ...prevTok, usd: prevUsd },
+        models: { [NEON]: { ...prevTok, usd: prevUsd } },
+        estimated: zeroTok(),
+        requests: { w1: prevUsd },
+        cats: {},
+        calls: 0,
+        ctxMax: 0,
+        compactions: 0,
+        // Stale pre-w11826 cum with usd = 0
+        cum: { [NEON]: { ...prevTok } },
+      },
+    },
+  };
+  fs.writeFileSync(path.join(dir, 'spend.json'), JSON.stringify(preSpend));
+
+  const spend = new SpendStore(dir, ctx);
+  const nextCum = { in: 0, out: 2_541, cr: 74_855, cw: 0 };
+  const nextCumUsd = listUsd(NEON, nextCum); // $0.04934325
+  const deltaUsd = listUsd(NEON, { in: 0, out: 302, cr: 42_024, cw: 0 }); // $0.0108336
+  spend.observe('wkr1', result(T0 + 60_000, { cum: { [NEON]: { ...nextCum, usd: nextCumUsd } }, account: wkr1.ranAs }, nextCumUsd, 10_000));
+
+  const s1 = spend.session('wkr1')!;
+  assert.ok(Math.abs(s1.total.usd - (prevUsd + deltaUsd)) < 1e-6, `session total ${s1.total.usd} === ${prevUsd + deltaUsd}`);
+  assert.ok(Math.abs(s1.cum![NEON].usd - nextCumUsd) < 1e-6, `session cum ${s1.cum![NEON].usd} === ${nextCumUsd}`);
+});
