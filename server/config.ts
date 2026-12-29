@@ -690,6 +690,7 @@ export interface Config {
      * Backlog step 2 (docs/beast-machine.md), off by default: a portal restart or update leaves the agents daemons run
      * running (no drain, no stop), and a daemon from another commit that speaks this portal's protocol still takes new
      * agents (it is redeployed once idle, as before). Turn it on once the host's own daemon has proven itself.
+     * In a project's portal (cellMode) it is on unless set to false (w11567).
      */
     keepAgentsOnRestart?: boolean;
     /**

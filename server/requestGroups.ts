@@ -5,7 +5,7 @@
 
 import { effectivePriority } from '../shared/effectivePriority.ts';
 import { gatesOf } from '../shared/blockers.ts';
-import { needsBuild, needsLive, needsTimed, readsAsFfuWork } from '../shared/capacity.ts';
+import { isFfuCargoWork, needsBuild, needsLive, needsTimed, readsAsFfuWork } from '../shared/capacity.ts';
 import { atLeast, type WorkGroup, type WorkItem } from '../shared/types.ts';
 import { failureOf } from './failurePriority.ts';
 import { stripCodeFences } from './ledgerRules.ts';
@@ -154,7 +154,7 @@ export function groupOwner(w: WorkItem): string {
 /** What must be equal within a group: the repository, the people, and the kind of place its worker needs. */
 export function groupBucket(w: WorkItem): string | undefined {
   const repo = groupRepoOf(w);
-  return repo && [repo, groupOwner(w), w.needs ?? 'game', w.ffuBuildMark?.build ?? ''].join('|');
+  return repo && [repo, groupOwner(w), w.needs ?? 'game', isFfuCargoWork(w) ? 'build' : ''].join('|');
 }
 
 // ---------------------------------------------------------------- the area
@@ -295,7 +295,7 @@ export function planGroups(candidates: readonly WorkItem[], index: AreaIndex, st
 }
 
 /** The computers a request is pinned to or was queued for, in one order; empty when any will do. A confirmed member's are kept in groupHeld. */
-export const groupNeeds = (w: WorkItem): string => [...(w.machinePin?.ids ?? w.groupHeld?.needs ?? w.queuedFor?.needs ?? [])].map((n) => n.toLowerCase()).sort().join('+');
+export const groupNeeds = (w: WorkItem): string => [...(w.machinePin?.ids ?? w.groupHeld?.needs ?? w.queuedFor?.needs ?? w.openPrHeld?.needs ?? [])].map((n) => n.toLowerCase()).sort().join('+');
 
 /** The members of `w`'s group, its lead first, that `find` still has in it. */
 export function membersOf(w: Pick<WorkItem, 'group'>, find: (id: string) => WorkItem | undefined): WorkItem[] {

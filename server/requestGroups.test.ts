@@ -559,3 +559,29 @@ test('w11771: a request raised to urgent by what waits on it (w11770) is not gro
   assert.equal(groupExcluded(of[0]), undefined);
   assert.match(groupExcluded({ ...of[0], raised: { to: 'urgent', by: 'w9' } } as WorkItem) ?? '', /urgent/);
 });
+
+test('w11771: confirming ffu_build on the lead does not split a group that already builds FFU; marking it non-build does', (t) => {
+  const e = ledger(t, [1, 2]);
+  e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2'], why: 'same station_middle.rs functions' });
+  e.edit(1, { status: 'new', queuedFor: undefined });
+  e.o.decide({ id: 'w1', action: 'queue', ffu_build: true, window: false, timed: false, note: 'FFU code fix' } as Parameters<typeof e.o.decide>[0]);
+  assert.deepEqual(e.o.groupToStart(e.w(1), 'lothlaptop').map((w) => w.id), ['w1', 'w2']);
+  assert.ok(!e.w(2).log.some((l) => /left group/.test(l)));
+  e.o.decide({ id: 'w1', ffu_build: false, note: 'docs only' } as Parameters<typeof e.o.decide>[0]);
+  assert.deepEqual(e.o.groupToStart(e.w(1), 'lothlaptop').map((w) => w.id), ['w1']);
+  assert.ok(e.w(2).log.some((l) => /left group g1: it now differs/.test(l)));
+});
+
+test('w11771: widening the lead\'s queued machines does not split the group on start; a hard needs_only restriction still holds', (t) => {
+  const e = ledger(t, [1, 2]);
+  for (const n of [1, 2]) e.edit(n, { queuedFor: { at: ago(MIN), needs: ['beast', 'm3'] } });
+  e.o.groupWork({ action: 'confirm', ids: ['w1', 'w2'], why: 'same file' });
+  e.edit(1, { queuedFor: { at: ago(MIN), needs: ['beast', 'lothlaptop', 'm3'] } });
+  assert.deepEqual(e.o.groupToStart(e.w(1), 'lothlaptop').map((w) => w.id), ['w1', 'w2']);
+  const f = ledger(t, [1, 2]);
+  for (const n of [1, 2]) f.edit(n, { queuedFor: { at: ago(MIN), needs: ['mac'], only: true, why: 'Metal' } });
+  f.o.groupWork({ action: 'confirm', ids: ['w1', 'w2'], why: 'same file' });
+  assert.deepEqual(f.o.groupToStart(f.w(1), 'mac').map((w) => w.id), ['w1', 'w2']);
+  assert.deepEqual(f.o.groupToStart(f.w(1), 'pc').map((w) => w.id), ['w1']);
+  assert.ok(f.w(2).log.some((l) => /left group g1: it now differs/.test(l)));
+});

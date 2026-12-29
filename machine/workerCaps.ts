@@ -147,6 +147,13 @@ const KEEP_READ_BYTES = 4 * 1024 * 1024;
  * folder is removed. Never throws: a missing or unreadable host.log keeps nothing.
  */
 export function keepCapsLines(dir: string, log: (line: string) => void): number {
+  const lines = keptCapsLines(dir);
+  for (const line of lines) log(line);
+  return lines.length;
+}
+
+/** The lines keepCapsLines copies, for a caller that reads them off its event loop. */
+export function keptCapsLines(dir: string): string[] {
   let text: string;
   try {
     const file = path.join(dir, 'host.log');
@@ -161,14 +168,13 @@ export function keepCapsLines(dir: string, log: (line: string) => void): number 
       fs.closeSync(fd);
     }
   } catch {
-    return 0;
+    return [];
   }
   const id = path.basename(path.resolve(dir));
-  let kept = 0;
+  const kept: string[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (!KEPT_CAPS_LINE.test(line)) continue;
-    log(`agent host ${id}: ${line.trim()}`);
-    kept++;
+    kept.push(`agent host ${id}: ${line.trim()}`);
   }
   return kept;
 }

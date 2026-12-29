@@ -135,7 +135,7 @@ test("w5891: the dispatcher on a pool runs on that person's own pool (never thei
   meters[fp(L2)] = usage(10, 100, { weeklyDays: 5 });
   assert.throws(
     () => poolRunEnv({ role: 'orchestrator', personId: 'lothsahn', sessionId: 'disp', ownPool: true }, ctx),
-    (e: unknown) => e instanceof PoolHeldError && /lothsahn's Claude token pool, which claudeAccounts\.dispatcher names, is used up, so the dispatcher waits for its first token to reset \(w5921: never another pool\)/.test(e.message),
+    (e: unknown) => e instanceof PoolHeldError && /lothsahn's Claude token pool, which claudeAccounts\.dispatcher names, is used up, so the dispatcher waits for its first token to reset \(w5921: never another Claude pool\)/.test(e.message),
   );
   setVaultContext(ctx);
   t.after(() => setVaultContext(undefined));

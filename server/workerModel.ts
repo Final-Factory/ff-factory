@@ -8,7 +8,7 @@ import { engineOf } from '../shared/modelPriority.ts';
 
 /** What start_agent says when an orchestrator names another model with no reason. */
 export const MODEL_REASON_HELP =
-  'model_reason is required with a model other than the default: "small: <why you are sure the task is small>" (one or two named files, a mechanical or contained change with done-criteria in the brief, no simulation, determinism, netcode or save state, no design question, no investigation), or "asked: <the person\'s words naming the model>". Otherwise leave model out: workers start on the default.';
+  'model_reason is required with a model other than the default: "small: <why it fits Small tasks>" (read-only/post-deploy log checks, fixed-script bench or timed legs, routine disk clean-up or branch salvage, docs/wording/changelogs, dependency bumps, mechanical merges/refactors, or contained single-subsystem bug/test/tooling fixes with clear done-criteria; never architecture, security fences/guards/redaction, cleanup data-loss safety, simulation/determinism/netcode/save state, ambiguous design, independent reviews, or open-ended root-cause hunts), or "asked: <the person\'s words naming the model>". Otherwise leave model out: workers start on the default.';
 
 /**
  * Whether config models admit a model (w5): an entry of the list, or a full Claude id ("claude-fable-5-2",
@@ -53,7 +53,7 @@ const SMALL_MODELS: ReadonlySet<string> = new Set(['sonnet', 'haiku']);
  * model", a copy from its context, 7 minutes after lothsahn set his default back to Auto in Settings).
  */
 export const autoModelRefusal = (cfg: { defaultModel: string }, model: string, who: string | undefined) =>
-  `${who ? `${who}'s` : "the person's"} default model is Auto now (Settings, "Claude pool", the same setting set_default_model writes; read live at every start, never from your notes): leave model out and the worker starts on ${autoWorkerModel(cfg)}. ${model} needs model_reason "asked: <the person's words naming ${model} for this request>"${SMALL_MODELS.has(modelFamily(model)) ? ' or "small: <why you are sure the task is small>"' : ''}.`;
+  `${who ? `${who}'s` : "the person's"} default model is Auto now (Settings, "Claude pool", the same setting set_default_model writes; read live at every start, never from your notes): leave model out and the worker starts on ${autoWorkerModel(cfg)}. ${model} needs model_reason "asked: <the person's words naming ${model} for this request>"${SMALL_MODELS.has(modelFamily(model)) ? ' or "small: <why it fits Small tasks>"' : ''}.`;
 
 /**
  * w8888: the start line's model words when the person's default changed between start_agent reading it (`was`) and the

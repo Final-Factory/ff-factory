@@ -222,10 +222,10 @@ test("each daemon knows the other's process, and the project's which one is the 
 test("the main daemon's turn leaves the marks of the project's closed editors alone (w11584)", async (t) => {
   const pc = computer(t);
   pc.project.pool.list = () => [{ id: 'slot1', path: path.join(pc.root, 'sandboxes', 'slot1'), status: 'ready' }];
-  pc.project.benchTurn.d.writeClosed({ slot1: 'closed for a timed run' });
+  await pc.project.benchTurn.d.writeClosed({ slot1: 'closed for a timed run' });
   pc.project.writeSharedRootFacts();
-  pc.main.benchTurn.d.writeClosed({});
+  await pc.main.benchTurn.d.writeClosed({});
   assert.equal(closedRefusalFor(pc.root, 'slot1'), 'closed for a timed run');
-  pc.project.benchTurn.d.writeClosed({});
+  await pc.project.benchTurn.d.writeClosed({});
   assert.equal(closedRefusalFor(pc.root, 'slot1'), undefined);
 });

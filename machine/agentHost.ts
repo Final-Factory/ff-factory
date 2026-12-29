@@ -1882,6 +1882,9 @@ function countLines(file: string) {
 
 /** The host folders a daemon finds at its start: each a session whose agent may still run. */
 export type HostFolderEntry = { sessionId: string; dir: string; record?: HostRecord };
+/** Places read beside a HostFolderList.refresh(), kept off the entry so it matches hostFolders() (null: no file). */
+const entryPlace = new WeakMap<HostFolderEntry, HostPlace | null>();
+
 export function hostFolders(root: string): HostFolderEntry[] {
   let names: string[] = [];
   try {
@@ -1891,6 +1894,9 @@ export function hostFolders(root: string): HostFolderEntry[] {
   }
   return names.map((n) => ({ sessionId: n, dir: path.join(root, n), record: readJson<HostRecord>(path.join(root, n, 'host.json')) }));
 }
+
+/** The place file of a host in a list: as the list read it, else read here. */
+export const placeIn = (h: HostFolderEntry): HostPlace | undefined => (entryPlace.has(h) ? (entryPlace.get(h) ?? undefined) : hostPlace(h.dir));
 
 /** How old a kept list may be before a call reads the folders itself. */
 const HOST_LIST_KEEP_MS = 60_000;
@@ -1924,15 +1930,18 @@ export class HostFolderList {
     try {
       names = await fs.promises.readdir(root);
     } catch (e) {
-      // Not made yet is none; a folder that cannot be read keeps what is known until a call looks itself.
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return this.list();
+      // Not made yet is none; a folder that cannot be read keeps what is known while that is young, and then is none (as hostFolders says).
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT' && this.had && at - this.had.at < HOST_LIST_KEEP_MS) return this.had.list;
       names = [];
     }
     const list = await Promise.all(
       names.map(async (n) => {
         const dir = path.join(root, n);
         const record = await fs.promises.readFile(hostFiles(dir).host, 'utf8').then((t) => JSON.parse(t) as HostRecord).catch(() => undefined);
-        return { sessionId: n, dir, record };
+        const entry: HostFolderEntry = { sessionId: n, dir, record };
+        // w11820: its place too, where it may run. The daemon writes that file before it starts the host, so one missing now is none.
+        if (record && pidAlive(record.pid)) entryPlace.set(entry, (await hostPlaceAsync(dir)) ?? null);
+        return entry;
       }),
     );
     this.had = { at, list };

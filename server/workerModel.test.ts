@@ -180,3 +180,20 @@ test('w11694: the ids saved before go back to aliases once, except the ones some
   assert.deepEqual(moved.map((m) => m.split(' ')[0]), ['plain', 'long', 'askedAlias']);
   assert.deepEqual(kept.map((m) => m.split(' ')[0]), ['askedId', 'noLine', 'standing']);
 });
+
+test('w11825: MODEL_REASON_HELP names Sonnet-class categories and Opus guardrails, and small: without model routes to Small tasks', () => {
+  assert.match(MODEL_REASON_HELP, /read-only\/post-deploy log checks/);
+  assert.match(MODEL_REASON_HELP, /contained single-subsystem bug\/test\/tooling fixes/);
+  assert.match(MODEL_REASON_HELP, /security fences\/guards\/redaction/);
+  assert.match(MODEL_REASON_HELP, /cleanup data-loss safety/);
+  assert.match(MODEL_REASON_HELP, /open-ended root-cause hunts/);
+  const autoCfg = { models: ['opus', 'sonnet', 'haiku'], defaultModel: 'auto' };
+  assert.deepEqual(workerModelChoice(autoCfg, { model_reason: 'small: read-only 24h daemon log check' }, 'orchestrator', undefined, 'Lothsahn'), {
+    model: 'sonnet',
+    note: " on sonnet (small: read-only 24h daemon log check; Lothsahn's Small tasks list is Auto)",
+  });
+  assert.deepEqual(workerModelChoice(autoCfg, { model_reason: 'small: contained unit test fix' }, 'orchestrator', 'sonnet', 'Lothsahn'), {
+    model: undefined,
+    note: " on sonnet (small: contained unit test fix; Lothsahn's Small tasks list)",
+  });
+});

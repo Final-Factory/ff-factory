@@ -568,7 +568,7 @@ test("w5921: the dispatcher never crosses pools: its pool used up, it waits, nam
   assert.equal(w.resumed.length, 0, "never resumed onto Ben's pool");
   assert.equal(disp.stops, 0);
   assert.equal(dispatcherMove(w.dispatcherCfg.now, w.views(), key(L1), { label: w.label(key(L1)), owner: 'lothsahn', room: false }), undefined, 'no move: only its own pool is read');
-  assert.match(w.logs.join('\n'), /every token of lothsahn's pool \(claudeAccounts.dispatcher\) is out, so it waits and never runs on another pool; the first to reset is vault-lothsahn-1 …\w{4}, at /);
+  assert.match(w.logs.join('\n'), /every token of lothsahn's pool \(claudeAccounts.dispatcher\) is out, so it waits and never runs on another Claude pool; the first to reset is vault-lothsahn-1 …\w{4}, at /);
   assert.equal(alerts.length, 1, 'two turns on the limit alert');
   assert.match(alerts[0], /the first to reset is vault-lothsahn-1/);
   // The message it gets meanwhile does not move it to Ben's pool either.
@@ -704,7 +704,7 @@ test('w5921: dispatcherWait names the earliest reset of its pool', () => {
   const c: DispatcherAccount = { pool: 'ben', named: true };
   const now = Date.parse('2026-11-26T00:00:00Z');
   const line = dispatcherWait(c, [{ label: 'a …1111', until: now + 5 * 3_600_000 }, { label: 'b …2222', until: now + 2 * 3_600_000 }, { label: 'c …3333' }], now);
-  assert.match(line, /every token of ben's pool \(claudeAccounts.dispatcher\) is out, so it waits and never runs on another pool; the first to reset is b …2222, at 2026-11-26 02:00Z$/);
+  assert.match(line, /every token of ben's pool \(claudeAccounts.dispatcher\) is out, so it waits and never runs on another Claude pool; the first to reset is b …2222, at 2026-11-26 02:00Z$/);
 });
 
 // w8924 (Ben, 2026-12-09): worker 0ced0cfc's whole first turn on vault token ben-pw was Claude refusing the token itself, and

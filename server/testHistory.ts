@@ -874,13 +874,25 @@ export class TestHistory {
    * kill, the runner's rerun verdicts, or a step time-limit hit, newest first, with their failed/timed-out jobs and their green
    * ones (a test that failed and then passed alone leaves its job green). w11629: or ffu's for a graphics card's failure, unless
    * main did not compile, which decides the cause by itself. w11782: and ffu's that did not compile, once more, when they were
-   * read before the reruns beside a compile error were.
+   * read before the reruns beside a compile error were. w11824: includes cancelled main-batch runs that had at least one failed
+   * or timed-out job; cancelled jobs themselves are never read as red.
    */
   unreadRedMainRuns(repo: string, sinceIso: string, limit: number): { runId: number; attempt: number; jobs: number[]; greenJobs: { id: number; name: string }[] }[] {
     const rows = this.db
-      .prepare("SELECT run_id, attempt FROM ci_runs WHERE repo = ? AND reason = 'main-batch' AND conclusion IN ('failure', 'timed_out') AND (compile_error IS NULL OR machine_kill IS NULL OR reruns IS NULL OR step_timeout IS NULL OR temp_leak IS NULL OR (environment IS NULL AND repo = ? AND compile_error = '') OR (repo = ? AND compile_error <> '' AND instr(reruns, '\"nonBlocking\"') = 0)) AND created_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .prepare(
+        `SELECT r.run_id, r.attempt FROM ci_runs r
+          WHERE r.repo = ? AND r.reason = 'main-batch'
+            AND (r.conclusion IN ('failure', 'timed_out') OR (r.conclusion = 'cancelled' AND EXISTS (
+              SELECT 1 FROM ci_jobs j INDEXED BY ci_jobs_run
+               WHERE j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt
+                 AND j.conclusion IN ('failure', 'timed_out')
+            )))
+            AND (r.compile_error IS NULL OR r.machine_kill IS NULL OR r.reruns IS NULL OR r.step_timeout IS NULL OR r.temp_leak IS NULL OR (r.environment IS NULL AND r.repo = ? AND r.compile_error = '') OR (r.repo = ? AND r.compile_error <> '' AND instr(r.reruns, '"nonBlocking"') = 0))
+            AND r.created_at >= ?
+          ORDER BY r.created_at DESC LIMIT ?`,
+      )
       .all(repo, FFU_REPO, FFU_REPO, sinceIso, limit) as Row[];
-    const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'timed_out', 'success') ORDER BY job_id");
+    const jobsOf = this.db.prepare("SELECT job_id, name, conclusion FROM ci_jobs INDEXED BY ci_jobs_run WHERE repo = ? AND run_id = ? AND attempt = ? AND conclusion IN ('failure', 'timed_out', 'success') ORDER BY job_id");
     return rows.map((r) => {
       const jobs = jobsOf.all(repo, Number(r.run_id), Number(r.attempt)) as Row[];
       return {
@@ -1491,10 +1503,10 @@ export class TestHistory {
   }
 
   /** w10240: record daily snapshots of active CI metrics (retired metrics stop being written here while history stays readable). */
-  recordCiMetricHistory(day: string, repo: string, entries: readonly { metricId: string; value: number; sampleN: number }[]) {
+  recordCiMetricHistory(day: string, repo: string, entries: readonly { metricId: string; value: number; sampleN: number }[], recordedAt?: string) {
     if (!entries.length) return;
     this.tx(() => {
-      const recorded = new Date(this.now()).toISOString();
+      const recorded = recordedAt ?? new Date(this.now()).toISOString();
       const up = this.db.prepare(
         `INSERT INTO ci_metric_history(day, repo, metric_id, value, sample_n, recorded) VALUES(?,?,?,?,?,?)
          ON CONFLICT(day, repo, metric_id) DO UPDATE SET value = excluded.value, sample_n = excluded.sample_n, recorded = excluded.recorded`,

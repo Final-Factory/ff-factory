@@ -677,3 +677,155 @@ test('w11782: an ffu run with a compile error read before its reruns were is rea
       assert.equal(now!.compile_error, DEAD_CONST);
     }
   }));
+
+test('w11824: a cancelled main-batch run with a failed job counts as red for breaks, attribution, and log reading; cancelled jobs are not red', () =>
+  withFixture(async (f) => {
+    const AUTO_ZONES = 'ffu-sim/auto_zones::auto_zone_connects';
+    f.merged(3898, '2026-12-22T09:00:00Z');
+    f.merged(3899, '2026-12-22T09:52:00Z');
+    f.merged(3916, '2026-12-22T15:30:00Z', 'fix auto_zones', '## Cause\nSince PR #3899, `auto_zone_connects` failed.');
+    f.batch(1, '2026-12-22T09:10:00Z', 3898, 'success', { legs: [[8700, []]] });
+    // Real-case shape (run 52287049204): check-oracle and test (Windows) failed, check (Linux) and culprit-late were cancelled.
+    f.h.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 2, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha: shaOf(3899), pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-22T11:38:00Z', startedAt: '2026-12-22T11:39:00Z', completedAt: '2026-12-22T14:57:00Z',
+        queueS: 60, runS: 11880, runnerS: 7200, greenKey: null, url: null,
+        jobs: [
+          { jobId: 201, name: 'check-oracle', status: 'completed', conclusion: 'failure', runner: null, computer: null, createdAt: '2026-12-22T11:39:00Z', startedAt: '2026-12-22T11:40:00Z', completedAt: '2026-12-22T12:09:00Z', queueS: 60, runS: 1740, cacheHit: null, steps: [] },
+          { jobId: 202, name: 'test (Windows)', status: 'completed', conclusion: 'failure', runner: null, computer: null, createdAt: '2026-12-22T11:39:00Z', startedAt: '2026-12-22T11:39:00Z', completedAt: '2026-12-22T12:22:00Z', queueS: 0, runS: 2580, cacheHit: null, steps: [] },
+          { jobId: 203, name: 'check (Windows)', status: 'completed', conclusion: 'success', runner: null, computer: null, createdAt: '2026-12-22T11:39:00Z', startedAt: '2026-12-22T11:39:00Z', completedAt: '2026-12-22T12:46:00Z', queueS: 0, runS: 4020, cacheHit: null, steps: [] },
+          { jobId: 204, name: 'check (Linux)', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-22T11:39:00Z', startedAt: '2026-12-22T11:39:00Z', completedAt: '2026-12-22T14:57:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+          { jobId: 205, name: 'culprit-late', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-22T14:57:00Z', startedAt: '2026-12-22T14:57:00Z', completedAt: '2026-12-22T14:57:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+        ],
+      },
+    ]);
+    f.h.addRun(
+      { source: 'master-batch', key: 'leg-2-win', repo: FFU_REPO, ciRun: 2, attempt: 1, sha: shaOf(3899), mode: 'test-Windows', finished: '2026-12-22T12:22:00Z' },
+      [{ name: AUTO_ZONES, outcome: 'fail', ms: 1 }, ...Array.from({ length: 8699 }, (_, i) => ({ name: `ffu/ok::t${i}`, outcome: 'pass' as const, ms: 1 }))],
+    );
+    f.batch(3, '2026-12-22T16:00:00Z', 3916, 'success', { legs: [[8700, []]] });
+
+    const breaks = await f.breaks();
+    assert.deepEqual(breaks.map(row), [{ pr: 3899, cause: 'gate-missed', redRuns: 1 }]);
+    assert.equal(breaks[0]!.test, AUTO_ZONES);
+    assert.equal(breaks[0]!.fixedAt, '2026-12-22T17:00:00.000Z');
+
+    // unreadRedMainRuns picks up the cancelled-red run, with only its failed jobs and green jobs (never cancelled jobs).
+    const unread = f.h.unreadRedMainRuns(FFU_REPO, SINCE, 10);
+    assert.equal(unread.length, 1);
+    assert.equal(unread[0]!.runId, 2);
+    assert.deepEqual(unread[0]!.jobs, [201, 202]);
+    assert.deepEqual(unread[0]!.greenJobs, [{ id: 203, name: 'check (Windows)' }]);
+
+    // Runner-hours are counted in redMain and not double-counted in waste.cancelled.
+    const { snapshot } = await deriveWindowSnapshot(f.h, { repo: FFU_REPO, sinceIso: SINCE, untilIso: UNTIL, read: async (sql, ...args) => f.h.all(sql, ...args) });
+    assert.equal(snapshot.mainHealth.breaks, 1);
+    assert.equal(snapshot.cost.waste.redMain, 2);
+    assert.equal(snapshot.cost.waste.cancelled, 0);
+  }));
+
+test('w11824: a cancelled main-batch run with a timed_out job counts as red, and cancelled sibling jobs never count as red', () =>
+  withFixture(async (f) => {
+    f.merged(10, '2026-12-22T10:00:00Z');
+    f.batch(1, '2026-12-22T09:00:00Z', 9, 'success');
+    // Cancelled run with a timed_out job -> counted as red and queued for log reading.
+    f.h.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 2, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha: shaOf(10), pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-22T11:00:00Z', startedAt: '2026-12-22T11:00:00Z', completedAt: '2026-12-22T12:00:00Z',
+        queueS: 0, runS: 3600, runnerS: 3600, greenKey: null, url: null,
+        jobs: [
+          { jobId: 301, name: 'test (Windows)', status: 'completed', conclusion: 'timed_out', runner: null, computer: null, createdAt: '2026-12-22T11:00:00Z', startedAt: '2026-12-22T11:00:00Z', completedAt: '2026-12-22T11:45:00Z', queueS: 0, runS: 2700, cacheHit: null, steps: [] },
+          { jobId: 302, name: 'check (Linux)', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-22T11:00:00Z', startedAt: '2026-12-22T11:00:00Z', completedAt: '2026-12-22T12:00:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+        ],
+      },
+    ]);
+    // Cancelled run with a failed test step (no named test) and a cancelled sibling job -> must NOT be classified as infrastructure due to the cancelled job.
+    f.h.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 3, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha: shaOf(10), pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-22T14:00:00Z', startedAt: '2026-12-22T14:00:00Z', completedAt: '2026-12-22T15:00:00Z',
+        queueS: 0, runS: 3600, runnerS: 3600, greenKey: null, url: null,
+        jobs: [
+          {
+            jobId: 401, name: 'check-oracle', status: 'completed', conclusion: 'failure', runner: null, computer: null,
+            createdAt: '2026-12-22T14:00:00Z', startedAt: '2026-12-22T14:00:00Z', completedAt: '2026-12-22T14:30:00Z',
+            queueS: 0, runS: 1800, cacheHit: null,
+            steps: [{ stepNum: 1, name: 'Run oracle tests', category: 'test', conclusion: 'failure', startedAt: '2026-12-22T14:05:00Z', completedAt: '2026-12-22T14:30:00Z', runS: 1500 }],
+          },
+          { jobId: 402, name: 'check (Linux)', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-22T14:00:00Z', startedAt: '2026-12-22T14:00:00Z', completedAt: '2026-12-22T15:00:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+        ],
+      },
+    ]);
+    f.batch(4, '2026-12-22T16:00:00Z', 10, 'success');
+
+    const unread = f.h.unreadRedMainRuns(FFU_REPO, SINCE, 10);
+    assert.deepEqual(unread.map((r) => [r.runId, r.jobs]), [[3, [401]], [2, [301]]]);
+    const breaks = await f.breaks();
+    assert.equal(breaks.length, 2);
+    assert.equal(breaks[0]!.test, 'test (Windows)');
+    assert.equal(breaks[1]!.test, 'Run oracle tests');
+    assert.equal(breaks[1]!.cause, 'gate-missed');
+  }));
+
+test('w11824: a cancelled main-batch run with no red job is ignored, never counts as green, and never has its logs read', () =>
+  withFixture(async (f) => {
+    f.merged(10, '2026-12-22T09:00:00Z');
+    f.batch(1, '2026-12-22T10:00:00Z', 10, 'failure', { legs: [[8700, [PANELS]]] });
+    // Cancelled run with only cancelled/success/skipped jobs (no failure or timed_out).
+    f.h.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 2, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha: shaOf(10), pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-22T12:00:00Z', startedAt: '2026-12-22T12:00:00Z', completedAt: '2026-12-22T13:00:00Z',
+        queueS: 0, runS: 3600, runnerS: 3600, greenKey: null, url: null,
+        jobs: [
+          { jobId: 501, name: 'check (Windows)', status: 'completed', conclusion: 'success', runner: null, computer: null, createdAt: '2026-12-22T12:00:00Z', startedAt: '2026-12-22T12:00:00Z', completedAt: '2026-12-22T12:30:00Z', queueS: 0, runS: 1800, cacheHit: null, steps: [] },
+          { jobId: 502, name: 'check (Linux)', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-22T12:00:00Z', startedAt: '2026-12-22T12:00:00Z', completedAt: '2026-12-22T13:00:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+          { jobId: 503, name: 'gate', status: 'completed', conclusion: 'skipped', runner: null, computer: null, createdAt: '2026-12-22T12:00:00Z', startedAt: '2026-12-22T12:00:00Z', completedAt: '2026-12-22T12:00:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+        ],
+      },
+      // Superseded pending cancelled run with no jobs at all.
+      {
+        repo: FFU_REPO, runId: 3, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha: shaOf(10), pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-22T13:30:00Z', startedAt: null, completedAt: '2026-12-22T13:31:00Z',
+        queueS: 60, runS: 0, runnerS: 0, greenKey: null, url: null, jobs: [],
+      },
+    ]);
+
+    const breaks = await f.breaks();
+    // Run 1 stays open (neither cancelled run closed it as green), and neither cancelled run created a break.
+    assert.equal(breaks.length, 1);
+    assert.equal(breaks[0]!.test, PANELS);
+    assert.equal(breaks[0]!.fixedAt, null);
+    assert.equal(breaks[0]!.redRuns, 1);
+    assert.deepEqual(f.h.unreadRedMainRuns(FFU_REPO, SINCE, 10).map((r) => r.runId), [1]);
+  }));
+
+test('w11824: a cancelled main-batch run never counts as covering merges, even when it has a failed job', () =>
+  withFixture(async (f) => {
+    f.merged(10, '2026-12-22T10:00:00Z');
+    f.h.addMainCommits(FFU_REPO, [{ sha: shaOf(10), parents: [], at: '2026-12-22T10:00:00Z' }]);
+    f.h.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 2, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha: shaOf(10), pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-22T11:00:00Z', startedAt: '2026-12-22T11:00:00Z', completedAt: '2026-12-22T13:00:00Z',
+        queueS: 0, runS: 7200, runnerS: 7200, greenKey: null, url: null,
+        jobs: [
+          { jobId: 601, name: 'test (Windows)', status: 'completed', conclusion: 'failure', runner: null, computer: null, createdAt: '2026-12-22T11:00:00Z', startedAt: '2026-12-22T11:00:00Z', completedAt: '2026-12-22T11:45:00Z', queueS: 0, runS: 2700, cacheHit: null, steps: [] },
+          { jobId: 602, name: 'check (Linux)', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-22T11:00:00Z', startedAt: '2026-12-22T11:00:00Z', completedAt: '2026-12-22T13:00:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+        ],
+      },
+    ]);
+    const sb = await buildScoreboard(f.h, { repo: FFU_REPO, nowMs: Date.parse(UNTIL), trendDays: 1 });
+    assert.equal(sb.today.mainHealth.breaks, 1);
+    assert.equal(sb.today.mainHealth.coverage?.merges, 1);
+    assert.equal(sb.today.mainHealth.coverage?.coveredMerges, 0);
+    assert.equal(sb.today.mainHealth.coverage?.uncoveredMerges, 1);
+  }));

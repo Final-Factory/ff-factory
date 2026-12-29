@@ -45,6 +45,7 @@ green on every merge while the full batch stays red):
   first lines, or under a "Cause" heading; of two that clash, the last merged; `ci_prs.blames`); the one pull request new in
   the first red batch that a fix merged meanwhile blames; the culprit job's verdict on the first red commit. With none of
   these it reads `not established` (w10822): the merge at the head of the batch is never named as the culprit. So a row can change once the fix merges. Write "since #N" or a `## Cause` naming it in a fix.
+- **A cancelled main-batch run with at least one failed or timed-out job counts as red** (w11824). When a main batch already had a failing or timed-out job and was later cancelled (for example while another job waited for an offline runner), `server/mainBreaks.ts` counts it as red for the break list and cause attribution, and `server/testHistory.ts` (`unreadRedMainRuns`) reads its failed/timed-out and green job logs. A cancelled run with no failed or timed-out job stays ignored, a cancelled run never counts as green or as covering merges, and its cancelled jobs never count as red. Stored daily snapshots in `ci_metric_history` are recounted once so old and new windows compare alike.
 - **A run without ffu's `check (Linux)` says nothing about the Linux graphics card tests** (w11800, `server/linuxGpuRun.ts`).
   While biscuit, the only CI computer with a Linux graphics card, is offline, ffu's `ci.yml` leaves that job out on main
   (ffu#3942) and the run can still pass. Such a run never repairs a break that was red on that job only, so that break stays

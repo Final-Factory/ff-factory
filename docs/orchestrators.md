@@ -199,10 +199,14 @@ small, it can start a sonnet worker directly". A worker starts on its person's o
 (Settings, read live at the start, w8628/w8744), else on Auto: config `defaultModel` is `"auto"`, which starts it on Opus
 (`DEFAULT_WORKER_MODEL` in `server/config.ts`, `autoWorkerModel`), at `worker.effort` (`medium`). Under Auto another
 model needs `small:` (Sonnet or Haiku) or `asked:`; any other reason is refused (w8744). `start_agent` keeps its `model` argument, and an orchestrator that
-names any other model must give `model_reason` (`server/workerModel.ts` `workerModelChoice`): `small: <why it is sure>`
-for a task it is sure is small (one or two named files, a mechanical or contained change with done-criteria in the brief,
-no simulation, determinism, netcode or save state, no design question, no investigation: the dispatcher's brief,
-"Model"), or `asked: <the person's words>` when a person named the model. Without one the start is refused before any
+names any other model must give `model_reason` (`server/workerModel.ts` `workerModelChoice`): `small: <why it fits Small tasks>`
+for a Sonnet-class task (updated w11825: read-only/post-deploy/after-deploy log checks, fixed-script bench or timed legs,
+routine disk clean-up or worktree salvage, docs/wording/changelogs, dependency bumps, mechanical merges/pruning, or
+contained single-subsystem bug/test/tooling fixes with clear done-criteria — never architecture, multi-subsystem/cross-repo
+features, security fences/guards/permissions/redaction, cleanup data-loss safety, simulation/determinism/netcode/save state,
+ambiguous design, independent security/code reviews, or open-ended root-cause/concurrency/perf hunts: the dispatcher's brief,
+"Model"), or `asked: <the person's words>` when a person named the model. Personal orchestrators help by naming target
+files/subsystem and explicit done-criteria (and noting "read-only" or "contained" when true) in `request_work` briefs. Without one the start is refused before any
 sandbox is touched. The reason goes into the request's log (`started worker ... on sonnet (small: ...)`), a pair run's
 every leg included, and the reply says the model either way (`... on opus, requested by ...`). A person's own start
 (`from: human`, a portal button or `/mcp`) names a model with no reason. A standing agent's suggested model and a review

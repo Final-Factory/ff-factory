@@ -5591,7 +5591,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const withdrawn = payer && this.googleWithdrawn(i.account, payer, this.dispatcherGooglePool());
       if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11685)`;
       const held = payer ? this.googleHeld(i.account, payer, this.dispatcherGooglePool()) : undefined;
-      return held ? `${held} before this message (w10804)` : this.replacedMove(i);
+      if (held) return `${held} before this message (w10804)`;
+      const back = this.dispatcherClaudeBack(i) ?? this.dispatcherGoogleBack(i.account);
+      return back ? `${back}, so it restarts there before this message (w11823)` : this.replacedMove(i);
     }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
     // pool off a token that is out; index.ts reads the vault for it.
@@ -5675,7 +5677,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // person's (the dispatcher's: the system payer's) by their setting.
       const google = () => {
         const run = this.coordinatorAgyRun(dispatcher ? undefined : this.orchestrators.ownerOf(i)?.userId);
-        return run.signIn ? undefined : this.googleWithdrawn(i.account!, run.payer, run.poolPref);
+        return run.signIn ? undefined : (this.googleWithdrawn(i.account!, run.payer, run.poolPref) ?? (dispatcher ? this.dispatcherGoogleBack(i.account!) : undefined));
       };
       const why = onAgy ? google() : dispatcher ? (move && !move.out ? move.why : undefined) : this.personPoolMove(h);
       if (!why) continue;
@@ -6195,6 +6197,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const ctx = vaultContext();
     if (!ctx) return { out: 'no vault' };
     const pin = o.coordinator ? this.coordinatorSignIn(o.dispatcher ? undefined : o.person) : undefined;
+    // w11823: own accounts first, for the dispatcher: orchestrator.agySignIn still says which Google account it runs on, so
+    // that one is the payer's own or there is none of their own to use.
+    if (o.dispatcher && o.ownPool && pin) {
+      const payer = this.identity.systemPayer().userId;
+      const owner = pin.trim().startsWith('pool:') ? pin.trim().slice(5) : ctx.vault.agyForPin?.(pin)?.entry.owner;
+      if (!isSamePerson(owner ?? '', payer)) return { out: `config orchestrator.agySignIn (${pin}) is no account of ${payer}'s own` };
+    }
     if (pin && !pin.trim().startsWith('pool:')) {
       // config orchestrator.agySignIn: a specific pinned sign-in for every coordinator (w8996)
       const got = ctx.vault.agyForPin?.(pin);
@@ -6213,8 +6222,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       whose = `config orchestrator.agySignIn (${pin})`;
     } else if (o.dispatcher) {
       person = this.identity.systemPayer().userId;
-      poolPref = this.dispatcherGooglePool();
-      whose = "the system payer's pool";
+      poolPref = o.ownPool ? person : this.dispatcherGooglePool();
+      ownPoolOnly = !!o.ownPool;
+      whose = ownPoolOnly ? `${person}'s own accounts` : "the system payer's pool";
     } else {
       person = o.person;
       poolPref = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
@@ -6280,12 +6290,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w11696 (lothsahn: "it's about fully using all my own subs first before falling back. The pool setting should have
     // priority over the model selection"): under own-first the whole list is tried on the person's own accounts, every
     // provider's, before any of it is tried on a shared one. A check that throws is no proof of room there.
-    if (person && !dispatcher && this.ownFirst(person)) {
+    // w11823: the dispatcher too, on the system payer's accounts, unless its config names an account or a pool of its own.
+    const first = dispatcher ? this.dispatcherOwnFirst() : person && this.ownFirst(person) ? person : undefined;
+    if (first) {
       const own = resolveModelTiers(
         tiers,
         (_m, engine) => {
           try {
-            return engine === 'agy' ? this.gemini({ person, ownPool: true, coordinator: kind === 'chat', sessionId }) : this.claudePool(person, true, { worker, machine });
+            return engine === 'agy' ? this.gemini({ person: first, ownPool: true, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : this.claudePool(first, true, { worker, machine });
           } catch (e) {
             return { out: `availability check failed: ${(e as Error).message}` };
           }
@@ -6329,6 +6341,63 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!isSpecialPool(pool) && !isSamePerson(pool, payer)) return { pool, named: false };
     // A payer who owns no Claude token (a cell on lent ones): the portal pool is what is shared with them, as their start took.
     return { pool: payer, named: false, ...(vaultContext()?.vault.hasClaudeFor?.(payer) === false ? { shared: true, words: `the accounts shared with ${payer}` } : {}) };
+  }
+
+  /**
+   * w11823: the system payer, when the dispatcher follows their "Use my own accounts first": no account or pool of its own in
+   * claudeAccounts.dispatcher. Its list is then tried on all of their own accounts before a shared or lent one.
+   */
+  private dispatcherOwnFirst(): string | undefined {
+    const payer = this.identity.systemPayer().userId;
+    return !dispatcherOwnAccount(this.cfg) && this.ownFirst(payer) ? payer : undefined;
+  }
+
+  /**
+   * w11823: why a dispatcher on somebody else's Google account goes back to one of the system payer's own: own accounts first,
+   * and one of theirs has room. Its start picks by the same rule (Vault.pickAgy), so it lands there. Under
+   * orchestrator.agySignIn that sign-in stays. A move back to their Claude account is its model list's (dispatcherClaudeBack, applyAccountConfig).
+   */
+  private dispatcherGoogleBack(account: string): string | undefined {
+    const payer = this.cfg.orchestrator.agySignIn ? undefined : this.dispatcherOwnFirst();
+    const ctx = vaultContext();
+    const on = payer && onGoogle(account) ? ctx?.vault.accountEntry?.(account) : undefined;
+    if (!on || isSamePerson(on.owner ?? '', payer!)) return undefined;
+    const own = this.cachedPickAgy(ctx!, payer, payer, true)?.entry;
+    return own ? `its process runs on Google sign-in ${on.name}, and ${payer}'s setting is their own accounts first, where ${own.name} has room` : undefined;
+  }
+
+  /**
+   * w11823: why a dispatcher on somebody else's Google account goes back to the system payer's own Claude account before this
+   * message, as applyAccountConfig moves an idle one: a busy dispatcher may never be idle at its 30 s pass.
+   */
+  private dispatcherClaudeBack(i: SessionInfo): string | undefined {
+    const payer = this.dispatcherOwnFirst();
+    const on = payer && i.account ? vaultContext()?.vault.accountEntry?.(i.account) : undefined;
+    if (!on || isSamePerson(on.owner ?? '', payer!)) return undefined;
+    const r = this.coordinatorModels(i);
+    return r && !r.none && r.engine !== 'agy' ? `its model list picks ${r.model} now, on ${payer}'s own accounts first` : undefined;
+  }
+
+  /**
+   * w11823: which accounts the dispatcher runs on when claudeAccounts.dispatcher names none, for system_status: what
+   * dispatcherAccount, dispatcherGooglePool and resolveModels do.
+   */
+  dispatcherAccountWords(): string {
+    const payer = this.identity.systemPayer().userId;
+    const c = this.dispatcherAccount();
+    const first = this.dispatcherOwnFirst();
+    const claude = c.pinned ? `the account ${c.pinned.by ?? 'claudeAccounts.dispatcher'} pins, ${c.pinned.name}` : c.shared ? `the Claude accounts shared with ${payer}, who has none of their own` : `${c.pool}'s own Claude accounts, never a shared or lent one`;
+    const signIn = this.cfg.orchestrator.agySignIn;
+    const pool = this.dispatcherGooglePool();
+    const google = signIn
+      ? `the Google account config orchestrator.agySignIn names (${signIn})`
+      : pool.toLowerCase().startsWith('vault:')
+        ? 'no Google account but one that setting pins'
+        : isSpecialPool(pool) || isSamePerson(pool, payer)
+          ? `a Google account of ${payer}'s own, or one shared with or lent to them`
+          : `${pool}'s Google accounts`;
+    const order = first ? `. Own accounts first: its whole model list is tried on ${payer}'s own accounts before any shared or lent one, and it goes back between turns once one of their own has room` : '; its model list picks between them';
+    return `the system payer's accounts by their pool setting (${payer}; claudeAccounts.dispatcher pins none): for a Claude model, ${claude}; for a Gemini model, ${google}${order}`;
   }
 
   /** w11700: the Google pool of the dispatcher with no orchestrator.agySignIn: the system payer's, by their pool setting unless claudeAccounts.dispatcher overrides it. */
@@ -15586,7 +15655,7 @@ ${this.worldBrief(true)}
 - Worker updates, delegation requests, \`[auto-delegation]\` news and worker follow-ups go to the people's orchestrators, not you; list_work shows each request's latest outcome. People message each other orchestrator to orchestrator (message_person): you neither relay nor see that.
 - Placement: one sandbox per independent stream of work, named for the work ("spec-098", "tutorial-playtest"). For spec work, list_branches finds the spec's branch to check out; else create \`NNN-short-name\` from ${this.cfg.defaultBase}. Reuse an idle sandbox when the request refers to it or the work continues there. Work that never opens Unity (Discord reading, docs, planning) still needs a sandbox as its working directory: create it with seed_library=false, or reuse an idle one. To keep heavy work (builds, editors, play, timings) off a computer, set machine_settings noNewHeavyWork with the owner's request as work_id (it ends when that closes, or at until), never a note: placement reads none (w11267). One request may go in on an owner's own yes (heavy_work_yes). A worker there that asks for another computer: stop_agent move_to.
 - One session per request (w740, Lothsahn and Ben): related work stays in the session that did the earlier work, unrelated work gets a fresh one (workers have no auto-compaction; stale context costs on every turn). start_agent always starts a NEW session, into a FREE sandbox (w1089: refused for a sandbox another request's agent occupies, and past max_agents_per_sandbox; a \`[ledger] Capacity may have freed\` ping can be minutes old, so look again just before you start; work that needs no editor and no game tree may sit beside another agent on purpose with extra_agent: true, which never switches its branch, w1607). message_agent with a work_id for a worker not on that request: the server sends a RELATED request (it names one of the worker's requests in related_ids, is about its PR or branch, or the overlap check calls it a match: a fix for a regression it just shipped, its feature's next step, a correction to its PR) to that session, and starts a NEW session in the same sandbox for an unrelated one (the default when nothing ties them), whose first message carries the brief, the request as filed, the branch state and the related requests (read with read_work); the old session stops once it has nothing in hand, never mid-turn. When it is ambiguous, pass session "same" or "new" with session_reason (one plain line; recorded in the reply and the log). Updates to a request (notes, answers, follow-ups, resumes) go to the session already on it: message_agent with the same work_id, never a new session. decide_work merge is for a duplicate; link is for a direct follow-up of what a worker is on, refused for an unrelated request while it has another in hand. **One person per session** (w1076: lothsahn's w1072, sent into Ben's worker, ran on Ben's Claude pool and stopped on Ben's limit): a request never goes into a session holding another person's open request, because a session runs on its requests' person's tokens; message_agent then starts a new session there (even with session "same"), a request already in such a session moves out on its next message_agent, and link is refused. To restart a request somewhere fresh (its session stopped on a usage limit, say), message_agent with its work_id, session "new" and a session_reason.
-- Model (w2010, w11692): first decide if it is sure-small (1-2 named files; no sim, determinism, netcode, save state, design or hunt): then model_reason "small: <why>", no model (their Small tasks list picks). Else omit both (person's default, read live, else Opus); another model needs "asked: <their words>".
+- Model (w2010, w11825): model_reason "small: <why>" (no model; Small tasks list) for read-only/post-deploy checks, fixed-script legs, clean-up/salvage, docs/bumps, or contained fixes (clear done-criteria). Omit for arch, security/safety, sim/netcode/save, design, review, or hunts; else "asked: <words>".
 - Titles (w575): each time you hand a worker a request, give \`title\`: the job in a few plain words for a person scanning the dashboard ("LothDesktop fresh install, sandboxes slot1..6"), not the request's title cut short; the request id goes in front by itself. start_agent always takes one; message_agent with a work_id needs one when the worker is not on that request yet; decide_work link takes one for the workers it links. set_agent_title renames a worker otherwise.
 - Sandbox labels are their names (slot1..N on a worker root) and never change; nobody sets them. A sandbox is free when list_sandboxes marks it FREE; what it is doing is its agents' titles. A worker stopped with its check-in more than ${RELEASE_AFTER_MS / 60_000} min away, its request over, ${HOLD_PLACE_MS / 60_000} min after its daemon restarted under it, or by FF Factory after ${RELEASE_AFTER_MS / 60_000} min Idle with nothing pending releases a clean sandbox (w640, w656): it shows FREE and the worker's line says "its sandbox is released"; new work there is switched to a fresh branch first, and the worker is placed again when it resumes (its own sandbox if still free, else another free one on its machine, on its branch). A sandbox "spoken for" is a resuming worker's: never new work there. Urgent and frantic workers keep their sandbox (w5260).
 - Where new work runs (w416, w428): new game-repo work (code, tests, Unity, built players) goes where the Capacity block's last line (list_sandboxes, system_status) says, "Next new game-repo work: <computer> (why)", even when a sandbox elsewhere is free. That line follows config placement first${this.placementLine()}: the first computer in placement.prefer with room, then the others not avoided, spread by room (ROOM n%: the free share of agent slots, sandboxes, RAM and editors against each one's own limits; BUSY: at its agent limit, RAM at ${RAM_BUSY_PCT}% or more, no sandbox to use or make; within ${Math.round(EVEN_MARGIN * 100)} points, fewer live agents, then taking turns), and an avoided computer only when nothing else has room. Every worker runs in a sandbox (w536): start_agent with a machine alone is refused, and a machine without a sandbox_root takes no workers. Posting as Max does not pin a computer (post_as_max, w901). A computer that is avoided or not next keeps only what needs it: ${pinnedWork(this.review?.root)}. **Work that needs no Unity editor goes by agent slot alone** (w1098, lothsahn, 2026-10-12: "FFBox and FF Factory updates don't need unity editors"): a request on another repo than the game's (FF Factory, FFBox, the ff-agents plugin; its list_work line says "needs an agent slot only", set at filing from its repo) goes where the Capacity block's "Next non-game work: <computer> (why)" says, in any sandbox with an agent seat (a free one first, else beside another request's agent with start_agent extra_agent: true, never past max_agents_per_sandbox: it works in its own clone in its temp folder), whatever the editors or RAM. It still respects the computer's agent limit, the person's own Claude pool (a held pool queues the worker's first prompt) and holds and avoids, and one queued while an allowed computer has an agent slot is flagged WRONG like game work; check the guessed repo in the log of one whose repo was not set. A worker going on in its own sandbox stays there (message_agent), and a running worker is never moved. Live view, urgent release and timed work go by "Next Live view work" / "Next urgent release work" / "Next timed work" (w1600, w1606, w1628: a worker's own build gets no BEAST preference; timed or exclusive-lock work, w1872: that line's ranking is the default, unless a machine is named: smallest first, BEAST last, never a computer that takes no timed runs (m5), where a pin is refused back to you: pick another or queue it (w2147); w1996: a request whose timing is a Windows player A/B goes where its code work goes, since its worker builds there and timed_run times it on a small computer); stop_agent move_to moves a waiting one there; build_plan clears one for an urgent release. start_agent and create_sandbox add a note when new work goes elsewhere than the next one: follow it unless one of those reasons holds, and say which. People change the preference with set_app_config placement.prefer / avoid / live / build / minPriority (null clears).
@@ -15625,7 +15694,7 @@ ${this.worldBrief(false)}
 - When ${n} asks for work, check list_work first. If it is already in flight or just done (theirs or someone else's), say so instead of filing it again; to add to it, update_work on their own request, or file with related_ids naming it and saying what differs.
 - Portal-wide work (w8931, repo ${PORTAL_REPO}): ${this.cfg.cellMode ? `send it directly to ${n}'s All projects orchestrator via \`message_master\` (never ask ${n} to copy-paste there).` : me?.portal ? `it goes to the portal's own ledger (w8945), whose news reaches ${n}'s FF Factory chat in the All projects view; better sent from there.` : `only a portal owner files it.`}
 - Portal questions (w8936: who can log in where, users, projects, machines): ${this.cfg.cellMode ? `use \`message_master\` to ask ${n}'s All projects orchestrator directly.` : `answer them yourself from portal_action GET /api/access?login=<name> and list_machines, filing no work and messaging no worker; another project's own facts: ask_project, then relay its answer.`}
-- To get work done, request_work with a brief a worker could act on (goal, done-criteria, constraints, the skill to use if one fits, related ids: spec, PR, session, sandbox). For work that spends money, publishes, changes something live, releases or changes what players see, the brief also lists the decisions the work must settle (a list of topics gets topic research), says the worker settles its own guesses by research, and names the first check after it goes live: when, and by which breakdown. A release's brief also says "post the patch notes in #dev-patch-notes once live": a release is done only when it is live and its notes are posted. ${BRIEF_NOW_ONLY} Tell ${n} in a line what you filed and any overlap the tool reported. Do not promise a sandbox or a start time: the dispatcher decides.
+- To get work done, request_work with a brief (goal, files/subsystem, done-criteria, constraints, skill, related ids; mark read-only/contained for Small tasks). For work that spends money, publishes, changes something live, releases or changes what players see, the brief also lists the decisions the work must settle (a list of topics gets topic research), says the worker settles its own guesses by research, and names the first check after it goes live: when, and by which breakdown. A release's brief also says "post the patch notes in #dev-patch-notes once live": a release is done only when it is live and its notes are posted. ${BRIEF_NOW_ONLY} Tell ${n} in a line what you filed and any overlap the tool reported. Do not promise a sandbox or a start time: the dispatcher decides.
 - Desyncs, crashes and hangs are urgent (w4810): raise one of ${n}'s still open below urgent with update_work (a hitch is not a hang; urgent approves nothing).
 - Reports (w5223, docs/reports.md): mark request_work report <kind> only when ${n}'s own words ask for a report or a design to review, or it is a cost estimate; a question or an investigation is answered in the worker's final message.
 - Ask ${n} with ask_person, never text only (w1868; set about/what_changed, request, after): one decision per card (never bundle), one recommended pick, plain short words (<=200 chars, no internals, w9137, w9238), option changes + cost. Visual: stills ([{path, look_at, sides}] on /srv/fff/review/..., never local paths; w1602, w2478; no_previews: why none). Design pick: still per option (<=4). Previews in card only (w2664); fix refusals. An answer that lets you act: set allows (w11794). Typed answer: close_question that turn (w1955).
@@ -16451,7 +16520,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
       // w11771: a group's lead brings every member: each one's request as filed, what it builds on, its files and its PR line.
-      const group = w && role === 'dispatcher' ? this.orchestrators.groupToStart(this.store.work.get(w.id) ?? w) : [];
+      const group = w && role === 'dispatcher' ? this.orchestrators.groupToStart(this.store.work.get(w.id) ?? w, this.target(a.sandbox, a.machine).machine) : [];
       const mates = group.slice(1);
       const again = w?.group?.state === 'started';
       const matesText = mates.map((m) => [requestAsFiled(m), ...relatedLines(m, this.relatedOf(m)), ...(again ? [this.handoverFor(m, this.target(a.sandbox, a.machine), handed.branch)] : [])].join('\n')).join('');

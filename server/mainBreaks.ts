@@ -97,6 +97,8 @@ interface MainRunRow {
   /** What the temp leak check found left behind, when it failed a job (w11744). */
   tempLeak: string | null;
   environment: EnvironmentEvidence | null;
+  /** w11824: cancelled main-batch run that already had at least one failed or timed-out job. */
+  hasRedJob: boolean;
 }
 
 interface FailedTest {
@@ -159,7 +161,8 @@ function hasConsecutiveCutOffOverlap(runs: readonly MainRunRow[]): boolean {
   return false;
 }
 
-const isRed = (r: MainRunRow) => r.conclusion === 'failure' || r.conclusion === 'timed_out';
+const isRed = (r: MainRunRow) =>
+  r.conclusion === 'failure' || r.conclusion === 'timed_out' || (r.conclusion === 'cancelled' && r.hasRedJob);
 /** The OS a leg ran on: ffu names its legs `<job>-<OS>` (`gate-linux-Linux`). Null: the leg does not say. */
 const osOf = (mode: unknown) => /-(Windows|Linux|macOS)$/.exec(String(mode ?? ''))?.[1] ?? null;
 const isBinary = (e: Episode) => e.key.endsWith('::(binary)');
@@ -255,7 +258,7 @@ export async function deriveMainBreaks(
   sinceIso: string,
   untilIso: string,
   read?: ReadRows,
-): Promise<{ breaks: MainBreakSummary[]; redIntervals: { startMs: number; endMs: number }[]; redMainRunnerHours: number }> {
+): Promise<{ breaks: MainBreakSummary[]; redIntervals: { startMs: number; endMs: number }[]; redMainRunnerHours: number; cancelledRedMainRunnerS: number }> {
   if (!read) {
     const reader = h.reader();
     try {
@@ -269,10 +272,16 @@ export async function deriveMainBreaks(
   const lookbackIso = new Date(sinceMs - LOOKBACK_MS).toISOString();
   const lookaheadIso = new Date(untilMs + LOOKAHEAD_MS).toISOString();
   const runRows = await read(
-    `SELECT run_id, attempt, workflow, reason, sha, conclusion, created_at, completed_at, coalesce(runner_s, 0) AS runner_s, compile_error, machine_kill, reruns, step_timeout, environment, temp_leak
-       FROM ci_runs
-      WHERE repo = ? AND reason IN ('main-batch', 'culprit') AND created_at >= ? AND created_at < ?
-      ORDER BY created_at ASC, run_id ASC, attempt ASC`,
+    `SELECT r.run_id, r.attempt, r.workflow, r.reason, r.sha, r.conclusion, r.created_at, r.completed_at,
+            coalesce(r.runner_s, 0) AS runner_s, r.compile_error, r.machine_kill, r.reruns, r.step_timeout, r.environment, r.temp_leak,
+            (r.reason = 'main-batch' AND r.conclusion = 'cancelled' AND EXISTS (
+              SELECT 1 FROM ci_jobs j INDEXED BY ci_jobs_run
+               WHERE j.repo = r.repo AND j.run_id = r.run_id AND j.attempt = r.attempt
+                 AND j.conclusion IN ('failure', 'timed_out')
+            )) AS has_red_job
+       FROM ci_runs r
+      WHERE r.repo = ? AND r.reason IN ('main-batch', 'culprit') AND r.created_at >= ? AND r.created_at < ?
+      ORDER BY r.created_at ASC, r.run_id ASC, r.attempt ASC`,
     repo,
     lookbackIso,
     lookaheadIso,
@@ -293,13 +302,15 @@ export async function deriveMainBreaks(
     stepTimeout: readStepTimeout(r.step_timeout),
     environment: readEnvironment(r.environment),
     tempLeak: (r.temp_leak as string | null) || null,
+    hasRedJob: Boolean(r.has_red_job),
   }));
   const inWindow = (r: MainRunRow) => r.createdAt >= sinceIso && r.createdAt < untilIso;
   const redMainRunnerS = runs.filter((r) => inWindow(r) && (r.reason === 'culprit' || isRed(r))).reduce((s, r) => s + r.runnerS, 0);
+  const cancelledRedMainRunnerS = runs.filter((r) => inWindow(r) && r.conclusion === 'cancelled' && isRed(r)).reduce((s, r) => s + r.runnerS, 0);
   const redMainRunnerHours = round2(redMainRunnerS / 3600);
   const mainRuns = runs.filter((r) => r.reason === 'main-batch' && (r.conclusion === 'success' || isRed(r)));
   const reds = mainRuns.filter(isRed);
-  if (!reds.length) return { breaks: [], redIntervals: [], redMainRunnerHours };
+  if (!reds.length) return { breaks: [], redIntervals: [], redMainRunnerHours, cancelledRedMainRunnerS };
 
   // ------------------------------------------------ what each red run recorded
   const ids = [...new Set(reds.map((r) => r.runId))].join(',');
@@ -541,8 +552,6 @@ export async function deriveMainBreaks(
   }
 
   const isAllFlaky = (b: Break) => b.episodes.some((e) => flakyEpisodes.has(e)) && b.episodes.every((e) => flakyEpisodes.has(e) || (isBinary(e) && e.reds.length === 1 && !!e.fixed));
-  /** Red only for something other than a test, in runs where a flake that blocked nothing failed too. */
-  const besideFlakes = (b: Break) => b.episodes.every((e) => isOtherKey(e.key)) && redRunsOf(b).some((r) => signsOf(r).flakes.size > 0);
 
   /** The test red in the most batches speaks for the break; flakes and whole-binary deaths come last. */
   const failedTestsOf = (b: Break) =>
@@ -610,8 +619,8 @@ export async function deriveMainBreaks(
           verdict: b.verdict,
           failedTests,
           failedSteps: steps.map((s) => ({ category: String(s.category), name: String(s.name) })),
-          // The job that failed speaks for the run, not those cancelled because of it.
-          jobConclusions: jobs.map((j) => String(j.conclusion ?? '')).filter((c) => !besideFlakes(b) || c !== 'cancelled'),
+          // The job that failed speaks for the run, not those cancelled because of it (or when a red run is later cancelled, w11824).
+          jobConclusions: jobs.map((j) => String(j.conclusion ?? '')).filter((c) => c !== 'cancelled'),
           culpritPrGateRanTest: gate.ranTest,
           culpritPrHadGreenGate: gate.green,
           culpritPrGateStale: gate.stale,
@@ -686,7 +695,7 @@ export async function deriveMainBreaks(
     if (last && s.startMs <= last.endMs) last.endMs = Math.max(last.endMs, s.endMs);
     else redIntervals.push({ ...s });
   }
-  return { breaks, redIntervals, redMainRunnerHours };
+  return { breaks, redIntervals, redMainRunnerHours, cancelledRedMainRunnerS };
 }
 
 /**
