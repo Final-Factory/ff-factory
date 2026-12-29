@@ -352,9 +352,12 @@ test('pinnedSccacheReady (review 16): 10,000 empty folders, 100 links or folders
     dirReads = 0;
     const readdirBefore = readdirs.mock.callCount();
     const lstatBefore = lstats.mock.callCount();
-    const r = quick(() => pinnedSccacheReady(c.root), 2000);
+    const t0 = Date.now();
+    const r = pinnedSccacheReady(c.root);
+    const ms = Date.now() - t0;
     assert.equal(r.ok, false);
     assert.match(r.why, /more than 64 entries/);
+    assert.ok(ms < 2000, `look ${look} took ${ms} ms`);
     assert.equal(readdirs.mock.callCount() - readdirBefore, 0, `look ${look} used readdirSync`);
     assert.ok(lstats.mock.callCount() - lstatBefore <= SCCACHE_LIMITS.maxEntries, `look ${look} made ${lstats.mock.callCount() - lstatBefore} lstatSync calls`);
     assert.ok(dirReads <= 2 * (SCCACHE_LIMITS.maxEntries + 10), `look ${look} read ${dirReads} directory entries`);
