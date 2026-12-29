@@ -1,0 +1,1 @@
+- A deploy no longer stops the workers of the other projects mid-turn: a project's portal leaves them running while it restarts, as Final Factory's does (w11567).

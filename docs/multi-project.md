@@ -700,6 +700,8 @@ the project archived at the hub.
 - **Supervision (F10).** `fff-cell@<id>` has a `MemoryMax` set from S2's measurement, `Restart=on-failure` and a start
   limit of 5 starts in 10 minutes. Past that it stays down, its tab says "<name> is not running", and the admin is
   told. A hub restart does not restart cells. Their page sockets and machine links drop with the hub and reconnect.
+  A cell's own restart leaves its machines' agents running, as the hub's does, unless its config says
+  `machines.keepAgentsOnRestart: false` (w11567).
 - **Deploys (F10).** The hub's verify (`fff-update`) never looks at cells. After the hub is verified, the cells
   restart one at a time onto the new release, each after draining its own coordinator turns. A cell that was healthy
   on the previous release and fails on the new one, with its config unchanged, goes back to the previous release

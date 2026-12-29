@@ -175,7 +175,7 @@ import { procPlaces } from './procPlaces.ts';
 import { realDeps as realUnityDeps } from '../machine/unity.ts';
 import { cleanupPass, defaultNightlyRoots, planStaleOutput, staleContextOf, staleOutputSettings, hostSceneArchives, type StalePlace } from './staleOutput.ts';
 import { TASK_NAME, checkElevation } from './elevation.ts';
-import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
+import { Drainer, clearPendingRestart, describeUncleanStop, isBusy, mayRecoverUnclean, parseRestartRequest, readAlive, keepsDaemonAgents, survivesRestart, systemdSupervised, takePendingRestart, takeResumeFile, writeAlive, writePendingRestart, writeResumeFile, writeUpdateWanted, type RestartRequest } from './restart.ts';
 import { UsageTracker, accountLines, agyPlanLines, buildAccounts, sessionSource } from './usage.ts';
 import { appVersion, formatVersion, portalCommit, warmVersion } from './version.ts';
 import { VoiceService } from './voice.ts';
@@ -7303,7 +7303,7 @@ if (cellAccountBroker) {
 usage.start();
 
 /** Backlog step 2: a restart leaves the agents machine daemons run alone (config machines.keepAgentsOnRestart). */
-const keepDaemonAgents = () => cfg.machines?.keepAgentsOnRestart === true;
+const keepDaemonAgents = () => keepsDaemonAgents(cfg);
 // w5887 (server/deployNotice.ts): a restart or deploy says so in every active orchestrator's chat before the portal goes
 // down, and the next server says it is back. A system line, not a message: no turn opens, so no drain waits for it.
 const deployNotice = new DeployNotice({
