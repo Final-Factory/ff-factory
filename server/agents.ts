@@ -13505,7 +13505,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const others = owned.filter((e) => !who || !isSamePerson(e.owner, who.userId));
     if (!others.length) return undefined;
     const list = others.map((e) => `${e.name} is ${e.owner}'s: only ${e.owner} or the admin sets, changes or drops its weekly cap`).join('; ');
-    const asker = who ? `${who.displayName} asked for this` : 'no one person wrote to you in this turn, and a request does not count (its person asks their own orchestrator, or writes to you)';
+    const asker = who ? `${who.displayName} asked for this` : 'no one person wrote to you in this turn, and a request does not count: the owner or the admin asks their own orchestrator';
     return `${list}. ${asker}, so nothing was changed${value === null ? '. null drops every cap: "<entry>=off" drops one' : ''}`;
   }
 
