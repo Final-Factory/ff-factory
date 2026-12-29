@@ -169,6 +169,34 @@ export function holdsNoClone(dir: string, install: string | undefined): boolean 
   return NO_CLONE_IN.some((r) => r.test(rel));
 }
 
+/**
+ * w11840: provably non-git tool cache subtrees inside `<install>/cache` (per-slot clones `cache/slots/<slot>`, shared seeds
+ * `cache/<tool>`, and `cache-medium/<tool>`). On BEAST with 60+ light folders, walking `cache/slots/*` (npm `_cacache`/`_npx`,
+ * `uv/archive-v0`, `uv/wheels-v8`, `upm/db`, `ms-playwright`) made `freshWalk` exceed its 1-min budget and refuse every light
+ * folder deletion. Git-bearing cache subtrees (`uv/git-v*`, `upm/git*`, `cargo/git`, `cargo/registry/index`) and arbitrary
+ * folders inside `cache/slots/<slot>` are NOT matched, so any clone or git dependency there is still walked and checked.
+ */
+const CACHE_PREFIX = '(?:cache(?:/slots/[^/]+)?|cache-medium)';
+const KNOWN_NON_GIT_CACHES = [
+  new RegExp(`^${CACHE_PREFIX}/npm/(?:_cacache|_npx)$`),
+  new RegExp(`^${CACHE_PREFIX}/uv/(?:archive-v\\d+|wheels-v\\d+|simple-v\\d+|sdists-v\\d+|builds-v\\d+|environments-v\\d+|interpreter-v\\d+)$`),
+  new RegExp(`^${CACHE_PREFIX}/upm/(?:db|npm)$`),
+  new RegExp(`^${CACHE_PREFIX}/ms-playwright$`),
+  new RegExp(`^${CACHE_PREFIX}/pip/(?:http(?:-v\\d+)?|wheels)$`),
+  new RegExp(`^${CACHE_PREFIX}/nuget/(?:packages|v3-cache)$`),
+  new RegExp(`^${CACHE_PREFIX}/cargo/registry/(?:cache|src)$`),
+  new RegExp(`^${CACHE_PREFIX}/asset-store$`),
+  /^cache\/sccache$/,
+  /^cache\/ffu-shared\/sccache$/,
+  /^cache\/ffu-shared\/cargo\/registry\/(?:cache|src)$/,
+];
+/** Whether `dir` is a provably non-git tool cache subtree below `install` that borrower walks may skip. */
+export function isKnownCachePath(dir: string, install: string | undefined): boolean {
+  if (!install || !inside(dir, install)) return false;
+  const rel = path.relative(install, dir).split(path.sep).join('/');
+  return KNOWN_NON_GIT_CACHES.some((r) => r.test(rel));
+}
+
 export interface GitWalk {
   /** Every folder that holds a .git or is a bare repository, those inside other clones too. */
   dirs: string[];
@@ -196,7 +224,7 @@ function cutOf(shut: readonly string[], other?: string): string | undefined {
  * over. Links are not followed, but with `links` a linked folder outside `tops` and those directly in it are looked at too: no
  * further, since such a link can lead to a whole disk (Wine's z:).
  */
-export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: number; depth?: number; links?: boolean; readdir?: (dir: string) => Promise<fs.Dirent[]>; noClone?: (dir: string) => boolean } = {}): Promise<GitWalk> {
+export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: number; depth?: number; links?: boolean; readdir?: (dir: string) => Promise<fs.Dirent[]>; noClone?: (dir: string) => boolean; skip?: (dir: string) => boolean } = {}): Promise<GitWalk> {
   const ms = o.ms ?? WALK_MS;
   const readdir = o.readdir ?? ((dir: string) => fs.promises.readdir(dir, { withFileTypes: true }));
   const dirs: string[] = [];
@@ -246,7 +274,7 @@ export async function gitWalk(tops: readonly string[], o: { ms?: number; at?: nu
     for (const n of names) {
       const p = path.join(dir, n.name);
       if (o.links && n.isSymbolicLink() && path.basename(dir) !== '.bin') await timed(follow(p), 5000).catch(() => {}); // outside the install folder: what can be seen of it
-      if (left > 0 && n.isDirectory() && n.name !== '.git' && !goingAway(p) && !(bare && (n.name === 'objects' || n.name === 'refs'))) queue.push([p, left - 1]);
+      if (left > 0 && n.isDirectory() && n.name !== '.git' && !goingAway(p) && !o.skip?.(p) && !(bare && (n.name === 'objects' || n.name === 'refs'))) queue.push([p, left - 1]);
     }
   };
   const asked = new Set<string>();
@@ -376,6 +404,7 @@ export class Borrowers {
   }
 
   private readonly noClone = (dir: string) => holdsNoClone(dir, this.d.install?.());
+  private readonly skipCache = (dir: string) => isKnownCachePath(dir, this.d.install?.());
 
   /** Every repository in the install folder, with why one may be missing. */
   async repos(): Promise<GitWalk> {
@@ -426,7 +455,7 @@ export class Borrowers {
     // By real path: a root that is a link in another root is not walked with it.
     const at = await Promise.all(all.map(async (r) => (await timed(real(r), REPO_MS).catch(() => undefined)) ?? r));
     const roots = all.filter((_, i) => !at.some((x, j) => (key(x) === key(at[i]!) ? j < i : inside(at[i]!, x))));
-    const { dirs, cut: missed, shut = [], other: missing, outside, passed } = await (this.d.walk ?? gitWalk)(roots, { links: true, noClone: this.noClone, readdir: this.d.readdir });
+    const { dirs, cut: missed, shut = [], other: missing, outside, passed } = await (this.d.walk ?? gitWalk)(roots, { links: true, noClone: this.noClone, skip: this.skipCache, readdir: this.d.readdir });
     let other = !roots.length ? 'the install folder is not known' : shut.length ? missing : missed;
     const borrowers: string[] = [];
     const pairs: BorrowedSaid['pairs'] = [];
@@ -455,7 +484,7 @@ export class Borrowers {
     const now = this.d.now ?? Date.now;
     const k = roots.map(key).join('|');
     if (share && this.fresh?.key === k && now() - this.fresh.at < SHARE_MS) return this.fresh.walk;
-    const walk = await gitWalk(roots, { depth: FRESH_DEPTH, ms: FRESH_MS, noClone: this.noClone, readdir: this.d.readdir });
+    const walk = await gitWalk(roots, { depth: FRESH_DEPTH, ms: FRESH_MS, noClone: this.noClone, skip: this.skipCache, readdir: this.d.readdir });
     this.fresh = walk.cut ? undefined : { at: now(), key: k, walk };
     return walk;
   }

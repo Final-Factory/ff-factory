@@ -1699,9 +1699,15 @@ export class PlaceAgain {
     const under = [...this.retiring].filter((k) => k.startsWith(`${m.id}/`)).length;
     // Within the limit, a folder numbered above it has an unused number below it for its worker to come back to (w10895); one
     // that lost a folder lately keeps this one then, and goes last over the limit, so no worker loses one again and again.
+    // w11840: free/finished folders held only by grace periods (w11705) or deletion timeouts do not count as excess folders
+    // evicting waiting workers, and above-cap retirements only run when a lower number 1..cap is actually free.
+    const heldBySweep = new Set(folders.filter((sb) => this.sweepHeld(m.id, sb, sessionsIn(sb.id))).map((sb) => sb.id));
+    const counted = folders.filter((sb) => !heldBySweep.has(sb.id));
+    const usedNums = new Set(ownLightFolders(m.sandboxes).map((sb) => lightNumber(sb.id)));
+    const freeBelowCap = Array.from({ length: limit.cap }, (_, i) => i + 1).filter((n) => !usedNums.has(n)).length;
     const once = may.filter((f) => !f.again && !soon.has(f.sb.id));
-    const over = folders.length - limit.cap;
-    const waiting = over > 0 ? [...once, ...may.filter((f) => f.again && !soon.has(f.sb.id))].slice(0, over) : once.filter((f) => above(f.sb));
+    const over = counted.length - limit.cap;
+    const waiting = over > 0 ? [...once, ...may.filter((f) => f.again && !soon.has(f.sb.id))].slice(0, over) : freeBelowCap > 0 ? once.filter((f) => above(f.sb)).slice(0, freeBelowCap) : [];
     this.sayStays(m.id, limit.cap, folders, stays);
     if (limit.mode === 'warn') {
       const which = waiting.map((f) => f.sb.id).join(', ');
@@ -1718,9 +1724,10 @@ export class PlaceAgain {
       const ago = now - Date.parse(s.releaseDue?.at ?? '');
       return this.d.isLive(s.id) && ago >= LIGHT_GRACE_MS && ago < RELEASE_AFTER_MS;
     };
-    const next = may.filter((f) => soon.has(f.sb.id) && !f.again && !f.here.some(stuck) && (over > 0 || above(f.sb)));
-    const early1 = (over > 0 ? next.slice(0, Math.max(0, over - waiting.length)) : next).slice(0, RETIRES_AT_ONCE);
-    if (early === 'on') waiting.push(...this.stopForFolder(m, limit.cap, folders.length, early1, now, did));
+    const next = may.filter((f) => soon.has(f.sb.id) && !f.again && !f.here.some(stuck) && (over > 0 || (freeBelowCap > 0 && above(f.sb))));
+    const earlyLimit = over > 0 ? Math.max(0, over - waiting.length) : Math.max(0, freeBelowCap - waiting.length);
+    const early1 = next.slice(0, earlyLimit).slice(0, RETIRES_AT_ONCE);
+    if (early === 'on') waiting.push(...this.stopForFolder(m, limit.cap, counted.length, early1, now, did));
     else {
       const which = early1.map((f) => f.sb.id).join(', ');
       if (which && this.earlyWarned.get(m.id) !== which) console.log(`place again: ${m.id} has ${folders.length} light agent folders, its limit is ${limit.cap}: would stop the idle worker of, or retire under a waiting message, ${which} (lightFolderCap early "warn", w10897)`);
@@ -1729,14 +1736,14 @@ export class PlaceAgain {
     for (const { sb, here, since } of waiting.slice(0, Math.max(0, RETIRES_AT_ONCE - under))) {
       const key = `${m.id}/${sb.id}`;
       const out = here.filter((s) => !s.placeReleased);
-      const why = folders.length > limit.cap ? `${m.id} had ${folders.length} light agent folders, more than its limit of ${limit.cap}, and its worker was waiting` : `its number is above ${m.id}'s limit of ${limit.cap}, a lower one is free, and its worker was waiting (w10895)`;
+      const why = over > 0 ? `${m.id} had ${counted.length} light agent folders, more than its limit of ${limit.cap}, and its worker was waiting` : `its number is above ${m.id}'s limit of ${limit.cap}, a lower one is free, and its worker was waiting (w10895)`;
       for (const s of out) {
         s.placeReleased = { at: new Date(now).toISOString(), sandbox: sb.id, branch: '', why, retired: 'asked', path: sb.path };
         this.d.save(s);
       }
       this.dropping.add(key);
       this.retiring.add(key);
-      did.push(`retiring the light agent folder ${key} of ${out.map((s) => s.id).join(', ')}, stopped for ${span(now - since)}: ${folders.length} folders, the limit is ${limit.cap} (${over > 0 ? 'w10659' : 'numbered above it, w10895'})`);
+      did.push(`retiring the light agent folder ${key} of ${out.map((s) => s.id).join(', ')}, stopped for ${span(now - since)}: ${counted.length} folders, the limit is ${limit.cap} (${over > 0 ? 'w10659' : 'numbered above it, w10895'})`);
       const p = this.d
         .retireLight(m.id, sb.id, limit.loose && limit.loose !== 'off' && out.length === 1 ? { session: out[0]!.id, mode: limit.loose } : undefined)
         .then((text) => {
@@ -1810,6 +1817,22 @@ export class PlaceAgain {
     if (!text || text === said?.text || this.now() - (said?.at ?? -Infinity) < STAYS_SAY_MS) return;
     this.staysSaid.set(machine, { text, at: this.now() });
     console.log(`place again: ${machine} has ${folders.length} light agent folders, its limit is ${cap}; these stay for now: ${text} (w10895)`);
+  }
+
+  /**
+   * w11840: whether `sb` is a free/finished folder held only by a sweep grace period (w11705, dry-run), a deletion/borrow-scan
+   * timeout, or awaiting its first sweep pass. Such folders are not waiting workers' folders and must not inflate `over` to evict
+   * waiting workers under `lightFolderCap` / `lightFolderCap.early`.
+   */
+  private sweepHeld(machine: string, sb: MachineSandbox, here: SessionInfo[]): boolean {
+    const drop = this.dropRefused.get(`${machine}/${sb.id}`);
+    if (drop && drop.createdAt === sb.createdAt) {
+      if (drop.told && sameWait(drop, sb, here)) return false;
+      if (drop.waits) return true;
+      if (!keptOf(drop).unsaved && (drop.soon || /did not answer in|the look took over|no answer in|it cannot be told whether another clone borrows/i.test(drop.why))) return true;
+      return false;
+    }
+    return here.some((s) => !s.placeReleased) && here.every((s) => !this.d.isLive(s.id) && (s.placeReleased || this.d.workOver(s)));
   }
 
   /** w10659, w10895: why a light folder may not be retired now, or undefined. */
