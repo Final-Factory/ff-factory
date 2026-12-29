@@ -35,7 +35,7 @@ import type {
   StartSessionRequest,
   TranscriptEvent,
   VaultEntryMeta,
-  VaultLending,
+  VaultLending, ProjectLimitAccount,
   VaultShare,
   VaultView,
   AgySignInView,
@@ -810,6 +810,9 @@ export function vaultApi(where: 'hub' | 'page') {
     // w8926: lend the signed-in owner's Claude entries to their projects' cells (main portal only).
     vaultLending: () => request<{ projects: VaultLending[] }>('GET', atOrHub(where, '/api/vault/lending')),
     vaultLend: (project: string, on: boolean | null) => request<{ projects: VaultLending[] }>('PUT', atOrHub(where, '/api/vault/lending'), { project, on }),
+    // w11810: what each project may use of the signed-in person's own accounts (main portal only).
+    projectLimits: () => request<{ accounts: ProjectLimitAccount[] }>('GET', atOrHub(where, '/api/vault/project-limits')),
+    setProjectLimit: (account: string, project: string, percent: number | null) => request<{ accounts: ProjectLimitAccount[] }>('PUT', atOrHub(where, '/api/vault/project-limits'), { account, project, percent }),
     revokeMachineCredential: (id: string) => request<VaultView>('POST', atOrHub(where, `/api/machines/${encodeURIComponent(id)}/revoke-credential`)),
   };
 }

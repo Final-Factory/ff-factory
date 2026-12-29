@@ -1914,6 +1914,8 @@ export interface VaultContext {
   agyModelFor?: (person: string | undefined) => string | undefined;
   /** w9491: why the portal's weekly Gemini cap keeps it off this Antigravity sign-in now, and until when (server/agyCap.ts); undefined: free. */
   agyHeld?: (signInName: string) => { why: string; until?: string } | undefined;
+  /** w11810: why this project's own limit on a Claude entry keeps it off that token now, and until when (server/projectLimits.ts); undefined: free. */
+  limitHeld?: (entryName: string) => { why: string; until?: string } | undefined;
   /** w10804: quota, health-check failure, and effective cap percent for an Antigravity sign-in, used by `vault.pickAgy()`. */
   agyInfo?: (signInName: string) => { quota?: readonly AgyQuotaGroup[]; unhealthy?: { why: string }; capPercent?: number } | undefined;
   /** w10805: live session count on an Antigravity sign-in (local + cross-cell occupancy from hub broker). */

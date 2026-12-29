@@ -137,13 +137,14 @@ import { logMemory } from './memoryLog.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
-import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolView } from './tokenPool.ts';
+import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolLimits, type PoolView } from './tokenPool.ts';
 import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken, type GateWho } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
 import { vaultScopeOf } from '../shared/vaultScope.ts';
 import { GeminiAccounts } from './geminiAccounts.ts';
 import { AgyAccounts, AgySignIn, agySignInLine } from './agyAccounts.ts';
+import { bothHolds, laterMark, limitHolds, MAIN_WORK, oldCellMark, ProjectLimits, USE_REPORT_MS, accountRef, useByHour, type ProjectUseReport } from './projectLimits.ts';
 import { AgyCapWatch, type AgyCapReading } from './agyCap.ts';
 import { CLAUDE_MODEL_CHOICES, GEMINI_MODEL_CHOICES, coordinatorGeminiModel } from './modelPrefs.ts';
 import { MODEL_CATALOG, agyGeminiQuota, firstOfEngine, migrateModelSettings, modelListProblem, storedModelTiers, type AnyModelList } from '../shared/modelPriority.ts';
@@ -496,6 +497,11 @@ github.start();
 // w8013: the vault's Gemini credentials, checked once a day with one tiny call; no run is given one yet.
 const gemini = new GeminiAccounts({ vault: () => vault, log: (line) => console.warn(line) }).start();
 // w10805: hub-authoritative account broker state (on cells: last-known hub lease + event outbox; on hub: cross-cell live occupancy).
+/**
+ * w11810: what one project may use of one account (server/projectLimits.ts). The main portal counts and decides; a project
+ * portal obeys what it was last sent (CellAccountBroker.limitHeld). Set below, once the vault and the projects are there.
+ */
+let projectLimits: ProjectLimits | undefined;
 const cellAccountBroker = cfg.cellMode ? new CellAccountBroker(cfg.dataDir) : undefined;
 const cellAccountEvents = cfg.cellMode ? new CellAccountEvents() : undefined;
 /** w11736: Account pool changes made in this project, until the main portal answers them. */
@@ -990,6 +996,53 @@ function localLiveAccounts(): { liveClaude: Record<string, number>; liveAgy: Rec
   return { liveClaude, liveAgy };
 }
 
+if (!cfg.cellMode) {
+  projectLimits = new ProjectLimits({
+    dataDir: cfg.dataDir,
+    entries: () => vault.list().flatMap((e) => (e.kind === 'claude' || e.kind === 'antigravity' ? [{ id: e.id, name: e.name, kind: e.kind, ...(e.owner ? { owner: e.owner } : {}) }] : [])),
+    projects: () => projects.cells().map((c) => ({ id: c.id, name: projects.list().find((p) => p.id === c.id)?.name ?? c.id })),
+    mainName: () => (isPortalOnlyHub(cfg) ? 'The main portal' : projectOf(cfg).name),
+    samples: (e) => {
+      const key = e.kind === 'claude' ? `token:${vault.list().find((x) => x.id === e.id)?.fingerprint}` : e.name;
+      const kept = quotaCalibration.samplesFor(key);
+      // An unchanged reading is not kept again, so the account's own last one says how fresh it is.
+      const provider = e.kind === 'claude' ? ('claude' as const) : ('gemini' as const);
+      if (provider === 'gemini') {
+        const r = agyCapReading(e.name);
+        return r?.atMs !== undefined ? [...kept, { at: new Date(r.atMs).toISOString(), account: key, provider, weeklyPct: r.weeklyPct, ...(r.resetsAt ? { weeklyResetsAt: r.resetsAt } : {}) }] : kept;
+      }
+      const u = usage.usageOf(key);
+      return u?.available && !u.reading && u.weekly ? [...kept, { at: u.asOf, account: key, provider, weeklyPct: u.weekly.percent, ...(u.weekly.resetsAt ? { weeklyResetsAt: u.weekly.resetsAt } : {}) }] : kept;
+    },
+    turns: (since) => spend.readCalibrationTurns(since),
+    resolve: (ref, kind) => entryOfRef(ref, kind)?.id,
+    lent: (id) => {
+      const p = projects.list().find((x) => x.id === id);
+      const cell = projects.cells().find((c) => c.id === id);
+      if (!p || !cell || p.pool?.mode === 'off') return [];
+      return (lentFor({ id, remote: cell.remote, machine: p.cell?.machine, machines: checkCellMachines(p, []).allowed, pool: p.pool }, auth, claudeLending, (o) => vault.lendable(o)) ?? []).map((e) => e.id);
+    },
+    log: (line) => console.log(line),
+  });
+}
+/** The vault entry an account text of the turn log names here (w11810). */
+function entryOfRef(ref: { key?: string; name?: string }, kind?: string) {
+  const e = ref.key ? vault.accountEntry(ref.key) : vault.list().find((x) => x.name === ref.name && (kind ? x.kind === kind : x.kind === 'claude' || x.kind === 'antigravity'));
+  return e && (!kind || e.kind === kind) ? e : undefined;
+}
+/** w11810: what this project used of each lent account, for the main portal; its own accounts are left out. */
+function useReport(): ProjectUseReport {
+  const now = Date.now();
+  const since = now - USE_REPORT_MS;
+  const use = useByHour(spend.readCalibrationTurns(since), (t) => {
+    const ref = accountRef(t.account);
+    if (!ref) return undefined;
+    const e = entryOfRef(ref, t.provider === 'gemini' ? 'antigravity' : 'claude');
+    return e ? (e.fromHub ? `id:${e.fromHub.id}` : undefined) : (ref.key ?? `name:${ref.name}`);
+  });
+  return { at: now, since, use };
+}
+
 /** w8913: the hub's proxy to its project cells (§4.2); answers nothing while projects.json lists no cell. A cell has none. */
 const cellProxy: CellProxy | undefined = cfg.cellMode
   ? undefined
@@ -1039,19 +1092,34 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
           ? new Set(allowedEntries.filter((e) => e.kind === 'antigravity').map((e) => e.name))
           : undefined;
         const { liveClaude, liveAgy } = localLiveAccounts();
+        // w11810: this project's own limit on each account. A release that cannot count obeys no limit it is sent, so there the
+        // account is marked out (Claude) or held by the weekly cap (Google) until the limit clears.
+        const byKey = new Map(vault.list().map((e) => [e.kind === 'antigravity' ? e.name : `token:${e.fingerprint}`, e.id]));
+        const counts = projectLimits!.reports(cell.id);
+        const limitOf = (key: string) => {
+          const id = byKey.get(key);
+          const limit = id ? projectLimits!.state(cell.id, id) : undefined;
+          return { limit, hold: counts ? undefined : limitHolds(limit, now) };
+        };
         const claude = usage
           .hubSnapshot(now)
           .filter((s) => !allowedClaudeKeys || allowedClaudeKeys.has(s.key))
-          .map((s) => ({
-            ...s,
-            otherLive: hubOccupancy!.otherClaudeLive(cell.id, s.key, liveClaude[s.key] ?? 0, now),
-          }));
+          .map((s) => {
+            const { limit, hold } = limitOf(s.key);
+            return {
+              ...s,
+              ...(limit ? { limit } : {}),
+              ...(hold ? { out: laterMark(s.out, oldCellMark(hold, now)) } : {}),
+              otherLive: hubOccupancy!.otherClaudeLive(cell.id, s.key, liveClaude[s.key] ?? 0, now),
+            };
+          });
         const agy = agyAccounts
           .list()
           .filter((h): h is typeof h & { fingerprint: string } => typeof h.fingerprint === 'string' && h.fingerprint.length > 0 && (!allowedAgyNames || allowedAgyNames.has(h.name)))
           .map((h) => {
           const st = agyCap.state(h.name);
-          const held = agyCap.held(h.name);
+          const { limit, hold } = limitOf(h.name);
+          const held = bothHolds(agyCap.held(h.name), hold);
           return {
             name: h.name,
             fingerprint: h.fingerprint,
@@ -1071,6 +1139,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
               ...(held?.why ? { why: held.why } : {}),
               ...(held?.until ? { until: held.until } : {}),
             },
+            ...(limit ? { limit } : {}),
             otherLive: hubOccupancy!.otherAgyLive(cell.id, h.name, liveAgy[h.name] ?? 0, now),
           };
         });
@@ -1112,6 +1181,8 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
         }
         if (changed) void cellProxy?.pushAll();
       },
+      // w11810: what the project used of each account, for its limits; the next half-minute check decides on it.
+      onUseReport: (cellId, report) => projectLimits!.noteReport(cellId, report),
       // w11736: the Account pool setting is this portal's one record for every project; a change made in one is decided here.
       settlePool: (cellId, ask) => agents.takePoolAsk(ask, projects.list().find((p) => p.id === cellId)?.name ?? cellId, (u) => !!auth.roleIn(u, cellId)),
     });
@@ -3798,6 +3869,29 @@ route('PUT', '/api/vault/lending', async (req) => {
   void cellProxy?.pushAll();
   return { projects: lendingView(me) };
 });
+/** w11810: what each project may use of the signed-in person's own accounts, what it used, and whether it is held (server/projectLimits.ts). */
+const limitsView = (me: string) => {
+  projectLimits!.refresh();
+  return { accounts: projectLimits!.view(me) };
+};
+route('GET', '/api/vault/project-limits', async (req) => {
+  requireLender(req);
+  if (cfg.cellMode) return { accounts: [] };
+  return limitsView(auth.user(req)!);
+});
+route('PUT', '/api/vault/project-limits', async (req) => {
+  requireLender(req);
+  if (cfg.cellMode) throw new HttpError(400, "an account's owner sets what each project may use of it on the main portal");
+  const me = auth.user(req)!;
+  const b = await readJson<{ account?: unknown; project?: unknown; percent?: unknown }>(req, 4 * 1024);
+  if (b.percent !== null && typeof b.percent !== 'number') throw new HttpError(400, 'percent is a whole number from 1 to 100, or null for no limit');
+  const refused = projectLimits!.setBy(me, typeof b.account === 'string' ? b.account : '', typeof b.project === 'string' ? b.project : '', b.percent);
+  if (refused) throw new HttpError(refused.status, refused.error);
+  console.log(`w11810: ${me} ${b.percent === null ? 'cleared the limit of' : `set a limit of ${b.percent}% of the week for`} project ${b.project} on ${b.account}`);
+  void cellProxy?.pushAll();
+  agents.applyAccountConfig('a project limit changed');
+  return limitsView(me);
+});
 route('POST', '/api/vault/([a-z0-9._-]{1,40})/rotate', async (req, [name]) => {
   requireOwner(req);
   refuseLent(name);
@@ -5092,7 +5186,12 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         accountEvents: (body) => {
           const { liveClaude, liveAgy } = localLiveAccounts();
           const asks = poolAsks!.take();
-          return { ...cellAccountEvents!.answer(body, liveClaude, liveAgy), ...(asks.length ? { poolAsks: asks } : {}) };
+          const askedUse = (body as { usage?: unknown } | undefined)?.usage === true;
+          return {
+            ...(askedUse ? { usage: useReport() } : {}),
+            ...cellAccountEvents!.answer(body, liveClaude, liveAgy),
+            ...(asks.length ? { poolAsks: asks } : {}),
+          };
         },
         // w10805: hub-authoritative per-user model lists and pool preferences.
         userPrefs: (body) => {
@@ -6187,11 +6286,32 @@ if (!isDryRun) {
   }, 60_000);
   retire.unref?.();
 }
+/** w11810: the hold of this project's own limit on an account by its entry name here, or undefined. */
+function projectHold(kind: 'claude' | 'antigravity', name: string): { why: string; until?: string } | undefined {
+  if (projectLimits ? !projectLimits.any() : !cellAccountBroker?.hasLimits()) return undefined;
+  const e = vault.list().find((x) => x.kind === kind && x.name.toLowerCase() === name.toLowerCase());
+  return e && entryHold(e);
+}
+function entryHold(e: ReturnType<typeof vault.list>[number]): { why: string; until?: string } | undefined {
+  if (projectLimits) return limitHolds(projectLimits.state(MAIN_WORK, e.id), Date.now());
+  return e.fromHub ? cellAccountBroker?.limitHeld(e.kind === 'claude' ? `token:${e.fingerprint}` : e.name) : undefined;
+}
+/** The pool limits with this project's own holds (w11810): what every pick and every move is judged by. */
+function limitsNow(): PoolLimits {
+  const base = poolLimits(cfg);
+  if (projectLimits ? !projectLimits.any() : !cellAccountBroker?.hasLimits()) return base;
+  const holds: Record<string, { why: string; until?: string }> = {};
+  for (const e of vault.list()) {
+    const h = e.kind === 'claude' ? entryHold(e) : undefined;
+    if (h) holds[e.name] = h;
+  }
+  return Object.keys(holds).length ? { ...base, holds } : base;
+}
 /** w10805: authoritative agyCap hold check — uses hub-pushed cap state on a cell while lease is active, else local agyCap. */
 const effectiveAgyHeld = (name: string): { why: string; until?: string } | undefined => {
   const c = cellAccountBroker?.agyCapOf(name);
-  if (c) return c.held ? { why: c.why ?? c.line, ...(c.until ? { until: c.until } : {}) } : undefined;
-  return agyCap.held(name);
+  const cap = c ? (c.held ? { why: c.why ?? c.line, ...(c.until ? { until: c.until } : {}) } : undefined) : agyCap.held(name);
+  return bothHolds(cap, projectHold('antigravity', name));
 };
 const effectiveAgyCapPercent = (name: string): number => {
   const c = cellAccountBroker?.agyCapOf(name);
@@ -6199,12 +6319,24 @@ const effectiveAgyCapPercent = (name: string): number => {
   const st = agyCap.state(name);
   return st.capped ? st.capPercent : 100;
 };
+projectLimits?.refresh();
+// w11810: decided again every half minute; a project held or let go reaches its portal and its waiting work at once.
+if (projectLimits)
+  setInterval(() => {
+    try {
+      if (!projectLimits.refresh()) return;
+      void cellProxy?.pushAll();
+      if (!isDryRun) agents.applyAccountConfig('a project limit was reached or cleared');
+    } catch (e) {
+      console.warn(`w11810: the project limits could not be checked: ${(e as Error).message}`);
+    }
+  }, 30_000).unref();
 setVaultContext({
   vault,
   usageOf: (fp) => usage.usageOf(`token:${fp}`),
   liveOn: (fp, except) => liveOnKey(`token:${fp}`, except) + (cellAccountBroker?.otherClaudeLive(fp) ?? hubOccupancy?.cellsClaudeLive(`token:${fp}`) ?? 0),
   liveOnNow,
-  limits: () => poolLimits(cfg),
+  limits: limitsNow,
   reservedFor,
   payer: () => identity.systemPayer().userId,
   poolOf: (person) => agents.poolOf(person),
@@ -6214,6 +6346,7 @@ setVaultContext({
   agyModelFor: (person) => firstOfEngine(storedModelTiers(agents.modelLists(), person, 'worker'), 'agy'),
   // w9491, w10805: the weekly Gemini cap, hub-authoritative on cells while lease is active.
   agyHeld: effectiveAgyHeld,
+  limitHeld: (name) => projectHold('claude', name),
   // w10804, w10805: quota, health-check failure, and effective cap percent for multi-account Google ranking (pickAgyPool).
   agyInfo: (name) => {
     const h = agyAccounts.list().find((x) => x.name === name);
@@ -6282,11 +6415,11 @@ function limitsClearFor(s: SessionInfo): boolean | undefined {
 }
 /** Every person's pool as a usage gate reads it (server/usageGate.ts). */
 function gatePoolsRaw() {
-  return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
+  return vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: limitsNow, reservedFor });
 }
 /** w10805: the Claude accounts `person`'s work may run on now: their pool setting's, with those shared with every member; with `on`, those granted to that role and machine. */
 function personPool(person: string, on?: { role: 'workers' | 'standing'; machineId?: string }) {
-  return vault.claudePoolFor(person, { on, poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor });
+  return vault.claudePoolFor(person, { on, poolPref: agents.poolOf(person), usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: limitsNow, reservedFor });
 }
 const gateToken = (t: { entry: { name: string; last4: string }; priority: boolean; view: PoolView }): GatePoolToken => ({ name: t.entry.name, last4: t.entry.last4, priority: t.priority, view: t.view });
 /** What a usage gate asks (server/usageGate.ts): the pools by owner, the waiting person's own choice of accounts (w11701), the other providers. */
@@ -6354,7 +6487,7 @@ function accountsNow() {
   const machineList = machines.list().map((m) => ({ id: m.id, usesToken: false, onVault: true }));
   // A vault token's pool state and score, for the accounts page (w971).
   const poolOf = new Map<string, NonNullable<AccountUsage['pool']>>();
-  for (const [person, list] of vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), reservedFor })) {
+  for (const [person, list] of vault.pools({ usageOf: (fp) => usage.usageOf(`token:${fp}`), liveOn: liveOnNow(), limits: limitsNow, reservedFor })) {
     for (const t of list) poolOf.set(`token:${t.entry.fingerprint}`, { person, state: t.view.state, text: poolLabel(t.view, t.priority) });
   }
   const built = buildAccounts(usage.effectiveEntries(), {
@@ -6416,6 +6549,7 @@ agents.usageLines = () => {
   usage.ensureFresh();
   return [
     ...accountSetupLines(cfg, identity.systemPayer().userId),
+    ...(projectLimits?.lines() ?? cellAccountBroker?.limitLines() ?? []),
     ...accountLines(accountsNow(), store.sessions, new Date()),
     ...agyPlanLines(agyAccounts.plans(sessionSources()), store.sessions, new Date()),
     ...(cellAccountBroker?.isLeaseActive()
@@ -6652,7 +6786,7 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
   const due = warningsOnly ? undefined : new Map(agents.modelMovesDue().map((d) => [d.sessionId, d.to]));
   const keyNow = vault.keyNow();
   const agentsOn = (key: string) => [...store.sessions.values()].filter((s) => !!s.account && s.status !== 'stopped' && s.status !== 'error' && (s.account === key || keyNow(s.account) === key)).map((s) => ({ title: s.title, model: s.activeModel ?? s.model, next: due?.get(s.id) }));
-  const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: liveOnNow(), limits: () => poolLimits(cfg), now: () => now, reservedFor });
+  const pools = vault.pools({ usageOf: (fp) => usageOfKey(`token:${fp}`), liveOn: liveOnNow(), limits: limitsNow, now: () => now, reservedFor });
   const lines: string[] = [];
   const warnings: TokenWarning[] = [];
   for (const [person, list] of [...pools].sort((a, b) => a[0].localeCompare(b[0]))) {

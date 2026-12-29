@@ -53,6 +53,8 @@ export interface PoolLimits {
   retireWeekly: number;
   /** Per-token weekly caps by vault entry name (w2785): at or above its own cap a token is retired and taken by nothing (`capped`). None: no cap. */
   weeklyCaps?: Readonly<Record<string, number>>;
+  /** w11810: by vault entry name, the tokens this project reached its own limit on (server/projectLimits.ts): retired here as by a cap, while other projects go on. */
+  holds?: Readonly<Record<string, { why: string; until?: string }>>;
   /** The dispatcher's token keeps this many percent of the weekly window per day left until that window resets. */
   reservePerDay: number;
   /** ... and this many percent of the 5-hour window. */
@@ -289,6 +291,9 @@ export function judge(t: PoolToken, limits: PoolLimits, now: number = Date.now()
     const why = `weekly ${pc(m.weekly)}% (cap ${cap}%): retired until ${clock(m.weeklyResetsAt)}`;
     return { ...base, state: 'retired', capped: true, why, shown: why, ...(m.weeklyResetsAt ? { until: m.weeklyResetsAt } : {}) };
   }
+  // w11810: this project's own limit on the token, near its reset too.
+  const hold = limits.holds?.[t.name];
+  if (hold) return { ...base, state: 'retired', capped: true, why: hold.why, shown: hold.why, ...(hold.until ? { until: hold.until } : {}) };
   if (m.weekly >= limits.retireWeekly && !nearReset) {
     const why = `weekly ${pc(m.weekly)}% (>= ${limits.retireWeekly}): retired until ${clock(m.weeklyResetsAt)}`;
     return { ...base, state: 'retired', why, shown: why, ...(m.weeklyResetsAt ? { until: m.weeklyResetsAt } : {}) };
@@ -772,6 +777,6 @@ export function pickAgyPool(
     .sort((a, b) => Date.parse(a) - Date.parse(b));
   const next = untils[0];
   const allCapped = accounts.every((a) => views.get(a.id)!.state === 'capped');
-  const head = allCapped ? 'every Google sign-in is held by the portal weekly cap' : 'no Google sign-in is available right now';
+  const head = allCapped ? 'every Google sign-in is held at its weekly cap or this project\'s limit' : 'no Google sign-in is available right now';
   return { views, held: { why: `${head} (${each})`, ...(next ? { next } : {}) } };
 }

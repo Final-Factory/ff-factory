@@ -154,6 +154,9 @@ Ben, 2026-12-16: "make sure that this portal cannot use more than 80% of my week
 use". The portal stops using an Antigravity sign-in once its weekly Gemini meter (the `Gemini Models` weekly window of
 `agy usage`) reaches the cap, until that window resets. The rest of the week's quota is the owner's own.
 
+The cap is for the whole sign-in, every project together. The owner can also limit **one project** on it (w11810, [vault.md](vault.md),
+section 18); whichever is reached first holds.
+
 **Where the threshold lives:** config.json `agyCap.weeklyPercent` (default 80). Ben (an owner) changes it with
 `set_app_config agyCap.weeklyPercent <0..100>`; it applies at once, no restart. 100 turns the cap off. Two more keys:
 
