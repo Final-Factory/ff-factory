@@ -6,7 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { ClaudeLending, checkCellMachines, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
+import { ClaudeLending, LENDING_FILE, checkCellMachines, checkLentBody, lentFor, type LendingPeople } from './claudeLending.ts';
 import { CellProxy } from './cellProxy.ts';
 import { Vault, newKeyText, type LentClaude } from './vault.ts';
 import type { Auth } from './auth.ts';
@@ -592,4 +592,92 @@ test('w10946: newly added remote project starts locked (approvedMachines: []) an
   assert.deepEqual(pushedEntries.at(-1), [], 'newly added project gets NO machine-restricted entries for unapproved reported machine');
   assert.deepEqual(proxy.unapprovedMachinesOf('wingman'), ['m5']);
   assert.ok(logs.some((l) => l.includes('ignored unapproved reported machine(s)') && l.includes('m5')));
+});
+
+test('w11813: who changed a choice and when, over an old file, and with the release before (569692648) in between', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11813-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, LENDING_FILE);
+  // A file as the release before wrote it.
+  fs.writeFileSync(file, JSON.stringify({ version: 1, choices: { ben: { factory: false, lens: true } } }));
+  const lending = new ClaudeLending(dir);
+  assert.equal(lending.choice('ben', 'factory'), false);
+  assert.equal(lending.choice('ben', 'lens'), true);
+  assert.equal(lending.changed('ben', 'factory'), undefined, 'an old choice has no record');
+
+  const at = Date.parse('2026-12-29T03:00:00Z');
+  assert.equal(lending.set('ben', 'factory', true, 'loth', at), true);
+  assert.deepEqual(lending.changed('ben', 'factory'), { by: 'loth', at: '2026-12-29T03:00:00.000Z' });
+  assert.equal(lending.set('ben', 'factory', true, 'loth', at + 1), false, 'the same again is no change');
+  assert.equal(lending.changed('ben', 'lens'), undefined, 'the others stay as they were');
+
+  // The release before: its check of the file and its set(), copied from 569692648 server/claudeLending.ts.
+  const ID = /^[A-Za-z0-9._-]{1,64}$/;
+  const oldRead = () => {
+    const f = JSON.parse(fs.readFileSync(file, 'utf8')) as { version: number; choices: Record<string, Record<string, boolean>> };
+    assert.ok(f.version === 1 && f.choices && typeof f.choices === 'object');
+    for (const [person, m] of Object.entries(f.choices)) {
+      assert.ok(ID.test(person) && m && typeof m === 'object');
+      for (const [project, on] of Object.entries(m)) assert.ok(ID.test(project) && typeof on === 'boolean');
+    }
+    return f;
+  };
+  assert.deepEqual(oldRead().choices, { ben: { factory: true, lens: true } });
+  const f = oldRead();
+  f.choices.ben = { ...f.choices.ben, factory: false };
+  fs.writeFileSync(file, `${JSON.stringify(f, null, 2)}\n`);
+
+  const after = new ClaudeLending(dir);
+  assert.equal(after.choice('ben', 'factory'), false);
+  assert.equal(after.changed('ben', 'factory'), undefined, 'the record is about the choice before: not shown for this one');
+  after.set('ben', 'factory', undefined, 'ben', at);
+  assert.deepEqual(after.changed('ben', 'factory'), { by: 'ben', at: '2026-12-29T03:00:00.000Z' }, 'back to the default is recorded too');
+
+  // A damaged record costs the record, never the choices.
+  fs.writeFileSync(file, JSON.stringify({ version: 1, choices: { ben: { lens: false } }, changes: { ben: { lens: 7 } } }));
+  const damaged = new ClaudeLending(dir);
+  assert.equal(damaged.choice('ben', 'lens'), false);
+  assert.equal(damaged.changed('ben', 'lens'), undefined);
+});
+
+test("w11813: a project's limit is sent before the account it is on; with no limit the order is as before", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11813-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'cells'));
+  fs.writeFileSync(path.join(dir, 'cells', 'factory'), `${randomBytes(32).toString('hex')}\n`);
+  const order: string[] = [];
+  const s = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c));
+    req.on('end', () => {
+      if (!body.includes('"probe"')) order.push(req.url ?? '');
+      res.end('{}');
+    });
+  });
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    s.closeAllConnections();
+    s.close();
+  });
+  const port = (s.address() as { port: number }).port;
+  const auth = { accounts: () => [], roleIn: () => undefined } as unknown as Auth;
+  const agy = (limited: boolean) => [{ name: 'g', fingerprint: 'f', ok: true, cap: { held: false, capped: false, capPercent: 100, line: '' }, otherLive: 0, ...(limited ? { limit: { percent: 70, used: 0, held: false, line: '' } } : {}) }];
+  for (const limited of [true, false]) {
+    order.length = 0;
+    const cell = { id: 'factory', protocol: 'http:', host: '127.0.0.1', port, remote: false };
+    const proxy = new CellProxy({
+      auth,
+      projects: { cells: () => [cell], list: () => [], get: () => undefined } as unknown as Projects,
+      secretsDir: dir,
+      machineLinkMode: () => 'tailnet' as never,
+      send: () => undefined,
+      log: () => {},
+      claude: () => [],
+      publicUrl: () => undefined,
+      accountState: () => ({ version: 1, asOf: 1, leaseExpiresAt: 2, claude: [], agy: agy(limited) }),
+    } as unknown as ConstructorParameters<typeof CellProxy>[0]);
+    await proxy.pushAll();
+    const sent = order.filter((u) => u === '/internal/claude' || u === '/internal/account-state');
+    assert.deepEqual(sent, limited ? ['/internal/account-state', '/internal/claude'] : ['/internal/claude', '/internal/account-state']);
+  }
 });

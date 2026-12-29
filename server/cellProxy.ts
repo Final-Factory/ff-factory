@@ -921,7 +921,9 @@ export class CellProxy {
     // Hash excludes asOf/leaseExpiresAt so unchanged state only re-sends every ACCOUNT_LEASE_REFRESH_MS (2 min) to keep the 10-min lease fresh.
     if (this.d.accountState) {
       const st = this.d.accountState(cell);
-      if (st) bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+      // w11813: a project's limit goes before the account it is on, so the account never serves there without it.
+      const at = st && [...st.claude, ...st.agy].some((a) => a.limit) ? bodies.findIndex(([p]) => p === '/internal/claude') : -1;
+      if (st) bodies.splice(at < 0 ? bodies.length : at, 0, ['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
     }
     // w10805: per-user model lists & pool preferences for this cell's people.
     if (this.d.userPrefs) {

@@ -5221,6 +5221,13 @@ export interface VaultEntryMeta {
   rotatedAt?: string;
 }
 
+/** w11813: who last changed a person's lending choice or a project's limit, and when (ISO). `name`: their display name. */
+export interface VaultChange {
+  by: string;
+  name?: string;
+  at: string;
+}
+
 /**
  * w8926 (docs/vault.md §17): one project with a cell that the signed-in person owns, on the main portal's vault page:
  * whether their own Claude entries are lent to it, whether that is their choice (else the default: on for the admin's
@@ -5232,6 +5239,7 @@ export interface VaultLending {
   on: boolean;
   chosen: boolean;
   entries: string[];
+  changed?: VaultChange;
 }
 
 /** w11810: the main portal's decision for one project on one account that has a limit for it (server/projectLimits.ts). */
@@ -5259,6 +5267,7 @@ export interface ProjectLimitRow {
   held: boolean;
   line?: string;
   note?: string;
+  changed?: VaultChange;
 }
 export interface ProjectLimitAccount {
   name: string;

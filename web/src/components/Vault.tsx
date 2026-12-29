@@ -1,8 +1,8 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, ProjectLimitAccount, ProjectLimitRow, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
+import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, ProjectLimitAccount, ProjectLimitRow, VaultChange, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
 import { vaultScopeOf, type VaultScope } from '../../../shared/vaultScope';
 import { ApiError, vaultApi } from '../api';
-import { toast, toastError } from '../store';
+import { toast, toastError, useStore } from '../store';
 
 
 /** w8986: a vault role in a person's words (the walk read "workers, standing" as jargon). */
@@ -81,8 +81,7 @@ function VaultBody() {
         <p className="small dim">No entries yet.</p>
       )}
       <AddEntry view={view} onChange={act} />
-      <ClaudeLendingPanel />
-      <ProjectLimitsPanel />
+      <AccountSharing people={view.people} />
       <AgySignInPanel view={view} setView={setView} />
       <p className="small dim">
         Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every computer's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
@@ -319,33 +318,65 @@ function VaultRow({ e, claude, people, github, app, gemini, agy, onChange }: { e
   );
 }
 
+/** w11813: the two panels below, for the signed-in person's own accounts or, for the admin, another person's. */
+function AccountSharing({ people }: { people: VaultView['people'] }) {
+  const admin = useStore((s) => !!s.tabsAdmin);
+  const where = useContext(VaultWhere);
+  const [person, setPerson] = useState('');
+  const who = person ? (people.find((p) => p.userId === person)?.displayName ?? person) : undefined;
+  return (
+    <>
+      {admin && where === 'hub' && (
+        <label className="small" data-testid="vault-whose">
+          Whose accounts the projects may use{' '}
+          <select className="input" value={person} onChange={(ev) => setPerson(ev.target.value)}>
+            <option value="">Mine</option>
+            {people.map((p) => (
+              <option key={p.userId} value={p.userId}>
+                {p.displayName}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {who && <p className="small dim">What you change here is {who}'s. They are told in their chat, and can change it again.</p>}
+      <ClaudeLendingPanel key={`lend ${person}`} person={person || undefined} who={who} />
+      <ProjectLimitsPanel key={`limit ${person}`} person={person || undefined} who={who} />
+    </>
+  );
+}
+
+/** w11813: "switched on by lothsahn, 28/12/2026, 20:14". */
+const changedBy = (what: string, c: VaultChange) => `${what} by ${c.name ?? c.by}, ${new Date(c.at).toLocaleString()}`;
+
 /**
  * w8926 (docs/vault.md §17): on the main portal, every project with a cell, each with a switch for the signed-in person's own
  * Claude and Google sign-ins: on by default (w10805), and off for any project, one they do not own included (w10948). Off
  * takes them back. Shows nothing on a project's own page.
  */
-function ClaudeLendingPanel() {
+function ClaudeLendingPanel({ person, who }: { person?: string; who?: string }) {
   const api = useVaultApi();
   const [list, setList] = useState<VaultLending[] | undefined>(undefined);
   useEffect(() => {
     api
-      .vaultLending()
+      .vaultLending(person)
       .then((r) => setList(r.projects))
       .catch(() => setList([]));
   }, []);
   if (!list?.length) return null;
+  const whose = who ? `${who}'s` : 'Your';
   const set = async (p: VaultLending, on: boolean | null) => {
     try {
-      setList((await api.vaultLend(p.project, on)).projects);
-      toast(on === null ? `${p.name}: back to the default` : on ? `Your Claude sign-in now goes to ${p.name}` : `Your Claude sign-in no longer goes to ${p.name}`);
+      setList((await api.vaultLend(p.project, on, person)).projects);
+      toast(on === null ? `${p.name}: back to the default` : on ? `${whose} sign-ins now go to ${p.name}` : `${whose} sign-ins no longer go to ${p.name}`);
     } catch (e) {
       toastError(e);
     }
   };
   return (
     <div className="vault-add" data-testid="vault-lending">
-      <span className="small">Your Claude and Google sign-ins in the projects</span>
-      <p className="small dim">Your Claude entries and Antigravity (Google) sign-ins go to every project by default, kept in step from here. In a project, everyone there can use them. One for your own work goes only to projects you are in. Switch a project off to leave it out: it loses them within seconds.</p>
+      <span className="small">{whose} Claude and Google sign-ins in the projects</span>
+      <p className="small dim">{whose} Claude entries and Antigravity (Google) sign-ins go to every project by default, kept in step from here. In a project, everyone there can use them. {who ? `One for ${who}'s own work goes only to projects they are in.` : 'One for your own work goes only to projects you are in.'} Switch a project off to leave it out: it loses them within seconds.</p>
       <ul className="vault-list">
         {list.map((p) => (
           <li key={p.project} className="vault-row" data-testid={`vault-lending-${p.project}`}>
@@ -353,8 +384,9 @@ function ClaudeLendingPanel() {
               <input type="checkbox" checked={p.on} onChange={(ev) => void set(p, ev.target.checked)} /> {p.name}
             </label>{' '}
             <span className="small dim">
-              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of your sign-ins goes there: their grants, or the project\'s own limit, leave it out') : 'not lent'}
+              {p.on ? (p.entries.length ? p.entries.join(', ') : 'none of these sign-ins goes there: their grants, or the project\'s own limit, leave it out') : 'not lent'}
               {p.chosen ? '' : ' (the default)'}
+              {p.changed ? `, ${changedBy(p.chosen ? (p.on ? 'switched on' : 'switched off') : 'set back', p.changed)}` : ''}
             </span>
             {p.chosen && (
               <>
@@ -375,19 +407,19 @@ function ClaudeLendingPanel() {
  * w11810 (docs/vault.md §18): on the main portal, what each project may use of each of the signed-in person's own accounts, what
  * it used of the account's week, and whether it is held. Shows nothing on a project's own page, or with no account of theirs.
  */
-function ProjectLimitsPanel() {
+function ProjectLimitsPanel({ person, who }: { person?: string; who?: string }) {
   const api = useVaultApi();
   const [list, setList] = useState<ProjectLimitAccount[] | undefined>(undefined);
   useEffect(() => {
     api
-      .projectLimits()
+      .projectLimits(person)
       .then((r) => setList(r.accounts))
       .catch(() => setList([]));
-  }, [api]);
+  }, [api, person]);
   if (!list?.length) return null;
   const set = async (account: string, p: ProjectLimitRow, percent: number | null) => {
     try {
-      setList((await api.setProjectLimit(account, p.project, percent)).accounts);
+      setList((await api.setProjectLimit(account, p.project, percent, person)).accounts);
       toast(percent === null ? `${p.name}: no limit on ${account}` : `${p.name} may use ${percent}% of ${account}'s week`);
     } catch (e) {
       toastError(e);
@@ -395,7 +427,7 @@ function ProjectLimitsPanel() {
   };
   return (
     <div className="vault-add" data-testid="vault-limits">
-      <span className="small">What each project may use of your accounts</span>
+      <span className="small">What each project may use of {who ? `${who}'s` : 'your'} accounts</span>
       <p className="small dim">
         A limit is a share of the account's whole week. A project that reaches it moves to the next account its people's pool setting allows, or waits if there is none, until the account's weekly reset. Other projects go on. Empty means no limit.
       </p>
@@ -448,6 +480,7 @@ function ProjectLimitItem({ account, row: p, onSet }: { account: string; row: Pr
       </form>
       {p.held && <p className="small vault-limit-held">{p.line}</p>}
       {p.note && <p className="small dim">{p.note}</p>}
+      {p.changed && <p className="small dim">{changedBy(p.percent === undefined ? 'cleared' : 'set', p.changed)}</p>}
     </li>
   );
 }
