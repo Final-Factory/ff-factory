@@ -19,7 +19,7 @@ import { PINNED_AGY } from './uvGhPin.ts';
 import { redactSecrets } from './secrets.ts';
 import type { TimerAuthority } from './timers.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
-import { linkReportSummary } from './machineRollout.ts';
+import { linkReportSummary, linkSlotsNotFilled } from './machineRollout.ts';
 import { daemonGrows, growEventOf, growFollowUp, withDaemonOutcome, type GrowEvent } from './devDriveReport.ts';
 import { FULL_COMMIT, portalCommit } from './version.ts';
 import { PREFER_TOOLS } from './bashNudge.ts';
@@ -1102,7 +1102,9 @@ export function slotHomeToolsMessage(machine: string, workId: string, r: LinkUpd
   const head = r instanceof Error
     ? `WARNING: ${machine}'s agent tools publish over its daemon's link did not run: ${r.message}`
     : r.ok
-      ? `${machine}'s agent tools publish over its daemon's link ended (a slot home it could not fill is a WARNING line below)`
+      ? linkSlotsNotFilled(r)
+        ? `WARNING: ${machine}'s agent tools publish over its daemon's link ended, but ${linkSlotsNotFilled(r)}`
+        : `${machine}'s agent tools publish over its daemon's link ended (how many slot homes it filled is a line below)`
       : `WARNING: ${machine}'s agent tools publish over its daemon's link FAILED: ${r.note ?? `its job exited ${r.exit}`}`;
   const lines = r instanceof Error ? [] : linkReportSummary(r).summary.map((l) => `    ${l}`);
   return `[machine update for ${workId}] ${head} (w5616: run after slot_claude_home warn or on, so each slot's home gets its plugins now and not at the next deploy).${lines.length ? `\n${lines.join('\n')}` : ''}${r instanceof Error || !r.ok ? ' The update itself stands; the homes are filled by the next agent tools publish (the next deploy), or ask machine_update again.' : ''}`;

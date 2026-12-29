@@ -5,7 +5,7 @@ import { SnapshotFile, readJsonDurable } from './durable.ts';
 import { fileKey } from './fileStamps.ts';
 import { daemonBehind } from './machines.ts';
 import { SAFE_ROOT, SAFE_TARGET, workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
-import { AGENT_PLUGINS, EXIT, LINE, parseVersions, type Versions } from './agentTools.ts';
+import { AGENT_PLUGINS, EXIT, LINE, formatSlotFill, parseSlotFill, parseVersions, slotsNotFilled, type SlotFill, type Versions } from './agentTools.ts';
 import type { LinkUpdateReport } from './machineProtocol.ts';
 import { jobSection, settingsOfLog } from './updateLog.ts';
 import { DEV_DRIVE_REPORT, parseDevDriveReport, type ParsedDevDriveReport } from './devDriveReport.ts';
@@ -182,7 +182,8 @@ export interface RolloutHost {
 
 /** The agent tools publish on one machine (w1476). */
 export interface ToolsOutcome {
-  status: 'publishing' | 'ok' | 'failed' | 'not-published' | 'skipped';
+  /** slots-not-filled (w11818): the plugins are on master, but half of the slots' own Claude Code homes or more were not filled. */
+  status: 'publishing' | 'ok' | 'slots-not-filled' | 'failed' | 'not-published' | 'skipped';
   /** Each plugin's version (absent: not installed) before and after the run, and what final-factory-agents master publishes. */
   before?: Versions;
   after?: Versions;
@@ -197,6 +198,8 @@ export interface ToolsOutcome {
   scanTimedOut?: boolean;
   /** A run that published but said WARNING (w1742: a firewall rule missing on a computer the run could not fix). */
   warnings?: string[];
+  /** w11818: how many slot homes the run filled, when some were not. */
+  slots?: SlotFill;
   at?: string;
 }
 
@@ -326,7 +329,7 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
  */
 export function installerSummary(out: string): string[] {
   const lines = out.replace(/\r/g, '').split('\n').map((l) => l.trimEnd()).filter((l) => l.trim());
-  const keep = lines.filter((l) => /^(Before:|After:|Settings|Dev Drive:|The portal sees|FAILED|Not updating|The portal does not|Credential:|Its log:|Project rules )/.test(l) || /^\s+[+~-] \S+: /.test(l) || /^- /.test(l));
+  const keep = lines.filter((l) => /^(Before:|After:|Settings|Dev Drive:|The portal sees|FAILED|Not updating|The portal does not|Credential:|Its log:|Project rules |Agent tools slots:)/.test(l) || /^\s+[+~-] \S+: /.test(l) || /^- /.test(l));
   // w9543: the Dev Drive report block is kept whole, after the rest: LothLaptop's baseline items pushed its Dev Drive lines out of the last 14.
   const dd = parseDevDriveReport(out)?.lines ?? [];
   return [...(keep.length ? keep : lines.slice(-6)).slice(-14).map((l) => clip(l.trim(), 240)), ...dd.map((l) => clip(l, 400))];
@@ -356,6 +359,12 @@ export function linkReportSummary(r: Pick<LinkUpdateReport, 'id' | 'log' | 'sett
   const head = settings.length ? ['Settings changed (daemon.json; everything else carried):', ...settings] : ['Settings: none changed (every setting carried).'];
   const at = rest.findIndex((l) => /^(Credential:|The portal sees|The portal does not)/.test(l));
   return { summary: at < 0 ? [...rest, ...head] : [...rest.slice(0, at), ...head, ...rest.slice(at)], settings, ...(devDrive ? { devDrive } : {}) };
+}
+
+/** w11818: a tools job that ended well but left half of its slots or more unfilled: what to say of it, else undefined. */
+export function linkSlotsNotFilled(r: Pick<LinkUpdateReport, 'id' | 'log'>): string | undefined {
+  const s = parseSlotFill(jobSection(r.log ?? '', r.id));
+  return slotsNotFilled(s) ? `SLOTS NOT FILLED: ${formatSlotFill(s).replace(/\.+$/, '')}` : undefined;
 }
 
 /** The lines of an installer's summary that say what runs after it. */
@@ -1329,12 +1338,14 @@ export class MachineRollout {
         // node's rule never reached lothdesktop or BEAST). The portal's ssh to an administrator's Windows account is
         // elevated (administrators_authorized_keys, w568), and the same tools run there makes the rules.
         const warned = t.warnings ?? [];
-        if (m.platform === 'win32' && SAFE_TARGET.test(m.target) && !this.isLinkOnly() && !this.d.host.noSsh?.(m.id) && t.status === 'ok' && warned.some((w) => w.includes('Windows Firewall'))) {
+        if (m.platform === 'win32' && SAFE_TARGET.test(m.target) && !this.isLinkOnly() && !this.d.host.noSsh?.(m.id) && published(t) && warned.some((w) => w.includes('Windows Firewall'))) {
           console.log(`machine rollout: ${m.id}: a firewall rule is missing; the tools run again over ssh, elevated`);
           try {
             const s = await this.d.host.ssh(m.target, workerToolsRemote({ root: m.root!, platform: m.platform }, this.state.sha!), this.lim.toolsMs);
             const again = toolsResult(s.code, `${s.stdout}\n${s.stderr}`);
-            t.warnings = again.status === 'ok' ? again.warnings : [...warned, `WARNING: the tools run over ssh, for the firewall rules, ${again.status}: ${again.note ?? ''}`];
+            // The second run fills the slots again: its count is the one that holds (w11818).
+            if (published(again)) Object.assign(t, { status: again.status, note: again.note, slots: again.slots });
+            t.warnings = published(again) ? again.warnings : [...warned, `WARNING: the tools run over ssh, for the firewall rules, ${again.status}: ${again.note ?? ''}`];
             if (!t.warnings?.length) delete t.warnings;
           } catch (e) {
             t.warnings = [...warned, `WARNING: the tools run over ssh, for the firewall rules, failed: ${(e as Error).message}`];
@@ -1419,7 +1430,7 @@ export class MachineRollout {
     const settled = (o: MachineOutcome) => o.status !== 'pending' && o.status !== 'updating' && !o.checkDue && o.tools?.status !== 'publishing' && !o.held;
     const open = entries.filter(([, o]) => !settled(o));
     const graceOver = this.now() - Date.parse(s.verifiedAt ?? '') >= this.lim.graceMs;
-    const tail = 'The deploy approval covers these updates; nothing is needed from anyone unless a line above says FAILED, NOT PUBLISHED or OFFLINE. Tell the user in a line if it does.';
+    const tail = 'The deploy approval covers these updates; nothing is needed from anyone unless a line above says FAILED, NOT PUBLISHED, NOT FILLED or OFFLINE. Tell the user in a line if it does.';
     if (!s.reported) {
       if (entries.some(([, o]) => o.status === 'updating' || o.tools?.status === 'publishing')) return;
       if (open.length && !graceOver) return;
@@ -1447,6 +1458,9 @@ export class MachineRollout {
   }
 }
 
+/** One slot's own WARNING (server/agentTools.ts seedOne); the slots' count says it for all. */
+const SLOT_WARNING = /^WARNING: slot \S+'s Claude Code home/;
+
 /** The `worker.ts tools` lines worth reporting: what was not published or failed and why, a warning, the checkout marker. */
 function toolsSummary(lines: string[]): string[] {
   const keep = lines.filter((l) => /^(NOT PUBLISHED|FAILED|WARNING|ERROR|Cloned|publish-skills')/.test(l));
@@ -1464,16 +1478,23 @@ export function toolsResult(code: number, out: string): Omit<ToolsOutcome, 'at'>
   const checkout = last(LINE.checkout)?.slice(LINE.checkout.length).trim();
   const why = lines.find((l) => /^(NOT PUBLISHED|FAILED|ERROR):/.test(l))?.replace(/^(NOT PUBLISHED|FAILED|ERROR):\s*/, '');
   const failed = code !== EXIT.ok;
+  const slots = failed ? undefined : parseSlotFill(out);
+  const unfilled = slotsNotFilled(slots);
   return {
-    status: !failed ? 'ok' : code === EXIT.notPublished ? 'not-published' : 'failed',
+    status: unfilled ? 'slots-not-filled' : !failed ? 'ok' : code === EXIT.notPublished ? 'not-published' : 'failed',
     ...(before ? { before: parseVersions(before.slice(LINE.before.length)) } : {}),
     ...(after ? { after: parseVersions(after.slice(LINE.after.length)) } : {}),
     ...(latest ? { latest: parseVersions(latest[2]), latestSha: latest[1] } : {}),
     ...(checkout ? { checkout: clip(checkout, 240) } : {}),
+    ...(slots && slots.filled < slots.total ? { slots } : {}),
+    ...(unfilled ? { note: clip(formatSlotFill(slots), 300) } : {}),
     ...(failed ? { note: clip(why ?? `the installer's tools run exited ${code}`, 300), summary: toolsSummary(lines) } : {}),
-    ...(!failed && lines.some((l) => l.startsWith('WARNING')) ? { warnings: lines.filter((l) => l.startsWith('WARNING')).slice(-4).map((l) => clip(l, 300)) } : {}),
+    ...(!failed && lines.some((l) => l.startsWith('WARNING')) ? { warnings: lines.filter((l) => l.startsWith('WARNING')).sort((a, b) => Number(SLOT_WARNING.test(b)) - Number(SLOT_WARNING.test(a))).slice(-4).map((l) => clip(l, 300)) } : {}),
   };
 }
+
+/** The run put the plugins on master, whether or not it filled the slots. */
+const published = (t: Pick<ToolsOutcome, 'status'>) => t.status === 'ok' || t.status === 'slots-not-filled';
 
 /** The agent tools part of a machine's report line: each plugin's version before → after. Exported for tests. */
 export function toolsLine(t: ToolsOutcome | undefined): string {
@@ -1490,7 +1511,9 @@ export function toolsLine(t: ToolsOutcome | undefined): string {
   const note = (t.note ?? '').replace(/\.+$/, '');
   switch (t.status) {
     case 'ok':
-      return ` Agent tools: ${list}${master}; every installed plugin on master.${(t.warnings ?? []).map((w) => ` ${w}`).join('')}`;
+      return ` Agent tools: ${list}${master}; every installed plugin on master.${t.slots ? ` Slots' own Claude Code homes: ${formatSlotFill(t.slots).replace(/\.+$/, '')}.` : ''}${(t.warnings ?? []).map((w) => ` ${w}`).join('')}`;
+    case 'slots-not-filled':
+      return ` Agent tools: SLOTS NOT FILLED: ${note}. The plugins themselves are on master: ${list}${master}.${(t.warnings ?? []).filter((w) => !SLOT_WARNING.test(w)).map((w) => ` ${w}`).join('')}`;
     case 'not-published':
       return ` Agent tools NOT PUBLISHED: ${note}. ${list}.`;
     case 'failed':

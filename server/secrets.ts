@@ -3,7 +3,7 @@ import type { Requester, SessionInfo, SessionKind } from '../shared/types.ts';
 import { PORTAL_POOL, poolChoice, poolValue } from '../shared/poolChoices.ts';
 import { PoolHeldError, isSamePerson, vaultContext, type PoolHold, type RunSecrets, type VaultContext, type VaultEntryMeta, type VaultRole } from './vault.ts';
 import { githubFromVault, githubVaultOnly } from './githubTokens.ts';
-import { tokenKey, usageEnv } from './usage.ts';
+import { tokenKey, usageEnv } from './accountEnv.ts';
 import { poolLimits, reserveOf, reserveReason, type PoolLimits, type Reserve } from './tokenPool.ts';
 import { noSessionLimit, type PlanUsage } from '../shared/types.ts';
 import { maybeTokenShape, redactTokenShapes, secretEnvNames } from '../shared/secretShapes.ts';

@@ -518,6 +518,7 @@ test("w7408: each slot's own Claude Code home is filled from the Medium folder t
   fs.writeFileSync(path.join(old, 'installed_plugins.json'), JSON.stringify(installedJson({ 'ff-agents': '1.29.19', 'ff-speckit': '1.0.2' })));
   fs.writeFileSync(path.join(old, 'mine.txt'), 'm');
   assert.equal(await m.run(undefined, ['slot1', 'slot2', 'slot3', '../x']), EXIT.ok);
+  assert.ok(m.lines.includes('Agent tools slots: 2 of 2 filled'), m.lines.join('\n'));
   const sh = m.calls.filter((c) => c.cmd === 'sh');
   assert.deepEqual(sh.map((c) => c.env?.CLAUDE_CONFIG_DIR), [m.claudeDir, m.mediumDir], 'no install ever runs in a slot home (a worker can swap it for a link)');
   const backup = path.join(m.root, 'tools-medium', 'slot-plugins', 'slot2.replaced');
