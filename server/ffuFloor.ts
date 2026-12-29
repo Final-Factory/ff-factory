@@ -65,7 +65,7 @@ export function ffuFloorStepOf(o: {
   cfg: Parameters<typeof runnerFirstSettings>[0] & { root?: string };
   floorBytes: number;
   free: FfuFloorStep['free'];
-  guard(): CleanupGuard;
+  guard(): CleanupGuard | Promise<CleanupGuard>;
   procs(): Promise<ProcLite[] | undefined>;
   /** Tests name them; read from the system otherwise. */
   places?: () => Promise<ProcPlace[] | undefined>;
@@ -82,7 +82,7 @@ export function ffuFloorStepOf(o: {
     floorBytes: o.floorBytes,
     free: o.free,
     plan: async () => {
-      const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: o.guard(), procs: await o.procs(), self: [process.pid, process.ppid], ...(o.places ? { places: o.places } : {}), scope: 'ffu-slots', low: true, critical: true, floor: true, ...(o.sayKept === false ? { heldMinBytes: Infinity } : {}), settings: { ...settings, ffuFloorMode: mode, runnerFirstMode: 'off' } });
+      const p = await planInstallLeftovers({ root, sandboxes: [], tempRoots: [], guard: await o.guard(), procs: await o.procs(), self: [process.pid, process.ppid], ...(o.places ? { places: o.places } : {}), scope: 'ffu-slots', low: true, critical: true, floor: true, ...(o.sayKept === false ? { heldMinBytes: Infinity } : {}), settings: { ...settings, ffuFloorMode: mode, runnerFirstMode: 'off' } });
       kept = p.held ?? [];
       return releasedTargetsOldestFirst(p.items, newestTopWrite);
     },

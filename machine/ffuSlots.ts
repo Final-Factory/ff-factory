@@ -488,6 +488,14 @@ export function readSlotState(root: string): FfuSlotState {
   }
 }
 
+export async function readSlotStateAsync(root: string): Promise<FfuSlotState> {
+  try {
+    return slotStateOf(await fs.promises.readFile(stateFile(root), 'utf8'));
+  } catch {
+    return { slots: [] };
+  }
+}
+
 /**
  * What a portal says of its workers in the slot line, on file beside the slots (ffuSlotPlaces.ts): the slots it set aside (w11593)
  * and, while its daemon is linked to it, its sleepers (w10397): a word last heard before that ages. True when a set-aside changed.
@@ -519,6 +527,12 @@ export function keepSlotWord(root: string, by: string, owners: NonNullable<Clean
 /** readSlotState for a caller that deletes by it (w10337): a missing, unreadable or cut-short state throws, never reads as "nobody holds a slot". */
 export function readSlotStateStrict(root: string): FfuSlotState {
   const text = fs.readFileSync(stateFile(root), 'utf8');
+  if (!Array.isArray((JSON.parse(text) as Partial<FfuSlotState> | null)?.slots)) throw new Error('slots.json has no slot list');
+  return slotStateOf(text);
+}
+
+export async function readSlotStateStrictAsync(root: string): Promise<FfuSlotState> {
+  const text = await fs.promises.readFile(stateFile(root), 'utf8');
   if (!Array.isArray((JSON.parse(text) as Partial<FfuSlotState> | null)?.slots)) throw new Error('slots.json has no slot list');
   return slotStateOf(text);
 }

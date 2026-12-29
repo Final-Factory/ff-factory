@@ -4651,7 +4651,7 @@ export class Daemon {
       cfg: this.cfg,
       floorBytes: cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
       free: this.sandboxFree,
-      guard: () => this.cleanupGuard(),
+      guard: () => this.workersOf.over(() => this.rootSandboxes().map((s) => s.path), () => this.cleanupGuard()),
       procs: () => this.procs().catch(() => undefined),
       report: (text) => log(`clean-up: ${text}`),
     });

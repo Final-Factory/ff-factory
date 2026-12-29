@@ -121,8 +121,9 @@ test('w11816: no repeating timer of a Windows daemon makes a sync file call on t
   t.after(() => platformIs());
   await m.connect(mm);
   // What only a real Windows machine starts, its probes and locks on this machine's temporary root.
-  const d = m.daemon as unknown as Record<string, (...a: unknown[]) => unknown> & { realRun: boolean; tempRootLock: () => { mode: string } };
+  const d = m.daemon as unknown as Record<string, (...a: unknown[]) => unknown> & { realRun: boolean; tempRootLock: () => { mode: string }; sandboxFree: () => Promise<number | undefined> };
   d.tempRootLock = () => ({ mode: 'on' });
+  d.sandboxFree = async () => 0; // exercise ffuFloorRetry.tick even on a drive with plenty of free space (w11832)
   d.realRun = true;
   for (const start of ['startOwnTemp', 'startSandboxRootAudit', 'startFfuSlotsAudit']) d[start]!();
   d.realRun = false;
