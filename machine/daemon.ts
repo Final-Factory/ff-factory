@@ -4339,7 +4339,7 @@ export class Daemon {
     return staleOutputSettings(this.cleanupSettings.staleOutput).mode === 'off' ? 'machines.cleanup.staleOutput is off' : undefined;
   }
 
-  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low, refused a take or is too short for a new FFU start, dry-run or not. */
+  /** w11648: with steadyFfu, a released ffu slot's old build output goes when the disk is low, refused a take or is too short for a new FFU start, dry-run or not; its whole target only as `whole` says. */
   private makeSteadySlotTrim(): SteadySlotTrim | undefined {
     const root = this.cfg.root;
     if (!root) return undefined;
@@ -4365,19 +4365,25 @@ export class Daemon {
         return free < floor * 1024 ** 3 ? `${(free / 1024 ** 3).toFixed(1)} GB free is under the ${floor} GB a new FFU worker needs here` : undefined;
       },
       whole: {
+        // Only while FFU work waits, and never when the portal lets no FFU worker start here anyway (server/machines.ts: the steady floor holds at normal memory pressure alone).
+        wanted: (asked) => (asked || !!this.ffuQueued.length || !!this.rootPeers.view()?.ffuQueued.length) && this.lastStats?.stats.memPressure === 'normal',
         // The clean-up's own last step, by its mode: ffuFloorMode "warn" or "off" keeps every target whole here too.
         plan: async () => {
           const step = this.ffuFloorStep(false);
           return step?.mode === 'on' ? fenceToRoot(await step.plan(), [root]).inside : [];
         },
-        size: async (it) => (await sizePlan([it])).reduce((n, x) => n + x.bytes, 0),
+        size: (it) => sizeOf(it.path, 1_000_000, new Set()), // hard-linked outputs once: what the delete really frees
         makesRoom: async (slot, bytes) => {
           const free = await this.sandboxFree();
           const warn = this.currentPool()?.diskWarnGB;
           const r = this.ffuReport;
-          if (free === undefined || warn === undefined || !r?.slots.some((s) => s.id === slot)) return undefined;
+          if (free === undefined || warn === undefined || !r?.slots.some((s) => s.id === slot)) return { kept: 'the free disk or the slot list is not known' };
+          // One not measured yet reads as cold, and may be warm with room enough.
+          if (r.slots.some((s) => s.free && s.targetBytes === undefined)) return { kept: 'the size of a released slot is not measured yet' };
+          const after = free + bytes - (r.pendingGB ?? 0) * 1024 ** 3; // other builds still write that much, and a take is judged without it
           const floor = steadyFloorGB(warn, { ...r, slots: r.slots.map((s) => (s.id === slot ? { ...s, targetBytes: 0 } : s)) });
-          return free + bytes >= floor * 1024 ** 3 ? `without it ${((free + bytes) / 1024 ** 3).toFixed(1)} GB are free, enough for the ${floor} GB of a cold build` : undefined;
+          const text = `without it ${(after / 1024 ** 3).toFixed(1)} GB are free of the ${floor} GB a new build then needs`;
+          return after >= floor * 1024 ** 3 ? { room: text } : { kept: text };
         },
       },
       busyNow: (it) => this.cleanupBusyNow()(it),

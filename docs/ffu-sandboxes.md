@@ -783,9 +783,9 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   its next check. A refused take counts for 20 minutes, longer only while the disk is still short. Each trim is
   in the daemon's log ("ffu slot trim") and the clean-up log (trigger `steady-slot-trim`) with the slot, the GB and why.
   `machines.cleanup.steadySlotTrim: "off"` (`set_app_config`, for one machine or all) stops it, and so does `staleOutput` `off`.
-  With no old output left and the disk still under what a start needs, it clears the whole `target` of one released slot, if that makes
-  room for a cold build (m3, 2026-12-29: 15.8 GB free, 17 needed in the warm 13.8 GB target, 24 of 29.6 without it). Which one is the
-  pass's last step's own rule: given back at least 5 minutes ago, nothing running from it, no unpushed work inside. The next build
+  While FFU work waits, with no old output that can go by itself and the disk still under what a start needs, it clears the whole
+  `target` of one released slot, if that makes room for a build and memory pressure is normal (m3, 2026-12-29: 15.8 GB free, 17 needed in the warm 13.8 GB target, 24 of 29.6 without it). Which one is the
+  pass's last step's own rule: given back at least 5 minutes ago (15 on Windows, or when a sweep freed it), nothing running from it, no unpushed work inside. The next build
   there is cold. daemon.json `ffuFloorMode` `warn` or `off` stops only this part.
   Without `steady_ffu`, a low pass still takes the same entries under a `dry-run` hold (`machines.cleanup.rebuildableCaches`, docs/self-recovery.md).
 

@@ -1155,7 +1155,7 @@ export function normalizeSetting(key: SettableKey, value: unknown, cfg?: Config,
     }
     case 'machines.cleanup.steadySlotTrim':
       if (value === 'on' || value === 'off') return value;
-      throw new Error(`${key} is "on" (with steady_ffu, a released FFU slot's old build output goes when the disk is low or refused a take, also with staleOutput in dry-run) or "off"`);
+      throw new Error(`${key} is "on" (with steady_ffu, a released FFU slot's old build output, or all of it while FFU work waits for room, goes when the disk is short, also with staleOutput in dry-run) or "off"`);
     case 'machines.cleanup.rebuildableCaches':
       if (value === 'on' || value === 'warn' || value === 'off') return value;
       throw new Error(`${key} is "on" (caches that are built or downloaded again and hold nobody's work go while the disk is low, also with staleOutput in dry-run or off), "warn" (only said) or "off" (staleOutput alone decides)`);
