@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { AttachmentStore } from './attachments.ts';
 import { Auth, HUB_PROJECT } from './auth.ts';
 import { CellIdentity } from './cellIdentity.ts';
 import { CellProxy, matchCellPath } from './cellProxy.ts';
@@ -256,6 +258,163 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
 
       // Scott never reached the cell at all
       assert.equal(cellHits.some((h) => h.includes('scott')), false);
+    } finally {
+      hubServer.close();
+      cellServer.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('w11647: forwards legacy media over HTTPS/Funnel through real cell Auth + AttachmentStore + ReviewStore, and answers 503 (never hangs) on cell 401 with onlyIfFound', async () => {
+    const dir = tmpDir('ff-w11647-media-e2e-');
+    const hubData = path.join(dir, 'hub-data');
+    const hubSecrets = path.join(dir, 'hub-secrets');
+    const cellData = path.join(dir, 'cell-data');
+    fs.mkdirSync(hubData, { recursive: true });
+    fs.mkdirSync(hubSecrets, { recursive: true });
+    fs.mkdirSync(cellData, { recursive: true });
+
+    const secretHex = cellSecret(hubSecrets, HUB_PROJECT);
+    const cellSecretFile = path.join(cellData, 'hub-secret');
+    fs.writeFileSync(cellSecretFile, secretHex + '\n', { mode: 0o600 });
+
+    const hubAuth = new Auth(hubData, { trustProxy: true, portalOnly: true, onTailnet: () => false });
+    await hubAuth.setUser('lothsahn', 'password-123456', { displayName: 'Lothsahn' }, { admin: true, portal: true, projects: { [HUB_PROJECT]: 'owner' } });
+    const login = await hubAuth.login(
+      { headers: { 'x-forwarded-proto': 'https', 'x-forwarded-for': '2601:403:280:2508:74c7:d4b:aa70:72e', 'tailscale-funnel-request': '?1' }, socket: { remoteAddress: '127.0.0.1' } } as any,
+      'lothsahn',
+      'password-123456',
+    );
+    assert.equal(login.ok, true);
+    const sessionCookie = login.ok ? login.cookie.split(';')[0] : '';
+    assert.ok(sessionCookie.startsWith('__Host-'));
+
+    const cellId = new CellIdentity({ project: HUB_PROJECT, hubPeer: 'loopback', secretFile: cellSecretFile }, (u) => !!cellAuth.userInfo(u));
+    const cellAuth = new Auth(cellData, {
+      trustProxy: false,
+      project: HUB_PROJECT,
+      signedUser: (req) => cellId.signed(req),
+    });
+    cellAuth.writeHubPeople([{ userId: 'lothsahn', displayName: 'Lothsahn', role: 'owner' }]);
+
+    const cellAttachments = new AttachmentStore(cellData);
+    const up = cellAttachments.begin({ name: 'fins.png', size: 11, uploadedBy: 'lothsahn' });
+    const done = await cellAttachments.append(up.uploadId, 0, Readable.from([Buffer.from('PNG-CONTENT')]));
+    const attId = done.attachment!.id;
+
+    const hubReview = new ReviewStore(() => ({ ...REVIEW_DEFAULTS, root: path.join(dir, 'hub-review') }));
+    const cellReview = new ReviewStore(() => ({ ...REVIEW_DEFAULTS, root: path.join(dir, 'cell-review') }));
+    const cellImg = path.join(dir, 'cell-review', 'w100318', 'fins.png');
+    fs.mkdirSync(path.dirname(cellImg), { recursive: true });
+    fs.writeFileSync(cellImg, Buffer.from('REVIEW-PNG'));
+
+    const hubAttachments = new AttachmentStore(hubData);
+    let forceCell401 = false;
+
+    const cellServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (forceCell401 && url.pathname !== '/internal/people') return sendJson(res, 401, { error: "refused: not one of this project's people" });
+      const v = cellId.verify(req, url.pathname);
+      if (!v.ok) return sendJson(res, v.status, { error: `refused: ${v.why}` });
+      if (url.pathname === '/internal/people') return sendJson(res, 200, { ok: true, people: 1, removed: 0 });
+      const signedIn = cellAuth.user(req);
+      if (!signedIn) return sendJson(res, 401, { error: 'login required' });
+      const dl = /^\/api\/attachments\/(att_[a-z0-9]{12})\/download$/.exec(url.pathname);
+      if (dl) {
+        const [a] = cellAttachments.resolve([dl[1]]);
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="${a.name}"` });
+        return void fs.createReadStream(cellAttachments.pathOf(a)).pipe(res);
+      }
+      if (url.pathname === '/api/image') {
+        const file = cellReview.here(url.searchParams.get('path') ?? '');
+        if (!cellReview.contains(file) || !fs.existsSync(file)) return sendJson(res, 404, { error: 'no such image' });
+        res.writeHead(200, { 'content-type': 'image/png' });
+        return res.end(fs.readFileSync(file));
+      }
+      if (url.pathname === '/api/uploads/s1/u1') {
+        res.writeHead(200, { 'content-type': 'image/png' });
+        return res.end(Buffer.from('UPLOAD-PNG'));
+      }
+      return sendJson(res, 404, { error: 'no such endpoint' });
+    });
+
+    await new Promise<void>((r) => cellServer.listen(0, '127.0.0.1', r));
+    const cellPort = (cellServer.address() as { port: number }).port;
+
+    const projects = new Projects(hubData, () => 'Final Factory', { finalFactoryCell: true });
+    fs.writeFileSync(
+      path.join(hubData, 'projects.json'),
+      JSON.stringify({ projects: [{ id: HUB_PROJECT, name: 'Final Factory', cell: { port: cellPort } }] }),
+    );
+
+    const proxy = new CellProxy({
+      auth: hubAuth,
+      projects,
+      secretsDir: hubSecrets,
+      send: sendJson,
+      machineLinkMode: () => 'off',
+      publicUrl: () => 'https://fff.example',
+      log: () => {},
+    });
+
+    const fwd = new H4Forward({
+      cfg: () => ({ hub: { finalFactoryCell: true, forwardLegacyFinalFactory: true } }),
+      auth: hubAuth,
+      projects,
+      cellProxy: proxy,
+      send: sendJson,
+      hasHubLiveView: () => false,
+      hasHubReport: () => false,
+      hubMedia: (url) => hubMedia(url, { store: { imagePath: () => undefined }, attachments: hubAttachments, review: hubReview }),
+      ownerUserId: () => 'lothsahn',
+      log: () => {},
+    });
+
+    const hubServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (await proxy.handle(req, res, url)) return;
+      if (await fwd.handle(req, res, url)) return;
+      const signedIn = hubAuth.user(req);
+      if (!signedIn) return sendJson(res, 401, { error: 'login required' });
+      return sendJson(res, 404, { error: 'hub 404' });
+    });
+
+    await new Promise<void>((r) => hubServer.listen(0, '127.0.0.1', r));
+    const hubPort = (hubServer.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${hubPort}`;
+    const funnelHeaders = {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-for': '2601:403:280:2508:74c7:d4b:aa70:72e',
+      'tailscale-funnel-request': '?1',
+      cookie: sessionCookie,
+    };
+
+    try {
+      // 1. Forwarded attachment download, review image (with legacy /srv/fff/review path), and upload all succeed
+      const rAtt = await fetch(`${base}/api/attachments/${attId}/download`, { headers: funnelHeaders });
+      assert.equal(rAtt.status, 200);
+      assert.equal(await rAtt.text(), 'PNG-CONTENT');
+
+      const rImg = await fetch(`${base}/api/image?path=/srv/fff/review/w100318/fins.png`, { headers: funnelHeaders });
+      assert.equal(rImg.status, 200);
+      assert.equal(await rImg.text(), 'REVIEW-PNG');
+
+      const rUp = await fetch(`${base}/api/uploads/s1/u1`, { headers: funnelHeaders });
+      assert.equal(rUp.status, 200);
+      assert.equal(await rUp.text(), 'UPLOAD-PNG');
+
+      // 2. Without cookie: hub returns 401 login required
+      const rNoCookie = await fetch(`${base}/api/attachments/${attId}/download`, {
+        headers: { 'x-forwarded-proto': 'https', 'tailscale-funnel-request': '?1' },
+      });
+      assert.equal(rNoCookie.status, 401);
+      assert.deepEqual(await rNoCookie.json(), { error: 'login required' });
+
+      // 3. Cell returns 401 while onlyIfFound is true: hub answers 503 project getting ready (does not hang)
+      forceCell401 = true;
+      const r401 = await fetch(`${base}/api/attachments/${attId}/download`, { headers: funnelHeaders });
+      assert.equal(r401.status, 503);
+      assert.deepEqual(await r401.json(), { error: 'project getting ready' });
     } finally {
       hubServer.close();
       cellServer.close();

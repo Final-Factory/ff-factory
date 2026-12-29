@@ -466,7 +466,7 @@ export class CellProxy {
         if (cr.statusCode === 401 && !noNotReady) {
           cr.resume();
           this.notReady(cell, `${req.method} ${cellPath.slice(0, 80)}`);
-          say(GETTING_READY);
+          this.d.send(res, GETTING_READY.status, GETTING_READY.body);
           resolve();
           return;
         }
