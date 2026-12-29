@@ -15,7 +15,7 @@ import { benchQueueDir } from '../machine/benchQueue.ts';
 import { benchLockDir, pidAlive } from '../machine/benchLock.ts';
 import { bootFor, lockDeadSinceBoot, oursFor } from '../machine/pids.ts';
 import { holdsJob, listenerLog, readListenerLog, runnerCensus } from '../machine/benchRunners.ts';
-import { FFU_SLOTS_DIR, readSlotState, readSlotStateStrict } from '../machine/ffuSlots.ts';
+import { FFU_SLOTS_DIR, readSlotState, readSlotStateAsync, readSlotStateStrict, readSlotStateStrictAsync } from '../machine/ffuSlots.ts';
 import { cargoUnitHashes, idleLeafDirs, planCargoSweep, sweptUnits, type CargoSweep } from './cargoGraphSweep.ts';
 import { daemonPlayerCacheAsk, judgePlayerCache, PLAYER_CACHE_RULE_NAME } from './playerCacheRule.ts';
 import { SMALL_LEAVING_RULE, smallLeavings } from './smallLeavings.ts';
@@ -757,9 +757,9 @@ export const ffuHolderUp = (holder: string | undefined, guard: CleanupGuard) =>
 const floorOwner = (slot: { holder?: string; freedFrom?: string } | undefined) => slot?.holder ?? slot?.freedFrom;
 
 /** The floor step's slot state (w10337): one that cannot be read names no slot, and a slot it does not name is kept. */
-function slotsOrNone(root: string): ReturnType<typeof readSlotState> {
+async function slotsOrNoneAsync(root: string): Promise<ReturnType<typeof readSlotState>> {
   try {
-    return readSlotStateStrict(root);
+    return await readSlotStateStrictAsync(root);
   } catch {
     return { slots: [] };
   }
@@ -2453,7 +2453,7 @@ export async function planInstallLeftovers(o: {
     //   target only when no worker holds the slot and nothing runs from it;
     // - a low pass: debug/incremental of a held target, the whole target of one no running or resumable worker holds.
     const ffuBase = path.join(root, FFU_SLOTS_DIR);
-    const ffuState = o.floor ? slotsOrNone(root) : fs.existsSync(ffuBase) ? readSlotState(root) : { slots: [] };
+    const ffuState = o.floor ? await slotsOrNoneAsync(root) : (await fs.promises.access(ffuBase).then(() => true, () => false)) ? await readSlotStateAsync(root) : { slots: [] };
     const holderUp = (holder: string | undefined) => ffuHolderUp(holder, o.guard);
     // w10337: a clone or worktree someone made inside a target is not build output: work in it that no remote has keeps the folder.
     const workSeen = new Map<string, Promise<{ repos: string[]; unread?: string; why?: string }>>();
