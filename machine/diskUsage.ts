@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDiskUsageReport, type DiskUsageAnswer, type DiskUsageReport, type VolumeUsage, type WalkNode, type WalkResult } from '../shared/diskUsage.ts';
 import type { VolumeStat } from '../server/cleanup.ts';
+import { cscOffThread } from './cscOffThread.ts';
 import { csHelperAsync } from './csHelper.ts';
 import { isSlotCache, slotCloneBytes } from './slotClones.ts';
 
@@ -61,6 +62,24 @@ function realOrSelf(p: string): string {
   } catch {
     return p;
   }
+}
+
+async function realOrSelfAsync(p: string): Promise<string> {
+  try {
+    return await fs.promises.realpath(p);
+  } catch {
+    return p;
+  }
+}
+
+/** Async twin of diskRoots: resolves each root off the main event loop so a disk stall never freezes diskUsage.tick (w11567). */
+export async function diskRootsAsync(
+  o: { root?: string; sandboxRoot?: string; appDir?: string; systemDrive?: string; platform?: NodeJS.Platform },
+  real: (p: string) => Promise<string> = realOrSelfAsync,
+): Promise<DiskRoot[]> {
+  const resolved = new Map<string, string>();
+  for (const p of [o.root, o.sandboxRoot, o.appDir]) if (p && !resolved.has(p)) resolved.set(p, await real(p));
+  return diskRoots(o, (p) => resolved.get(p) ?? p);
 }
 
 /** One walker run: a root's shape pass (shallow), or the unit pass over `units` (each walked whole, in order). */
@@ -224,7 +243,7 @@ export type Walker = (spec: WalkSpec) => Promise<WalkRun & { how?: string }>;
 export interface DiskUsageDeps {
   machine?: string;
   appDir: string;
-  roots(): DiskRoot[];
+  roots(): DiskRoot[] | Promise<DiskRoot[]>;
   walk: Walker;
   /** How much of each slot cache is shared clones (default slotCloneBytes: macOS only, w11626). */
   slotClones?: typeof slotCloneBytes;
@@ -349,7 +368,8 @@ export class DiskUsage {
     const t0 = this.now();
     const budget = this.d.budgetMs ?? 60 * 60_000;
     const left = () => budget - (this.now() - t0);
-    const roots = this.d.roots();
+    const rawRoots = this.d.roots();
+    const roots = Array.isArray(rawRoots) ? rawRoots : await rawRoots;
     const base = { workMs: 100, restMs: 100, skip: DISK_USAGE_SKIP };
     let how = '';
     // 1. The shape of each root, its deepest folders (the units) listed and not entered.
@@ -526,18 +546,25 @@ export class DiskUsage {
 /** The real walker for this OS: builds the Windows helper once (into <appDir>/bin), finds ionice and taskpolicy. */
 export function realWalk(appDir: string, log: (s: string) => void): Walker {
   let helper: Promise<string | undefined> | undefined;
+  let ionice: Promise<string | undefined> | undefined;
+  let taskpolicy: Promise<string | undefined> | undefined;
   const script = path.join(import.meta.dirname, 'diskUsageWalk.ts');
-  const found = (cands: string[]) => cands.find((c) => fs.existsSync(c));
+  const findFirst = async (cands: string[]): Promise<string | undefined> => {
+    for (const c of cands) if (await fs.promises.access(c).then(() => true, () => false)) return c;
+    return undefined;
+  };
   return async (spec) => {
-    if (process.platform === 'win32') helper ??= csHelperAsync(appDir, path.join(import.meta.dirname, 'winDiskUsage.cs'), 'ffdiskusage', 'disk usage: the walker', log);
+    if (process.platform === 'win32') helper ??= csHelperAsync(appDir, path.join(import.meta.dirname, 'winDiskUsage.cs'), 'ffdiskusage', 'disk usage: the walker', log, undefined, undefined, cscOffThread);
+    if (process.platform === 'linux') ionice ??= findFirst(['/usr/bin/ionice', '/bin/ionice']);
+    if (process.platform === 'darwin') taskpolicy ??= findFirst(['/usr/sbin/taskpolicy']);
     const c = walkCommand(
       {
         platform: process.platform,
         helper: helper ? await helper : undefined,
         node: process.execPath,
         script,
-        ionice: found(['/usr/bin/ionice', '/bin/ionice']),
-        taskpolicy: found(['/usr/sbin/taskpolicy']),
+        ionice: ionice ? await ionice : undefined,
+        taskpolicy: taskpolicy ? await taskpolicy : undefined,
         run: (cmd, args) => {
           execFileOffThread(cmd, args, { windowsHide: true }, () => undefined);
         },

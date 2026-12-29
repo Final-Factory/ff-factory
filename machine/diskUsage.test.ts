@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { walkTree, walkUnits, parseWalkArgs } from './diskUsageWalk.ts';
-import { DiskUsage, DISK_USAGE_SKIP, REFRESH_FLOOR_MS, SHAPE_FAILED, diskRoots, resumeWalks, diskUsageFile, runWalk, stopWalks, walkArgs, walkCommand, type WalkSpec } from './diskUsage.ts';
+import { csHelperAsync } from './csHelper.ts';
+import { DiskUsage, DISK_USAGE_SKIP, REFRESH_FLOOR_MS, SHAPE_FAILED, diskRoots, diskRootsAsync, resumeWalks, diskUsageFile, runWalk, stopWalks, walkArgs, walkCommand, type WalkSpec } from './diskUsage.ts';
 import { describeDiskUsage, focusPath, gbText, renderDiskUsage, rollUp, type DiskUsageReport, type WalkResult } from '../shared/diskUsage.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ffdu-'));
@@ -723,5 +724,59 @@ test('runWalk: after stopWalks no walker is spawned; a new DiskUsage lets walker
   } finally {
     fs.rmSync(appDir, { recursive: true, force: true });
     resumeWalks();
+  }
+});
+
+test('w11567: diskRootsAsync and csHelperAsync perform no synchronous fs calls on the main event loop', async () => {
+  const dir = tmp();
+  const src = path.join(dir, 'sample.cs');
+  fs.writeFileSync(src, 'class C {}');
+  const orig = {
+    realpathSync: fs.realpathSync,
+    realpathNative: fs.realpathSync.native,
+    readFileSync: fs.readFileSync,
+    existsSync: fs.existsSync,
+    mkdirSync: fs.mkdirSync,
+    writeFileSync: fs.writeFileSync,
+    rmSync: fs.rmSync,
+    renameSync: fs.renameSync,
+  };
+  const boom = (name: string) => () => {
+    throw new Error(`unexpected sync fs call: ${name}`);
+  };
+  try {
+    (fs as unknown as Record<string, unknown>).realpathSync = Object.assign(boom('realpathSync'), { native: boom('realpathSync.native') });
+    (fs as unknown as Record<string, unknown>).readFileSync = boom('readFileSync');
+    (fs as unknown as Record<string, unknown>).existsSync = boom('existsSync');
+    (fs as unknown as Record<string, unknown>).mkdirSync = boom('mkdirSync');
+    (fs as unknown as Record<string, unknown>).writeFileSync = boom('writeFileSync');
+    (fs as unknown as Record<string, unknown>).rmSync = boom('rmSync');
+    (fs as unknown as Record<string, unknown>).renameSync = boom('renameSync');
+
+    const roots = await diskRootsAsync({ root: dir, sandboxRoot: path.join(dir, 'sb'), appDir: path.join(dir, 'daemon') });
+    assert.equal(roots.length, 1);
+    assert.equal(roots[0]!.depth, 3);
+
+    let builds = 0;
+    const fakeCsc = async (_csc: string, args: string[]) => {
+      builds++;
+      const out = args.find((a) => a.startsWith('/out:'))!.slice(5);
+      await fs.promises.writeFile(out, 'exe');
+      return { status: 0, out: '' };
+    };
+    const exe1 = await csHelperAsync(dir, src, 'fft', 'test', () => undefined, 'csc.exe', undefined, fakeCsc);
+    const exe2 = await csHelperAsync(dir, src, 'fft', 'test', () => undefined, 'csc.exe', undefined, fakeCsc);
+    assert.ok(exe1 && exe1 === exe2);
+    assert.equal(builds, 1);
+  } finally {
+    (fs as unknown as Record<string, unknown>).realpathSync = orig.realpathSync;
+    (fs.realpathSync as unknown as Record<string, unknown>).native = orig.realpathNative;
+    (fs as unknown as Record<string, unknown>).readFileSync = orig.readFileSync;
+    (fs as unknown as Record<string, unknown>).existsSync = orig.existsSync;
+    (fs as unknown as Record<string, unknown>).mkdirSync = orig.mkdirSync;
+    (fs as unknown as Record<string, unknown>).writeFileSync = orig.writeFileSync;
+    (fs as unknown as Record<string, unknown>).rmSync = orig.rmSync;
+    (fs as unknown as Record<string, unknown>).renameSync = orig.renameSync;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

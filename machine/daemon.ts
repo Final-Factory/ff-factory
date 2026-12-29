@@ -178,7 +178,7 @@ import { CommitCheck, editorStartGate, warnOnly } from './commitCharge.ts';
 import { planUsageOffLoop } from '../server/planUsage.ts';
 import { parseUsage, usageEnv, type AccountIdentity, type UsageReply } from '../server/usage.ts';
 import { onInstallDrive } from '../server/rootFence.ts';
-import { DiskUsage, diskRoots, realWalk } from './diskUsage.ts';
+import { DiskUsage, diskRootsAsync, realWalk } from './diskUsage.ts';
 import { ComputerFiles } from './computerFiles.ts';
 import { useHomeWalkLog } from '../server/homeWalk.ts';
 import { ffuFloorRetryMinutes, ffuFloorStepOf, ffuRoom, underFfuFloor, type FfuFloorStep } from '../server/ffuFloor.ts';
@@ -4023,7 +4023,7 @@ export class Daemon {
       machine: cfg.id,
       appDir: appDirOfConfig(cfg),
       // The install folder, and the sandbox root and the daemon's folder where they lie outside it; never C: on Windows.
-      roots: () => diskRoots({ root: cfg.root, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(cfg) }),
+      roots: () => diskRootsAsync({ root: cfg.root, sandboxRoot: this.sandboxRoot(), appDir: appDirOfConfig(cfg) }),
       walk: realWalk(appDirOfConfig(cfg), log),
       statfs: volumeStat,
       // Short of space: the last clean-up pass ended below the soft threshold, or the pool's disk is at warn or worse.

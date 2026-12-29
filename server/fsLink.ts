@@ -50,6 +50,30 @@ function listedIn(dir: string, name: string): boolean {
   }
 }
 
+async function listedInAsync(dir: string, name: string): Promise<boolean> {
+  try {
+    const win = process.platform === 'win32';
+    return (await fs.promises.readdir(dir)).some((e) => (win ? e.toLowerCase() === name.toLowerCase() : e === name));
+  } catch {
+    return false;
+  }
+}
+
+/** Async twin of isLink: keeps lstat, readdir and realpath off the main event loop (and async through readFenced). */
+export async function isLinkAsync(p: string): Promise<boolean> {
+  try {
+    if ((await fs.promises.lstat(p)).isSymbolicLink()) return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' && (await listedInAsync(path.dirname(p), path.basename(p)));
+  }
+  try {
+    const [real, parentReal] = await Promise.all([fs.promises.realpath(p), fs.promises.realpath(path.dirname(p))]);
+    return real.toLowerCase() !== path.join(parentReal, path.basename(p)).toLowerCase();
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Review w6380: a name ending in a dot or a space. Windows drops those from a path it opens without the \\?\ prefix, so
  * icacls handed `cache\evil.` opens `cache\evil`, a junction beside it, while Node lists `evil.` as a plain folder and every
@@ -109,6 +133,16 @@ export function linkTarget(p: string): string {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EINVAL' || !isLink(p)) throw e;
     return fs.realpathSync.native(p);
+  }
+}
+
+/** Async twin of linkTarget: keeps readlink, isLink and realpath off the main event loop (and async through readFenced). */
+export async function linkTargetAsync(p: string): Promise<string> {
+  try {
+    return await fs.promises.readlink(p);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EINVAL' || !(await isLinkAsync(p))) throw e;
+    return await fs.promises.realpath(p);
   }
 }
 

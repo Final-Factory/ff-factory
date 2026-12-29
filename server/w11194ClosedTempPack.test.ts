@@ -399,3 +399,42 @@ test('an archive with one byte changed, cut short or with a file missing is foun
 test('closedTempPackMode: on unless set; what it does not know only logs', () => {
   assert.deepEqual([undefined, 'on', ' OFF', 'warn', true, 'x'].map(closedTempPackMode), ['on', 'on', 'off', 'warn', 'warn', 'warn']);
 });
+
+test('w11567: listAll uses async link checks and performs no synchronous fs calls on the main event loop', async (t) => {
+  const w = world(t);
+  const sub = path.join(w.session, 'sub');
+  const outside = path.join(w.root, 'outside-target');
+  put(path.join(sub, 'hello.txt'), 'hello');
+  put(path.join(outside, 'secret.txt'), 'secret');
+  fs.symlinkSync(outside, path.join(w.session, 'link-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  const orig = {
+    lstatSync: fs.lstatSync,
+    realpathSync: fs.realpathSync,
+    realpathNative: fs.realpathSync.native,
+    readdirSync: fs.readdirSync,
+    readlinkSync: fs.readlinkSync,
+    existsSync: fs.existsSync,
+  };
+  const boom = (name: string) => () => {
+    throw new Error(`unexpected sync fs call: ${name}`);
+  };
+  try {
+    (fs as unknown as Record<string, unknown>).lstatSync = boom('lstatSync');
+    (fs as unknown as Record<string, unknown>).realpathSync = Object.assign(boom('realpathSync'), { native: boom('realpathSync.native') });
+    (fs as unknown as Record<string, unknown>).readdirSync = boom('readdirSync');
+    (fs as unknown as Record<string, unknown>).readlinkSync = boom('readlinkSync');
+    (fs as unknown as Record<string, unknown>).existsSync = boom('existsSync');
+
+    const listing = await listAll(w.session);
+    assert.ok(listing.entries.some((e) => e.rel === 'sub/hello.txt' && e.kind === 'file'));
+    assert.ok(listing.entries.some((e) => e.rel === 'link-dir' && e.kind === 'link'));
+  } finally {
+    (fs as unknown as Record<string, unknown>).lstatSync = orig.lstatSync;
+    (fs as unknown as Record<string, unknown>).realpathSync = orig.realpathSync;
+    (fs.realpathSync as unknown as Record<string, unknown>).native = orig.realpathNative;
+    (fs as unknown as Record<string, unknown>).readdirSync = orig.readdirSync;
+    (fs as unknown as Record<string, unknown>).readlinkSync = orig.readlinkSync;
+    (fs as unknown as Record<string, unknown>).existsSync = orig.existsSync;
+  }
+});
