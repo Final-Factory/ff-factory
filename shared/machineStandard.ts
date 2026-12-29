@@ -90,6 +90,8 @@ export const FLAG_DEFAULTS: Record<string, string | Partial<Record<Os, string>>>
   ffuFloorMode: '"on"',
   // w10337: unset reads on (machine/slotGrowthStop.ts).
   slotGrowthStopMode: '"on"',
+  // w11819: unset reads warn (machine/slotGrowthHand.ts).
+  slotGrowthHandMode: '"warn"',
   deadSlotCacheMode: '"on"',
   // w10379: unset reads warn (machine/slotCaches.ts idleSlotCacheFloorMode).
   idleSlotCacheFloorMode: '"warn"',

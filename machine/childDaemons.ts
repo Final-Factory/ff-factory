@@ -171,6 +171,7 @@ export const MACHINE_WIDE_OFF = {
   helperHeal: 'off',
   liveRunGuard: 'off',
   slotGrowthStopMode: 'off',
+  slotGrowthHandMode: 'off', // w11819: it follows what the main daemon hands it, which says the mode
   deadSlotCacheMode: 'off',
   idleSlotCacheFloorMode: 'off',
   playerCacheMode: 'off',
@@ -346,7 +347,7 @@ export interface ChildDaemonsDeps {
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
-  reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
+  reportReply?(project: string, knowsWorkers?: boolean): Omit<ChildReportReply, 'ok'>;
   /** w11545: why the parent's game sandboxes cannot change hands yet (a worker holds one, one is being made), or undefined. */
   handoverBlock?(): string | undefined;
   /** w11545: "<session> <sandbox>" of each of the parent's workers that keeps a game sandbox now; undefined: not known yet. */
@@ -515,6 +516,11 @@ export class ChildDaemons {
 
   isFull(project: string): boolean {
     return this.children.get(project)?.rec.profile === 'full';
+  }
+
+  /** w11819: the projects whose workers may build on this computer: their install folder when it is their own (light), and whether their daemon runs. */
+  growthProjects(): { project: string; root?: string; runs: boolean }[] {
+    return [...this.children.values()].map((c) => ({ project: c.rec.project, ...(c.rec.profile === 'full' ? {} : { root: c.root }), runs: !!c.proc }));
   }
 
   leaving(project: string): { leaving: boolean; leavingSince?: string } {
@@ -1226,7 +1232,7 @@ export class ChildDaemons {
       projectOf: (token) => [...this.children.values()].find((c) => c.token && sameToken(c.token, token))?.rec.project,
       holds: () => this.d.holds(),
       reported: (project, r) => this.reported(project, r),
-      ...(this.d.reportReply ? { reportReply: (project) => this.d.reportReply!(project) } : {}),
+      ...(this.d.reportReply ? { reportReply: (project, knowsWorkers) => this.d.reportReply!(project, knowsWorkers) } : {}),
       log: (line) => this.d.log(line),
       now: this.now,
     }).then(

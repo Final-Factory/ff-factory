@@ -22,7 +22,7 @@ export interface MachineBaseline {
  * daemon's file (machine/childDaemons.ts MACHINE_WIDE_OFF; a test keeps the two alike). A project daemon's own value of
  * one says nothing of the computer: what is in force is the main daemon's.
  */
-export const PARENT_RUN_KEYS = ['winCiFirst', 'runnerPriority', 'runnerFirstMode', 'ffuFirstSweepMode', 'slotGrowthStopMode', 'deadSlotCacheMode', 'idleSlotCacheFloorMode', 'runnerTargetMode', 'playerCacheMode', 'smallLeavingsMode', 'benchQuiet', 'ciHookRefresh', 'ciHookInstall', 'ciHookRestart', 'runnerCpuEqual', 'licenseClientHeal', 'runnerEnvHeal', 'runnerListenerHeal', 'runnerPlace', 'runnerStart', 'liveRunGuard', 'helperHeal'] as const;
+export const PARENT_RUN_KEYS = ['winCiFirst', 'runnerPriority', 'runnerFirstMode', 'ffuFirstSweepMode', 'slotGrowthStopMode', 'slotGrowthHandMode', 'deadSlotCacheMode', 'idleSlotCacheFloorMode', 'runnerTargetMode', 'playerCacheMode', 'smallLeavingsMode', 'benchQuiet', 'ciHookRefresh', 'ciHookInstall', 'ciHookRestart', 'runnerCpuEqual', 'licenseClientHeal', 'runnerEnvHeal', 'runnerListenerHeal', 'runnerPlace', 'runnerStart', 'liveRunGuard', 'helperHeal'] as const;
 
 /** w11762: a project daemon's reported baseline without the main daemon's switches: they are no drift of the computer. */
 export function withoutParentRun<T extends { flags: Record<string, string> }>(b: T): T {
@@ -66,6 +66,7 @@ export const FEATURE_KEYS = [
   'ffuSlotLowMode',
   'ffuFloorMode',
   'slotGrowthStopMode',
+  'slotGrowthHandMode',
   'ffuTakeSweepMode',
   'deadSlotCacheMode',
   'pausedClonesMode',
