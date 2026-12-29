@@ -11291,7 +11291,7 @@ export class Daemon {
     this.lowStarted = true;
     const root = this.cfg.root;
     if (this.cfg.workerIntegrity !== 'low') {
-      if (process.platform === 'win32') this.strayServerWatch(root);
+      if (process.platform === 'win32' && !fencesAll(this.cfg)) this.strayServerWatch(root);
       return;
     }
     if (process.platform !== 'win32' || !root) {
@@ -11430,25 +11430,28 @@ export class Daemon {
       }
       // w5347: a Low compiler server on an install's own path takes every Medium compile on the machine; end it at once.
       // w5938: off the event loop (compilerServersAsync), and one look at a time.
-      let looking = false;
-      this.timers.push(setInterval(this.timerFn('strayLowServers', () => void (async () => {
-        if (looking) return;
-        looking = true;
-        try {
-          for (const pid of strayLowServers(await compilerServersAsync(), root)) {
-            log(`worker integrity: ending Low compiler server ${pid}, which runs from the install's own path (w5347)`);
-            try {
-              process.kill(pid);
-            } catch {
-              /* gone */
+      // w11567: a light-only project daemon runs no Unity editors and must not poll or end another install's compiler servers.
+      if (!fencesAll(this.cfg)) {
+        let looking = false;
+        this.timers.push(setInterval(this.timerFn('strayLowServers', () => void (async () => {
+          if (looking) return;
+          looking = true;
+          try {
+            for (const pid of strayLowServers(await compilerServersAsync(), root)) {
+              log(`worker integrity: ending Low compiler server ${pid}, which runs from the install's own path (w5347)`);
+              try {
+                process.kill(pid);
+              } catch {
+                /* gone */
+              }
             }
+          } catch {
+            /* the next look */
+          } finally {
+            looking = false;
           }
-        } catch {
-          /* the next look */
-        } finally {
-          looking = false;
-        }
-      })()), 15_000));
+        })()), 15_000));
+      }
     } catch (e) {
       this.lowFail((e as Error).message);
     }
