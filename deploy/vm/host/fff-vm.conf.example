@@ -29,6 +29,12 @@ VM_IMAGE_DIR=/var/lib/libvirt/images/fff-vm
 VM_ADMIN_USER=fffadmin
 VM_ADMIN_KEYS_FILE=/etc/fff-vm/admin_authorized_keys
 VM_TIMEZONE=UTC
+# First-boot cloud-init apt dist-upgrade (and reboot if a new kernel arrived). Shipped default is true so a production
+# VM starts fully patched; CI's fast mode sets false to avoid 20-minute archive.ubuntu.com throttling flakes (w11831).
+VM_FIRST_BOOT_UPGRADE=true
+# Optional Ubuntu apt primary mirror for cloud-init (e.g. http://azure.archive.ubuntu.com/ubuntu/ on Azure-hosted CI
+# runners). Empty leaves Ubuntu's default sources untouched.
+VM_APT_MIRROR=
 
 # ---------------------------------------------------------------- the isolated network
 # The VM's own libvirt network: NAT out to the internet only. No DHCP or DNS from the host (no dnsmasq): the guest

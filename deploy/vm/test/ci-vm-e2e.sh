@@ -75,6 +75,13 @@ runs_commit() { [ "$(sha_of)" = "$1" ]; }
 
 step "host dry run before anything is installed"
 mkdir -p /etc/fff-vm
+# Use the runner host's Ubuntu apt mirror (on GitHub's Azure runners: http://azure.archive.ubuntu.com/ubuntu/) so the
+# guest does not stall behind archive.ubuntu.com throttling (w11831: 229 kB/s took 19m37s and timed out install.sh's
+# 20-minute guest-agent wait). Fall back to azure.archive.ubuntu.com in CI if the host uses archive.ubuntu.com.
+ci_apt_mirror=$(awk '/^URIs:/ && $2 ~ /^https?:\/\// && $2 !~ /security\.ubuntu\.com/ {print $2; exit}' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true)
+case "$ci_apt_mirror" in
+  "" | *://archive.ubuntu.com/*) ci_apt_mirror=http://azure.archive.ubuntu.com/ubuntu/ ;;
+esac
 # The answers install.sh would ask for (answers.sh), stored as a person's first run stores them; no Tailscale or GitHub
 # in CI. The ntfy URL points nowhere, so CI's resets send no real alerts.
 cat >/etc/fff-vm/fff-vm.conf <<EOF
@@ -90,7 +97,8 @@ PW_CHECKS=off
 GUEST_BACKUP_SSH_TARGET=
 # The sizes are the defaults (D12: 2 vCPUs, 4 GiB), so CI boots the size the FFBox host runs; only the disk is small.
 VM_DISK_GB=16
-$(if [ "$TIMING" = fast ]; then printf 'WATCH_INTERVAL_SEC=10\nWATCH_FAILS_BEFORE_RESET=2\nWATCH_BOOT_GRACE_SEC=90\n'; fi)
+VM_APT_MIRROR=$ci_apt_mirror
+$(if [ "$TIMING" = fast ]; then printf 'VM_FIRST_BOOT_UPGRADE=false\nWATCH_INTERVAL_SEC=10\nWATCH_FAILS_BEFORE_RESET=2\nWATCH_BOOT_GRACE_SEC=90\n'; fi)
 NIGHTLY_MODE=always
 # The nightly timer half a day from now: the steps run fff-vm nightly --now themselves, and the default 12:00 UTC fired a real
 # nightly in the hang-detection step of a run that crossed noon, a reboot the watch did not make (w5538, run 45605794807).
@@ -160,6 +168,8 @@ wait_for 900 "ssh as the admin user" g true
 # 0 done, 2 done with recoverable warnings, 1 failed.
 wait_for 900 "cloud-init done" g 'cloud-init status --wait >/dev/null; test $? -ne 1'
 g cloud-init status --long || true
+g 'cat /etc/apt/sources.list.d/ubuntu.sources' | matches -F "$ci_apt_mirror" || fail "cloud-init did not configure VM_APT_MIRROR ($ci_apt_mirror)"
+echo "ok: cloud-init configured apt mirror ($ci_apt_mirror)"
 # The reboot cloud-init asks for after its first upgrade is not a hang: the watch's boot grace starts again on it
 # (w5608: it reset the guest 11 s into that reboot, CI run 45567844311).
 first_boot_watch=$(journalctl -u fff-vm-watch --no-pager)
