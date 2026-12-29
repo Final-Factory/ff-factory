@@ -6312,7 +6312,8 @@ function limitsNow(): PoolLimits {
 }
 /** The pool's limits with each token's weekly cap in effect: in a project, the lower of its own and the main portal's (w11814). */
 function cappedLimits(): PoolLimits {
-  return withMainCaps(poolLimits(cfg), mainCapsByName(cellAccountBroker?.state(), vault.list()));
+  const own = poolLimits(cfg);
+  return cellAccountBroker ? withMainCaps(own, mainCapsByName(cellAccountBroker.state(), vault.list())) : own;
 }
 /** w10805: authoritative agyCap hold check — uses hub-pushed cap state on a cell while lease is active, else local agyCap. */
 const effectiveAgyHeld = (name: string): { why: string; until?: string } | undefined => {

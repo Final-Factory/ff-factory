@@ -2563,10 +2563,12 @@ lothsahn, 2026-12-29: "Set my Claude account to max out at 95%". A Claude accoun
 - **With the project's own.** A project's own `weeklyCapPercent` still works there. The lower of the two holds. A limit on what
   one project may use (section 18) is a different thing and holds beside it: whichever is reached first.
 - **When the main portal says nothing.** An empty map means no caps. With no `weeklyCaps` in a push (a main portal on an older
-  release), with an unreadable one (one line in the project's log), with no push at all, and after a restart, the project keeps the
+  release), with an unreadable one (the project's log says so), with no push at all, and after a restart, the project keeps the
   caps it last had (`data/hub-account-state.json`), with no time limit: a cap is its owner's wish, and only they end it.
 - **A project on an older release** takes the push and leaves the caps out, so there the account stops at the general limit (99%)
-  until that project is updated.
+  until that project is updated, and up to 2 minutes after.
+- **What it does not reach.** A dispatcher pinned to the account (`claudeAccounts.dispatcher`), as on the main portal; and an entry
+  a project added for the same account by itself with another token, which is not the lent one: cap that one in the project.
 - **Where it shows.** system_status in the project: `Claude weekly cap: vault-lothsahn-1 95%, set on the main portal` in part
   accounts, and `(cap 95%, set on the main portal)` in the token's own line; with a lower one there, `(cap 90%, set in this
   project; the main portal's is 95%)`. `vault list` on the project's host shows the same.

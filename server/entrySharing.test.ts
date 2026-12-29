@@ -193,6 +193,8 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   const capped = () => (JSON.parse(known()) as { weeklyCaps?: Record<string, number> }).weeklyCaps;
   const benId = entriesOf(hubBase).find((e) => e.name === 'vault-ben-1')!.id;
   assert.deepEqual(capped(), { [benId]: 95 });
+  const inGizmo = await (await fetch(`${hub}/p/gizmo/api/vault`, { headers: { cookie: ben, origin: hub } })).text();
+  assert.match(inGizmo, /\(cap 95%, set on the main portal\)/, 'the running project judges the account by it');
   fs.writeFileSync(path.join(hubBase, 'vault.key'), newKeyText(), { mode: 0o600 });
   const told = async () => {
     assert.equal((await send(loth, 'PUT', '/api/vault/lending', { project: 'gizmo', on: true })).status, 200); // pushes at once
