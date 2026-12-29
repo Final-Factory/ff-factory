@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
+import type { AgyAccountHealth, AgySignInView, GeminiAccountHealth, GithubAppHealth, GithubTokenHealth, ProjectLimitAccount, ProjectLimitRow, VaultEntryMeta, VaultKind, VaultLending, VaultRole, VaultShare, VaultView, VaultClaudeState } from '../../../shared/types';
 import { vaultScopeOf, type VaultScope } from '../../../shared/vaultScope';
 import { ApiError, vaultApi } from '../api';
 import { toast, toastError } from '../store';
@@ -82,6 +82,7 @@ function VaultBody() {
       )}
       <AddEntry view={view} onChange={act} />
       <ClaudeLendingPanel />
+      <ProjectLimitsPanel />
       <AgySignInPanel view={view} setView={setView} />
       <p className="small dim">
         Every Claude process runs on a token from the vault: the portal's orchestrators, the dispatcher and the orchestration worker, and every computer's runs{view.machines.length ? ` (${view.machines.map((m) => m.id).join(', ')})` : ''}.{' '}
@@ -367,6 +368,87 @@ function ClaudeLendingPanel() {
         ))}
       </ul>
     </div>
+  );
+}
+
+/**
+ * w11810 (docs/vault.md §18): on the main portal, what each project may use of each of the signed-in person's own accounts, what
+ * it used of the account's week, and whether it is held. Shows nothing on a project's own page, or with no account of theirs.
+ */
+function ProjectLimitsPanel() {
+  const api = useVaultApi();
+  const [list, setList] = useState<ProjectLimitAccount[] | undefined>(undefined);
+  useEffect(() => {
+    api
+      .projectLimits()
+      .then((r) => setList(r.accounts))
+      .catch(() => setList([]));
+  }, [api]);
+  if (!list?.length) return null;
+  const set = async (account: string, p: ProjectLimitRow, percent: number | null) => {
+    try {
+      setList((await api.setProjectLimit(account, p.project, percent)).accounts);
+      toast(percent === null ? `${p.name}: no limit on ${account}` : `${p.name} may use ${percent}% of ${account}'s week`);
+    } catch (e) {
+      toastError(e);
+    }
+  };
+  return (
+    <div className="vault-add" data-testid="vault-limits">
+      <span className="small">What each project may use of your accounts</span>
+      <p className="small dim">
+        A limit is a share of the account's whole week. A project that reaches it moves to the next account its people's pool setting allows, or waits if there is none, until the account's weekly reset. Other projects go on. Empty means no limit.
+      </p>
+      {list.map((a) => (
+        <div key={a.name} data-testid={`vault-limits-${a.name}`}>
+          <p className="small">
+            <strong>{a.name}</strong>{' '}
+            <span className="dim">
+              {a.weekly === undefined ? 'how full its week is has not been read' : `${a.weekly}% of its week used by everyone`}
+              {a.resetsAt ? `, resets ${new Date(a.resetsAt).toLocaleString()}` : ''}
+            </span>
+          </p>
+          <ul className="vault-list">
+            {a.projects.map((p) => (
+              <ProjectLimitItem key={`${p.project}:${p.percent ?? ''}`} account={a.name} row={p} onSet={(n) => void set(a.name, p, n)} />
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ProjectLimitItem({ account, row: p, onSet }: { account: string; row: ProjectLimitRow; onSet: (percent: number | null) => void }) {
+  const [text, setText] = useState(p.percent === undefined ? '' : String(p.percent));
+  const n = Number(text);
+  const ok = text.trim() !== '' && Number.isInteger(n) && n >= 1 && n <= 100;
+  return (
+    <li className="vault-row" data-testid={`vault-limit-${account}-${p.project}`}>
+      <form
+        className="vault-limit"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          if (ok) onSet(n);
+        }}
+      >
+        <span className="small">{p.name}</span>
+        <span className="small dim">{p.used === undefined ? 'use not known' : `used ${p.used}%`}</span>
+        <label className="small">
+          Limit <input type="number" min={1} max={100} step={1} value={text} placeholder="none" aria-label={`Limit for ${p.name} on ${account}, percent of the week`} onChange={(ev) => setText(ev.target.value)} /> %
+        </label>
+        <button className="btn btn-ghost btn-sm" type="submit" disabled={!ok || n === p.percent}>
+          Set
+        </button>
+        {p.percent !== undefined && (
+          <button className="btn btn-ghost btn-sm" type="button" onClick={() => onSet(null)}>
+            Clear
+          </button>
+        )}
+      </form>
+      {p.held && <p className="small vault-limit-held">{p.line}</p>}
+      {p.note && <p className="small dim">{p.note}</p>}
+    </li>
   );
 }
 

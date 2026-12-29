@@ -5234,6 +5234,42 @@ export interface VaultLending {
   entries: string[];
 }
 
+/** w11810: the main portal's decision for one project on one account that has a limit for it (server/projectLimits.ts). */
+export interface ProjectLimitState {
+  /** The most of the account's week the project may use. */
+  percent: number;
+  /** What it used, percent of the account's week; absent when it cannot be told (then held). */
+  used?: number;
+  held: boolean;
+  /** When a hold for having reached the limit ends (the weekly reset), ISO. */
+  until?: string;
+  resetsAt?: string;
+  why?: string;
+  /** One plain sentence: the project, the account, the limit, the use and the reset. */
+  line: string;
+}
+
+/** w11810: one project's use of an account, for the account's owner on the Settings page. */
+export interface ProjectLimitRow {
+  /** A project id, or "@main" for the main portal's own work. */
+  project: string;
+  name: string;
+  percent?: number;
+  used?: number;
+  held: boolean;
+  line?: string;
+  note?: string;
+}
+export interface ProjectLimitAccount {
+  name: string;
+  kind: 'claude' | 'antigravity';
+  /** The account's own weekly meter, percent. */
+  weekly?: number;
+  readAt?: string;
+  resetsAt?: string;
+  projects: ProjectLimitRow[];
+}
+
 export interface VaultStatus {
   /** loaded: values can be handed out. missing: no key configured. unreadable: the key file cannot be read. wrong: it did not seal these entries. */
   key: 'loaded' | 'missing' | 'unreadable' | 'wrong';

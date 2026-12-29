@@ -220,6 +220,8 @@ export interface CellProxyDeps {
   userPrefs?: (cell: CellTarget, people: string[]) => HubUserPrefsPayload | undefined;
   /** w10805: handle account events (markOut, markRefused, rateLimit) and live occupancy polled from a cell. */
   onAccountEvents?: (cellId: string, answer: CellAccountEventsAnswer) => void;
+  /** w11810: what a cell used of each account, asked for once a minute; undefined: it answered without it (an older release). */
+  onUseReport?: (cellId: string, report: CellAccountEventsAnswer['usage']) => void;
   /** w11736: settle an Account pool change asked for in a project (Agents.takePoolAsk). */
   settlePool?: (cellId: string, ask: PoolAsk) => PoolAnswer;
 }
@@ -235,6 +237,9 @@ interface Piped {
 
 /** How often the hub sends each cell its people and settings again even when nothing changed (a restarted cell). */
 const RESEND_MS = 10 * 60_000;
+/** w11810: how often a cell is asked what it used of each account, and the largest answer (8 days by hour and account). */
+const USE_REPORT_EVERY_MS = 60_000;
+const USE_REPORT_MAX = 2 * 1024 * 1024;
 /** w11590: until a project has said that it took its request numbers: the release before took the settings without them. */
 const NUMBERS_RESEND_MS = 5_000;
 /** Bounded backoff for transient `{ probe: true }` failures (status 0 / 5xx): 15 s -> 30 s -> 60 s (w10803). */
@@ -1056,6 +1061,8 @@ export class CellProxy {
   private readonly masterOutboxAt = new Map<string, { boot: string; seq: number }>();
   /** w10805: per cell, where the hub stands in its account-events outbox. */
   private readonly accountEventsAt = new Map<string, { boot: string; seq: number }>();
+  /** w11810: when each cell last answered with what it used of each account. */
+  private readonly useAskedAt = new Map<string, number>();
   /** w10694: settable handler for polled master-outbox messages (wired once MasterInbox exists). */
   onMasterMessage?: (id: string, name: string, msg: OutboxMasterMessage) => Promise<void> | void;
   /** w11643: each cell's mark of what waits there, as of its last counts. */
@@ -1164,13 +1171,24 @@ export class CellProxy {
     if (!this.d.onAccountEvents) return Promise.resolve();
     return this.poll('accounts', undefined, async (cell) => {
       const at = this.accountEventsAt.get(cell.id);
-      const r = await this.call(cell, 'POST', '/internal/account-events', at ? { boot: at.boot, after: at.seq } : {}, true);
-      if (r.status === 404) return undefined;
+      const askUse = !!this.d.onUseReport && Date.now() - (this.useAskedAt.get(cell.id) ?? 0) >= USE_REPORT_EVERY_MS;
+      const r = await this.call(cell, 'POST', '/internal/account-events', { ...(at ? { boot: at.boot, after: at.seq } : {}), ...(askUse ? { usage: true } : {}) }, true, askUse ? { maxBytes: USE_REPORT_MAX } : {});
+      if (r.status === 404) {
+        if (askUse) {
+          this.useAskedAt.set(cell.id, Date.now());
+          this.d.onUseReport?.(cell.id, undefined);
+        }
+        return undefined;
+      }
       if (r.status !== 200) return `POST /internal/account-events failed (${r.status || 'unreachable'})`;
       const a = checkCellAccountEventsAnswer(parsed(r.body));
       if (typeof a === 'string') return `POST /internal/account-events: a bad answer: ${a}`;
       this.accountEventsAt.set(cell.id, { boot: a.boot, seq: a.seq });
       this.d.onAccountEvents?.(cell.id, a);
+      if (askUse) {
+        this.useAskedAt.set(cell.id, Date.now());
+        this.d.onUseReport?.(cell.id, a.usage);
+      }
       return a.poolAsks?.length ? this.settlePools(cell, a.poolAsks) : undefined;
     });
   }

@@ -4238,7 +4238,7 @@ have the tool.
 - **No method:** it answers the list of what it runs and what stays the person's click, each with why.
 - **GET:** any route the page reads, with no words (`/api/admin/people`, `/api/devices`, `/api/vault`, `/api/standing`).
 - **A change** (adding a login, a set-password link, project grants, renaming or archiving a project, assigning a
-  machine, lending vault entries, approving a delegation, a timer, a permission answer): a turn of the person's own,
+  machine, lending vault entries, limiting what one project may use of an account (w11810, vault.md section 18), approving a delegation, a timer, a permission answer): a turn of the person's own,
   or their words for it verbatim in `words` after a relayed message joined, the same gate as `set_app_config`.
 - **A delete, remove, revoke, unassign or interrupt** (unassigning a machine, removing a vault entry, revoking a
   machine's credential, deciding a device, stopping or deleting a session, deleting a standing agent, removing a

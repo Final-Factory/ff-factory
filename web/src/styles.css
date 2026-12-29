@@ -7735,6 +7735,11 @@ a.wc-pr:hover {
   .vault-scope-global { background: rgba(217, 119, 6, 0.10); border-color: rgba(217, 119, 6, 0.35); color: #b45309; }
 }
 .vault-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+/* w11810: what one project may use of one account: its name, its use, the limit's field and buttons on one line. */
+.vault-limit { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
+.vault-limit input { width: 5.5em; }
+.vault-limit > .small:first-child { flex: 1 1 8em; }
+.vault-limit-held { margin: 0; color: var(--amber); }
 /* w8986: Remove cannot be undone: red, and set apart at the row's end from the routine actions. */
 .vault-actions .vault-remove { margin-left: auto; }
 /* w8986: the sheet's row of sections stays at its top while it scrolls, set off from the sections' own buttons. */

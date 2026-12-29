@@ -605,6 +605,7 @@ run different releases for a while (§4.7).
 | `PUT /internal/people` | the people with a grant here, with their roles |
 | `PUT /internal/project` | the settings the hub owns: GitHub identity, `basePath`, `publicUrl`, `cellMode`, and `machines`, where each computer stands with the project (`connected`, `queued` or `leaving`; w11545) |
 | `PUT /internal/claude` | the Claude entries its owners lend it from the hub's vault, by their choice (w8926, [vault.md §17](vault.md#17-claude-sign-ins-lent-from-the-main-portal-to-project-cells-w8926)) |
+| `PUT /internal/account-state`, `limit` on an account | what this project may use of it and whether it is held (w11810, [vault.md §18](vault.md#18-what-one-project-may-use-of-an-account-w11810)); `POST /internal/account-events` with `usage: true` asks what it used |
 | `PUT /internal/census` | the machine census (§6), every 15 s |
 | `POST /internal/machine-credential` | issue or revoke a credential for a machine |
 | `POST /internal/notices` `{boot?, after?}` | the cell's notices since the hub last asked, for the hub to send (§4.9); polled every 5 s, not a stream |

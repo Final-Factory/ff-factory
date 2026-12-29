@@ -8,12 +8,13 @@
 // - Hub -> Cell: PUT /internal/account-state (read-only usage, marks, refusals, agy health/cap, other-cell live counts, lease TTL; ZERO secrets)
 // - Hub -> Cell: PUT /internal/user-prefs    (per-user modelLists + pool preferences; ZERO secrets)
 // - Hub <- Cell: POST /internal/account-events (polled every 5s: cell-observed markOut/markRefused/rateLimit + live occupancy,
-//   and the Account pool changes made there, w11736: server/poolAsks.ts)
+//   and the Account pool changes made there, w11736: server/poolAsks.ts; once a minute what it used of each account, w11810)
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage, PrefChange, PrefKind } from '../shared/types.ts';
+import type { AgyQuotaGroup, AppSettings, ModelTiers, PlanUsage, PrefChange, PrefKind, ProjectLimitState } from '../shared/types.ts';
 import { PORTAL_POOL, keptPools, poolValueOf, type KeptPool } from '../shared/poolChoices.ts';
 import { checkPoolAnswers, checkPoolAsks, type PoolAnswer, type PoolAsk } from './poolAsks.ts';
+import { checkLimitState, checkUseReport, limitHolds, type ProjectUseReport } from './projectLimits.ts';
 import { withPrefChange } from './prefSource.ts';
 import { checkObject, readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
@@ -51,6 +52,8 @@ export interface HubClaudeAccountState {
   refused?: TokenRefusal | null;
   /** Live sessions on this token across the hub and OTHER cells (excluding the receiving cell). */
   otherLive?: number;
+  /** w11810: the receiving project's own limit on this token, when it has one. */
+  limit?: ProjectLimitState;
 }
 
 export interface HubAgyCapState {
@@ -77,6 +80,8 @@ export interface HubAgyAccountState {
   cap?: HubAgyCapState;
   /** Live sessions on this sign-in across the hub and OTHER cells (excluding the receiving cell). */
   otherLive?: number;
+  /** w11810: the receiving project's own limit on this sign-in, when it has one. */
+  limit?: ProjectLimitState;
 }
 
 export interface HubAccountStatePayload {
@@ -127,6 +132,8 @@ export interface CellAccountEventsAnswer {
   liveAgy: Record<string, number>;
   /** w11736: changes of the Account pool setting made in this project, for the main portal to settle. */
   poolAsks?: PoolAsk[];
+  /** w11810: what this project used of each account, when the poll asked for it. */
+  usage?: ProjectUseReport;
 }
 
 export interface HubUserPrefsPayload {
@@ -193,6 +200,8 @@ export function checkHubAccountState(v: unknown): HubAccountStatePayload | strin
       refused = checked;
     }
     if (raw.usage !== undefined && !isObj(raw.usage)) return `malformed usage for ${raw.key}`;
+    const limit = checkLimitState(raw.limit);
+    if (raw.limit !== undefined && !limit) return `malformed limit for ${raw.key}`;
     claude.push({
       key: raw.key,
       ...(raw.label !== undefined ? { label: raw.label } : {}),
@@ -201,6 +210,7 @@ export function checkHubAccountState(v: unknown): HubAccountStatePayload | strin
       ...(out !== undefined ? { out } : {}),
       ...(refused !== undefined ? { refused } : {}),
       ...(raw.otherLive !== undefined ? { otherLive: raw.otherLive as number } : {}),
+      ...(limit ? { limit } : {}),
     });
   }
 
@@ -210,6 +220,8 @@ export function checkHubAccountState(v: unknown): HubAccountStatePayload | strin
     if (typeof raw.fingerprint !== 'string' || !/^[0-9a-f]{8,64}$/.test(raw.fingerprint)) return `malformed agy fingerprint for ${raw.name}`;
     if (!isFiniteNum(raw.checkedAt) || typeof raw.ok !== 'boolean') return `malformed agy health for ${raw.name}`;
     if (raw.otherLive !== undefined && (!Number.isInteger(raw.otherLive) || (raw.otherLive as number) < 0 || (raw.otherLive as number) > 10_000)) return `malformed agy otherLive for ${raw.name}`;
+    const limit = checkLimitState(raw.limit);
+    if (raw.limit !== undefined && !limit) return `malformed limit for ${raw.name}`;
     let cap: HubAgyCapState | undefined;
     if (raw.cap !== undefined) {
       if (!isObj(raw.cap) || typeof raw.cap.held !== 'boolean' || typeof raw.cap.capped !== 'boolean' || !isFiniteNum(raw.cap.capPercent) || typeof raw.cap.line !== 'string') {
@@ -237,6 +249,7 @@ export function checkHubAccountState(v: unknown): HubAccountStatePayload | strin
       ...(Array.isArray(raw.usage) ? { usage: raw.usage.filter((s): s is string => typeof s === 'string').slice(0, 20) } : {}),
       ...(cap ? { cap } : {}),
       ...(raw.otherLive !== undefined ? { otherLive: raw.otherLive as number } : {}),
+      ...(limit ? { limit } : {}),
     });
   }
 
@@ -297,7 +310,8 @@ export function checkCellAccountEventsAnswer(v: unknown): CellAccountEventsAnswe
   if (!liveAgy) return 'malformed liveAgy';
 
   const poolAsks = checkPoolAsks(v.poolAsks);
-  return { boot: v.boot, seq: v.seq as number, events, liveClaude, liveAgy, ...(poolAsks.length ? { poolAsks } : {}) };
+  const usage = checkUseReport(v.usage);
+  return { boot: v.boot, seq: v.seq as number, events, liveClaude, liveAgy, ...(poolAsks.length ? { poolAsks } : {}), ...(usage ? { usage } : {}) };
 }
 
 /** Validate PUT /internal/user-prefs body on a cell. */
@@ -493,6 +507,25 @@ export class CellAccountBroker {
   agyCapOf(name: string, now: number = this.now()): HubAgyCapState | undefined {
     if (!this.isLeaseActive(now)) return undefined;
     return this.agyByName.get(name)?.cap;
+  }
+
+  /**
+   * w11810: the hold of this project's own limit on an account (`token:<fingerprint>`, or an Antigravity sign-in's name). It
+   * stands to its reset time even while the main portal is away; one without a reset time only while the lease is active.
+   */
+  limitHeld(account: string, now: number = this.now()): { why: string; until?: string } | undefined {
+    const s = (account.startsWith('token:') ? this.claudeByKey.get(account) : this.agyByName.get(account))?.limit;
+    return limitHolds(s, now, this.isLeaseActive(now));
+  }
+
+  /** w11810: whether the main portal sent this project any limit. */
+  hasLimits(): boolean {
+    return [...(this.current?.claude ?? []), ...(this.current?.agy ?? [])].some((a) => !!a.limit);
+  }
+
+  /** w11810: one line per limit this project has, for system_status. */
+  limitLines(): string[] {
+    return [...(this.current?.claude ?? []), ...(this.current?.agy ?? [])].flatMap((a) => (a.limit ? [`Project limit (set on the main portal): ${a.limit.line}`] : []));
   }
 }
 

@@ -249,7 +249,11 @@ test('end-to-end hub <-> two cells: unified refusal/clear state, zero cell polli
         cAgy.applyHubState(p.agy, hubAgy);
         return { status: 200, body: { ok: true } };
       },
-      accountEvents: (body) => events.answer(body, liveClaude, {}),
+      accountEvents: (body) => ({
+        ...events.answer(body, liveClaude, {}),
+        // w11810: cell-b is on an older release, which answers without what it used.
+        ...((body as { usage?: unknown }).usage && id === 'cell-a' ? { usage: { at: 2, since: 1, use: { 'id:x': [[0, 5]] } } } : {}),
+      }),
       userPrefs: (body) => {
         const p = checkUserPrefsBody(body);
         if (typeof p === 'string') return { status: 400, body: { error: p } };
@@ -281,6 +285,7 @@ test('end-to-end hub <-> two cells: unified refusal/clear state, zero cell polli
   const occupancy = new HubOccupancyTracker();
   const lending = new ClaudeLending(hubDir);
   const logs: string[] = [];
+  const useReports: [string, unknown][] = [];
   let userModelList = { primary: ['sonnet'], fallback: ['gemini-4-neon'] };
 
   const fakeAuth = {
@@ -334,6 +339,7 @@ test('end-to-end hub <-> two cells: unified refusal/clear state, zero cell polli
       pool: people.includes('alice') ? { alice: 'own-first' } : {},
       modelLists: people.includes('alice') ? { alice: { worker: userModelList } } : {},
     }),
+    onUseReport: (cellId, report) => useReports.push([cellId, report?.use]),
     onAccountEvents: (cellId, answer) => {
       occupancy.update(cellId, answer.liveClaude, answer.liveAgy);
       for (const ev of answer.events) {
@@ -381,6 +387,9 @@ test('end-to-end hub <-> two cells: unified refusal/clear state, zero cell polli
   assert.equal(cellA.cUsage.refusedOf(poolKey), undefined, 'refusal cleared on Cell A');
   assert.equal(cellB.cUsage.refusedOf(poolKey), undefined, 'refusal cleared on Cell B');
   assert.deepEqual(cellB.getPrefs()?.modelLists.alice?.worker, userModelList, 'updated model list synced to Cell B');
+
+  // w11810: each cell was asked once for what it used, not at every poll; an older one is known by its silence.
+  assert.deepEqual([...useReports].sort(), [['cell-a', { 'id:x': [[0, 5]] }], ['cell-b', undefined]]);
 
   // 5. Security: ZERO raw secrets in persisted hub-account-state.json or CellProxy logs
   const stateFileText = fs.readFileSync(path.join(cellA.cDir, ACCOUNT_STATE_FILE), 'utf8');

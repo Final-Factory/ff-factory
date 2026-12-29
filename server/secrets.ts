@@ -306,7 +306,16 @@ export function hostAccount(cfg: Pick<Config, 'claudeAccounts'>, role: HostRole)
 export const dispatcherPoolPerson = (cfg: Pick<Config, 'claudeAccounts'>): string | undefined => dispatcherPoolOf(hostAccount(cfg, 'dispatcher'));
 
 /** The vault entry the dispatcher is pinned to (claudeAccounts.dispatcher "vault:<name>", w996), or undefined. */
-export const pinnedDispatcherEntry = (cfg: Pick<Config, 'claudeAccounts'>): string | undefined => pinnedVaultEntry(hostAccount(cfg, 'dispatcher'));
+export const configuredDispatcherPin = (cfg: Pick<Config, 'claudeAccounts'>): string | undefined => pinnedVaultEntry(hostAccount(cfg, 'dispatcher'));
+
+/**
+ * The pin in effect. w11810: while this project's own limit holds it off the pinned token, the dispatcher runs as if it were not
+ * pinned (on the system payer's pool), and it goes back to its token when the limit clears.
+ */
+export const pinnedDispatcherEntry = (cfg: Pick<Config, 'claudeAccounts'>, ctx: Pick<VaultContext, 'limitHeld'> | undefined = vaultContext()): string | undefined => {
+  const pin = configuredDispatcherPin(cfg);
+  return pin !== undefined && ctx?.limitHeld?.(pin) ? undefined : pin;
+};
 
 /** Whether the dispatcher has an account of its own (pinned to a token, w996, or to one person's pool, w5891): else it runs on the system payer's pool. */
 export const dispatcherOwnAccount = (cfg: Pick<Config, 'claudeAccounts'>) => pinnedDispatcherEntry(cfg) !== undefined || dispatcherPoolPerson(cfg) !== undefined;
@@ -772,7 +781,9 @@ export function accountSetupLines(cfg: Pick<Config, 'claudeAccounts'>, payer: st
     pool !== undefined
       ? `any token of ${pool}'s own pool with room (claudeAccounts.dispatcher "pool:${pool}", w5891; it moves within that pool when its token runs out, never to another pool, and its dispatcher reserve is kept on the token it is on)`
       : pinned === undefined
-      ? `the system payer's pool (${payer ?? 'nobody'}; claudeAccounts.dispatcher pins none)`
+      ? configuredDispatcherPin(cfg) !== undefined
+        ? `the system payer's pool (${payer ?? 'nobody'}) for now: claudeAccounts.dispatcher pins vault token ${configuredDispatcherPin(cfg)}, which this project reached its own limit on, and it goes back there when the limit clears (w11810)`
+        : `the system payer's pool (${payer ?? 'nobody'}; claudeAccounts.dispatcher pins none)`
       : got
         ? `vault token ${got.entry.name} …${got.entry.last4} (pinned; its dispatcher reserve is kept there)`
         : `vault token ${pinned} (pinned, but the vault has no usable Claude entry of that name: the dispatcher does not start until it is fixed)`;

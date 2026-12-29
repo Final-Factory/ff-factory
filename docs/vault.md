@@ -789,6 +789,8 @@ weeks of the measured days, at 0.7 / 0.85 / 1.0 of the measured demand; a 5-hour
 
 The meters are the ones `UsageTracker` polls (section 4a).
 
+**A limit for one project** on an account, while the others go on using it, is set by the account's owner: section 18 (w11810).
+
 **The limits** (one system-wide set, config `vault.pool.*`, percent 0 to 100 unless the table says otherwise, defaults below; **anyone** may change them
 with `set_app_config`, not only an owner; the one-at-a-time limit may not be above the retire limit; each change is
 logged in the portal journal with who made it; they apply at the next process start, no restart):
@@ -2549,3 +2551,54 @@ lent, as it held the pasted copies before: switching the project off, or rotatin
 - **No re-sealing (`--copy-vault-key`):** Vault AES-256-GCM AAD binds only to `ffvault1|id|kind` (`server/vault.ts`), not to file path or portal. `fff-cell create final-factory --copy-vault-key` copies `/etc/fff/vault.key` to `/etc/fff/cells/final-factory/vault.key` (`0600 root:root`), so `server/h4FinalFactoryCell.ts` splits `vault.json` entries byte-for-byte without unsealing any secret.
 - **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries; lending is on by default (w10805), so the hub's first push takes over a copy with the same fingerprint.
 - **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending shares it to cells with `fromHub`).
+
+## 18. What one project may use of an account (w11810)
+
+lothsahn, 2026-12-28 (w11810): "Let's have a configurable limit per sub per project so that we can limit one project while
+letting others continue." Before it, an owner had a weekly cap for the whole account (section 4 `weeklyCapPercent`; Gemini's
+cap, [agy-runtime.md](agy-runtime.md)) and the lending switch of section 17, which stays off after the reset until someone
+remembers it.
+
+**The limit** is a percent of one account's whole week that one project may use itself. The account's owner sets it on the main
+portal's Settings page, "What each project may use of your accounts", for each project on each of their Claude and Google
+accounts; their orchestrator does with
+`portal_action {method: "PUT", path: "/api/vault/project-limits", body: {account: "vault-ben-3", project: "wingman", percent: 40}}`
+(`percent: null` clears it; `GET` lists limits and use). `"@main"` is the main portal's own work. Nobody else may change it, an
+admin included. There is no limit until one is set, and then nothing differs from before.
+
+**At its limit** a project is held off that account until the account's weekly reset, wherever a run gets an account there:
+new and resumed workers, orchestrators, the dispatcher, standing agents and the ops worker. A running turn ends as it does at
+an account's own cap, and the next one moves. Each run takes the next account its person's Account pool setting allows, by the
+same rules as always; the limit never widens that setting. With no other account it waits, its request reads Blocked with the
+account, the limit and the reset time, and it goes on by itself. Other projects are not touched. A dispatcher pinned with
+`claudeAccounts.dispatcher: "vault:<name>"` runs on the system payer's pool while its project is held there, then goes back.
+The account's cap, its used-up and refused marks and the lending switch work as before: whichever holds first, holds.
+
+**How use is counted** (`server/projectLimits.ts`). Only the provider's meter says how full an account is, and it does not say by
+whom. Every portal's turn log (docs/spend.md) says what its own turns cost: dollars on Claude, weighted tokens on Gemini. So:
+
+- A project's use is its share of all projects' cost on that account since the week began, times the meter's percent.
+- It is never more than its own cost at the account's measured cost per percent, less a 10% margin. Without this the owner's own
+  use outside FF Factory would be put on the projects. The cost per percent is measured over the last 8 days, over at least 20
+  points of the meter, and only while every project on the account reports; the last good value is kept.
+- The week begins at the reset time, or when the meter falls by 10 points or more (3 with a new reset time): providers have reset
+  accounts in mid-week, once with the same reset time as before.
+- With no reading for an hour, the cost alone decides. With no measured cost either, a project that used anything is held, and
+  the line says why, until the account is read again (an hour's grace after a reset).
+
+Measured before it was built (27 and 28 Dec 2026, against 21 to 26 Dec): $42.6 and about $40.7 per percent of a Claude week, 7.5
+and at most 7.2 million weighted tokens per percent of a Google one, so about 5%. What it cannot see: a turn counts when it
+ends, so a long one shows late; and the owner's own use is told apart only as far as the measured cost goes.
+
+**Between portals.** The main portal keeps the limits (`data/project-limits.json`, by entry id) and the count
+(`data/project-limits-use.json`), and decides every 30 s and at every change. It asks each project portal once a minute what it
+used (`POST /internal/account-events` with `usage: true`), and sends the decision with the account's state
+(`PUT /internal/account-state`, `limit`). The project portal obeys it wherever it picks, and a hold with a reset time holds to
+that time even while the main portal is away. A project portal on an older release cannot report: it is charged the use nobody
+else explains, and its account is sent as used up (Claude) or held by its cap (Google), which every release since w10805 obeys.
+
+**Where it shows.** The Settings page: per account its meter and reset, per project its use, limit and hold. system_status, part
+accounts: one line per limit, on the main portal and in the project. The portal's log: a line when a project is held or let go.
+
+**After the first limit is set,** compare a day later each project's counted use with the account's meter, by account and project:
+the projects' uses should add up to the meter, less what the owner used themselves.

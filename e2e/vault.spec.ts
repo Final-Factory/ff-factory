@@ -89,6 +89,33 @@ test('vault (w785): a Claude token takes the account email at add time; it can b
   await expect(row).toHaveCount(0);
 });
 
+test("vault (w11810): an account's owner limits what a project may use of it, and clears the limit", async ({ authed: page }, info) => {
+  const name = `vault-e2e-${uniq('p').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
+  const me = (await (await page.request.get('/api/me')).json()) as { username: string; userId?: string };
+  const owner = me.userId ?? me.username;
+  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner } });
+  expect(add.ok(), await add.text()).toBeTruthy();
+  try {
+    let vault = (await openPortalSettings(page)).getByTestId('vault');
+    const row = () => vault.getByTestId(`vault-limit-${name}-@main`);
+    await expect(row()).toContainText('used 0%');
+    await row().getByRole('spinbutton').fill('40');
+    await row().getByRole('button', { name: 'Set' }).click();
+    await expect(row().getByRole('button', { name: 'Clear' })).toBeVisible();
+    await vault.getByTestId('vault-limits').scrollIntoViewIfNeeded();
+    await info.attach('limits', { body: await vault.getByTestId('vault-limits').screenshot(), contentType: 'image/png' });
+    await page.reload();
+    vault = (await openPortalSettings(page)).getByTestId('vault');
+    await expect(row().getByRole('spinbutton')).toHaveValue('40');
+    await row().getByRole('button', { name: 'Clear' }).click();
+    await expect(row().getByRole('button', { name: 'Clear' })).toHaveCount(0);
+    await expect(row().getByRole('spinbutton')).toHaveValue('');
+    expect((await page.request.put('/api/vault/project-limits', { data: { account: name, project: '@main', percent: 0 } })).status()).toBe(400);
+  } finally {
+    await page.request.delete(`/api/vault/${name}`);
+  }
+});
+
 test('vault (w1519): a GitHub App goes in from the page, its .pem chosen as a file; the key never comes back, and its allowlist changes without it', async ({ authed: page }) => {
   const name = `app-e2e-${uniq('a').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs1', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } }).privateKey;
