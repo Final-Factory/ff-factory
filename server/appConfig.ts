@@ -1496,6 +1496,13 @@ export function setMachineAppConfigFields(file: string, cfg: Config, id: string,
   }
 }
 
+/** w11815: the vault entries whose weekly cap setting vault.pool.weeklyCapPercent to `value` would add, change or drop; null drops every one. */
+export function weeklyCapChanges(cfg: Config, value: unknown): string[] {
+  const before: Record<string, unknown> = { ...(cfg.vault?.pool?.weeklyCapPercent ?? {}) };
+  const after = (normalizeSetting('vault.pool.weeklyCapPercent', value, cfg) ?? {}) as Record<string, unknown>;
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((n) => before[n] !== after[n]).sort();
+}
+
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
   // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.

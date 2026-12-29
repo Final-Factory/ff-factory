@@ -3734,6 +3734,11 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return !!h && this.turnOwnWords(h).own;
   }
 
+  /** Who started the dispatcher's current turn by writing to it (dispatcherHeardPerson), or undefined. */
+  dispatcherPerson(): Requester | undefined {
+    return this.dispatcherId && this.dispatcherHeardPerson() ? this.sessions.sessions.get(this.dispatcherId)?.info.lastRequestedBy : undefined;
+  }
+
   // ---------------------------------------------------------------- the ledger
 
   /** w11590: for a caller that looked `id` up and found nothing: which portal has it, when that is known. */
@@ -8581,8 +8586,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         if (!m.own) throw new Error(`words: an owner's orchestrator can ${doing} a CI hold only on ${person.displayName}'s own word${m.hint}`);
       } else {
         const f = input.for?.trim().toLowerCase();
-        const h = this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined;
-        const asking = h && this.dispatcherHeardPerson() ? h.info.lastRequestedBy : undefined;
+        const asking = this.dispatcherPerson();
         person = f && asking && (asking.userId.toLowerCase() === f || asking.displayName.toLowerCase() === f) ? asking : undefined;
         if (!person) throw new Error(`for: the owner whose decision this is: the dispatcher can ${doing} a CI hold only in a turn that owner started by writing to it, with no relayed message joined${f ? `, and this turn is not "${input.for}"'s` : ''}`);
       }
