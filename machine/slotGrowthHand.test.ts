@@ -22,6 +22,7 @@ function computer(o: { mode?: string; hand?: string; runs?: string[]; owner: Rec
   const w = {
     now: 1_000_000,
     free: 5,
+    critical: 10,
     hold: undefined as number | undefined,
     sizes: { [path.join(MAIN, 'slot1')]: 34, [path.join(MAIN, 'slot2')]: 20, [path.join(LIGHT, 'slot1')]: 25 } as Record<string, number>,
     procs: [] as Proc[],
@@ -33,6 +34,7 @@ function computer(o: { mode?: string; hand?: string; runs?: string[]; owner: Rec
   };
   const deps = (who: 'main' | 'full' | 'lens', slots: string) => ({
     free: async () => w.free * GB,
+    criticalBytes: () => w.critical * GB,
     slotsDir: () => slots,
     procs: async () => w.procs,
     workers: async (pids: number[]) => new Set(pids.filter((p) => o.owner[p] === who)),
@@ -54,7 +56,6 @@ function computer(o: { mode?: string; hand?: string; runs?: string[]; owner: Rec
   const main = new SlotGrowthStop({
     ...deps('main', MAIN),
     mode: () => mode,
-    criticalBytes: () => 10 * GB,
     floorBytes: () => 30 * GB,
     capBytes: () => 16 * GB,
     targetBytes: async (t) => (w.walks.push(t), (w.sizes[path.dirname(t)] ?? 0) * GB),
@@ -133,7 +134,12 @@ test('w11819: warn is the default: both daemons say it once, nothing ends, and t
   const c = computer({ owner: { 100: 'full', 200: 'main' } });
   c.w.procs = [...build(MAIN, 'slot1', 100), ...build(MAIN, 'slot2', 200)];
   assert.equal(await c.main.tick(), 'slot2');
-  assert.deepEqual(await c.ask('full'), [100]);
+  c.w.now += 60_000;
+  assert.equal(await c.main.tick(), undefined);
+  c.orders.take('full', c.w.now); // lost on its way
+  c.w.now += 60_000;
+  await c.main.tick();
+  assert.deepEqual(await c.ask('full'), [100], 'given again');
   for (let n = 0; n < 5; n++) (c.w.now += 60_000), await c.main.tick(), await c.ask('full');
   assert.deepEqual(c.w.ended, ['main:200']);
   assert.equal(c.w.log.filter((l) => /^main: .*w11819, warn-only.*would be asked/.test(l)).length, 1);
@@ -144,19 +150,34 @@ test('w11819: a build whose daemon does not run, or does not ask in time, is lef
   const c = computer({ hand: 'on', runs: [], owner: { 100: 'full', 200: 'main' } });
   c.w.procs = [...build(MAIN, 'slot1', 100), ...build(MAIN, 'slot2', 200)];
   assert.equal(await c.main.tick(), 'slot2');
-  assert.match(c.w.log[0]!, /s100.*left running, its daemon does not run/);
+  c.w.now += 60_000;
+  assert.equal(await c.main.tick(), undefined);
+  assert.match(c.w.log.at(-1)!, /s100.*left running, its daemon does not run/);
 
-  const d = computer({ hand: 'on', owner: { 100: 'full', 200: 'main' } });
+  const d = computer({ hand: 'on', owner: { 100: 'full', 200: 'full' } });
   d.w.procs = [...build(MAIN, 'slot1', 100), ...build(MAIN, 'slot2', 200)];
   assert.equal(await d.main.tick(), 'slot1', 'handed over');
   d.w.now += 60_000;
   d.orders.expire(d.w.now);
   assert.match(d.w.log.at(-1)!, /full's daemon did not ask within 45 s.*pid 100.*left running/);
   assert.equal(await d.main.tick(), 'slot2', 'not the same one again first');
+  assert.deepEqual(await d.ask('full'), [200]);
   d.w.now += 60_000;
   assert.equal(await d.main.tick(), 'slot1', 'offered again');
   assert.deepEqual(await d.ask('full'), [100]);
-  assert.deepEqual(d.w.ended, ['main:200', 'full:100']);
+  assert.deepEqual(d.w.ended, ['full:200', 'full:100']);
+});
+
+test('w11819: a hand-over keeps none of the main daemon\'s own builds waiting', async () => {
+  const c = computer({ hand: 'on', owner: { 100: 'full', 200: 'main', 300: 'lens' } });
+  c.w.procs = build(MAIN, 'slot1', 100);
+  assert.equal(await c.main.tick(), 'slot1');
+  c.w.procs = [...c.w.procs, ...build(MAIN, 'slot2', 200), ...build(LIGHT, 'slot1', 300)];
+  c.w.walks = [];
+  c.w.now += 30_000;
+  assert.equal(await c.main.tick(), 'slot2', 'half a minute later');
+  assert.deepEqual(c.w.ended, ['main:200']);
+  assert.ok(!c.w.walks.some((p) => p.startsWith(LIGHT)), 'no other folder is measured first');
 });
 
 test('w11819: a person\'s build is handed to nobody', async () => {
@@ -183,8 +204,11 @@ test('w11819: a project\'s daemon ends nothing on the order\'s word alone', asyn
   assert.deepEqual(await run(order({ builds: [{ pid: 101, born: 1_010_000 }] })), [], 'not a cargo');
   assert.deepEqual(await run(order({ at: 1_000_000 - ORDER_FRESH_MS - 1 })), [], 'old');
   assert.deepEqual(await run(order(), (c) => (c.w.free = 11)), [], 'there is room again');
+  assert.deepEqual(await run(order(), (c) => (c.w.critical = 4)), [], 'over its own critical line');
   assert.deepEqual(await run(order(), (c) => (c.w.hold = 2 * GB)), [], 'a timed run');
   assert.deepEqual(await run(order(), (c) => (c.w.procs = [{ pid: 100, ppid: 1, cmd: 'cargo test' }])), [], 'it runs its tests by now');
+  const later = (c: ReturnType<typeof computer>) => void Object.defineProperty(c.w, 'free', { get: () => ((c.w.procs = [{ pid: 100, ppid: 1, cmd: 'cargo test' }]), 5) });
+  assert.deepEqual(await run(order(), later), [], 'it went on to its tests after the first look');
   assert.deepEqual(await run(order(), (c) => (c.w.procs = build(LIGHT, 'slot1', 100))), [], 'the same slot of another folder');
 });
 

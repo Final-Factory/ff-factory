@@ -42,7 +42,7 @@ export interface GrowthOrder {
 export function growthOrderOf(v: unknown): GrowthOrder | undefined {
   const o = v as Partial<GrowthOrder> | null | undefined;
   const num = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
-  if (!o || typeof o !== 'object' || (o.mode !== 'warn' && o.mode !== 'on') || typeof o.slot !== 'string' || !/^slot\d{1,3}$/.test(o.slot)) return undefined;
+  if (!o || typeof o !== 'object' || (o.mode !== 'warn' && o.mode !== 'on') || typeof o.slot !== 'string' || !/^slot\d{1,6}$/.test(o.slot)) return undefined;
   if (!num(o.targetBytes) || !num(o.capBytes) || !num(o.criticalBytes) || !num(o.at) || !Array.isArray(o.builds) || !o.builds.length || o.builds.length > 100) return undefined;
   if (!o.builds.every((b) => b && Number.isInteger(b.pid) && b.pid > 1 && num(b.born))) return undefined;
   return { mode: o.mode, slot: o.slot, builds: o.builds.map(({ pid, born }) => ({ pid, born })), targetBytes: o.targetBytes, capBytes: o.capBytes, criticalBytes: o.criticalBytes, at: o.at };
@@ -77,7 +77,7 @@ export class GrowthOrders {
   }
 }
 
-export type TakeOrderDeps = Pick<SlotGrowthStopDeps, 'free' | 'slotsDir' | 'procs' | 'workers' | 'born' | 'end' | 'holdFloorBytes' | 'log' | 'record' | 'now'>;
+export type TakeOrderDeps = Pick<SlotGrowthStopDeps, 'free' | 'criticalBytes' | 'slotsDir' | 'procs' | 'workers' | 'born' | 'end' | 'holdFloorBytes' | 'log' | 'record' | 'now'>;
 
 /** In a project's daemon: follows the main daemon's order for its own workers' builds. One at a time; it measures no folder. */
 export class GrowthOrderTaker {
@@ -88,29 +88,45 @@ export class GrowthOrderTaker {
     this.d = d;
   }
 
+  /** Says once why a build was left running. */
+  private left(o: GrowthOrder, why: string): number[] {
+    if (this.first(`left:${why}:${o.mode}:${o.slot}:${o.builds.map((b) => `${b.pid}@${b.born}`).join()}`)) this.d.log(`slot growth (w11819): the main daemon named ffu ${o.slot}'s build (pid ${o.builds.map((b) => b.pid).join(', ')}); left alone: ${why}`);
+    return [];
+  }
+
+  private first(key: string): boolean {
+    if (this.said.has(key)) return false;
+    if (this.said.size > 200) this.said.clear();
+    this.said.add(key);
+    return true;
+  }
+
   /** The builds it ended (in "warn": would end). */
   async take(o: GrowthOrder): Promise<number[]> {
     const slots = this.d.slotsDir();
     const now = () => this.d.now?.() ?? Date.now();
     const stale = () => Math.abs(now() - o.at) > ORDER_FRESH_MS;
-    if (this.taking || !slots || stale()) return [];
+    if (!slots) return [];
+    if (this.taking) return this.left(o, 'an order before it is still being followed');
+    if (stale()) return this.left(o, 'the order is too old');
     this.taking = true;
     try {
       const found = await buildsNow(this.d, slots, o.slot);
       const asked = found.filter((b) => o.builds.some((x) => x.pid === b.pid && Math.abs(x.born - b.born) <= BORN_SLACK_MS));
-      if (!asked.length) return [];
+      if (!asked.length) return this.left(o, 'it does not compile there any more');
       const mine = await this.d.workers(asked.map((b) => b.pid));
       const builds = asked.filter((b) => mine.has(b.pid));
-      if (!builds.length) return [];
+      if (!builds.length) return this.left(o, "no worker of this project started it");
       const free = await this.d.free();
       const hold = this.d.holdFloorBytes();
-      if (free === undefined || free >= o.criticalBytes || (hold !== undefined && free >= hold) || stale()) return [];
+      // The lower of the two critical lines: this daemon's own counts too.
+      if (free === undefined || free >= Math.min(o.criticalBytes, this.d.criticalBytes())) return this.left(o, 'the drive is not under the critical line');
+      if (hold !== undefined && free >= hold) return this.left(o, 'a timed run holds it');
+      if (stale()) return this.left(o, 'the order is too old');
       const pids = builds.map((b) => b.pid);
       const ended = o.mode === 'on' ? await endBuilds(this.d, slots, o.slot, builds) : [];
       const key = `${o.mode}:${o.slot}:${builds.map((b) => `${b.pid}@${b.born}`).join()}`;
-      if (ended.length || !this.said.has(key)) {
-        if (this.said.size > 200) this.said.clear();
-        this.said.add(key);
+      if (this.first(key) || ended.length) {
         const what = o.mode === 'on' ? `ended ${ended.length} of ${pids.length}` : `would end ${pids.length}`;
         this.d.log(`slot growth (w11819${o.mode === 'on' ? '' : ', warn-only'}): ${what} cargo build(s) of this project's workers (pid ${pids.join(', ')}), as the main daemon measured: ${gb(free)} GB free, and ffu ${o.slot}'s cargo target holds ${gb(o.targetBytes)} GB, over the ${gb(o.capBytes)} GB cap`);
         this.d.record({ at: new Date(now()).toISOString(), trigger: 'slot-growth-stop', slotGrowthStop: o.mode, slot: o.slot, targetBytes: o.targetBytes, freeBytes: free, pids, ended, removed: 0, freedBytes: 0 });

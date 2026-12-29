@@ -342,7 +342,7 @@ export interface AdmissionServerDeps {
   /** A child's report (after its census is taken). */
   reported?(project: string, r: ChildReport): void;
   /** w8946: optional parent state piggybacked onto POST /report responses. */
-  reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
+  reportReply?(project: string, linked?: boolean): Omit<ChildReportReply, 'ok'>;
   log(line: string): void;
   now?(): number;
 }
@@ -402,7 +402,7 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(body.drained === true ? { drained: true } : {}),
           ...(Array.isArray(body.running) ? { running: leavingRuns(body.running) } : {}),
         });
-        const extra = d.reportReply?.(project) ?? {};
+        const extra = d.reportReply?.(project, body.linked === true) ?? {};
         return reply(200, { ok: true, ...extra });
       }
       const sessionId = typeof body.sessionId === 'string' && body.sessionId.length <= 200 ? body.sessionId : undefined;

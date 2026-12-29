@@ -1717,6 +1717,8 @@ export class Daemon {
   private readonly growthOrders = new GrowthOrders((line) => log(line));
   /** w11819: in a project's daemon, what follows them. */
   private growthTaker?: GrowthOrderTaker;
+  /** The builds last said to be another portal's: said once, not at every look. */
+  private growthLeftSaid = '';
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
   private mediumUvPruner?: UvCachePruner;
@@ -2596,12 +2598,12 @@ export class Daemon {
         steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         slotHolders: () => this.ffuSlotHolders(),
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
-        reportReply: (project) => ({
+        reportReply: (project, linked) => ({
           paused: this.pause.current(),
           // w11545: and from when a grow asked for it, until it has not asked for some looks
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
-          ...this.growthOrderFor(project),
+          ...this.growthOrderFor(project, linked === true),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
           // w11634: only a full-profile project is shown the runners' names and folders
           ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
@@ -4295,7 +4297,9 @@ export class Daemon {
       return e?.session && !e.person && !e.run && sameWorkerRoot(e.root, this.cfg.root, platform) ? [{ pid, stranger: this.hostStranger(e.session) }] : [];
     });
     const left = workers.filter((w) => w.stranger);
-    if (left.length) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} is not this daemon's to end: ${left[0].stranger} (w11563)`);
+    const what = left.map((w) => `${w.pid}: ${w.stranger}`).join();
+    if (left.length && what !== this.growthLeftSaid) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} is not this daemon's to end: ${left[0].stranger} (w11563)`);
+    if (left.length) this.growthLeftSaid = what;
     return new Set(workers.filter((w) => !w.stranger).map((w) => w.pid));
   }
 
@@ -4305,7 +4309,6 @@ export class Daemon {
     return new SlotGrowthStop({
       ...this.growthDeps(),
       mode: () => slotGrowthStopMode(this.cfg.slotGrowthStopMode),
-      criticalBytes: () => (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) * 1024 ** 3,
       floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
       capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
       targetBytes: (target) => sizeOf(target, 1_000_000, new Set()), // cargo hard-links its outputs: each file once
@@ -4313,7 +4316,8 @@ export class Daemon {
       sweep: async (slots) => this.ffuRetry?.tryNow(slots),
       ...(this.children
         ? {
-            handMode: () => slotGrowthHandMode(slotGrowthStopMode(this.cfg.slotGrowthStopMode), this.cfg.slotGrowthHandMode),
+            // Before its portal said which workers it has, its own look like another's.
+            handMode: () => (!this.welcomed ? 'off' : slotGrowthHandMode(slotGrowthStopMode(this.cfg.slotGrowthStopMode), this.cfg.slotGrowthHandMode)),
             otherSlots: () => this.children!.growthProjects().flatMap((p) => (p.root ? [{ project: p.project, dir: path.join(p.root, FFU_SLOTS_DIR) }] : [])),
             sessions: async (pids: number[], slots: string) => {
               const platform = process.platform as 'win32' | 'darwin' | 'linux';
@@ -4347,11 +4351,13 @@ export class Daemon {
   }
 
   /** w11819: what the main daemon's growth stop and a project's order taker both do: read, tell its own workers' builds, end, say. */
-  private growthDeps(): Pick<SlotGrowthStopDeps, 'free' | 'slotsDir' | 'procs' | 'workers' | 'born' | 'end' | 'holdFloorBytes' | 'log' | 'record'> {
+  private growthDeps(): Pick<SlotGrowthStopDeps, 'free' | 'criticalBytes' | 'slotsDir' | 'procs' | 'workers' | 'born' | 'end' | 'holdFloorBytes' | 'log' | 'record'> {
     return {
       free: () => this.sandboxFree(),
+      criticalBytes: () => (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) * 1024 ** 3,
       slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
-      procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
+      // A project's daemon has no `freshProcs`; a list some seconds old would show a build that is over by now.
+      procs: () => (this.freshProcs ?? (this.realRun ? () => realUnityDeps(process.platform as 'win32' | 'darwin' | 'linux').procs() : this.procs))().catch(() => undefined),
       workers: async (pids) => {
         const platform = process.platform as 'win32' | 'darwin' | 'linux';
         const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
@@ -4368,9 +4374,9 @@ export class Daemon {
     };
   }
 
-  /** w11819: a project's order, asked for by its daemon's report. A timed run holds it, as it holds the measuring. */
-  private growthOrderFor(project: string) {
-    const growth = this.timedHoldBytes() === undefined ? this.growthOrders.take(project) : undefined;
+  /** w11819: a project's order, for its daemon's report. Not before its own portal told it its workers: it would end none, and the order would be gone. */
+  private growthOrderFor(project: string, linked: boolean) {
+    const growth = linked ? this.growthOrders.take(project) : undefined;
     return growth ? { growth } : {};
   }
 

@@ -347,7 +347,7 @@ export interface ChildDaemonsDeps {
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
-  reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
+  reportReply?(project: string, linked?: boolean): Omit<ChildReportReply, 'ok'>;
   /** w11545: why the parent's game sandboxes cannot change hands yet (a worker holds one, one is being made), or undefined. */
   handoverBlock?(): string | undefined;
   /** w11545: "<session> <sandbox>" of each of the parent's workers that keeps a game sandbox now; undefined: not known yet. */
@@ -1232,7 +1232,7 @@ export class ChildDaemons {
       projectOf: (token) => [...this.children.values()].find((c) => c.token && sameToken(c.token, token))?.rec.project,
       holds: () => this.d.holds(),
       reported: (project, r) => this.reported(project, r),
-      ...(this.d.reportReply ? { reportReply: (project) => this.d.reportReply!(project) } : {}),
+      ...(this.d.reportReply ? { reportReply: (project, linked) => this.d.reportReply!(project, linked) } : {}),
       log: (line) => this.d.log(line),
       now: this.now,
     }).then(

@@ -899,7 +899,8 @@ Otherwise:
   the critical line the slots of projects with an install folder of their own. A build of any other worker goes, in the answer to
   the 15-second report, to the project daemons that share that folder. Each looks for itself: the same process by its start time,
   still compiling into that slot of its own install folder, a worker of its own portal, the drive still under the line. Then it
-  ends the cargo, and writes its own log line and clean-up entry. It is the same for a daemon in the main program (w11567).
+  ends the cargo, and writes its own log line and clean-up entry. The main daemon's own workers' builds go first and wait for
+  no hand-over. It is the same for a daemon in the main program (w11567).
   - `warn` is the default: both daemons log `slot growth (w11819, warn-only)` once per build and nothing ends. `on` ends; `off`
     asks nobody. It is never more than `slotGrowthStopMode`: `warn` or `off` there stops it here too.
   - Why not `on` yet: one cold build stays under the cap (5.5 to 14 GB measured), but a slot in use for hours holds 20 to 24 GB,

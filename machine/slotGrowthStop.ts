@@ -190,6 +190,9 @@ export class SlotGrowthStop {
   private watch = new Map<string, number>();
   /** The builds already named in the log, `slot:pids`: each once while the drive is short. */
   private said = new Set<string>();
+  /** When a build really ended, and when one was handed over to be ended: a hand-over keeps none of this portal's builds waiting. */
+  private lastFreed = -Infinity;
+  private lastHand = -Infinity;
   /** When each slot's build was last handed to another daemon. */
   private handedAt = new Map<string, number>();
   private d: SlotGrowthStopDeps;
@@ -228,19 +231,13 @@ export class SlotGrowthStop {
       const over: Over[] = [];
       const procs = (await this.d.procs()) ?? [];
       for (const id of compilingCargos(procs, slots).keys()) if ((await size(id)) > cap) over.push({ key: id, id, slots, bytes: await size(id) });
-      // Another folder's slots are only ever handed over, so they are measured only when that could happen.
-      if (critical && this.handMode() !== 'off')
-        for (const { project, dir } of this.d.otherSlots?.() ?? [])
-          for (const id of compilingCargos(procs, dir).keys()) {
-            const bytes = await this.d.targetBytes(path.join(dir, id, 'target'));
-            if (bytes > cap) over.push({ key: `${project}/${id}`, id, slots: dir, project, bytes });
-          }
-      const late = (o: Over) => Number(now - (this.handedAt.get(o.key) ?? -Infinity) < HANDED_LAST_MS);
-      over.sort((a, b) => late(a) - late(b) || b.bytes - a.bytes);
+      over.sort((a, b) => b.bytes - a.bytes);
       let acted: string | undefined;
       if (critical && now - this.lastEnd >= GROWTH_STOP_EVERY_MS) for (const o of over) if ((acted = await this.stop(o, { mode, cap, now }))) break;
+      // Its own come first, and wait for nobody: another folder is measured, and a build handed over, only when none of them ended just now.
+      if (critical && this.handMode() !== 'off' && now - this.lastFreed >= GROWTH_STOP_EVERY_MS && now - this.lastHand >= GROWTH_STOP_EVERY_MS) acted = (await this.handAll([...over], procs, { cap, now })) ?? acted;
       if (mode === 'on') {
-        for (const o of over) if (!o.project) this.watch.set(o.id, now);
+        for (const o of over) this.watch.set(o.id, now);
         await this.sweepGap(now, cap, size, clock);
       }
       return acted;
@@ -255,22 +252,39 @@ export class SlotGrowthStop {
     return this.d.hand && this.d.sessions ? (this.d.handMode?.() ?? 'off') : 'off';
   }
 
-  /** Ends (or names) the worker's builds in this slot, or hands another portal's to its own daemon. Answers its key when there was one. */
+  /** w11819: hands over the builds of other portals' workers, the largest first; in "on" one a minute. */
+  private async handAll(over: Over[], procs: Proc[], c: { cap: number; now: number }): Promise<string | undefined> {
+    for (const { project, dir } of this.d.otherSlots?.() ?? [])
+      for (const id of compilingCargos(procs, dir).keys()) {
+        const bytes = await this.d.targetBytes(path.join(dir, id, 'target'));
+        if (bytes > c.cap) over.push({ key: `${project}/${id}`, id, slots: dir, project, bytes });
+      }
+    const late = (o: Over) => Number(c.now - (this.handedAt.get(o.key) ?? -Infinity) < HANDED_LAST_MS);
+    over.sort((a, b) => late(a) - late(b) || b.bytes - a.bytes);
+    for (const o of over) {
+      const handed = await this.handOver(o, c);
+      if (handed) return handed;
+    }
+    return undefined;
+  }
+
+  /** Ends (or names) this portal's workers' builds in this slot. Answers its key when there was one. */
   private async stop(o: Over, c: { mode: SlotGrowthStopMode; cap: number; now: number }): Promise<string | undefined> {
     // A list read again: the walk before this takes seconds, and a pid may be another program's by now.
     const found = await buildsNow(this.d, o.slots, o.id);
     if (!found.length) return undefined;
-    const workers = o.project ? new Set<number>() : await this.d.workers(found.map((b) => b.pid));
+    const workers = await this.d.workers(found.map((b) => b.pid));
     const builds = found.filter((b) => workers.has(b.pid));
     // The lists and the walk took seconds: a pass may have made room meanwhile.
     const free = await this.d.free();
     if (free === undefined || free >= this.d.criticalBytes()) return undefined;
-    if (!builds.length) return this.handOver(o, found, free, c);
+    if (!builds.length) return undefined;
     const pids = builds.map((b) => b.pid);
     this.lastEnd = c.now;
     const ended = c.mode === 'on' ? await endBuilds(this.d, o.slots, o.id, builds) : [];
+    if (ended.length) this.lastFreed = c.now;
     // An end is always said; what was named, or could not be ended, once.
-    const key = `${c.mode}:${o.key}:${pids.join()}`;
+    const key = `${c.mode}:${o.key}:${builds.map((b) => `${b.pid}@${b.born}`).join()}`;
     if (!ended.length && this.said.has(key)) return o.key;
     this.said.add(key);
     const what = c.mode === 'on' ? `ended ${ended.length} of ${pids.length}` : `would end ${pids.length}`;
@@ -281,22 +295,24 @@ export class SlotGrowthStop {
 
   /**
    * w11819: no worker of this portal started these, so this daemon never ends them. Answers the key only when a daemon was asked to
-   * end them: the next slot then waits a minute for the space. Else the next slot's turn is now.
+   * end them: the next one then waits a minute for the space. Else the next slot's turn is now.
    */
-  private async handOver(o: Over, found: { pid: number; born: number }[], free: number, c: { cap: number; now: number }): Promise<string | undefined> {
+  private async handOver(o: Over, c: { cap: number; now: number }): Promise<string | undefined> {
     const mode = this.handMode();
     if (mode === 'off') return undefined;
+    const found = await buildsNow(this.d, o.slots, o.id);
+    if (!found.length) return undefined;
+    const own = o.project ? new Set<number>() : await this.d.workers(found.map((b) => b.pid));
     // A person's cargo and a CI runner's carry no worker's session: nobody is asked about those.
     const sessions = await this.d.sessions!(found.map((b) => b.pid), o.slots);
-    const builds = found.flatMap((b) => (sessions.has(b.pid) ? [{ ...b, session: sessions.get(b.pid)! }] : []));
-    if (!builds.length) return undefined;
-    const pids = builds.map((b) => b.pid);
-    const key = `hand:${mode}:${o.key}:${pids.join()}`;
-    const first = !this.said.has(key);
-    // Warned about once is enough, for the other daemon too.
-    if (mode === 'warn' && !first) return undefined;
+    const builds = found.flatMap((b) => (sessions.has(b.pid) && !own.has(b.pid) ? [{ ...b, session: sessions.get(b.pid)! }] : []));
+    const free = await this.d.free();
+    if (!builds.length || free === undefined || free >= this.d.criticalBytes()) return undefined;
+    // In "warn" too it is given at every look: the first one may have been lost, and the other daemon says it once.
     const to = this.d.hand!({ mode, slot: o.id, ...(o.project ? { project: o.project } : {}), builds, targetBytes: o.bytes, capBytes: c.cap, criticalBytes: this.d.criticalBytes(), at: this.d.now?.() ?? Date.now() });
-    if (first) {
+    const pids = builds.map((b) => b.pid);
+    const key = `hand:${mode}:${o.key}:${builds.map((b) => `${b.pid}@${b.born}`).join()}`;
+    if (!this.said.has(key)) {
       this.said.add(key);
       const what = to.not ? `left running, ${to.not}` : mode === 'on' ? 'handed to its own daemon to end' : 'its own daemon would be asked to end it';
       this.d.log(`slot growth (w11819${mode === 'on' ? '' : ', warn-only'}): cargo build(s) of ${to.whose} (pid ${pids.join(', ')}): ${what}: the disk is critically low (${gb(free)} GB free) and ffu ${o.id}'s cargo target holds ${gb(o.bytes)} GB, over the ${gb(c.cap)} GB cap`);
@@ -304,7 +320,7 @@ export class SlotGrowthStop {
     }
     if (to.not || mode !== 'on') return undefined;
     this.handedAt.set(o.key, c.now);
-    this.lastEnd = c.now;
+    this.lastHand = c.now;
     return o.key;
   }
 
