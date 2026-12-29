@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { HOST_ROLES, roleNames, type Config, type HostRole } from './config.ts';
 import { type AccountUsage, type AgyPlan, type PlanUsage, type SessionInfo, type UsageMeter } from '../shared/types.ts';
@@ -10,6 +9,8 @@ import { saveJsonSoon } from './writeLane.ts';
 import { dryRun } from './dryRun.ts';
 import { tokenPipeOptions } from './tokenPipe.ts';
 import { agyPlanView } from '../shared/agyPlanView.ts';
+import { tokenKey, usageEnv } from './accountEnv.ts';
+export { AUTH_ENV, tokenKey, usageEnv } from './accountEnv.ts';
 
 /**
  * The user's Claude plan usage: the weekly limit, the 5-hour session limit and any per-model weekly limit,
@@ -186,33 +187,6 @@ export const LOGIN_ACTION = 'Fix: on this machine, run `claude` in a terminal an
 
 export const PROFILE_SCOPE = 'user:profile';
 
-/**
- * Environment variables that would make the CLI use something other than the stored claude.ai login.
- * Removed for the usage request only; the agents' environment is untouched.
- */
-export const AUTH_ENV = [
-  'CLAUDE_CODE_OAUTH_TOKEN',
-  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-  'CLAUDE_CODE_OAUTH_REFRESH_TOKEN',
-  'CLAUDE_CODE_OAUTH_SCOPES',
-  'ANTHROPIC_API_KEY',
-  'ANTHROPIC_AUTH_TOKEN',
-  'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_SIMPLE',
-];
-
-/**
- * The usage request's environment: the agents' environment without the credentials that would shadow the stored
- * login. Also what an agent set to run on the stored login starts with (server/secrets.ts, docs/accounts.md).
- */
-export function usageEnv<E extends Record<string, string | undefined>>(env: E): E {
-  const out = { ...env };
-  for (const k of AUTH_ENV) delete out[k];
-  return out;
-}
-
 /** Where Claude Code keeps the interactive login on Windows and Linux (macOS keeps it in the Keychain). */
 export function credentialsFile(env: Record<string, string | undefined>): string {
   return path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), '.credentials.json');
@@ -283,8 +257,6 @@ export interface AccountIdentity {
   plan?: string;
 }
 
-/** A token's account key: a hash prefix, so equal tokens are one account and the key reveals nothing. */
-export const tokenKey = (token: string) => `token:${createHash('sha256').update(token).digest('hex').slice(0, 12)}`;
 /** This host's own login: no agent runs on it since w1078 (every Claude process is on a vault token); kept to read old records. */
 export const HOST_LOGIN = 'host:login';
 export const machineLogin = (machineId: string) => `login:${machineId}`;

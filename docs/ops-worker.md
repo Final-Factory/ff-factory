@@ -1198,7 +1198,10 @@ plugin's version before and after, per machine.
   checkout in place, keeps the count and tries again next publish (w5787's review). Nobody repairs it by hand.
 - **A failure on one machine** (`Agent tools FAILED: <why>`, with the run's own lines under it as `tools: ...`) changes
   nothing about its daemon, rolls nothing back, and the next machine carries on. The report's last line asks for a line to
-  the user when any machine says FAILED, NOT PUBLISHED or OFFLINE.
+  the user when any machine says FAILED, NOT PUBLISHED, NOT FILLED or OFFLINE.
+- **`Agent tools: SLOTS NOT FILLED: ...`** (w11818): the plugins themselves are on master, but half or more of the machine's
+  slots could not have their own Claude Code homes filled. An agent's launch tries its slot again, and uses the shared home
+  if that fails too. Fewer failures than that are named at the end of the ok line.
 - **Running agents keep running**: a plugin update leaves their cached copy on disk and they keep the version they
   started with; new sessions load the new one. No drain, no wait.
 - **The report line**, for example: `- beast: updated. 494f867 → 30482ef. Limits unchanged. Agents: 2 of 2 adopted by the

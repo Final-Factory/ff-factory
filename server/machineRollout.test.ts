@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { projectRulesReadBack } from '../shared/projectRules.ts';
 import { MachineRollout, UPDATING_MS, ROLLOUT_FILE, ROLLOUT_LIMITS, VERIFIED_FILE, changedSettings, installerSummary, timedRunText, toolsLine, toolsResult, type RolloutHost, type RolloutMachine } from './machineRollout.ts';
+import { formatCellMachineUpdateReport } from './cellMachineUpdate.ts';
+import { slotHomeToolsMessage } from './opsWorker.ts';
 import { TOOLS_JOB_MS } from '../scripts/worker/linkJob.ts';
 import { workerToolsRemote, workerUpdateRemote } from './opsWorker.ts';
 import type { BenchState, Requester } from '../shared/types.ts';
@@ -507,7 +509,7 @@ test('w1476: a tools failure on one machine is reported, the others carry on, an
   assert.match(t, /- m3: updated\..* Agent tools NOT PUBLISHED: \/ffw\/tools\/final-factory-agents has uncommitted changes \(2 paths\); nothing in it was overwritten\. ff-agents 1\.29\.19, ff-speckit 1\.0\.2, ff-discord 1\.17\.7\./);
   assert.match(t, /- biscuit: updated\..* Agent tools FAILED: ssh: connect to host biscuit port 22: Connection timed out\. plugin versions unknown\./);
   assert.match(t, /- m5: updated\..* Agent tools: ff-agents 1\.29\.19 → 1\.29\.20/);
-  assert.match(t, /unless a line above says FAILED, NOT PUBLISHED or OFFLINE/);
+  assert.match(t, /unless a line above says FAILED, NOT PUBLISHED, NOT FILLED or OFFLINE/);
 });
 
 test('w1476: machines that are skipped get no tools; an offline one gets them when it comes back, in its follow-up; one left offline by a failed update is skipped', async () => {
@@ -572,6 +574,31 @@ test('w1742: a tools run that published but warned (a firewall rule it could not
   assert.deepEqual(ok.warnings, [warn]);
   assert.ok(toolsLine({ status: 'ok', warnings: ok.warnings }).endsWith(` ${warn}`));
   assert.equal(toolsResult(0, toolsOut()).warnings, undefined);
+});
+
+test("w11818: a run that filled half of the slots' homes or fewer is not reported as ok, on the rollout line and after a machine update", () => {
+  const why = "slot agent1: the background-check thread failed: Cannot find package '@anthropic-ai/claude-agent-sdk'";
+  const slotWarn = (n: number) => `WARNING: slot agent${n}'s Claude Code home: the background-check thread failed (w7408).`;
+  const other = 'WARNING: machine standard: off it';
+  const log = `${toolsOut()}\n${other}\n${[1, 2, 3, 4, 5].map(slotWarn).join('\n')}\nAgent tools slots: 0 of 100 filled; first failure: ${why}\n`;
+  const none = toolsResult(0, log);
+  assert.equal(none.status, 'slots-not-filled');
+  assert.deepEqual(none.slots, { filled: 0, total: 100, why });
+  assert.equal(none.after?.['ff-agents'], '1.29.20');
+  const line = toolsLine(none);
+  assert.ok(line.startsWith(` Agent tools: SLOTS NOT FILLED: 0 of 100 filled; first failure: ${why}.`), line);
+  assert.ok(line.includes(other) && !line.includes(slotWarn(5)), 'the count stands for the slots; the other warnings stay');
+  assert.equal(toolsResult(0, `${toolsOut()}\nAgent tools slots: 50 of 100 filled; first failure: x\n`).status, 'slots-not-filled');
+  const few = toolsResult(0, `${toolsOut()}\nAgent tools slots: 98 of 100 filled; first failure: slot agent7: EBUSY\n`);
+  assert.equal(few.status, 'ok');
+  assert.match(toolsLine(few), /Slots' own Claude Code homes: 98 of 100 filled; first failure: slot agent7: EBUSY\./);
+  const all = toolsResult(0, `${toolsOut()}\nAgent tools slots: 100 of 100 filled\n`);
+  assert.equal(all.status, 'ok');
+  assert.equal(all.slots, undefined);
+  assert.equal(toolsResult(1, log).status, 'failed');
+  const r = { id: 'j1', form: 'tools' as const, commit: 'c', ok: true, exit: 0, at: '', log };
+  assert.match(slotHomeToolsMessage('beast', 'w1', r), /WARNING: beast's agent tools publish .* SLOTS NOT FILLED: 0 of 100 filled/);
+  assert.match(formatCellMachineUpdateReport('p', 'w1', { machine: 'beast', toolsReport: r } as unknown as Parameters<typeof formatCellMachineUpdateReport>[2]), /but SLOTS NOT FILLED: 0 of 100 filled/);
 });
 
 test("w5597: a run that names where FF Factory's checkout lives is read with it; an older daemon's output without that line still reads", () => {

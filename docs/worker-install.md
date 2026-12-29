@@ -1129,7 +1129,12 @@ What `worker.ts tools` does (`server/agentTools.ts` `publishAgentTools`):
    final-factory-agents marketplace and cache folders to the daemon task's user (`icacls /setowner`), as the update does,
    so the non-elevated git there does not refuse them.
 7. Prints `Agent tools after:` and exits 0 only when every installed plugin is on master's version and ff-agents,
-   ff-speckit and ff-discord are installed; else `FAILED: ...` and exit 1.
+   ff-speckit and ff-discord are installed; else `FAILED: ...` and exit 1. Before that it fills the slots' own Claude Code
+   homes and prints `Agent tools slots: N of M filled` (with the first failure's reason). A slot that could not be filled
+   never fails the run, since the slot's next agent and the daemon's next start try again, but the rollout reports
+   `SLOTS NOT FILLED` when half of them or more failed (w11818). This step and the update job run from `<root>/daemon/src`,
+   which has no `node_modules`: nothing they load, check threads included, may import a package
+   (`server/w11818NoPackages.test.ts` checks both).
 8. Windows: puts the agents' node, the pinned `AGENT_NODE` build (`server/agentNode.ts`, v24.22.1, its SHA-256 checked),
    at `<root>\tools\node\node.exe` unless that one is there (`Agent node: ... (current)`), and the daemon puts that folder
    first on its agents' PATH after `unity-slot` (w1742). FF Factory's own tests need node 23.6+; before this, workers on a
