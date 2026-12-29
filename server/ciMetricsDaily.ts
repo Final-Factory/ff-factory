@@ -11,7 +11,7 @@ import type { Store } from './store.ts';
 import { dryRun } from './dryRun.ts';
 import { autoApproveProblem, capProblem, intakeSettings } from './intakeRules.ts';
 import { testHistorySettings } from './testHistoryCi.ts';
-import { buildScoreboard } from './ciMetrics.ts';
+import { buildScoreboard, deriveWindowSnapshot } from './ciMetrics.ts';
 import type { TestHistory } from './testHistory.ts';
 import {
   activeCiMetrics,
@@ -28,6 +28,16 @@ const INITIAL_DELAY_MS = 120_000;
 const KINDS = ['master-batch'] as const;
 const MAX_DAILY_FILINGS = 2;
 const DEFAULT_HOUR_UTC = 9;
+const DAY_MS = 86_400_000;
+/** w11824: one-time recount of stored ci_metric_history days under the cancelled-red main-batch rule. */
+const RECOUNT_META_KEY = 'ci_metrics_recount_w11824';
+const RECOUNT_METRICS: readonly string[] = [
+  'breaks_per_merged_pr_pct',
+  'merge_breaks_per_merged_pr_pct',
+  'main_red_hours_per_day',
+  'break_to_fix_min_p50',
+  'wasted_runner_h_per_day',
+];
 
 export interface DailyThresholds {
   /** Minimum merged PRs in 24h before rate/speed alerts can fire (prevents quiet-day false alarms). */
@@ -286,6 +296,7 @@ export class CiMetricsDailyJob {
     if (!s.enabled || this.busy) return undefined;
     const now = (this.d.now ?? Date.now)();
     await this.checkDeathSpiral(now).catch((e: Error) => this.d.log?.(`ci death-spiral check: ${e.message}`));
+    await this.recountStoredDays(now).catch((e: Error) => this.d.log?.(`ci metrics recount: ${e.message}`));
     const day = new Date(now).toISOString().slice(0, 10);
     const lastDay = this.d.history.meta('ci_metrics_daily_day');
     const hourUtc = this.d.cfg.gateTuning?.hourUtc ?? DEFAULT_HOUR_UTC;
@@ -351,6 +362,48 @@ export class CiMetricsDailyJob {
       return msg;
     } finally {
       reader.close();
+    }
+  }
+
+  /**
+   * w11824: recount stored ci_metric_history days once so old and new windows compare alike after counting
+   * cancelled main-batch runs with failed/timed-out jobs as red main breaks.
+   */
+  async recountStoredDays(now = (this.d.now ?? Date.now)()): Promise<number> {
+    if (this.busy || this.d.history.meta(RECOUNT_META_KEY)) return 0;
+    this.busy = true;
+    const reader = this.d.history.reader();
+    try {
+      const days = await reader.read('SELECT day, repo, max(recorded) AS recorded FROM ci_metric_history GROUP BY day, repo ORDER BY day ASC, repo ASC');
+      const hourUtc = this.d.cfg.gateTuning?.hourUtc ?? DEFAULT_HOUR_UTC;
+      for (const row of days) {
+        const day = String(row.day);
+        const repo = String(row.repo);
+        const recorded = typeof row.recorded === 'string' && row.recorded ? row.recorded : undefined;
+        const parsed = recorded ? Date.parse(recorded) : NaN;
+        const untilMs = Number.isFinite(parsed) ? parsed : Date.parse(`${day}T${String(hourUtc).padStart(2, '0')}:00:00.000Z`);
+        if (!Number.isFinite(untilMs)) continue;
+        const { snapshot } = await deriveWindowSnapshot(this.d.history, {
+          repo,
+          sinceIso: new Date(untilMs - DAY_MS).toISOString(),
+          untilIso: new Date(untilMs).toISOString(),
+          read: reader.read,
+        });
+        const entries = RECOUNT_METRICS
+          .map((metricId) => ({ metricId, value: snapshot.metrics[metricId], sampleN: snapshot.mergedPrs || snapshot.totalRuns }))
+          .filter((e): e is { metricId: string; value: number; sampleN: number } => e.value !== null && e.value !== undefined && Number.isFinite(e.value));
+        if (entries.length) {
+          await this.d.history.idle();
+          this.d.history.recordCiMetricHistory(day, repo, entries, recorded);
+        }
+      }
+      await this.d.history.idle();
+      this.d.history.setMeta(RECOUNT_META_KEY, new Date(now).toISOString());
+      if (days.length) this.d.log?.(`ci metrics recount (w11824): recounted ${days.length} stored day(s)`);
+      return days.length;
+    } finally {
+      reader.close();
+      this.busy = false;
     }
   }
 
