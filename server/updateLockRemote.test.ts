@@ -135,6 +135,7 @@ test('a holder that never answers: the deploy goes on after its answer time and 
   const lock = await lockRemote.holdLock({ cmd: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], stdin: '', keepOpen: true, release: async () => undefined }, (l) => said.push(l), { answerMs: 300, exitWaitMs: 200 });
   assert.equal(lock.held, false);
   assert.match(said.join('\n'), /no answer and no line from the lock's holder/);
+  await lock.release();
 });
 
 test('hold: lets go at its deadline, so a deploy that never released leaves no lock (nobody at the machine)', async () => {
@@ -224,24 +225,34 @@ test('w7189 Windows: a portal that dies mid-deploy (its session killed) leaves t
   const renewFile = lockRemote.renewFileFor('deploy-k');
   const [cmd, args] = win.scriptCommand(win.LOCAL);
   const child = spawn(cmd, args, { windowsHide: true });
-  let out = '';
-  child.stdout.on('data', (d) => (out += d));
-  child.stdin.on('error', () => undefined);
-  child.stdin.end(win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what: 'deploy K', renewFile, staleMs: 3_000 }), code()));
-  await until(() => /FFLOCK took held=true/.test(out));
-  const pid = holderPid(dir);
-  assert.ok(fs.existsSync(path.join(dir, renewFile)), 'the holder made its renew file at the take');
-  // 'exit', not 'close': the holder inherits the session's stdout, so 'close' comes only once the holder itself has gone.
-  const exited = new Promise((r) => child.on('exit', r));
-  child.kill(); // the session's PowerShell ends, as when sshd drops a dead portal's session
-  await exited;
-  await new Promise((r) => setTimeout(r, 500));
-  assert.ok(alive(pid), 'measured: on Windows the holder outlives its session (the reason for w7189)');
-  const t0 = Date.now();
-  await until(() => !fs.existsSync(updateLockFile(dir)), 15_000);
-  assert.ok(Date.now() - t0 < 10_000, 'released by the stale renew file, not the 40 min deadline');
-  await until(() => !alive(pid), 10_000);
-  assert.equal(fs.existsSync(path.join(dir, renewFile)), false, 'the renew file is cleaned up');
+  try {
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.resume();
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(win.stdinOf(lockRemote.winHoldScript({ appDir: dir, node: process.execPath, flag, what: 'deploy K', renewFile, staleMs: 3_000 }), code()));
+    await until(() => /FFLOCK took held=true/.test(out));
+    const pid = holderPid(dir);
+    assert.ok(fs.existsSync(path.join(dir, renewFile)), 'the holder made its renew file at the take');
+    // 'exit', not 'close': the holder inherits the session's stdout, so 'close' comes only once the holder itself has gone.
+    const exited = new Promise((r) => child.on('exit', r));
+    child.kill(); // the session's PowerShell ends, as when sshd drops a dead portal's session
+    await exited;
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(alive(pid), 'measured: on Windows the holder outlives its session (the reason for w7189)');
+    const t0 = Date.now();
+    await until(() => !fs.existsSync(updateLockFile(dir)), 15_000);
+    assert.ok(Date.now() - t0 < 10_000, 'released by the stale renew file, not the 40 min deadline');
+    await until(() => !alive(pid), 10_000);
+    assert.equal(fs.existsSync(path.join(dir, renewFile)), false, 'the renew file is cleaned up');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    // Destroy stdio handles so an inherited pipe on Windows cannot keep the test process alive (w11828).
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    child.unref();
+  }
 });
 
 test('w7189 Windows: a deploy that renews keeps the lock past the stale time, then lets go on release', { skip: process.platform !== 'win32' && 'PowerShell 5.1 runs on Windows only' }, async () => {
@@ -359,6 +370,7 @@ test('w7121 enforce: the holder refuses past a live updater, leaves its lock, an
   assert.deepEqual([lock.held, lock.how], [false, 'refused']);
   assert.throws(() => lockRemote.stopIfRefused(lock), /Not deploying: another update holds this machine's update lock/);
   assert.doesNotThrow(() => lockRemote.stopIfRefused({ held: false, how: 'warned', release: async () => undefined }), 'warn goes on');
+  await lock.release();
 });
 
 test('w7192 holdLock: each renewal is timed from the start of the one before, so a slow renewal does not push the next', async () => {
@@ -500,4 +512,79 @@ test('w7198 holdLock: lines restart the answer wait only up to its cap, and empt
   t.mock.timers.tick(100);
   await rel2;
   assert.equal(c2.killed, true, 'the silent holder session is ended after exitWaitMs');
+});
+
+test('w11828 holdLock: release destroys stdio and unrefs a killed child that does not close, awaits in-flight renewal, and shares release on timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const proc = new EventEmitter();
+  const destroyed = { stdin: false, stdout: false, stderr: false };
+  let unrefed = false;
+  let killed = false;
+  const stdout = Object.assign(new EventEmitter(), { destroy: () => (destroyed.stdout = true) });
+  const stderr = Object.assign(new EventEmitter(), { destroy: () => (destroyed.stderr = true) });
+  const stdin = Object.assign(new EventEmitter(), { write: () => true, end: () => undefined, destroy: () => (destroyed.stdin = true) });
+  const stuckChild: lockRemote.HoldChild = {
+    stdout,
+    stderr,
+    stdin,
+    on: (ev: 'close' | 'error', cb: (...args: any[]) => void) => proc.on(ev, cb),
+    kill: () => {
+      killed = true;
+      // Intentionally do NOT emit 'close', simulating a Windows grandchild holding inherited stdio pipes.
+    },
+    unref: () => {
+      unrefed = true;
+    },
+  };
+  let finishRenew!: () => void;
+  let renewDone = false;
+  const session: lockRemote.HoldSession = {
+    ...fakeSession(),
+    renew: () =>
+      new Promise<void>((r) => {
+        finishRenew = () => {
+          renewDone = true;
+          r();
+        };
+      }),
+  };
+  const lockP = lockRemote.holdLock(session, () => undefined, { renewMs: 100, exitWaitMs: 50, spawn: () => stuckChild });
+  stdout.emit('data', 'FFLOCK took held=true\n');
+  const lock = await lockP;
+  // Trigger a renewal that stays in-flight when release() is called.
+  t.mock.timers.tick(100);
+  await Promise.resolve();
+  assert.equal(typeof finishRenew, 'function', 'renewal started');
+
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+  };
+  let released = false;
+  const relP = lock.release().then(() => (released = true));
+  await flush();
+  t.mock.timers.tick(50); // exitWaitMs -> child.kill()
+  await flush();
+  assert.equal(killed, true);
+  t.mock.timers.tick(2_000); // post-kill close wait -> destroy stdio + unref
+  await flush();
+  assert.deepEqual(destroyed, { stdin: true, stdout: true, stderr: true }, 'stdio pipes destroyed when close never arrives');
+  assert.equal(unrefed, true, 'child unrefed when close never arrives');
+  assert.equal(released, false, 'release waits for in-flight renewal');
+  finishRenew();
+  await relP;
+  assert.equal(renewDone, true);
+  assert.equal(released, true);
+
+  // Calling lock.release() after goOn() shares the single release() without invoking s.release() twice.
+  const c2 = fakeChild();
+  let releaseCalls = 0;
+  const p2 = lockRemote.holdLock({ ...fakeSession(), release: async () => void releaseCalls++ }, () => undefined, { answerMs: 100, exitWaitMs: 50, spawn: () => c2 });
+  t.mock.timers.tick(100);
+  const lock2 = await p2;
+  const r2 = lock2.release();
+  await flush();
+  t.mock.timers.tick(50);
+  await r2;
+  assert.equal(releaseCalls, 1, 'goOn() and lock.release() share one s.release() call');
+  assert.equal(c2.killed, true);
 });
