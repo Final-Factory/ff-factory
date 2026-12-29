@@ -761,6 +761,11 @@ export class SelfUpdater {
     return !!this.install();
   }
 
+  /** offered() with the install read off the event loop, for the daemon's timer. */
+  async offeredAsync(): Promise<boolean> {
+    return !this.deps.disabled && !!(await this.installAsync());
+  }
+
   private job(form: UpdateJob['form'], id: string, service: string, extra: Partial<UpdateJob> = {}): UpdateJob {
     return { id, form, root: this.deps.root!, appDir: this.deps.appDir, service, createdAt: new Date().toISOString(), phase: 'staged', ...extra };
   }

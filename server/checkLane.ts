@@ -27,7 +27,9 @@ interface Took {
 }
 /** A thrown error keeps its message and its system code (callers tell ENOENT from the rest). */
 type Answer = { id: number; took?: Took } & ({ value: unknown } | { error: string; code?: string });
-type Waiting = { op: string; resolve: (v: unknown) => void; reject: (e: Error) => void };
+type Waiting = { op: string; at: number; resolve: (v: unknown) => void; reject: (e: Error) => void };
+/** An ask with no answer for this long is told once: every ask behind it waits, and nothing else says so (w11820). */
+const STUCK_MS = 5 * 60_000;
 /** What the thread writes for a lane that waits without its event loop (take): how many asks it finished, and whether it runs. */
 const FINISHED = 0;
 const RUNS = 1; // 0: starting
@@ -86,10 +88,11 @@ export const stopLanesForTests = async (): Promise<void> => void (await Promise.
 const stops = new Set<() => Promise<void>>();
 
 /** A lane running `file` (a module that calls serveChecks). `name` and `tag` word its errors. */
-export function checkLane<T extends Table>(file: URL, name: string, tag: string, startMs = START_MS): CheckLane<T> {
+export function checkLane<T extends Table>(file: URL, name: string, tag: string, startMs = START_MS, stuckMs = STUCK_MS): CheckLane<T> {
   let worker: { w: Worker; port: MessagePort; state: Int32Array; since: number; lost: (why: string) => void } | undefined;
   let nextId = 1;
   const pending = new Map<number, Waiting>();
+  let stuckTold: Waiting | undefined;
   const stopForTests = async (): Promise<void> => {
     if (worker) await worker.w.terminate();
     await new Promise((r) => setImmediate(r));
@@ -139,7 +142,12 @@ export function checkLane<T extends Table>(file: URL, name: string, tag: string,
     try {
       const fence = fenceNow?.(); // before the thread is asked for: it may throw
       const t = worker ?? start();
-      pending.set(id, { op, resolve: resolve as (v: unknown) => void, reject });
+      const [oldest] = pending.values();
+      if (oldest && oldest !== stuckTold && performance.now() - oldest.at >= stuckMs) {
+        stuckTold = oldest;
+        tellSlow(`file checks: ${oldest.op} has given no answer for ${Math.round((performance.now() - oldest.at) / 1000)} s on ${name}; ${pending.size - 1} more wait behind it`);
+      }
+      pending.set(id, { op, at: performance.now(), resolve: resolve as (v: unknown) => void, reject });
       t.port.postMessage({ id, op, args, ...(fence ? { fence } : {}) } satisfies Ask);
       t.w.ref();
     } catch (e) {

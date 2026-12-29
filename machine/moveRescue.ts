@@ -749,12 +749,17 @@ export const PLACEMENT_KEEP_MS = 30 * 24 * 3600_000;
 type Placements = Record<string, Record<string, number>>;
 
 export function readPlacements(file: string): Placements {
-  let v: unknown;
   try {
-    v = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+    return placementsOf(fs.readFileSync(file, 'utf8'));
   } catch {
     return {};
   }
+}
+/** readPlacements off the event loop. */
+export const readPlacementsAsync = (file: string): Promise<Placements> => fs.promises.readFile(file, 'utf8').then(placementsOf).catch(() => ({}));
+
+function placementsOf(text: string): Placements {
+  const v = JSON.parse(text) as unknown;
   if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
   const all: Placements = {};
   for (const [session, rec] of Object.entries(v as Record<string, unknown>)) {

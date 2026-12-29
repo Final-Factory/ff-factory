@@ -154,6 +154,10 @@ export function setupRunning(v: VoiceConfig): boolean {
   }
 }
 
+/** The speech-to-text setup in one look, for a daemon that reads it off its event loop. */
+export type VoiceSetupLook = { needed: string | null; running: boolean };
+export const voiceSetupLook = (v: VoiceConfig): VoiceSetupLook => ({ needed: setupNeeded(v), running: setupRunning(v) });
+
 /**
  * The tar that unpacks uv: on Windows System32's bsdtar (ships with Windows 10+, reads zips) named by its path, as
  * server/agentUvGh.ts does, never the PATH's tar: with Git for Windows' tools first on the PATH that is GNU tar, which

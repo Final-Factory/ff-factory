@@ -19,7 +19,7 @@ import { isTranscriptLine } from './delivery.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { run } from '../server/proc.ts';
-import { hostFiles } from './hostLook.ts';
+import { hostFiles, hostLookNow, type HostLook } from './hostLook.ts';
 import { pidAlive } from './pids.ts';
 import { inspectProcs } from './unityReaper.ts';
 import { realDeps as realUnityDeps, treeOf, type UnityPlatform } from './unity.ts';
@@ -166,7 +166,7 @@ const RETRY = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES']);
  * Windows' access-denied before Node 24.21 and wait 0 ms between tries (CONTRIBUTING.md, nodejs/node#64698). Returns
  * undefined when it is gone, else the last error's message.
  */
-export async function removeHostDir(dir: string, o: { rm?: (dir: string) => void; sleep?: (ms: number) => Promise<void>; tries?: number; stop?: () => string | undefined } = {}): Promise<string | undefined> {
+export async function removeHostDir(dir: string, o: { rm?: (dir: string) => void | Promise<void>; sleep?: (ms: number) => Promise<void>; tries?: number; stop?: () => string | undefined } = {}): Promise<string | undefined> {
   const rm = o.rm ?? ((d: string) => fs.rmSync(d, { recursive: true, force: true }));
   const wait = o.sleep ?? sleep;
   const tries = o.tries ?? 8;
@@ -175,7 +175,7 @@ export async function removeHostDir(dir: string, o: { rm?: (dir: string) => void
     const stop = o.stop?.();
     if (stop) return stop;
     try {
-      rm(dir);
+      await rm(dir);
       return undefined;
     } catch (e) {
       last = (e as Error).message;
@@ -222,15 +222,18 @@ export interface HostWatchDeps {
   /** w11545: why this session's host and folder are not this daemon's to end (its portal does not know the worker), or undefined. */
   stranger?(sessionId: string): string | undefined;
   /** The sandbox a host worked in (place.json). */
-  sandboxOf(dir: string): string | undefined;
+  sandboxOf(dir: string): string | undefined | Promise<string | undefined>;
   /** Last write in the folder (ms), for the sweep. */
-  lastWrite(dir: string): number | undefined;
-  removeDir(dir: string): Promise<string | undefined>;
+  lastWrite(dir: string): number | undefined | Promise<number | undefined>;
+  /** What to do before a gone host's folder is removed, outside the wait of a session that starts again. */
+  leaving?(dir: string): Promise<unknown>;
+  /** `stop` says why to give up between two tries. */
+  removeDir(dir: string, stop?: () => string | undefined): Promise<string | undefined>;
   /** A host's tree is being stopped (true) or is gone (false): the daemon tells the portal its sandbox is taken. */
   lingering(h: LingeringHost, on: boolean): void;
   log(line: string): void;
   /** Bytes of the host's output not forwarded to the portal yet (w11647): its folder is the only copy of them, so it stays. */
-  unsent?(dir: string): number;
+  unsent?(dir: string): number | Promise<number>;
   /** Told to the portal (a sandbox event). */
   event(text: string, sandbox?: string): void;
   now(): number;
@@ -243,6 +246,10 @@ export interface HostWatchDeps {
 export class HostWatch {
   private readonly d: HostWatchDeps;
   private busy = false;
+  /** Folders being removed off the event loop: a new start of the session waits for it (removing). */
+  private readonly going = new Map<string, Promise<unknown>>();
+  /** Those whose session waits: a folder that would not go is not tried again. */
+  private readonly wanted = new Set<string>();
   /** Looks in a row that saw each orphan. */
   private readonly seen = new Map<string, number>();
   /** Folders kept for text the portal does not have, already named in the log. */
@@ -284,10 +291,13 @@ export class HostWatch {
           }
         }
         // Its host is gone: the folder goes once it is old enough.
-        const at = this.d.lastWrite(h.dir);
+        const at = await this.d.lastWrite(h.dir);
         if (at !== undefined && this.d.now() - at < HOST_WATCH.SWEEP_AFTER_MS) continue;
-        if (this.keepsText(h)) continue;
-        const err = await this.d.removeDir(h.dir);
+        if (await this.keepsText(h)) continue;
+        await this.d.leaving?.(h.dir);
+        // The looks above are off the event loop: a session started meanwhile uses the folder now.
+        if (this.d.followed(h.sessionId) || this.d.stranger?.(h.sessionId)) continue;
+        const err = await this.remove(h);
         const line = err ? `agent host ${h.sessionId}: could not remove its folder ${h.dir} (its host is gone): ${err}` : `agent host ${h.sessionId}: removed its folder (its host is gone)`;
         this.d.log(line);
         did.push(line);
@@ -299,9 +309,24 @@ export class HostWatch {
     return did;
   }
 
+  /** Ends once this session's old folder is gone, where the watch is removing it now (w11820): a new host writes into the same folder. */
+  removing(sessionId: string): Promise<unknown> | undefined {
+    const p = this.going.get(sessionId);
+    if (p) this.wanted.add(sessionId);
+    return p;
+  }
+
+  private remove(h: HostFolder): Promise<string | undefined> {
+    const done = this.d
+      .removeDir(h.dir, () => (this.wanted.has(h.sessionId) ? 'its session starts again' : undefined))
+      .finally(() => (this.going.delete(h.sessionId), this.wanted.delete(h.sessionId)));
+    this.going.set(h.sessionId, done.catch(() => undefined));
+    return done;
+  }
+
   /** Whether the host's folder holds output the portal never got (w11647: transcript text is never deleted): said once. */
-  private keepsText(h: HostFolder): boolean {
-    const bytes = this.d.unsent?.(h.dir) ?? 0;
+  private async keepsText(h: HostFolder): Promise<boolean> {
+    const bytes = (await this.d.unsent?.(h.dir)) ?? 0;
     if (!bytes) return false;
     if (!this.keptFor.has(h.sessionId)) this.d.log(`agent host ${h.sessionId}: its folder ${h.dir} is kept: the portal did not get the last ${bytes} bytes of its output (w11647)`);
     this.keptFor.add(h.sessionId);
@@ -309,7 +334,7 @@ export class HostWatch {
   }
 
   private async stopOrphan(h: HostFolder, pid: number): Promise<string> {
-    const sandbox = this.d.sandboxOf(h.dir);
+    const sandbox = await this.d.sandboxOf(h.dir);
     const l: LingeringHost = { sessionId: h.sessionId, pid, ...(sandbox ? { sandbox } : {}), since: new Date(this.d.now()).toISOString() };
     const where = sandbox ? ` in sandbox ${sandbox}` : '';
     this.d.log(`agent host ${h.sessionId} (pid ${pid})${where} still runs, but this daemon dropped its session: stopping it`);
@@ -323,7 +348,8 @@ export class HostWatch {
         return line;
       }
       this.seen.delete(h.sessionId);
-      const err = this.keepsText(h) ? 'the portal did not get all of its output' : await this.d.removeDir(h.dir);
+      await this.d.leaving?.(h.dir);
+      const err = (await this.keepsText(h)) ? 'the portal did not get all of its output' : this.d.followed(h.sessionId) ? 'its session runs again' : await this.remove(h);
       const line = `Agent host ${h.sessionId} (pid ${pid})${where} still ran after this machine's daemon had dropped its session (nobody read it; its tool calls went unanswered): ${r.what}${err ? `; its folder stays: ${err}` : ', and removed its folder'}.`;
       this.d.log(line);
       this.d.event(line, sandbox);
@@ -372,6 +398,33 @@ export function unsentBytes(dir: string): number {
     // no output file: nothing to lose; one that cannot be read may hold text
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : 1;
   }
+}
+
+/** w11820: what tells whether the agent host of a folder runs, as one read. */
+export interface HostLooked {
+  look: HostLook;
+  rec?: { pid: number; startedAt: string };
+  /** The newest write there, for one still starting. */
+  lastWrite?: number;
+}
+/** undefined: there is no such folder. */
+export function hostLooked(dir: string): HostLooked | undefined {
+  if (!fs.existsSync(dir)) return undefined;
+  const { look, rec } = hostLookNow(dir);
+  return { look, rec, ...(look === 'starting' ? { lastWrite: folderLastWrite(dir) } : {}) };
+}
+/** hostLooked of every folder under the hosts' root, by session; undefined when the root cannot be read. */
+export function hostsLooked(root: string): Map<string, HostLooked> | undefined {
+  let names: string[];
+  try {
+    names = fs.readdirSync(root);
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? new Map() : undefined;
+  }
+  return new Map(names.flatMap((n) => {
+    const h = hostLooked(path.join(root, n));
+    return h ? [[n, h] as const] : [];
+  }));
 }
 
 /** The newest write in a host folder (its files are flat), or undefined when it is gone. */

@@ -58,6 +58,67 @@ test('w5614: slot repos "all": a free, idle worktree sandbox becomes a slot repo
   r.git(r.main, 'switch', '-q', 'master');
 });
 
+test('w11820: a worker that comes while the pool looks whether a worktree is free keeps it as it is', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  let live = 1;
+  let looks = 0;
+  const { p } = pool(r, {
+    liveAgents: () => live,
+    keptFor: async () => {
+      await new Promise((done) => setTimeout(done, 5));
+      if (live === 0) (looks++, (live = 1)); // placed during the read
+      return undefined;
+    },
+  });
+  await p.create({ id: 'sb1', branch: 'sandbox/sb1', base: 'origin/master', seedLibrary: false, startUnity: false });
+  await ready(p, 'sb1');
+  p.configure(SETTINGS(r.sbRoot, { slotRepos: 'all' }));
+  for (let i = 0; i < 3; i++) {
+    live = 0;
+    (p as unknown as { lastConvertLookAt: number }).lastConvertLookAt = 0;
+    await p.tick();
+    await ready(p, 'sb1');
+  }
+  assert.ok(looks > 0, 'it was looked at');
+  assert.ok(isWorktree(path.join(r.sbRoot, 'sb1')), 'left as it is');
+});
+
+test('w11820: an editor is watched for a hang unless its sandbox is kept, also when that is read off the event loop', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  let kept: string | undefined;
+  const { p } = pool(r, { keptFor: async () => kept });
+  await p.create({ id: 'sb1', branch: 'sandbox/sb1', base: 'origin/master', seedLibrary: false, startUnity: false });
+  await ready(p, 'sb1');
+  let looks = 0;
+  const at = p as unknown as { editorFor(r: unknown): { watch?: unknown } };
+  const editorFor = at.editorFor.bind(p);
+  at.editorFor = (rec) => ({ ...editorFor(rec), watch: { tick: async () => void looks++, expectExit: () => {}, describe: () => '' } });
+  await p.tick();
+  assert.equal(looks, 1);
+  kept = 'its worker is unknown here';
+  await p.tick();
+  assert.equal(looks, 1);
+});
+
+test('w11820: an editor whose agent began a turn while the pool looked at the others is not stopped', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  const asks: Record<string, number> = {};
+  const { p } = pool(r, {
+    idle: 60,
+    // sb1 is idle at the first ask and busy at the one before its stop; sb2 stays idle
+    activity: async (id) => ({ busy: id === 'sb1' && (asks[id] = (asks[id] ?? 0) + 1) > 1, lastActivityMs: 0 }),
+  });
+  const at = p as unknown as { recs: Map<string, { id: string }>; unityState: Map<string, unknown>; unity: (id: string, op: string) => Promise<unknown>; idleStop: () => Promise<boolean> };
+  for (const id of ['sb1', 'sb2']) (at.recs.set(id, { id }), at.unityState.set(id, { state: 'running', startedAt: 1 }));
+  const stopped: string[] = [];
+  at.unity = async (id, op) => stopped.push(`${op} ${id}`);
+  assert.equal(await at.idleStop(), true);
+  assert.deepEqual(stopped, ['stop sb2']);
+});
+
 test('w5614: slot repos "all" on a busy machine: a worktree that is never free converts when a worker is placed in it, and the look says why it waited', async (t) => {
   // BEAST, 2026-11-26: slot3 was free only between a release and the next placement, so convertIdle never saw it free,
   // and the log never said why. The worker placed there was the one waiting for the conversion.

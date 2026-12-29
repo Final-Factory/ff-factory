@@ -10,7 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PyWorker } from '../server/voice.ts';
 import { VOICE_DEFAULTS, type VoiceConfig } from '../server/config.ts';
-import { WORKER, hfHome, modelDir, setupNeeded, setupRunning, setupVoice, voicePaths } from '../server/voiceSetup.ts';
+import { startCheck } from '../server/startChecks.ts';
+import { WORKER, hfHome, modelDir, setupNeeded, setupRunning, setupVoice, voicePaths, type VoiceSetupLook } from '../server/voiceSetup.ts';
 import { wavSeconds, type RemoteVoiceStatus } from '../shared/voice.ts';
 import type { HostStats } from '../shared/types.ts';
 import { workerWritable } from './sharedCaches.ts';
@@ -143,6 +144,9 @@ export class DaemonVoice {
   private readonly deps: DaemonVoiceDeps;
   readonly engine: VoiceEngine;
   private installing = false;
+  /** The setup as looked at off the event loop, while one regular look runs (looked). */
+  private seen?: VoiceSetupLook;
+  private looking = false;
   /** w5574: why the tools may not run from their folder (voiceToolsProblem), or undefined. */
   private readonly untrusted?: string;
   private readonly oldToolsDir?: string;
@@ -182,13 +186,33 @@ export class DaemonVoice {
     return this.s.yieldBelowMiB ?? DAEMON_VOICE_DEFAULTS.yieldBelowMiB;
   }
   private needed(): string | null {
-    return (this.deps.needed ?? setupNeeded)(this.v);
+    return this.seen ? this.seen.needed : (this.deps.needed ?? setupNeeded)(this.v);
+  }
+  private running(): boolean {
+    return this.seen ? this.seen.running : !this.deps.needed && setupRunning(this.v);
+  }
+
+  /** Runs `f` over the setup as it is now, read off the event loop: the status and `needed` in it read no file. */
+  private async looked(f: () => void): Promise<void> {
+    if (this.deps.needed || this.untrusted) return f();
+    if (this.looking) return;
+    this.looking = true;
+    try {
+      const seen = await startCheck('notes', 'voiceSetupLook', this.v);
+      this.seen = seen;
+      f();
+    } catch (e) {
+      this.deps.log(`voice: could not look at its setup: ${(e as Error).message}`);
+    } finally {
+      this.seen = undefined;
+      this.looking = false;
+    }
   }
 
   status(): RemoteVoiceStatus {
     const base = { model: this.v.model };
     if (this.untrusted) return { ...base, state: 'unavailable', detail: this.untrusted };
-    if (this.installing || (!this.deps.needed && setupRunning(this.v))) return { ...base, state: 'installing', detail: `installing faster-whisper and ${this.v.model} in ${this.v.toolsDir}` };
+    if (this.installing || this.running()) return { ...base, state: 'installing', detail: `installing faster-whisper and ${this.v.model} in ${this.v.toolsDir}` };
     const need = this.needed();
     if (need) return { ...base, state: 'unavailable', detail: this.installError ? `setup failed: ${this.installError}` : need };
     if (this.engine.loaded) return { ...base, state: 'ready', device: this.engine.device, ...(this.vramMiB ? { vramMiB: this.vramMiB } : {}) };
@@ -212,7 +236,7 @@ export class DaemonVoice {
    */
   start() {
     if (this.untrusted) return this.deps.log(`voice: ${this.untrusted}`);
-    if (this.v.autoInstall && this.needed() && !(!this.deps.needed && setupRunning(this.v))) void this.install();
+    if (this.v.autoInstall && this.needed() && !this.running()) void this.install();
   }
 
   async install() {
@@ -266,7 +290,7 @@ export class DaemonVoice {
       this.failedAt = Date.now();
       this.loadError = (e as Error).message.slice(0, 300);
       this.deps.log(`voice: ${this.v.model} did not load: ${(e as Error).message.slice(0, 300)}`);
-      this.notify();
+      void this.looked(() => this.notify());
       throw e;
     }
     const after = before === undefined ? undefined : await this.vramUsed();
@@ -274,7 +298,7 @@ export class DaemonVoice {
     this.refused = undefined;
     this.loadError = undefined;
     this.deps.log(`voice: ${this.v.model} loaded on ${this.engine.device}${this.vramMiB ? `, ~${this.vramMiB} MiB VRAM` : ''}`);
-    this.notify();
+    void this.looked(() => this.notify());
   }
 
   private async vramUsed(): Promise<number | undefined> {
@@ -316,7 +340,11 @@ export class DaemonVoice {
    * Every stats tick (15 s): give the VRAM back to the editors when it is tight and the model is idle, and report a
    * worker that died. A clip being transcribed is never cut off.
    */
-  onStats() {
+  onStats(): Promise<void> {
+    return this.looked(() => this.tick());
+  }
+
+  private tick() {
     const free = freeVramMiB(this.deps.stats());
     if (this.engine.loaded && !this.engine.busy && free !== undefined && free < this.yieldBelow && this.v.device !== 'cpu') {
       this.deps.log(`voice: free VRAM ${free} MiB is under ${this.yieldBelow}: unloading Whisper for the editors`);

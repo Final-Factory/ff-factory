@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { HostFolderList, hostFolders } from '../machine/agentHost.ts';
+import { HostFolderList, hostFolders, placeIn } from '../machine/agentHost.ts';
 import { ChildFenceFile, childFenceFile, readChildFence } from '../machine/childFence.ts';
 import { readSetAsides, readSleepers } from '../machine/ffuSlotPlaces.ts';
 import { slotsBase } from '../machine/ffuSlots.ts';
@@ -54,12 +54,14 @@ test('the agent hosts\' folders: a refresh gives what a look gives, and the next
   const l = new HostFolderList(() => root);
   assert.deepEqual(await l.refresh(), [], 'no folder yet');
   for (const id of ['aaaa1111', 'bbbb2222', 'cccc3333']) fs.mkdirSync(path.join(root, id), { recursive: true });
-  fs.writeFileSync(path.join(root, 'aaaa1111', 'host.json'), JSON.stringify({ pid: 5, startedAt: 'x' }));
+  fs.writeFileSync(path.join(root, 'aaaa1111', 'host.json'), JSON.stringify({ pid: process.pid, startedAt: 'x' }));
   fs.writeFileSync(path.join(root, 'bbbb2222', 'host.json'), '{');
   const looked = hostFolders(root);
   assert.equal(looked.length, 3);
-  assert.deepEqual(await l.refresh(), looked);
+  const refreshed = await l.refresh();
+  assert.deepEqual(refreshed, looked);
   assert.equal(syncReads(t, () => assert.deepEqual(l.list(), looked)), 0);
+  assert.equal(syncReads(t, () => assert.equal(placeIn(refreshed.find((h) => h.sessionId === 'aaaa1111')!), undefined)), 0);
 });
 
 test("the portal's word on the slot line is written by the file-check thread: set-asides always, sleepers while it is linked", async (t) => {
