@@ -147,7 +147,7 @@ import { addSecretEnv, addSecretValues, redactSecrets, redactValue, skippedSecre
 import { CliScrubber, type CliScrubReport } from '../server/cliScrub.ts';
 import { cliProjectsDir } from '../server/cliTranscript.ts';
 import { ISOLATION_VALUES, ISOLATION_VAR, healWorkerHomes, isolationSetting } from '../server/workerIsolation.ts';
-import { carrySettings, LEGACY_VAR, WORKER_VAR, fencedLoginFiles, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
+import { carrySettings, LEGACY_VAR, WORKER_VAR, fencedLoginFiles, fillProjectHomes, legacyProjectsDirs, loginClaudeEnv, moveClaudeHome, SLOT_FILL_FALLBACK_MS, SLOT_FILL_SETTLE_MS, slotHomeMode, startSlotHomes, workerClaudeDir } from '../server/claudeHome.ts';
 import { FileTail, defaultEventsFile } from '../server/maxEvents.ts';
 import { OutsideWatch, outsideWatchFile, readOutsideWatch } from './outsideWatch.ts';
 import { killTree, removeTree, run } from '../server/proc.ts';
@@ -6645,9 +6645,11 @@ export class Daemon {
     // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
     this.timers.push(setInterval(this.timerFn('resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     if (this.cfg.parentAdmission) this.timers.push(setInterval(this.timerFn('recheckProjectTools', () => void this.recheckProjectTools()), 5 * 60_000));
+    if (isLightChild(this.cfg)) this.timers.push(setInterval(this.timerFn('fillProjectPlugins', () => void this.fillProjectPlugins()), 5 * 60_000));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
+    void this.fenceReady.then(() => this.fillProjectPlugins());
     // w6003: then the level a sandbox agent really runs at, measured and reported with the fence.
     void this.fenceReady.then(() => this.measureIntegrity()).catch(() => undefined);
     // w5546: the read fence's probe (warn and on modes), in the background; runs start without read rules until it passes.
@@ -10324,6 +10326,24 @@ export class Daemon {
     if (flag !== this.projectToolsSaid) log(projectToolsLogLine(looks));
     this.projectToolsSaid = flag;
     return baseline;
+  }
+
+  private pluginsFilling = false;
+  private pluginsSaid = '';
+  /** w11567: this light project's Claude homes on the plugins of the computer's main root, which alone the tools publish fills (fillProjectHomes). */
+  private async fillProjectPlugins(): Promise<void> {
+    const { root, parentRoot } = this.cfg;
+    if (!isLightChild(this.cfg) || !root || !parentRoot || process.env.CLAUDE_CONFIG_DIR !== workerClaudeDir(root) || this.pluginsFilling || this.slotHomesStop.signal.aborted) return;
+    this.pluginsFilling = true;
+    try {
+      const said = (await fillProjectHomes(root, parentRoot, { signal: this.slotHomesStop.signal })).join('; ');
+      if (said && said !== this.pluginsSaid) log(`Claude Code's folder: ${said} (w11567)`);
+      this.pluginsSaid = said;
+    } catch (e) {
+      log(`Claude Code's folder: its plugins could not be looked at (${(e as Error).message}) (w11567)`);
+    } finally {
+      this.pluginsFilling = false;
+    }
   }
 
   /** While a tool is missing: looked at again, and the baseline sent again once that changed (an update of the main install placed it). */

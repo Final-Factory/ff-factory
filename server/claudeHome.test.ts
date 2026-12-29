@@ -49,13 +49,14 @@ test("an instance's own CLAUDE_CONFIG_DIR and the off switch keep the folder as 
   assert.equal(off.CLAUDE_CONFIG_DIR, undefined);
 });
 
-test('an agent launch keeps the legacy folder until the worker folder lists ff-agents, and for a run on the stored login', () => {
+test('an agent launch takes the worker folder, plugins in or not (w11567), and the legacy one for a run on the stored login', () => {
   const w = world();
   const env: Record<string, string | undefined> = { PATH: '/bin' };
   moveClaudeHome(env, w.root, w.home);
   const token = { CLAUDE_CODE_OAUTH_TOKEN: 'x' };
-  // no plugins there yet: CLAUDE_CONFIG_DIR unset, Claude Code's own default (~/.claude)
-  assert.equal(agentClaudeEnv(env, token).CLAUDE_CONFIG_DIR, undefined);
+  // no plugins there yet: still there, where its worker fence lets it write its transcript; skills are read from the legacy folder
+  assert.equal(agentClaudeEnv(env, token).CLAUDE_CONFIG_DIR, w.dir);
+  assert.equal(agentClaudeEnv(env, {}).CLAUDE_CONFIG_DIR, undefined, 'the stored login is in the legacy folder');
   assert.equal(pluginClaudeEnv(env).CLAUDE_CONFIG_DIR, undefined);
   installPlugins(w.dir);
   assert.ok(pluginsReady(w.dir));
@@ -472,7 +473,7 @@ test("agentClaudeEnv with a slot: the slot's home once the homes are on and the 
   assert.equal(agentClaudeEnv(on, {}, undefined, false, 'slot1').CLAUDE_CONFIG_DIR, undefined);
   assert.equal(agentClaudeEnv(on, token, () => true, true, 'slot1').CLAUDE_CONFIG_DIR, env[MEDIUM_VAR]);
   // the injected ready decides the plugins, for the slot's home too
-  assert.equal(agentClaudeEnv(on, token, () => false, false, 'slot1').CLAUDE_CONFIG_DIR, undefined, 'the workers\' folder not ready: legacy as before');
+  assert.equal(agentClaudeEnv(on, token, () => false, false, 'slot1').CLAUDE_CONFIG_DIR, w.dir, 'the slot not ready: the workers\' folder');
 });
 
 test('ensureSlotHome refuses a slot home or ff-slots that is a link, and writes nothing where the link leads', () => {

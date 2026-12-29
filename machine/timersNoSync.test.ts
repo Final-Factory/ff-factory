@@ -43,7 +43,7 @@ const NOT_STARTED: Record<string, string> = {
   'abandonedGit.tick': SERVICE, 'ciRunnerScale.tick': SERVICE, 'compileBreaker.tick': SERVICE, 'noCiRunners.tick': SERVICE,
   'runnerCache.tick': SERVICE, 'runnerEnv.tick': SERVICE, 'runnerListenerHeal.tick': SERVICE, 'runnerPriority.tick': SERVICE,
   'steamClient.tick': SERVICE, 'procsBroker.tick': SERVICE, 'diskUsage.tick': SERVICE, recordUsageSample: SERVICE,
-  parentReport: PROJECT, recheckProjectTools: PROJECT, readBackWatch: PROJECT,
+  parentReport: PROJECT, recheckProjectTools: PROJECT, fillProjectPlugins: PROJECT, readBackWatch: PROJECT,
   'hostWatch.tick': 'needs agent hosts, off in a test machine', 'maxTail.poll': "reads a person's Max chat, off in tests",
   playersLeaseSweep: 'needs the players broker service (every OS)', trayState: 'needs the tray icon; it only sends a line to it',
   strayServerWatch: 'ends other processes; it reads the process list only', strayLowServers: 'ends other processes; it reads the process list only',

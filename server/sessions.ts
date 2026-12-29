@@ -27,7 +27,8 @@ import { ContextMeter, IMAGE_CHARS, MIN_BASE, carriedTotals, type Cumulative, ty
 import type { MeterStates } from './meterStates.ts';
 import { TranscriptHasher, checkSeal, pidGone, rehashFrom, type SealCheck, type SealStore, type TranscriptSeal } from './transcriptSeal.ts';
 import { TRIM_FROM_BYTES, WHOLE_DAYS, trimTranscript } from './transcriptTrim.ts';
-import { CliTranscriptTail, cliTranscriptPath, rebuildMeterAsync } from './cliTranscript.ts';
+import { LEGACY_VAR, bringTranscript } from './claudeHome.ts';
+import { cliProjectsDir, CliTranscriptTail, cliTranscriptPath, rebuildMeterAsync } from './cliTranscript.ts';
 import { refreshKeptToolsAsync, sdkToolsNow } from './keptTools.ts';
 import { tempSizeHook } from './tempSizeHook.ts';
 import { capNotesHook } from './workerCapNotes.ts';
@@ -422,6 +423,10 @@ interface ResumeClock {
   q?: Query;
   done?: boolean;
 }
+
+/** w11567: what checkWritten says; `bytes`: what the file holds, all of it from before. */
+export const transcriptUnwrittenNote = (where: string, bytes: number): string =>
+  `WARNING: Claude Code is not saving this conversation: after two turns ${bytes ? `nothing was added to ${where}` : `there is no transcript in ${where}`}. It goes on while its process runs, and ${bytes ? 'what was said since is lost' : 'is lost'} when that stops. Its work so far belongs in a pushed branch or a note (w11567).`;
 
 async function fileBytes(file: string): Promise<number | undefined> {
   try {
@@ -827,7 +832,7 @@ export class AgentSession implements SessionHandle {
    * Claude Code's own transcript of this process's conversation, read before each model call for what the stream never shows
    * (w1556, server/cliTranscript.ts). `tail` once the file is found; a new conversation's file appears with its first message.
    */
-  private cli?: { cwd: string; env: NodeJS.ProcessEnv; fromStart: boolean; misses: number; tail?: CliTranscriptTail };
+  private cli?: { cwd: string; env: NodeJS.ProcessEnv; fromStart: boolean; misses: number; tail?: CliTranscriptTail; written: { bytes: number; stale: number; told?: boolean } };
   private readonly store: SessionSink;
   private readonly makeOptions: OptionsFactory;
   private readonly events: EventEmitter;
@@ -1279,7 +1284,7 @@ export class AgentSession implements SessionHandle {
 
   /** Claude Code's start: its transcript tailed and sealed (w5563), resumed through launchResumed. */
   private startClaude(sid: string | undefined, cwd: string, options: Options) {
-    this.cli = { cwd, env: options.env ?? process.env, fromStart: !sid, misses: 0 };
+    this.cli = { cwd, env: options.env ?? process.env, fromStart: !sid, misses: 0, written: { bytes: 0, stale: 0 } };
     // w5563: a new conversation's id is ours from the start, so a fence can name its transcript before the process writes it.
     const gen: SealGen = { sid: sid ?? randomUUID(), fresh: !sid, cwd, env: this.cli.env };
     this.sealGen = gen;
@@ -1759,7 +1764,17 @@ export class AgentSession implements SessionHandle {
       try {
         mark('its turn to launch');
         if (gone()) return undefined;
-        const file = cliTranscriptPath(cli.cwd, sid, cli.env);
+        let file = cliTranscriptPath(cli.cwd, sid, cli.env);
+        if (!file || !(await fileBytes(file))) {
+          // w11567: its last process ran on the person's ~/.claude, which this one does not read
+          try {
+            const brought = await bringTranscript(process.env[LEGACY_VAR], cli.env, cli.cwd, sid);
+            if (brought) console.log(`session ${this.info.id}: its transcript was copied from ${process.env[LEGACY_VAR]} to ${brought}, where this process reads it (w11567)`);
+            file = brought ?? file;
+          } catch (e) {
+            console.warn(`session ${this.info.id}: its transcript in ${process.env[LEGACY_VAR]} could not be copied to its Claude Code folder (${(e as Error).message}) (w11567)`);
+          }
+        }
         // w5563: a transcript changed outside its process since it was sealed is not resumed: a fresh conversation starts.
         const gen = this.sealGen;
         const seals = this.store.seals;
@@ -1799,6 +1814,7 @@ export class AgentSession implements SessionHandle {
           mark('re-hashed');
         }
         if (file) cli.tail = new CliTranscriptTail(file, false);
+        cli.written.bytes = (file && (await fileBytes(file))) || 0;
         const state = await this.resumeState(sid, file);
         t.push(`meter ${lap()}`);
         mark('tally read');
@@ -1983,9 +1999,34 @@ export class AgentSession implements SessionHandle {
     this.store.meters.save(c, this.meter.snapshot());
   }
 
+  /**
+   * w11567: a worker whose Claude Code could not write its transcript ran on as if nothing were wrong, and its conversation was
+   * lost at its next stop. Every turn adds lines to the file, so two turns in a row that end with it missing, empty or
+   * unchanged are said once, in the session and the log, while the conversation can still be handed on.
+   */
+  private async checkWritten() {
+    const c = this.cli;
+    const sid = this.info.sdkSessionId;
+    if (!c || !sid || c.written.told) return;
+    const file = cliTranscriptPath(c.cwd, sid, c.env);
+    const bytes = (file && (await fileBytes(file))) || 0;
+    const w = c.written;
+    if (bytes !== w.bytes) {
+      w.bytes = bytes;
+      w.stale = 0;
+      return;
+    }
+    if (++w.stale < 2 || w.told || this.cli !== c) return;
+    w.told = true;
+    const text = transcriptUnwrittenNote(file ?? cliProjectsDir(c.env), bytes);
+    console.warn(`session ${this.info.id} (${clip(this.info.title, 60)}): ${text}`);
+    this.store.append(this.info.id, { kind: 'system', text });
+  }
+
   /** The turn ended: 'turnEnd' with its text, and whose compaction it was when it was one (w535). */
   private emitTurnEnd(text: string, again = false) {
     void this.sealNow(this.sealGen, false);
+    if (!again) void this.checkWritten();
     const meta: TurnEndMeta = this.compactTurn ? { compaction: this.compactTurn } : again ? { again } : {};
     this.compactTurn = undefined;
     this.events.emit('turnEnd', this, text, meta);
