@@ -803,7 +803,7 @@ logged in the portal journal with who made it; they apply at the next process st
 | `vault.pool.nearResetHours` | 12 | (hours, 0 to 168; 0 turns it off) inside these last hours before its **weekly reset**: its one-at-a-time and retire caps are lifted ("Near a weekly reset" above, w1539) |
 | `vault.pool.nearResetFloorTokens` | 1 | (whole tokens, 0 to 10) the near-reset rule applies only while at least this many **other** tokens of the pool can take a new process |
 | `vault.pool.resetOffsetHours` | (retired) | retired with the score by w2722: still accepted in config.json, does nothing, and `set_app_config` no longer takes it |
-| `vault.pool.weeklyCapPercent` | none | (a map of vault entry name to percent, e.g. `{"vault-ben-3": 90}`) that token's **own** weekly cap (w2785, Ben: "stopping using ryding.ben@gmail.com account at 90% so I have 10% for personal use"): at or above it the token is **retired** for all work, kept for its person: the near-reset rule never lifts it, and neither the orchestrator's use-it-up nor the ops worker takes it; its agents move at their next turn as off any retired token (w1375, w1745); it comes back once its weekly window resets below the cap. `set_app_config` merges what it is given into the map (`"vault-ben-3=90"`, or `{"vault-ben-3": 90}`); a name set to `null` (or `"vault-ben-3=off"`) drops that cap, `null` drops them all. The token's line in system_status reads `weekly 91% (cap 90%): retired until Mon 05:00Z`; a cap naming no Claude token gets a WARNING line. The dispatcher's pinned token stays the dispatcher's (`claudeAccounts.dispatcher`): a cap keeps workers and other agents off it, not the dispatcher. Set on the **main portal**, it holds in every project the account is lent to (section 17, w11814); set in a project, only there, and the lower of the two holds |
+| `vault.pool.weeklyCapPercent` | none | (a map of vault entry name to percent, e.g. `{"vault-ben-3": 90}`) that token's **own** weekly cap (w2785, Ben: "stopping using ryding.ben@gmail.com account at 90% so I have 10% for personal use"): at or above it the token is **retired** for all work, kept for its person: the near-reset rule never lifts it, and neither the orchestrator's use-it-up nor the ops worker takes it; its agents move at their next turn as off any retired token (w1375, w1745); it comes back once its weekly window resets below the cap. `set_app_config` merges what it is given into the map (`"vault-ben-3=90"`, or `{"vault-ben-3": 90}`); a name set to `null` (or `"vault-ben-3=off"`) drops that cap, `null` drops them all. Only the token's owner or the admin sets, changes or drops its cap (w11815, section 17). The token's line in system_status reads `weekly 91% (cap 90%): retired until Mon 05:00Z`; a cap naming no Claude token gets a WARNING line. The dispatcher's pinned token stays the dispatcher's (`claudeAccounts.dispatcher`): a cap keeps workers and other agents off it, not the dispatcher. Set on the **main portal**, it holds in every project the account is lent to (section 17, w11814); set in a project, only there, and the lower of the two holds |
 | `vault.pool.dispatcherStopPercent` | 95 | the **dispatcher's pinned token** only, either meter: its workers are asked to save and stop, and no new worker starts on it until that window resets ("The stop line" below, w1109) |
 | (at 100) | | either meter: **used up**, handed to nobody until it resets (a rejection by the API counts as 100) |
 
@@ -2572,8 +2572,26 @@ lothsahn, 2026-12-29: "Set my Claude account to max out at 95%". A Claude accoun
 - **Where it shows.** system_status in the project: `Claude weekly cap: vault-lothsahn-1 95%, set on the main portal` in part
   accounts, and `(cap 95%, set on the main portal)` in the token's own line; with a lower one there, `(cap 90%, set in this
   project; the main portal's is 95%)`. `vault list` on the project's host shows the same.
-- **Who may set it.** `set_app_config` on the main portal: lothsahn's or ben's own orchestrator, in a turn that person started or
-  with their own words, and the dispatcher when a person asked. It does not compare the account's owner with the person asking.
+- **Who may set it.** Only the account's owner or the admin: the next heading.
+
+### Who may set an account's weekly cap (w11815)
+
+lothsahn, 2026-12-29 (w11814): only an account's owner, or the admin, sets its cap. On the main portal `set_app_config`
+compares the `vault.pool.weeklyCapPercent` map before and after, and refuses the whole change when it adds, changes or drops
+the cap of an entry whose owner is neither the person asking nor asked for by the admin, naming the entry and its owner. The
+rule is the one for an entry's sharing (w10948, section 2).
+
+- **`null`** drops every cap, so it takes the admin while another owner has one: `"<entry>=off"` drops one.
+- **The person asking** is the orchestrator's own person. For the dispatcher it is the one person who wrote to it in that turn.
+  A request (`work_id`) does not count, even its own person's: others write on it too (a note, a merge, an approval), so it does
+  not prove who asked. Nor does a turn two people wrote in. People do not write to the dispatcher today, so in practice it sets no
+  owned account's cap: the owner or the admin tells their own orchestrator.
+- **The earlier checks stay**: an owner's own orchestrator still needs that owner's turn or words, the dispatcher a person who
+  asked. A name with no owner in the vault (the portal's own entry, a deleted one) has only those.
+- **In a project's portal**, a cap on an account the main portal lent there needs only the earlier checks. The lower of the two
+  caps holds, so an entry there can only tighten the owner's cap or give it back, never raise it. An account added in the
+  project itself has no cap from the main portal, so there only its owner sets it
+  (a project's portal is not told who the admin is).
 
 ## 18. What one project may use of an account (w11810)
 

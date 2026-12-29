@@ -3734,6 +3734,20 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return !!h && this.turnOwnWords(h).own;
   }
 
+  /**
+   * w11815: the one person who wrote the dispatcher's current turn (dispatcherHeardPerson), or undefined: nobody when a second
+   * person wrote into it too, or when its messages are not found, since what is asked there may be either's.
+   */
+  dispatcherPerson(): Requester | undefined {
+    const h = this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined;
+    if (!h || !this.dispatcherHeardPerson()) return undefined;
+    const { events, start } = this.turnEvents(h);
+    if (start < 0) return undefined;
+    const by = events.slice(start).flatMap((e) => (e.kind === 'user' && e.from === 'human' ? [e.requestedBy] : []));
+    const first = by[0];
+    return first && by.every((r) => r && same(r.userId, first.userId)) ? first : undefined;
+  }
+
   // ---------------------------------------------------------------- the ledger
 
   /** w11590: for a caller that looked `id` up and found nothing: which portal has it, when that is known. */
