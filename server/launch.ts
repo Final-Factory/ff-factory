@@ -1,6 +1,6 @@
 import { WORKER_SSH_DROPPED, WORKER_SSH_VAR, ensureSshRefuse, sshRefusePathEnv, workerSshGitEnv, workerSshMode } from './workerSsh.ts';
 import { ISOLATION_VAR, type WorkerHome, ensureWorkerHome, isolationEnv, isolationParts } from './workerIsolation.ts';
-import { LEGACY_VAR, MEDIUM_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
+import { LEGACY_VAR, MEDIUM_VAR, SLOT_HOME_VAR, WORKER_VAR, agentClaudeEnv, ensureSlotHome, pluginClaudeEnv, slotHomeMode, withoutLoginPaths } from './claudeHome.ts';
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { POST_TARGETS } from '../shared/ffboxPost.ts';
 import { z } from 'zod';
@@ -751,7 +751,7 @@ export function standingGitEnv(prior: Record<string, string | undefined>, platfo
  * refused then).
  */
 export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogTool, ToolHandler>>, processEnv: NodeJS.ProcessEnv = process.env, editorRunning?: () => boolean, junctionRmLog?: (line: string) => void): Options {
-  // w5305: the worker root's own Claude Code folder once its plugins are in, else the legacy ~/.claude (server/claudeHome.ts).
+  // w5305: the worker root's own Claude Code folder, never the legacy ~/.claude for want of plugins (w11567, server/claudeHome.ts).
   // w5543: a launch that is not a sandbox's runs at Medium, outside every worker fence: the Medium agents' folder instead.
   // w5616: a sandbox agent, with daemon.json slotClaudeHome on, starts in its slot's own home once that is ready; the home is
   // made (or its projects link put back) here, outside every fence, and a failure leaves it on the shared home as before.
@@ -772,7 +772,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
     // w2012: a sandbox worker learns where the ff-agents scripts are (FF_SKILLS), read on this machine at launch, so it never
     // searches the disk for ui_look.py or pr_evidence.py (server/pluginPaths.ts).
     // w5870: a launch that is not a sandbox's never falls back to the old checkout workers write.
-    const plugins = localPluginEnv(baseEnv, g.workerRoot, !spec.sandbox);
+    // w11567: read from the legacy folder's plugins while the workers' folder has none.
+    const plugins = localPluginEnv(pluginClaudeEnv(baseEnv), g.workerRoot, !spec.sandbox);
     const env: Record<string, string | undefined> = { MCP_TIMEOUT: '120000', ...baseEnv, ...plugins, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...publicGitEnvFor(spec, baseEnv), ...spec.env };
     // w7343: a sandbox worker's own home and configs, not the person's profile (daemon.json workerIsolation).
     if (spec.sandbox && g.workerRoot) Object.assign(env, workerIsolationFor(spec.sandbox, processEnv, env, g.workerRoot, spec.publicGit));

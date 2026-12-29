@@ -45,7 +45,7 @@ import { goneSandboxes } from '../machine/goneSandboxes.ts';
 import { fenceThread } from './fenceGuard.ts';
 import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from './cleanup.ts';
 import { writeCheckoutPinFile } from './checkoutPin.ts';
-import { prepareSlotHome, slotHomeReady } from './claudeHome.ts';
+import { prepareSlotHome, projectHomesDue, slotHomeReady } from './claudeHome.ts';
 import { isLink } from './fsLink.ts';
 import { giveBack, takeToClean } from './mediaLock.ts';
 
@@ -61,6 +61,7 @@ function pinnedTool<K extends keyof typeof TOOLS>(tool: K, root: string | undefi
 const CHECKS = {
   prepareSlotHome,
   slotHomeReady: (dir: string, workerDir: string) => slotHomeReady(dir, workerDir),
+  projectHomesDue: (root: string, medium: string) => projectHomesDue(root, medium),
   playerSlots,
   holdsLeases,
   leavingNames,

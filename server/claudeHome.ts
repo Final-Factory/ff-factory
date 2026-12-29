@@ -7,10 +7,12 @@
 //    transcript scrubber, plugin paths, the evidence gate, the transcript meter) looks there. It remembers the folder it left
 //    (FF_CLAUDE_LEGACY_DIR): the person's own ~/.claude, which it only reads from now on.
 // 2. `worker.ts tools` (the rollout's tools publish after each verified deploy) installs the plugins into the new folder. Until
-//    <root>/claude/plugins/installed_plugins.json lists ff-agents, each agent launch keeps the legacy folder (agentClaudeEnv), so
-//    skills load either way.
+//    <root>/claude/plugins/installed_plugins.json lists ff-agents, a sandbox's agent starts there without plugins (w11567: it
+//    cannot write its transcript in the legacy folder from inside a worker fence; agentClaudeEnv). A light project's root gets
+//    them from the computer's main root instead (fillProjectHomes): the tools publish runs for the main root alone.
 // 3. cliTranscriptPath looks for a transcript in both folders. (carryTranscript, which copied a resumed conversation's transcript
-//    across, went in w8360: it ran only with FF_CLAUDE_LEGACY_DIR, which no agent's environment has had since w5559.)
+//    across, went in w8360: it ran only with FF_CLAUDE_LEGACY_DIR, which no agent's environment has had since w5559. The agent
+//    host does it again since w11567, from its own environment: bringTranscript.)
 // 4. settings.json is carried across once (carrySettings), without its credentials or its plugin lists; ~/.claude.json's Unity
 //    MCP entry is read from both folders (claudeJsonFiles).
 //
@@ -576,6 +578,21 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     if (!have || !pluginsReady(medium) || want.size !== have.size || [...want].some(([k, v]) => have.get(k) !== v)) {
       return `plugins not seeded: the Medium agents' folder ${medium} is not on the shared home's plugins (${fill})`;
     }
+  } catch (e) {
+    return `plugins not seeded (${(e as Error).message}); ${fill}`;
+  }
+  return seedPlugins({ dir, workerDir, medium, now, abs, owner, slot: path.basename(abs), low: true, fill });
+}
+
+/**
+ * seedSlotPlugins' copy, for any home of a root: `medium`'s plugins put in at `dir`. `slot` names its stage folder, lock and
+ * backup; `low`: the home is one Low workers write (Windows). `fill`: who fills it when this does not, for the log.
+ */
+function seedPlugins(o: { dir: string; workerDir: string; medium: string; now: number; abs: string; owner?: string; slot: string; low: boolean; fill: string }): string {
+  const { dir, workerDir, medium, now, abs, owner, slot, fill } = o;
+  // sync-ok: in the slot home child, or an agent host's launch as seedSlotPlugins always was
+  const read = (p: string) => fs.readFileSync(p, 'utf8');
+  try {
     const from = path.join(medium, 'plugins');
     const to = path.join(dir, 'plugins');
     const toAbs = path.join(abs, 'plugins');
@@ -589,7 +606,6 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     const outside = [...folders].find((f) => !inside(from, f));
     if (outside) return `plugins not seeded: ${outside} is outside ${from} (${fill})`;
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
-    const slot = path.basename(abs);
     const parent = slotStageDir(workerDir);
     fs.mkdirSync(parent, { recursive: true });
     const root = realOf(path.dirname(workerDir));
@@ -607,7 +623,7 @@ export function seedSlotPlugins(dir: string, workerDir: string, medium: string |
     const old = path.join(stage, 'old');
     const stateFile = path.join(stage, STAGE_STATE);
     // w8730: the label helper is built in and run from tools-medium, checked just above to be the root's own folder.
-    const labels = stageLabels(undefined, path.dirname(parent));
+    const labels = o.low ? stageLabels(undefined, path.dirname(parent)) : undefined;
     let state: StageState = { key, copied: false, low: false };
     const save = () => {
       fs.writeFileSync(`${stateFile}.new`, JSON.stringify(state));
@@ -866,7 +882,7 @@ export function sweepSlotStages(workerDir: string, slots: string[], now = Date.n
   if (!root || isLink(parent) || realOf(parent) !== keyOf(path.join(root, TOOLS_MEDIUM_CHILD, SLOT_STAGE_CHILD))) throw new Error(`${parent} is not a folder of its own (a link?): not swept`);
   // w8730: after the check, so the label helper is only ever built in the root's own tools-medium.
   labels ??= stageLabels(undefined, path.dirname(parent));
-  const listed = new Set(slots);
+  const listed = new Set([...slots, ...PROJECT_HOMES.map((h) => h.stage)]);
   const removed: string[] = [];
   const old = (p: string): boolean => {
     try {
@@ -1081,7 +1097,68 @@ export function moveClaudeHome(env: Env, root: string, home: string, log: (line:
   } catch (e) {
     mediumSaid = `could not make the Medium agents' folder ${medium} (${(e as Error).message}); they stay on ${legacy}`;
   }
-  return `Claude Code's folder: ${dir} (was ${legacy}; settings.json ${carried})${pluginsReady(dir) ? '' : '; its plugins are not installed yet, so agents start on the old folder until the tools publish installs them'}; ${mediumSaid}`;
+  return `Claude Code's folder: ${dir} (was ${legacy}; settings.json ${carried})${pluginsReady(dir) ? '' : '; its plugins are not installed yet, so agents start there without skills until they are'}; ${mediumSaid}`;
+}
+
+/** w11567: the two homes of a light project's root, by the names their stage folders have (no slot or light folder has one with a `.`). */
+const PROJECT_HOMES = [
+  { child: MEDIUM_CLAUDE_CHILD, stage: 'home.medium', low: false },
+  { child: 'claude', stage: 'home.shared', low: true },
+];
+
+/** What fillProjectHome is given: the home `abs` in the project's root, and the main root's Medium folder its plugins come from. */
+export interface ProjectHomeWork {
+  root: string;
+  child: string;
+  medium: string;
+  now: number;
+}
+
+const projectHomeCurrent = (home: string, medium: string): boolean => {
+  // sync-ok: on the check thread (projectHomesDue) or in the slot home child (fillProjectHome)
+  const read = (p: string) => fs.readFileSync(p, 'utf8');
+  const want = pluginVersions(medium, read);
+  const have = pluginVersions(home, read);
+  return !!want && !!have && pluginsReady(home) && [...want].every(([k, v]) => have.get(k) === v);
+};
+
+/** The homes of the light project's root `root` that lack a plugin of `medium`, or have it at another version; none while `medium` has no plugins. */
+export function projectHomesDue(root: string, medium: string): string[] {
+  if (!pluginsReady(medium)) return [];
+  // sync-ok: on the check thread (startCheck)
+  return PROJECT_HOMES.map((h) => h.child).filter((c) => fs.existsSync(path.join(root, c)) && !projectHomeCurrent(path.join(root, c), medium));
+}
+
+/**
+ * w11567: a light project's root never had plugins of its own: the tools publish runs for the computer's main root alone, so its
+ * workers fell back to the person's ~/.claude, where no fence lets them write, and their conversations were lost at the first
+ * stop. Its homes are filled from the main root's Medium folder, which no worker can write, the way a slot home is
+ * (seedSlotPlugins), whenever that folder's versions differ. In a child process each, never on the daemon's loop. Answers what it did.
+ */
+export async function fillProjectHomes(root: string, parentRoot: string, c: { timeoutMs?: number; signal?: AbortSignal; now?: number } = {}): Promise<string[]> {
+  const medium = mediumClaudeDir(parentRoot);
+  if (path.resolve(root) === path.resolve(parentRoot)) return [];
+  const did: string[] = [];
+  for (const child of await startCheck('sweep', 'projectHomesDue', root, medium)) {
+    const work: ProjectHomeWork = { root, child, medium, now: c.now ?? Date.now() };
+    const stage = PROJECT_HOMES.find((h) => h.child === child)!.stage;
+    try {
+      did.push(...(await childAsync({ project: work }, path.join(root, child), (pid) => releaseSeedLock(workerClaudeDir(root), stage, pid), c)).map((l) => `${child}: ${l}`));
+    } catch (e) {
+      did.push(`${child}: plugins not filled (${(e as Error).message})`);
+    }
+  }
+  return did;
+}
+
+/** fillProjectHomes' write, run with the home as this process's working folder (slotHomeChild.ts): refused when `.` is not that folder. */
+export function fillProjectHome(o: ProjectHomeWork): string[] {
+  const home = PROJECT_HOMES.find((h) => h.child === o.child);
+  const base = realOf(o.root);
+  const abs = path.join(o.root, o.child);
+  if (!home || !base || realOf('.') !== keyOf(path.join(base, o.child))) throw new Error(`${abs} is not a folder of its own (a link?): left as it is`);
+  if (projectHomeCurrent(abs, o.medium)) return [];
+  return [seedPlugins({ dir: '.', workerDir: workerClaudeDir(o.root), medium: o.medium, now: o.now, abs, slot: home.stage, low: home.low, fill: 'tried again in a few minutes' })];
 }
 
 /** Whether `dir`'s plugins/installed_plugins.json lists ff-agents with an install folder that exists. */
@@ -1110,8 +1187,9 @@ function legacyEnv<E extends Env>(env: E): E {
 export const hasOwnCredential = (env: Env) => !!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.FF_AGY_BUNDLE);
 
 /**
- * The folder one agent launch uses (part 2): the worker folder once its plugins are in, else the legacy one; the legacy one
- * also for a run on the stored login (its login is there). `env`: the environment the launch starts from; `runEnv`: what the
+ * The folder one agent launch uses (part 2): the worker folder, with its plugins in or not (w11567: before, a sandbox's agent
+ * went to the legacy folder until they were, where a worker fence refuses its transcript, and its conversation was lost at the
+ * next stop); the legacy one for a run on the stored login (its login is there). `env`: the environment the launch starts from; `runEnv`: what the
  * run adds on top (its vault token). `medium` (w5543): a launch that runs at Medium, outside every worker fence (not a
  * sandbox's): the Medium agents' folder once its plugins are in, else the legacy one, never the workers' folder. `slot`
  * (w5616): the sandbox a sandbox agent runs in; with the slot homes on (SLOT_HOME_VAR), its slot's own home once that is
@@ -1121,7 +1199,7 @@ export function agentClaudeEnv<E extends Env>(env: E, runEnv: Env = {}, ready: (
   if (!env[LEGACY_VAR] || !env.CLAUDE_CONFIG_DIR || env.CLAUDE_CONFIG_DIR !== env[WORKER_VAR]) return env;
   const own = hasOwnCredential({ ...env, ...runEnv });
   if (medium) return own && ready(env[MEDIUM_VAR]) ? { ...env, CLAUDE_CONFIG_DIR: env[MEDIUM_VAR] } : legacyEnv(env);
-  if (!own || !ready(env.CLAUDE_CONFIG_DIR)) return legacyEnv(env);
+  if (!own) return legacyEnv(env);
   const dir = slot && env[SLOT_HOME_VAR] === 'on' ? slotClaudeDir(env.CLAUDE_CONFIG_DIR, slot) : undefined;
   return dir && slotHomeReady(dir, env.CLAUDE_CONFIG_DIR, ready) ? { ...env, CLAUDE_CONFIG_DIR: dir } : env;
 }
@@ -1274,6 +1352,45 @@ export function findTranscript(projects: string, slug: string, sessionId: string
     // no projects folder
   }
   return undefined;
+}
+
+/**
+ * w11567: a conversation that ran on the legacy folder and resumes in another home: its transcript, and the folder of the same
+ * name beside it (its subagents), copied from `legacy` (the agent host's FF_CLAUDE_LEGACY_DIR) into `env`'s home, since Claude
+ * Code reads only its own. The original stays. Undefined when there is nothing to bring; throws when the copy fails.
+ */
+export async function bringTranscript(legacy: string | undefined, env: Env, cwd: string, sessionId: string): Promise<string | undefined> {
+  const home = env.CLAUDE_CONFIG_DIR;
+  if (!legacy || !home || path.resolve(legacy) === path.resolve(home) || !/^[A-Za-z0-9_-]{8,80}$/.test(sessionId)) return undefined;
+  const from = findTranscript(path.join(legacy, 'projects'), projectSlug(cwd), sessionId);
+  if (!from || (await fs.promises.stat(from)).size === 0) return undefined;
+  const have = findTranscript(path.join(home, 'projects'), projectSlug(cwd), sessionId);
+  if (have && (await fs.promises.stat(have)).size > 0) return undefined;
+  const dir = path.join(home, 'projects', path.basename(path.dirname(from)));
+  const to = path.join(dir, `${sessionId}.jsonl`);
+  // A worker writes in `projects`: a link it put there must not lead this copy out of its home (w8360). A slot home's own
+  // `projects` is a link, to the shared one beside ff-slots.
+  const projects = path.join(home, 'projects');
+  await fs.promises.mkdir(projects, { recursive: true });
+  const real = await fs.promises.realpath(projects);
+  const base = path.basename(path.dirname(home)) === SLOT_HOMES_CHILD ? path.dirname(path.dirname(home)) : home;
+  if (keyOf(real) !== keyOf(path.join(await fs.promises.realpath(base), 'projects'))) throw new Error(`${projects} leads out of its home`);
+  await fs.promises.mkdir(dir).catch((e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EEXIST') throw e;
+  });
+  if (keyOf(await fs.promises.realpath(dir)) !== keyOf(path.join(real, path.basename(dir)))) throw new Error(`${dir} is a link`);
+  const side = from.slice(0, -'.jsonl'.length);
+  const beside = path.join(dir, sessionId);
+  if (!(await fs.promises.lstat(beside).catch(() => undefined))) await fs.promises.cp(side, beside, { recursive: true }).catch(() => undefined);
+  const tmp = `${to}.bringing-${randomBytes(12).toString('hex')}`;
+  try {
+    await fs.promises.copyFile(from, tmp, fs.constants.COPYFILE_EXCL);
+    await fs.promises.rename(tmp, to);
+  } catch (e) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    throw e;
+  }
+  return to;
 }
 
 /** The legacy folder's projects and the Medium agents' ones, when the daemon moved its agents (the transcript scrubber looks there too). */

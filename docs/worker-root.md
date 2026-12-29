@@ -465,11 +465,18 @@ agents to `<root>/claude`, in four parts that landed together:
    `withoutLoginPaths`), since that folder holds the machine's own claude.ai login and a worker runs on its vault token.
 2. **Plugins before agents.** `worker.ts tools` (the rollout's tools publish after each verified portal deploy) runs
    `registerAgents.sh` with `CLAUDE_CONFIG_DIR=<root>/claude`, so the plugins (the machine's remembered set, ff-discord
-   included where a person asked for it) install there. Until `<root>/claude/plugins/installed_plugins.json` lists
-   ff-agents with a skills folder, each agent launch runs with `CLAUDE_CONFIG_DIR` unset (`agentClaudeEnv` in
-   `server/launch.ts` `buildOptions`), on the legacy folder as before, so skills load either way. The person's own
-   `~/.claude` plugins are no longer updated by the publish: they are theirs.
-3. **Resume.** `cliTranscriptPath` looks for a transcript in both folders. From w5305 to w5559 (2026-11-23 to 11-25)
+   included where a person asked for it) install there. The person's own `~/.claude` plugins are no longer updated by the
+   publish: they are theirs. Until `<root>/claude/plugins/installed_plugins.json` lists ff-agents, a sandbox's agent still
+   starts there (`agentClaudeEnv`), without the plugins' slash commands, and `FF_SKILLS` names the legacy folder's. Before
+   w11567 it started on the legacy folder, which no worker fence lets it write: Claude Code ran on, saved no transcript,
+   and the conversation was lost at its next stop.
+   **A light project's root** (its own root, served by a child daemon) never gets the publish, which runs for the
+   computer's main root alone. Its daemon fills `claude` and `claude-medium` from the main root's `claude-medium`
+   (`fillProjectHomes`, w11567), which no worker can write, at its start and every 5 minutes while the versions differ.
+3. **Resume.** A session whose home has no transcript for it, but whose legacy folder does, gets a copy there before it
+   resumes (`bringTranscript`, w11567; run by the agent host, refused through a link a worker planted). Two turns in a row
+   that add nothing to a session's transcript are said in the session and the log while it runs (`checkWritten` in
+   `server/sessions.ts`). `cliTranscriptPath` looks for a transcript in both folders. From w5305 to w5559 (2026-11-23 to 11-25)
    `carryTranscript` also copied a resumed conversation's `<id>.jsonl` and `<id>/` folder from the legacy `projects/` into the
    new one. It ran only when the agent's environment carried `FF_CLAUDE_LEGACY_DIR`, which `withoutLoginPaths` has dropped
    since w5559, so w8360 removed it rather than fence it against links a worker could plant in its own `projects/`. An

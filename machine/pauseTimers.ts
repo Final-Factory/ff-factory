@@ -49,6 +49,7 @@ export const DAEMON_TIMER_POLICIES: Record<string, PauseTimerPolicy> = {
   resendBaseline: 'skip-when-paused',
   readToolsAgain: 'skip-when-paused',
   recheckProjectTools: 'skip-when-paused',
+  fillProjectPlugins: 'skip-when-paused',
   tempAudit: 'skip-when-paused',
   ownTempRemake: 'skip-when-paused-quiet', // a worker may still run while the machine is paused
   sandboxRootAudit: 'skip-when-paused',
