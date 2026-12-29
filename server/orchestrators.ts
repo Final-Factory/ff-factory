@@ -9057,6 +9057,20 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     return [...out];
   }
 
+  /** w11841: worker session id(s) owning PR `pr` in `repo` (from linked WorkItems and their CI/PR gates), so stacked PRs from one worker are not double-counted as independent trunk failures. */
+  prSessions(repo: string, pr: number): string[] {
+    const r = repo.toLowerCase();
+    const out = new Set<string>();
+    for (const w of this.store.work.values()) {
+      if (!w.sessionIds.length) continue;
+      const hasPr =
+        (w.prs ?? []).some((p) => p.repo.toLowerCase() === r && p.number === pr) ||
+        gatesOf(w).some((g) => (g.kind === 'ci' || g.kind === 'pr') && !!g.ref && repoOfRef(g.ref) === r && numOfRef(g.ref) === pr);
+      if (hasPr) for (const sid of w.sessionIds) out.add(sid);
+    }
+    return [...out];
+  }
+
   /** w11438: open request ids fixing a red trunk in `h.repo` (plus the mass-merge holder when its trunk check is red). */
   trunkFixRequests(h: CiHold): string[] {
     const out = new Set<string>(this.openRedMainFixes(h.repo).requestIds);

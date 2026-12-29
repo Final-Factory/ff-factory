@@ -14,7 +14,7 @@ import type { Runner } from './githubTokens.ts';
 import type { CiHold, MassMergeFailure, TrunkBreak } from '../shared/types.ts';
 import { isFfu, linuxGpuNote } from './linuxGpuRun.ts';
 import { joinReruns, rerunVerdictsIn, tipVerdictsIn } from './breakEvidence.ts';
-import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, commitTouchesFile, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
+import { REPO_CI, builtIn, cancelRun, changedFiles, commitContains, commitTouchesFile, dispatch, commitNames, jobLog, latestFileCommit, listRuns, NOT_DONE, prBaseBranch, prFacts, prMerge, prNames, prOfRun, runCreatedAt, runJobs, runOf, trunkCommits, trunkTip, unfinishedRuns, unmergedCommits, workflowOf, type ActionsRun, type RepoCi } from './repoCi.ts';
 import { addToBreak, blameMergedPr, cancelPlan, detectBreak, detectTestBreak, failForOwnReasons, firstBuildError, FIX_MARK, greenSince, hasFixMark, isFix, isRevertBranch, massMergeRedText, parseTrunkFailureLog, passEvidence, pickProbe, prMatchesFixRequest, testNameNeedles, TRUNK_TEST_BRANCHES, trunkHoldClears, trunkHoldLine, trunkWhy, TRUNK_DETECT_WINDOW_MS, type BuildFailure, type PassEvidence, type TestFailure, type TestPass } from './trunkHold.ts';
 
 /** How often a repo is read (the blocker watch looks every minute; CI is read every two). */
@@ -54,6 +54,8 @@ export interface TrunkHoldsLedger {
   ensureOneOsFix?: (c: RepoCi, brk: TrunkBreak, os: string) => { id: string; action: 'filed' | 'raised' | 'existing' } | undefined;
   /** w11352 / w11371: record a PR gate run cancelled by a trunk-red or mass-merge hold so its CI wait stays open and re-queues in normal order. */
   recordCiCancel?: (repo: string, cancel: { ref: string; head: string; run: number; attempt?: number; since: string; why?: string }) => void;
+  /** w11841: worker session id(s) owning PR `pr` in `repo`, for deduplicating stacked PRs from one worker. */
+  prSessions?: (repo: string, pr: number) => string[];
 }
 
 export interface TrunkWatchDeps {
@@ -91,6 +93,10 @@ export class TrunkWatch {
   private own = new Map<string, boolean | number>();
   /** w11362: `${repo}#${pr}` → cached PR files and title for blaming a failed mass-merge trunk check. */
   private prInfo = new Map<string, { files: string[]; title: string }>();
+  /** w11841: `${repo}#${pr}@${head}` → cached PR base branch (`base.ref`) for stacked-PR deduplication. */
+  private prBase = new Map<string, string>();
+  /** w11841: `${repo}@${head}` → cached unmerged non-trunk commit SHAs for stacked-PR deduplication. */
+  private headCommits = new Map<string, string[]>();
   private busy = false;
 
   private d: TrunkWatchDeps;
@@ -185,12 +191,34 @@ export class TrunkWatch {
     } else if (!mass) {
       // A mass merge holds every PR run already, and its merges break and fix the trunk on the way: no trunk-red hold beside it.
       const newestTrunk = c.trunkGate ? await this.newestTrunkRun(gh, c) : undefined;
-      let brk = detectBreak(fails, { now, ...(last ? { since: last } : {}), ...(newestTrunk ? { newestTrunk } : {}) });
+      let brk: TrunkBreak | undefined;
+      // w11841: verify each candidate build break against PR base branches, shared unmerged commits, and worker sessions
+      // so stacked PRs from one worker/branch stack do not double-count as 2 independent PRs failing on the trunk.
+      let leftBuild = fails;
+      for (let i = 0; !brk && i < 5; i++) {
+        const cand = detectBreak(leftBuild, { now, trunk: c.trunk, ...(last ? { since: last } : {}), ...(newestTrunk ? { newestTrunk } : {}) });
+        if (!cand) break;
+        if (leftBuild.some((f) => f.trunk && cand.runs.includes(f.run))) {
+          brk = cand;
+          break;
+        }
+        const enriched = await this.enrichFailureOrigins(gh, c, leftBuild.filter((f) => !f.trunk && f.key === cand.key));
+        const verified = detectBreak(enriched, { now, trunk: c.trunk, ...(last ? { since: last } : {}) });
+        if (verified) {
+          brk = verified;
+          break;
+        }
+        this.sayOnce(
+          `${c.repo} build:${cand.key}`,
+          `${c.repo}: ignoring stacked/same-worker build failures on ${cand.key} (${cand.branches.join(', ')}): fewer than 2 independent PRs targeting ${c.trunk}`,
+        );
+        leftBuild = leftBuild.filter((f) => f.key !== cand.key);
+      }
       if (!brk) {
         // One test turned down (fixed, or failing now and then) must not hide another that is broken: the next is looked at.
         let left = testFails;
         for (let i = 0; !brk && i < 5; i++) {
-          const cand = detectTestBreak(left, { now, ...(minTestAtMs ? { since: new Date(minTestAtMs).toISOString() } : {}) });
+          const cand = detectTestBreak(left, { now, trunk: c.trunk, ...(minTestAtMs ? { since: new Date(minTestAtMs).toISOString() } : {}) });
           if (!cand) break;
           brk = await this.verifyTestBreak(gh, c, cand, left, minTestAtMs, now);
           left = left.filter((f) => f.test !== cand.test);
@@ -289,6 +317,55 @@ export class TrunkWatch {
     this.said.set(key, line);
     if (this.said.size > 500) this.said = new Map([...this.said].slice(-200));
     this.log(line);
+  }
+
+  /**
+   * w11841: enrich candidate failing runs with PR target branch (`baseRef`), unmerged non-trunk commits (`commits`),
+   * and ledger worker sessions (`sessions`) so stacked or same-worker PRs are counted as one failing source rather than
+   * independent failures on `c.trunk`. Unreadable GitHub fields are left undefined (fail open).
+   */
+  private async enrichFailureOrigins<T extends { pr?: number; head?: string; baseRef?: string; sessions?: string[]; commits?: string[] }>(
+    gh: Runner,
+    c: RepoCi,
+    fs: readonly T[],
+  ): Promise<T[]> {
+    const out: T[] = [];
+    for (const f of fs) {
+      let baseRef = f.baseRef;
+      if (baseRef === undefined && f.pr) {
+        const bKey = `${c.repo}#${f.pr}@${f.head ?? ''}`;
+        if (this.prBase.has(bKey)) baseRef = this.prBase.get(bKey);
+        else {
+          const got = await prBaseBranch(gh, c, f.pr).catch(() => undefined);
+          if (got) {
+            this.prBase.set(bKey, got);
+            if (this.prBase.size > 2000) this.prBase = new Map([...this.prBase].slice(-1000));
+            baseRef = got;
+          }
+        }
+      }
+      let commits = f.commits;
+      if (commits === undefined && f.head) {
+        const cKey = `${c.repo}@${f.head}`;
+        if (this.headCommits.has(cKey)) commits = this.headCommits.get(cKey);
+        else {
+          const got = await unmergedCommits(gh, c, f.head).catch(() => undefined);
+          if (got !== undefined) {
+            this.headCommits.set(cKey, got);
+            if (this.headCommits.size > 2000) this.headCommits = new Map([...this.headCommits].slice(-1000));
+            commits = got;
+          }
+        }
+      }
+      const sessions = f.sessions ?? (f.pr ? this.d.ledger.prSessions?.(c.repo, f.pr) : undefined);
+      out.push({
+        ...f,
+        ...(baseRef ? { baseRef } : {}),
+        ...(commits?.length ? { commits } : {}),
+        ...(sessions?.length ? { sessions } : {}),
+      });
+    }
+    return out;
   }
 
   /** w10270: whether a diff names a test, read once a commit or a pull request's head (a failed read is tried again). */
@@ -443,7 +520,7 @@ export class TrunkWatch {
     for (const f of mine) createdMs.set(f.run, Date.parse((await this.createdAtOf(gh, c, f.run)) ?? f.started ?? f.at) || 0);
     const ms = (f: TestFailure) => createdMs.get(f.run) ?? 0;
     const detect = (fs: readonly TestFailure[]) => {
-      const b = detectTestBreak(fs, { now, ...(minTestAtMs ? { since: new Date(minTestAtMs).toISOString() } : {}) });
+      const b = detectTestBreak(fs, { now, trunk: c.trunk, ...(minTestAtMs ? { since: new Date(minTestAtMs).toISOString() } : {}) });
       if (!b) return undefined;
       const times = fs.map(ms).filter((t) => t > 0);
       if (times.length) Object.assign(b, { since: new Date(Math.min(...times)).toISOString(), latestFailAt: new Date(Math.max(...times)).toISOString() });
@@ -456,6 +533,7 @@ export class TrunkWatch {
       if (latest && !(await this.failureContains(gh, c, f, ms(f), { sha: latest.sha, ms: latestMs }))) continue;
       current.push(f);
     }
+    if (detect(current)) current = await this.enrichFailureOrigins(gh, c, current);
     let brk = detect(current);
     const fixPrs = brk ? (this.d.ledger.holdFixPrs?.({ repo: c.repo, trunk: brk }) ?? []) : [];
     const fix = brk ? await this.landedFix(gh, c, brk, fixPrs) : undefined;
