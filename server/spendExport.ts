@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { linesNow } from './writeLane.ts';
-import type { SpendStore, TurnLine } from './spend.ts';
+import { priceGeminiModels, type SpendStore, type TurnLine } from './spend.ts';
 import { isCoordinatorRole, type RequestSpend, type SessionSpend, type SpendRole } from '../shared/spend.ts';
 import { sumTok, zeroTok, addTok, scaleTok, type Tok } from '../shared/spend.ts';
 
@@ -200,9 +200,10 @@ export function spendExport(store: SpendStore, a: ExportArgs, nowMs = Date.now()
     head.push(`# The live turn log cut to the range: each turn whole, a request's share by its weight. The log starts ${start ?? '(empty)'}; turns before it are in the requests and sessions views only.`);
     const turns = readTurns(store.turnDir, since, until).filter((t) => roleOk(t.role));
     const g = a.group_by ?? 'request';
+    const turnTok = (t: TurnLine): Tok => sumTok(Object.values(t.fix ? t.models : priceGeminiModels(t.models)));
     if (g === 'none') {
       const rows = turns.map((t) => {
-        const tot = sumTok(Object.values(t.models));
+        const tot = turnTok(t);
         return row([t.at, t.s, t.role, t.m, t.sb, t.model, t.effort, t.src, t.req.map(([id, w]) => `${id}:${Math.round(w * 1000) / 1000}`).join(';'), int(tot.in), int(tot.out), int(tot.cr), int(tot.cw), usd(tot.usd), t.est ? 1 : 0]);
       });
       return page({ head, columns: ['at', 'session', 'role', 'machine', 'sandbox', 'model', 'effort', 'src', 'requests', 'in', 'out', 'cache_read', 'cache_write', 'usd', 'estimated'], rows }, offset, limit);
@@ -218,7 +219,7 @@ export function spendExport(store: SpendStore, a: ExportArgs, nowMs = Date.now()
       groups.set(k, e);
     };
     for (const t of turns) {
-      const tok = sumTok(Object.values(t.models));
+      const tok = turnTok(t);
       if (g === 'request') for (const [id, w] of t.req.length ? t.req : [['(none)', 1] as [string, number]]) put(id, tok, w, t.s, !!t.est, !!t.fix);
       else put(g === 'session' ? t.s : g === 'model' ? (t.model ?? 'unknown') : g === 'effort' ? `${t.effort ?? 'unknown'}` : g === 'role' ? t.role : t.at.slice(0, 10), tok, 1, t.s, !!t.est, !!t.fix);
     }

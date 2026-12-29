@@ -624,6 +624,27 @@ test('w11230: priceOf gives each version its own list price, an alias and an unk
   is(['mystery', '', undefined], 2, 10, 0.2);
 });
 
+test('w11826: priceOf and listUsd cover official Gemini API list prices (ai.google.dev/gemini-api/docs/pricing, 2026-12-29)', () => {
+  const is = (ids: string[], inUsd: number, out: number, cr: number) => {
+    for (const id of ids) assert.deepEqual(priceOf(id), { in: inUsd, out, cr }, id);
+  };
+  is(['gemini-4-carbon', 'gemini-4-argon', 'models/gemini-4-carbon', 'google/gemini-4-carbon'], 4, 20, 0.2);
+  is(['gemini-4-neon', 'gemini-4-neon-xhigh', 'models/gemini-4-neon', 'google/gemini-4-neon'], 3, 15, 0.15);
+  is(['gemini-helium', 'gemini-4-helium', 'gemini-helium-xhigh', 'models/gemini-helium'], 1.5, 7.5, 0.075);
+  is(['gemini-4-hydrogen', 'models/gemini-4-hydrogen'], 1.5, 7.5, 0.075);
+  is(['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-8-flash', 'gemini-3-6-flash'], 0.75, 3.75, 0.075);
+  is(['gemini-3.5-flash-lite'], 0.3, 2.5, 0.03);
+  is(['gemini-3.1-pro-preview', 'gemini-3.1-pro', 'gemini-3.1-pro-preview-customtools'], 2, 12, 0.2);
+  is(['gemini-3.1-flash-lite'], 0.25, 1.5, 0.025);
+  is(['gemini-3-flash-preview', 'gemini-3-flash'], 0.5, 3, 0.05);
+  is(['gemini-2.5-flash-lite'], 0.1, 0.4, 0.01);
+
+  // 1M in ($3) + 200k out ($3) + 10M cr ($1.50) = $7.50 on gemini-4-neon
+  assert.ok(Math.abs(listUsd('gemini-4-neon', { in: 1_000_000, out: 200_000, cr: 10_000_000, cw: 0 }) - 7.5) < 1e-9);
+  // 1M in ($1.50) + 200k out ($1.50) + 10M cr ($0.75) = $3.75 on gemini-helium
+  assert.ok(Math.abs(listUsd('gemini-helium', { in: 1_000_000, out: 200_000, cr: 10_000_000, cw: 0 }) - 3.75) < 1e-9);
+});
+
 test('w11230: cache writes follow the input price: 2x for an hour, 1.25x for 5 minutes', () => {
   const M = 1e6;
   for (const [id, hour, five] of [['claude-opus-5-6', 8, 5], ['claude-opus-5', 10, 6.25], ['claude-sonnet-5-6', 4, 2.5], ['claude-fable-5-2', 16, 10]] as const) {

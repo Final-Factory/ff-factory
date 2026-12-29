@@ -238,6 +238,7 @@ export function SpendTab() {
       <details className="spend-how small">
         <summary>How is this counted?</summary>
         <p className="dim">{COORDINATION_NOTE}</p>
+        <p className="dim">Claude turns use Claude Code’s per-turn list-price USD; Gemini (agy) turns are calculated from measured (gen_metadata / ACP) or estimated tokens at official Gemini API list rates, alongside calibrated plan %.</p>
       </details>
       {r.backfill && (
         <p className="small dim">
@@ -264,18 +265,22 @@ export function SpendTab() {
               </tr>
             </thead>
             <tbody>
-              {p.byRole.map((row) => (
+              {p.byRole.map((row) => {
+                const cUsd = row.claudeUsd ?? row.usd;
+                const gUsd = row.geminiUsd ?? 0;
+                return (
                 <tr key={row.role}>
                   <td>{row.label}</td>
                   <td className="mono">
-                    {row.usd > 0.005 ? `${money(row.usd)}${row.claudeWeeklyPct !== undefined ? ` (~${row.claudeWeeklyPct}% wk)` : ''}` : '–'}
+                    {cUsd > 0.005 ? `${money(cUsd)}${row.claudeWeeklyPct !== undefined ? ` (~${row.claudeWeeklyPct}% wk)` : ''}` : '–'}
                   </td>
                   <td className="mono">
-                    {row.gemini?.turns ? `${gemSummary(row.gemini)}${row.geminiWeeklyPct !== undefined ? ` · ~${row.geminiWeeklyPct}% wk` : ''}` : '–'}
+                    {row.gemini?.turns ? `${gUsd > 0.005 ? `${money(gUsd)} · ` : ''}${gemSummary(row.gemini)}${row.geminiWeeklyPct !== undefined ? ` · ~${row.geminiWeeklyPct}% wk` : ''}` : '–'}
                   </td>
                   <td className="dim">{row.basis}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </>
@@ -299,7 +304,7 @@ export function SpendTab() {
                   <td>
                     {pl.label} <span className="dim">({pl.provider})</span>
                   </td>
-                  <td className="mono">{pl.provider === 'claude' ? money(pl.usd) : pl.gemini ? gemSummary(pl.gemini) : '–'}</td>
+                  <td className="mono">{pl.provider === 'claude' ? money(pl.usd) : pl.gemini ? `${pl.usd > 0.005 ? `${money(pl.usd)} · ` : ''}${gemSummary(pl.gemini)}` : '–'}</td>
                   <td className="mono">
                     {[pl.weeklyPct !== undefined ? `wk ${Math.round(pl.weeklyPct)}%` : '', pl.fiveHourPct !== undefined ? `5h ${Math.round(pl.fiveHourPct)}%` : ''].filter(Boolean).join(' · ') || '–'}
                   </td>
