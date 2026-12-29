@@ -1546,6 +1546,7 @@ Two folders that are locked on purpose or by accident, and that only a program o
 FFBox's `ffsteam.py`) and `<root>/ffu-runners/<runner>/_work/_tool/ffu-ci/.postgres-<version>.unreadable.<id>/share` (files of a PostgreSQL archive that ffu's CI set aside).
 They are known by that exact place (`NO_CLONE_IN`, `server/borrowers.ts`), never opened, given no rights and not removed; the look's log line names those it passed over. A
 worktree a repository itself says is in one still keeps that repository, and none goes with a folder around it.
+Provably non-git tool cache subtrees inside `<root>/cache` (`cache/slots/<slot>`, `cache/<tool>`, `cache-medium/<tool>`: npm `_cacache`/`_npx`, uv `archive-v*`/`wheels-v*`/`simple-v*`/`sdists-v*`/`builds-v*`/`environments-v*`/`interpreter-v*`, upm `db`/`npm`, `ms-playwright`, pip `http*`/`wheels`, nuget `packages`/`v3-cache`, cargo `registry/cache` and `registry/src`, `asset-store`, `sccache`, `ffu-shared/sccache`) are skipped by whole-root borrower walks (`isKnownCachePath`, `server/borrowers.ts`, w11840) so large slot caches do not cause the 1-minute fresh walk to time out; git-bearing cache paths (`uv/git-v*`, `upm/git*`, `cargo/git`, `cargo/registry/index`) and arbitrary folders in `cache/slots/<slot>` are still walked.
 
 **A closed worker's throwaway test repositories are set aside, then go (w11265).** A repository a test made with `git init` has no
 remote, so its commits are unpushed work by the rules above and it stayed for good. Each pass now looks at those in a closed worker's
