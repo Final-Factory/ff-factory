@@ -130,12 +130,12 @@ test('parseSshdLogins: macOS unified log and journal lines', () => {
   assert.deepEqual(g, [{ user: 'benryding', addr: '100.124.172.97', fingerprint: fingerprintOf(BLOB) }]);
 });
 
-test('keyFiles: root.json authorized-key files and the account file, deduplicated; the blob from the note', () => {
+test('keyFiles: root.json authorized-key files and the account file, deduplicated; the blob from the note', async () => {
   const root = JSON.stringify({ outside: [{ kind: 'authorized-key', name: '/h/.ssh/authorized_keys', note: BLOB }, { kind: 'other', name: 'x' }] });
-  const r = keyFiles('/r', '/h', (f) => (f.endsWith('root.json') ? root : ''));
+  const r = await keyFiles('/r', '/h', (f) => (f.endsWith('root.json') ? root : ''));
   assert.deepEqual(r.files, ['/h/.ssh/authorized_keys'], 'the same file in / and the OS separator is read once');
   assert.equal(r.blob, BLOB);
-  assert.deepEqual(keyFiles(undefined, '/h', () => { throw new Error('none'); }).files, [path.join('/h', '.ssh', 'authorized_keys')]);
+  assert.deepEqual((await keyFiles(undefined, '/h', () => { throw new Error('none'); })).files, [path.join('/h', '.ssh', 'authorized_keys')]);
 });
 
 test('readPortalSshAudit: missing file is empty, no access is unread, an account outside the journal groups is unread', async () => {

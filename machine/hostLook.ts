@@ -32,6 +32,14 @@ export const readJson = <T>(file: string): T | undefined => {
     return undefined;
   }
 };
+/** readJson off the event loop (w11816). */
+export const readJsonAsync = async <T>(file: string): Promise<T | undefined> => {
+  try {
+    return JSON.parse(await fs.promises.readFile(file, 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * How the host in `dir` looks: `starting` before it wrote host.json, `gone` when its pid is gone, `alive` with a fresh

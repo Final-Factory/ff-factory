@@ -11,8 +11,8 @@ function deps(o: { files?: string[]; stdout?: string; code?: number; platform?: 
   const d: GitBashTmpDeps = {
     platform: o.platform ?? 'win32',
     env: o.env ?? { ProgramFiles: 'C:\\Program Files', PATH: '' },
-    exists: (p) => files.has(p.toLowerCase()),
-    mkdir: (p) => {
+    exists: async (p) => files.has(p.toLowerCase()),
+    mkdir: async (p) => {
       if (o.mkdirFails) throw new Error('EPERM');
       made.push(p);
       files.add(p.toLowerCase());

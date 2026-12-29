@@ -48,7 +48,7 @@ import { capNote, capsFor, capsModeOf, keepCapsLines, startWorkerCaps, type CapH
 import { pushCapNote } from '../server/workerCapNotes.ts';
 import { isMainModule } from './isMain.ts';
 import type { Delivered } from './delivery.ts';
-import { BEAT_STALE_MS, hostFiles, hostLook, readJson, type HostLook, type HostRecord } from './hostLook.ts';
+import { BEAT_STALE_MS, hostFiles, hostLook, readJson, readJsonAsync, type HostLook, type HostRecord } from './hostLook.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { setOwnGhEnv } from '../server/ownGh.ts';
 import { projectEnv } from '../server/projectRun.ts';
@@ -675,6 +675,12 @@ export class HostedSession implements SessionHandle {
   /** The host's pid, as launched or as host.json says. */
   get hostPid(): number | undefined {
     return this.pid ?? readJson<HostRecord>(this.files.host)?.pid;
+  }
+
+  /** hostPid and when its host said it started (hostStartedAt), read off the event loop (w11816). */
+  async hostSeen(): Promise<{ pid?: number; startedAt?: number }> {
+    const r = await readJsonAsync<HostRecord>(this.files.host);
+    return { pid: this.pid ?? r?.pid, startedAt: Date.parse(r?.startedAt ?? '') || undefined };
   }
 
   /** Resolves once its host's tree is gone and its folder removed (tests). */
@@ -1984,7 +1990,10 @@ export function placeText(spec: LaunchSpec, scope?: string): string {
  * (w5899): the PATH its agent started with ('' for none), so moving the shims waits for those that still name the old
  * folder. Missing on a host older than w5899. `childFenced` (w11548): a project's light child started it inside the fence; `gitFenced` (w11555): and gave it a launcher for its own git.
  */
-export const hostPlace = (dir: string) => readJson<{ cwd: string; scope?: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; rootFence?: string; transcriptsHeld?: boolean; path?: string }>(hostFiles(dir).place);
+type HostPlace = { cwd: string; scope?: string; sandbox?: string; childFenced?: boolean; gitFenced?: boolean; rootFence?: string; transcriptsHeld?: boolean; path?: string };
+export const hostPlace = (dir: string) => readJson<HostPlace>(hostFiles(dir).place);
+/** hostPlace off the event loop (w11816). */
+export const hostPlaceAsync = (dir: string) => readJsonAsync<HostPlace>(hostFiles(dir).place);
 
 /**
  * w5899, w5872's review: the running agents, fenced or not, whose PATH names `dir` (the old shims folder), by session id.
@@ -1993,11 +2002,15 @@ export const hostPlace = (dir: string) => readJson<{ cwd: string; scope?: string
 export const hostsWithPathDir = (hostsRoot: string, dir: string) =>
   hostFolders(hostsRoot)
     .filter((h) => h.record && pidAlive(h.record.pid))
-    .filter((h) => {
-      const p = hostPlace(h.dir)?.path;
-      return p === undefined || p.split(path.delimiter).some((d) => d && path.resolve(d) === path.resolve(dir));
-    })
+    .filter((h) => pathHasDir(hostPlace(h.dir)?.path, dir))
     .map((h) => h.sessionId);
+const pathHasDir = (p: string | undefined, dir: string) => p === undefined || p.split(path.delimiter).some((d) => d && path.resolve(d) === path.resolve(dir));
+/** hostsWithPathDir off the event loop, over the daemon's own list of hosts just read (w11816). */
+export async function hostsWithPathDirAsync(hosts: HostFolderEntry[], dir: string): Promise<string[]> {
+  const live = hosts.filter((h) => h.record && pidAlive(h.record.pid));
+  const has = await Promise.all(live.map(async (h) => pathHasDir((await hostPlaceAsync(h.dir))?.path, dir)));
+  return live.filter((_, i) => has[i]).map((h) => h.sessionId);
+}
 
 /**
  * w5702, w5718's review: the running sandbox agents a transcripts move would cut off from their own transcript, by

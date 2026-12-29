@@ -12,6 +12,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { startCheck } from '../server/startChecks.ts';
+import type { FolderRead } from './auditLooks.ts';
 import { LIGHT_DIR } from './lightFolders.ts';
 import { labelScript, type Exec } from './lowIntegrity.ts';
 
@@ -141,6 +143,8 @@ export interface RootAuditDeps {
   /** One line for the portal's clean-up log (portal_logs source cleanup). */
   send: (text: string) => void;
   now?: () => number;
+  /** The folders read off the event loop (tests give their own). */
+  read?: (dirs: string[]) => Promise<FolderRead[]>;
 }
 
 /** Names the daemons make: light folders and their trash, slots (another project's daemon makes some here too) and their remakes. */
@@ -155,6 +159,7 @@ const shown = (n: string): string => JSON.stringify(n.slice(-80));
  * The minute-by-minute look at the two folders: names no daemon makes (what "on" refuses), and looks where the folder
  * changed though its names did not, or a stray name went: something was made and removed between two looks, which Windows
  * still shows in the folder's own modified time. It reads names and times only, and deletes nothing.
+ * A check thread reads (w11816), one look at a time: a timer that fires while one waits for the disk starts nothing.
  */
 export class SandboxRootAudit {
   private readonly had = new Map<string, { names: Set<string>; mtimeMs: number }>();
@@ -164,30 +169,43 @@ export class SandboxRootAudit {
   private failed = 0;
   private started?: number;
   private sent?: number;
+  private looking = false;
   private readonly d: RootAuditDeps;
   constructor(d: RootAuditDeps) {
     this.d = d;
   }
 
-  look(): void {
+  async look(): Promise<void> {
     const root = this.d.sandboxRoot();
-    if (!root) return;
+    if (!root || this.looking) return;
     const now = (this.d.now ?? Date.now)();
+    const dirs = lockedPlaces(root);
+    const before = [...this.d.known()];
+    let reads: FolderRead[];
+    this.looking = true;
+    try {
+      reads = await (this.d.read ?? ((l) => startCheck('sweep', 'auditFolders', l)))(dirs);
+    } catch {
+      reads = dirs.map(() => 'failed'); // the thread ended: not read, and said as that
+    } finally {
+      this.looking = false;
+    }
+    // A sandbox made or removed while the disk was read is the daemon's own either way.
+    this.judge(root, now, dirs, reads, new Set([...before, ...this.d.known()].map((n) => n.toLowerCase())));
+  }
+
+  private judge(root: string, now: number, dirs: string[], reads: FolderRead[], known: Set<string>): void {
     this.looks++;
-    const known = new Set([...this.d.known()].map((n) => n.toLowerCase()));
     const there: string[] = [];
-    for (const dir of lockedPlaces(root)) {
+    for (const [i, dir] of dirs.entries()) {
       const light = dir !== root;
-      let names: Set<string>;
-      let mtimeMs: number;
-      try {
-        // The time first: a change between the two reads shows at the next look instead of being lost.
-        mtimeMs = fs.statSync(dir).mtimeMs;
-        names = new Set(fs.readdirSync(dir));
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') this.failed++;
+      const read = reads[i]!;
+      if (typeof read === 'string') {
+        if (read === 'failed') this.failed++;
         continue;
       }
+      const names = new Set(read.names);
+      const { mtimeMs } = read;
       const stray = (n: string) => {
         const l = n.toLowerCase();
         if (l.startsWith(PROBE_NAME)) return false;

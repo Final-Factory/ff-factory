@@ -349,7 +349,7 @@ test("w1918: a wanted Dev Drive maximum waits while an agent or editor is in a s
   // The VHDX holds 60 GB on D:, so the room it can still take there is the maximum less that (w1947).
   g = new MachineGuard({ ...SETTINGS, hostDiskPaths: ['C:/', 'D:/'], devDriveVhdx: 'D:/work/ffw/devdrive.vhdx', devDriveMaxGB: 80 }, 'F:/ffsb', { ...fx2, fileBytes: () => 60 * GB }, ports);
   const growth = () => (g.health.disks.find((d) => d.path.startsWith('D'))?.growthBytes ?? 0) / GB;
-  assert.deepEqual(g.pendingGrow(), { wantGB: 112, maxGB: 80 });
+  assert.deepEqual(await g.pendingGrow(), { wantGB: 112, maxGB: 80 });
   assert.equal(read[0], path.join('D:/work/ffw', 'devdrive.json'));
 
   // An editor up and an agent mid-turn: it waits, and says so once.

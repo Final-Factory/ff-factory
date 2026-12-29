@@ -409,15 +409,15 @@ export function windowsShims(root: string, o: { write: (dir: string) => void; wa
 /**
  * w6101: removes `<root>/tools/shims` once no agent host has it on its PATH (`waits`), looked at now and then every
  * `everyMs`. `tools` is Medium, so no Low worker can make it again or swap it for a link. Answers the timer while it
- * still waits (cleared by itself once the folder is gone), or undefined.
+ * still waits (cleared by itself once the folder is gone), or undefined. `again`: `waits` off the event loop, for the timer.
  */
-export function dropOldToolsShims(root: string, o: { waits: () => string[]; log: (l: string) => void; everyMs?: number; remove?: (p: string) => void; exists?: (p: string) => boolean }): ReturnType<typeof setInterval> | undefined {
+export function dropOldToolsShims(root: string, o: { waits: () => string[]; again?: () => Promise<string[]>; log: (l: string) => void; everyMs?: number; remove?: (p: string) => void; exists?: (p: string) => boolean }): ReturnType<typeof setInterval> | undefined {
   const old = toolsShimsDir(root);
   const remove = o.remove ?? removeEntry;
-  const tryDrop = (): boolean => {
+  const tryDrop = (asked = false): boolean => {
     let w: string[];
     try {
-      w = o.waits();
+      w = asked ? [] : o.waits();
     } catch {
       return false;
     }
@@ -433,8 +433,15 @@ export function dropOldToolsShims(root: string, o: { waits: () => string[]; log:
     return true;
   };
   if (tryDrop()) return undefined;
+  let looking = false;
   const t = setInterval(() => {
-    if (tryDrop()) clearInterval(t);
+    // w11816: the repeated look is off the event loop, one at a time; only once nothing waits does the drop itself run
+    if (!o.again) return void (tryDrop() && clearInterval(t));
+    if (looking) return;
+    looking = true;
+    void o.again()
+      .then((w) => void (!w.length && tryDrop(true) && clearInterval(t)), () => undefined)
+      .finally(() => (looking = false));
   }, o.everyMs ?? 60_000);
   t.unref?.();
   return t;

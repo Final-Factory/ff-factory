@@ -86,7 +86,7 @@ import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheR
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostsDir, hostsWithPathDir, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostPlaceAsync, hostsDir, hostsWithPathDir, hostsWithPathDirAsync, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
 import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
@@ -3776,11 +3776,14 @@ export class Daemon {
       // a test daemon logs no reads: on Linux it would speak to this machine's root helper (w7025)
       mode: real ? readLogModeOf(cfg.readLog) : 'off',
       platform: real ? process.platform : 'linux',
-      hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => {
-        const sandbox = hostPlace(h.dir)?.sandbox;
-        // w6728: the time its host record says it started, so the helper takes the pid only for the process that started then
-        return { session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir), ...(sandbox ? { sandbox } : {}) };
-      }),
+      // w6728: with the time its host record says it started, so the helper takes the pid only for the process that started then
+      hosts: async () =>
+        Promise.all(
+          (await this.liveHosts()).map(async ({ dir, ...h }) => {
+            const sandbox = (await hostPlaceAsync(dir))?.sandbox;
+            return { ...h, ...(sandbox ? { sandbox } : {}) };
+          }),
+        ),
       log: (line) => log(line),
     });
     this.nightlyPlayers = new NightlyPlayers({
@@ -3800,7 +3803,7 @@ export class Daemon {
       procs: () => pd.procs(),
       census: (procs) => runningCensus(runnerCensus(procs)), // w7719: a parked job runs nothing
       // the host writes its own start to its record (agentHost.ts), so a pid Windows gave to another process started later
-      hosts: () => [...this.hostSessions].filter(([, h]) => h.live && h.hostPid).map(([session, h]) => ({ session, pid: h.hostPid!, startedAt: hostStartedAt(h.dir) })),
+      hosts: () => this.liveHosts(),
       priorityOf: (pid) => priorityOf(pid),
       facts: (pids) => inspectProcs(machinePlatformOf(process.platform), pids),
       machineBusyMs: () => machineBusyMs(),
@@ -6328,8 +6331,18 @@ export class Daemon {
     this.slotAside = root ? await quickLook('slotSetAside', root, Date.now()).catch(() => true) : false;
   }
 
+  /** The live agent hosts, each with its pid and the start its record says, read off the event loop (w11816). */
+  private async liveHosts(): Promise<{ session: string; dir: string; pid: number; startedAt?: number }[]> {
+    const seen = await Promise.all([...this.hostSessions].filter(([, h]) => h.live).map(async ([session, h]) => ({ session, dir: h.dir, ...(await h.hostSeen()) })));
+    return seen.flatMap(({ pid, ...h }) => (pid ? [{ ...h, pid }] : []));
+  }
+
   /** Git Bash's /tmp (Windows): looked up again, and made when something removed it (w603). */
-  private async ensureBashTmp(): Promise<void> {
+  private ensureBashTmp(): Promise<void> {
+    return (this.bashTmpLook ??= this.lookBashTmp().finally(() => (this.bashTmpLook = undefined))); // one at a time (w11816)
+  }
+  private bashTmpLook?: Promise<void>;
+  private async lookBashTmp(): Promise<void> {
     if (!this.probes.bashTmp) return;
     const r = await this.probes.bashTmp();
     if (r.dir) this.bashTmp = r.dir;
@@ -6685,7 +6698,7 @@ export class Daemon {
         // daemon does not write are moved out, now and again once the fence has labelled tools-medium Medium.
         if (w.bin === windowsShimsDir(root)) {
           // w6322: its removal of <root>/tools/shims is the daemon's write to a shared-lock folder.
-          const t = dropOldToolsShims(root, { waits, log, remove: (p) => this.asLowWrite([p], () => removeEntry(p)) });
+          const t = dropOldToolsShims(root, { waits, again: async () => (this.hosted ? hostsWithPathDirAsync(await this.hostList.refresh(), toolsShimsDir(root)) : []), log, remove: (p) => this.asLowWrite([p], () => removeEntry(p)) });
           if (t) this.timers.push(t);
           quarantineStrayShims(root, { log });
           void this.fenceReady?.then(() => quarantineStrayShims(root, { log })).catch(() => undefined);
@@ -6794,7 +6807,7 @@ export class Daemon {
       setTimeout(tick, 15_000).unref();
     }
     this.readLog.start();
-    if (this.readLog.enabled) this.timers.push(setInterval(this.timerFn('readLog.tick', () => this.readLog.tick()), 15_000));
+    if (this.readLog.enabled) this.timers.push(setInterval(this.timerFn('readLog.tick', () => void this.readLog.tick().catch((e) => log(`read log: ${(e as Error).message}`))), 15_000));
     if (this.winCiFirst.enabled) {
       const tick = this.timerFn('winCiFirst.tick', () => void this.winCiFirst.tick().catch((e) => log(`ci first: the tick failed: ${(e as Error).message}`)));
       this.timers.push(setInterval(tick, 60_000));
@@ -10016,7 +10029,7 @@ export class Daemon {
     const root = this.cfg.root;
     if (process.platform !== 'win32' || !this.realRun || !root || !this.cleansRoot() || this.cfg.workerIntegrity !== 'low' || this.ffuSlotsLock().mode === 'off') return;
     const audit = new FfuSlotsAudit({ mode: () => this.ffuSlotsLock().mode, lease: () => ffuLeaseOn(this.cfg.ffuSlotLease), root, log, send: (text) => this.sendAudit('ffu slots audit', text) });
-    this.timers.push(setInterval(this.timerFn('ffuSlotsAudit', () => audit.look()), ROOT_AUDIT_MS));
+    this.timers.push(setInterval(this.timerFn('ffuSlotsAudit', () => void audit.look().catch((e) => log(`ffu slots audit: ${(e as Error).message}`))), ROOT_AUDIT_MS));
   }
   private sendAudit(trigger: string, text: string): void {
     const entry = { at: new Date().toISOString(), trigger, cutOff: true, removed: 0, freedBytes: 0, text };
@@ -10032,7 +10045,7 @@ export class Daemon {
       log,
       send: (text) => this.sendAudit('sandbox root audit', text),
     });
-    this.timers.push(setInterval(this.timerFn('sandboxRootAudit', () => audit.look()), ROOT_AUDIT_MS));
+    this.timers.push(setInterval(this.timerFn('sandboxRootAudit', () => void audit.look().catch((e) => log(`sandbox root audit: ${(e as Error).message}`))), ROOT_AUDIT_MS));
   }
 
   /** w11505: what `ownTemp` adds to a sandbox agent's spec, given the temp folder its environment names. */

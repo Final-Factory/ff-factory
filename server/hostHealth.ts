@@ -94,8 +94,10 @@ export interface HostDeps {
   cfg: Config;
   statfs(p: string): Promise<VolumeStat | undefined>;
   /** A file's size in bytes: the Dev Drive's VHDX, for roomLevel (w1070). */
-  fileBytes?(p: string): number | undefined;
+  fileBytes?(p: string): number | undefined | Promise<number | undefined>;
   exists(p: string): boolean;
+  /** `exists` off the event loop, for the regular look (w11816); left out: `exists`. */
+  isThere?(p: string): Promise<boolean>;
   mem(): { free: number; total: number };
   sandboxes(): Sandbox[];
   sessions(): SessionInfo[];
@@ -200,9 +202,16 @@ export class HostHealthMonitor {
   /** Why a new editor / agent process must wait, or undefined. */
   blockReason(kind: 'editor' | 'agent', o: { diskCleanup?: boolean; commit?: string; ram?: boolean } = {}): string | undefined {
     // Between two looks, a drive that is gone blocks at once (the next look starts the remount).
-    const gone = this.health.sandboxRoot === 'ok' && this.watchesDrive() && !this.d.exists(this.d.cfg.sandboxRoot);
+    return this.blockedWhen(this.health.sandboxRoot === 'ok' && this.watchesDrive() && !this.d.exists(this.d.cfg.sandboxRoot), kind, o);
+  }
+
+  private blockedWhen(gone: boolean, kind: 'editor' | 'agent', o: { diskCleanup?: boolean; commit?: string; ram?: boolean } = {}): string | undefined {
     const h = gone ? { ...this.health, sandboxRoot: 'missing' as const } : this.health;
     return blockReason(h, kind, { freeGB: this.d.mem().free / GB, minFreeRamGB: this.d.cfg.limits.minFreeRamGB }, o);
+  }
+
+  private async there(p: string): Promise<boolean> {
+    return this.d.isThere ? this.d.isThere(p) : this.d.exists(p);
   }
 
   /** This guard has a sandbox drive (HostDeps.watchDrive): a machine's daemon's does, the portal's does not (w510). */
@@ -237,7 +246,8 @@ export class HostHealthMonitor {
       // The regular pass, and sooner below the soft threshold: before the warn level blocks new work. Not awaited:
       // a pass can walk big folders for minutes, and the guard must keep looking meanwhile.
       if (this.health.sandboxRoot === 'ok') void this.cleaner.tick().catch((e) => this.d.log?.(`clean-up failed: ${(e as Error).message}`));
-      this.health.blocked = this.blockReason('agent');
+      const gone = this.health.sandboxRoot === 'ok' && this.watchesDrive() && !(await this.there(this.d.cfg.sandboxRoot));
+      this.health.blocked = this.blockedWhen(gone, 'agent');
       this.d.changed(this.health);
     } catch (e) {
       this.d.log?.(`host guard: ${(e as Error).message}`);
@@ -253,9 +263,9 @@ export class HostHealthMonitor {
     const disks: HostHealth['disks'] = [];
     const vhdx = this.g().devDriveVhdx;
     const maxGB = this.g().devDriveMaxGB ?? 0;
-    const size = vhdx && maxGB > 0 ? this.d.fileBytes?.(vhdx) : undefined;
+    const size = vhdx && maxGB > 0 ? await this.d.fileBytes?.(vhdx) : undefined;
     for (const p of paths) {
-      const st = this.d.exists(p) ? await this.d.statfs(p) : undefined;
+      const st = (await this.there(p)) ? await this.d.statfs(p) : undefined;
       const hostOfVhdx = size !== undefined && volumeOf(p) === volumeOf(vhdx) && cfg.hostDiskPaths.some((h) => volumeOf(h) === volumeOf(p));
       const growth = hostOfVhdx ? Math.max(0, maxGB * GB - size!) : undefined;
       const prev = this.levels.get(p) ?? 'ok';
@@ -292,7 +302,7 @@ export class HostHealthMonitor {
       return;
     }
     const root = this.d.cfg.sandboxRoot;
-    const there = this.d.exists(root);
+    const there = await this.there(root);
     if (there) {
       this.bootMissing = false;
       if (this.recovery) await this.recovered();
@@ -323,7 +333,7 @@ export class HostHealthMonitor {
     this.health.detail = `attempt ${r.attempts} of ${MAX_REMOUNT_ATTEMPTS}`;
     this.helperBusy = true;
     const res = await this.d.runHelper('mount').finally(() => (this.helperBusy = false));
-    if (res.ok && this.d.exists(root)) return this.recovered();
+    if (res.ok && (await this.there(root))) return this.recovered();
     if (r.attempts >= MAX_REMOUNT_ATTEMPTS) {
       this.health.sandboxRoot = 'failed';
       this.health.detail = res.detail;

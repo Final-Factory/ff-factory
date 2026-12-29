@@ -14,6 +14,7 @@ import { HostHealthMonitor } from '../server/hostHealth.ts';
 import type { HelperAction, HelperResult } from '../server/privileged.ts';
 import { DISK_CRITICAL_GB_DEFAULT, type HostHealth, type MachineGuardSettings, type Sandbox, type SessionInfo } from '../shared/types.ts';
 import { runnerCensus } from './benchRunners.ts';
+import { isThere } from './goneSandboxes.ts';
 import { TASK_IS_HEADLESS } from './runnerStart.ts';
 import type { Proc } from './unity.ts';
 
@@ -29,14 +30,16 @@ export interface GuardRunner {
 /** What the guard does on the machine: the daemon's own effects (tests give fakes). */
 export interface MachineGuardEffects {
   exists(p: string): boolean;
+  /** `exists` off the event loop, for each poll's looks (w11816); left out: `exists`. */
+  isThere?(p: string): Promise<boolean>;
   statfs(p: string): Promise<{ free: number; total: number } | undefined>;
   /** A file's size in bytes (the VHDX's, w1070), undefined when it cannot be read. */
-  fileBytes?(p: string): number | undefined;
+  fileBytes?(p: string): number | undefined | Promise<number | undefined>;
   mem(): { free: number; total: number };
   runHelper(action: HelperAction): Promise<HelperResult>;
   reap?(maxAgeHours: number): Promise<string[]>;
   now?(): number;
-  /** A JSON file (the Dev Drive's devdrive.json beside its VHDX, w1918), undefined when it cannot be read. */
+  /** A JSON file (the Dev Drive's devdrive.json beside its VHDX, w1918), undefined when it cannot be read; a promise of either will do (w11816). */
   readJson?(p: string): unknown;
   /** The GitHub Actions runners running here (root: the runner's folder; busy: a job runs on it; pid: its listener), w3721. */
   runners?(): Promise<GuardRunner[]>;
@@ -189,6 +192,7 @@ export class MachineGuard {
    */
   private growNote?: { key: string; text: string; loggedAt: number; reportedAt: number; reported: string };
   private growRetryAt = 0;
+  private growReading = false;
   /** The config the monitor judges by: a grow raises its devDriveMaxGB, so the VHDX's room is the new maximum's (w1947). */
   private readonly cfg: Config;
 
@@ -202,6 +206,7 @@ export class MachineGuard {
       statfs: (p) => fx.statfs(p),
       ...(fx.fileBytes ? { fileBytes: (p: string) => fx.fileBytes!(p) } : {}),
       exists: (p) => fx.exists(p),
+      ...(fx.isThere ? { isThere: (p: string) => fx.isThere!(p) } : {}),
       mem: () => fx.mem(),
       sandboxes: () => ports.sandboxes(),
       sessions: () => ports.sessions(),
@@ -254,10 +259,10 @@ export class MachineGuard {
   }
 
   /** The Dev Drive's wanted maximum (devdrive.json wantGB, which an update writes from dev_drive_max_gb) above its own, or undefined. */
-  pendingGrow(): { wantGB: number; maxGB: number } | undefined {
+  async pendingGrow(): Promise<{ wantGB: number; maxGB: number } | undefined> {
     const vhdx = this.settings.devDriveVhdx;
     if (!vhdx || !this.fx.readJson) return undefined;
-    const st = this.fx.readJson(path.join(path.dirname(vhdx), 'devdrive.json')) as { wantGB?: unknown; maxGB?: unknown } | undefined;
+    const st = (await this.fx.readJson(path.join(path.dirname(vhdx), 'devdrive.json'))) as { wantGB?: unknown; maxGB?: unknown } | undefined;
     const wantGB = Number(st?.wantGB);
     const maxGB = Number(st?.maxGB) || 0;
     return Number.isInteger(wantGB) && wantGB > maxGB ? { wantGB, maxGB } : undefined;
@@ -275,7 +280,11 @@ export class MachineGuard {
    * reinstall.
    */
   private async growIfIdle() {
-    const p = this.pendingGrow();
+    // A read that hangs is asked once, not again at every poll (w11816); a grow begun meanwhile is another look's.
+    if (this.growReading) return;
+    this.growReading = true;
+    const p = await this.pendingGrow().finally(() => (this.growReading = false));
+    if (this.growing) return;
     if (!p) return void (this.growNote = undefined);
     const now = this.fx.now?.() ?? Date.now();
     // At once for each wanted size and outcome; again when the reason changes, rate-limited (w5906: the one line named
@@ -503,6 +512,7 @@ export async function realGuardEffects(procs?: () => Promise<Proc[]>): Promise<M
         }
       : {}),
     exists: (p) => fs.existsSync(p),
+    isThere,
     statfs: async (p) => {
       try {
         const s = await fs.promises.statfs(p);
@@ -511,9 +521,9 @@ export async function realGuardEffects(procs?: () => Promise<Proc[]>): Promise<M
         return undefined;
       }
     },
-    fileBytes: (p) => {
+    fileBytes: async (p) => {
       try {
-        return fs.statSync(p).size;
+        return (await fs.promises.stat(p)).size;
       } catch {
         return undefined;
       }
@@ -522,9 +532,9 @@ export async function realGuardEffects(procs?: () => Promise<Proc[]>): Promise<M
     // A grow detaches, expands and reattaches the drive: a few minutes on a busy disk.
     runHelper: (a) => runHelper(a, a === 'grow' ? 20 * 60_000 : undefined),
     reap: (h) => reapBrowsers(h),
-    readJson: (p) => {
+    readJson: async (p) => {
       try {
-        return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+        return JSON.parse((await fs.promises.readFile(p, 'utf8')).replace(/^\uFEFF/, ''));
       } catch {
         return undefined;
       }

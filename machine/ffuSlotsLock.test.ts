@@ -55,7 +55,7 @@ test("w11592: on closes the one folder, with the build gate's folder made first;
   assert.match(lines.at(-1)!, /^ffu slots lock: WARNING: NOT on: refused; the old label is back/);
 });
 
-test('w11592: the audit counts strays, names made and gone, and runs in a worker\'s own process, each once', (t) => {
+test('w11592: the audit counts strays, names made and gone, and runs in a worker\'s own process, each once', async (t) => {
   const { root, base } = world(t);
   for (const n of ['slots.json', 'SLOT4', '.lock', '.look-line', '.line-seen', '.set-aside', 'build-gate', 'repo', 'hooks', 'retired', 'runs.json', 'runs.json.0123456789abcdef01234567.tmp', `${SLOTS_PROBE}7`, 'repo.ffclean-12']) assert.ok(knownSlotsName(n), n);
   for (const n of ['soak-bin', 'slot4x', 'slot9.lnk', 'notes.json']) assert.ok(!knownSlotsName(n), n);
@@ -67,12 +67,12 @@ test('w11592: the audit counts strays, names made and gone, and runs in a worker
   let seen = (_: string) => {};
   let fail = () => {};
   const a = new FfuSlotsAudit({ mode: () => 'warn', lease: () => true, root, log: () => {}, send: (s) => sent.push(s), now: () => now, watch: (_d, s, f) => ((seen = s), (fail = f), { close() {} }) });
-  a.look();
+  await a.look();
   assert.match(sent[0]!, /^ffu slots audit \(w11592, warn, lease on\): first look .*: 1 name\(s\) there that no daemon makes \("soak-bin"\), 1 ffu-slot run\(s\) that never asked the daemon, 1 while it was away in the last 48 h/);
   seen('.lock');
   seen('soak-bin');
   now += ROOT_AUDIT_SEND_MS;
-  a.look();
+  await a.look();
   assert.equal(sent.length, 1, "the daemon's names, and a stray that goes, are no news");
   seen('planted');
   seen('planted');
@@ -81,14 +81,14 @@ test('w11592: the audit counts strays, names made and gone, and runs in a worker
   noteOwnRun(['list'], {}, { root, session: 'bbbb2222' }, false);
   noteOwnRun(['take'], {}, { root, session: 'bbbb2222', medium: 'on' }, false);
   noteOwnRun(['take'], { [FFU_SLOT_LEASE_VAR]: 'run' }, { root, session: 'bbbb2222' }, false);
-  a.look();
+  await a.look();
   assert.match(sent[1]!, /: 1 new name\(s\) no daemon makes \("planted"\), 1 ffu-slot run\(s\) that never asked the daemon, 1 while it was away, 0 looks failed/);
   fail();
   now += ROOT_AUDIT_SEND_MS;
-  a.look();
+  await a.look();
   assert.match(sent[2]!, /: 0 new .*, 1 looks failed/, 'a watch that ended is said');
   now += ROOT_AUDIT_QUIET_MS;
-  a.look();
+  await a.look();
   assert.match(sent[3]!, /: 0 new name\(s\) no daemon makes, 0 ffu-slot run\(s\) that never asked the daemon, 0 while it was away, 0 looks failed/, 'silence is never read as zero');
 });
 
@@ -98,4 +98,44 @@ test('w11592: a run is counted only where the daemon made the file, and an open 
   assert.equal(slotsFolderClosed(root), false);
   assert.equal(slotsFolderClosed(path.join(root, 'gone')), false);
   assert.deepEqual(fs.readdirSync(base), [], 'nothing left behind');
+});
+
+test('w11816: a look waits off the loop: one at a time, a name told meanwhile counts once, and a lost thread is a failed look', async () => {
+  const root = path.resolve('ffu-root');
+  let now = Date.UTC(2026, 11, 26);
+  let asked = 0;
+  let names: () => Promise<string[] | 'gone' | 'failed'> = async () => ['soak-bin'];
+  const from: (number | undefined)[] = [];
+  let runs = { logAt: 10, own: 0, away: 0, failed: false };
+  let seen = (_: string) => {};
+  const sent: string[] = [];
+  const a = new FfuSlotsAudit({
+    mode: () => 'on', lease: () => true, root, log: () => {}, send: (s) => sent.push(s), now: () => now, watch: (_d, s) => ((seen = s), { close() {} }),
+    reads: { names: () => (asked++, names()), ownRuns: async (_f, at) => (from.push(at), runs) },
+  });
+  await a.look();
+  assert.match(sent[0]!, /, on, lease on\): first look .*: 1 name\(s\)/);
+  let answer = (_: string[]) => {};
+  names = () => new Promise((r) => (answer = r));
+  now += ROOT_AUDIT_SEND_MS;
+  const slow = a.look();
+  await a.look();
+  assert.equal(asked, 2, 'the timer firing again starts no second look');
+  seen('soak-bin'); // stood at the last look: it goes
+  seen('planted');
+  seen('brief');
+  runs = { logAt: 20, own: 2, away: 1, failed: false };
+  answer(['planted']);
+  await slow;
+  assert.match(sent[1]!, /: 1 new name\(s\) no daemon makes \("planted"\), 2 ffu-slot run\(s\) .*, 1 while it was away, 0 looks failed/);
+  names = async () => Promise.reject(new Error('the check thread ended'));
+  runs = { logAt: 20, own: 0, away: 0, failed: false };
+  now += ROOT_AUDIT_SEND_MS;
+  await a.look();
+  assert.match(sent[2]!, /: 1 new name\(s\) no daemon makes \("brief"\).*, 1 looks failed/, 'told during the slow look: kept for the next line, the one the look itself found not twice');
+  assert.deepEqual(from, [undefined, 10, 20], 'the log is read on from where the last look ended');
+  names = async () => ['planted'];
+  now += ROOT_AUDIT_QUIET_MS;
+  await a.look();
+  assert.match(sent[3]!, /: 0 new name\(s\) no daemon makes, .*, 0 looks failed/, 'a lost read makes nothing that stood new');
 });

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LOCKED_SDDL, PROBE_NAME, ROOT_AUDIT_QUIET_MS, ROOT_AUDIT_SEND_MS, SandboxRootAudit, applySandboxRootLock, isLockedLabel, oneLabelScript, sandboxRootMode, type SandboxRootMode } from './sandboxRootLock.ts';
+import type { FolderRead } from './auditLooks.ts';
 import type { Exec } from './lowIntegrity.ts';
 
 const OPEN = 'Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)';
@@ -91,7 +92,7 @@ test('w11589: a check that fails, or a label that cannot be set, leaves the old 
   assert.equal(fs.existsSync(path.join(root, 'gone')), false, 'a missing root is never made: the host guard reads its absence');
 });
 
-test('w11589: the audit counts names no daemon makes and things made and gone between two looks', (t) => {
+test('w11589: the audit counts names no daemon makes and things made and gone between two looks', async (t) => {
   const root = tmp(t);
   const light = path.join(root, 'agent-work');
   fs.mkdirSync(light);
@@ -105,29 +106,60 @@ test('w11589: the audit counts names no daemon makes and things made and gone be
   const touch = (d: string) => fs.utimesSync(d, ++tick, tick);
   touch(root);
   touch(light);
-  a.look();
+  await a.look();
   assert.match(sent[0]!, /first look at .*: 1 name\(s\) there that no daemon makes \(.*old\.json/);
   for (const d of ['slot2', 'slot2.remake', '.ff-workers', `${PROBE_NAME}7`, 'agent-work/agent3', 'agent-work/.trash-agent3-123']) fs.mkdirSync(path.join(root, d));
   touch(root);
   touch(light);
   now += ROOT_AUDIT_SEND_MS;
-  a.look();
+  await a.look();
   assert.equal(sent.length, 1, 'what the daemons make is no news');
   fs.mkdirSync(path.join(root, 'slot2_clone_0'));
   fs.writeFileSync(path.join(light, 'notes.txt'), '');
   touch(root);
   touch(light);
-  a.look();
+  await a.look();
   assert.match(sent[1]!, /2 new name\(s\) no daemon makes \(.*slot2_clone_0.*notes\.txt.*\), 0 made and gone/);
   touch(root);
-  a.look();
+  await a.look();
   now += ROOT_AUDIT_SEND_MS;
-  a.look();
+  await a.look();
   assert.match(sent[2]!, /: 0 new name\(s\) no daemon makes, 1 made and gone between two looks, 0 looks failed/);
   now += ROOT_AUDIT_QUIET_MS - 1;
-  a.look();
+  await a.look();
   assert.equal(sent.length, 3);
   now += 1;
-  a.look();
+  await a.look();
   assert.match(sent[3]!, /0 new name\(s\) no daemon makes, 0 made and gone/, 'silence is never read as zero');
+});
+
+test('w11816: a look waits off the loop: one at a time, a folder made meanwhile is the daemon\'s, and a lost thread is a failed look', async () => {
+  const root = path.resolve('sb');
+  let now = Date.UTC(2026, 11, 26);
+  let known: string[] = ['old'];
+  let asked = 0;
+  let mtimeMs = 1;
+  let read: () => Promise<FolderRead[]> = async () => [{ names: ['old'], mtimeMs }, 'gone'];
+  const sent: string[] = [];
+  const a = new SandboxRootAudit({ mode: () => 'on', sandboxRoot: () => root, known: () => known, log: () => {}, send: (s) => sent.push(s), now: () => now, read: (dirs) => (asked++, assert.equal(dirs.length, 2), read()) });
+  await a.look();
+  assert.match(sent[0]!, /, on\): first look .*: 0 name\(s\)/);
+  let answer = (_: FolderRead[]) => {};
+  read = () => new Promise((r) => (answer = r));
+  const slow = a.look();
+  await a.look();
+  await a.look();
+  assert.equal(asked, 2, 'the timer firing again starts no second look');
+  known = ['mine']; // 'old' removed and 'mine' made while the disk was read
+  answer([{ names: ['old', 'mine', 'planted'], mtimeMs: ++mtimeMs }, 'failed']);
+  await slow;
+  read = async () => Promise.reject(new Error('the check thread ended'));
+  now += ROOT_AUDIT_SEND_MS;
+  await a.look();
+
+  assert.match(sent[1]!, /: 1 new name\(s\) no daemon makes \(.*planted.*\), 0 made and gone between two looks, 3 looks failed/, 'one folder failed, then both');
+  read = async () => [{ names: ['old', 'mine', 'planted'], mtimeMs: ++mtimeMs }, 'gone'];
+  now += ROOT_AUDIT_SEND_MS;
+  await a.look();
+  assert.match(sent[2]!, /: 0 new .*, 1 made and gone between two looks, 0 looks failed/, 'the last read one is what the next is held against');
 });

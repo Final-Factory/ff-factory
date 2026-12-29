@@ -66,12 +66,12 @@ test('live Windows: under ffuSlotsLock on a worker makes nothing in ffu-sandboxe
   const sent: string[] = [];
   const audit = new FfuSlotsAudit({ mode: () => 'warn', lease: () => true, root, log: () => {}, send: (s) => sent.push(s), now: () => now });
   t.after(() => audit.close());
-  audit.look();
+  await audit.look();
   assert.deepEqual(tried(), OPEN, 'the hole: with the old label a worker can do all of it');
   for (let i = 0; i < 100 && !sent.at(-1)!.includes('planted.txt'); i++) {
     await new Promise((r) => setTimeout(r, 100));
     now += ROOT_AUDIT_SEND_MS;
-    audit.look();
+    await audit.look();
   }
   assert.match(sent.at(-1)!, /new name\(s\) no daemon makes \(.*"planted\.txt"/, sent.join('\n'));
   audit.close();

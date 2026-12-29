@@ -7,7 +7,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeFresh } from '../server/fsLink.ts';
+import { startCheck } from '../server/startChecks.ts';
+import type { OwnRunsRead } from './auditLooks.ts';
 import { BUILD_GATE_CHILD, ensureBuildGateFiles } from './buildGate.ts';
 import { FFU_SLOT_RPC_OWNED, OWN_RUNS_LOG, SLOTS_PROBE, slotsBase } from './ffuSlots.ts';
 import { SET_ASIDE_DIR } from './ffuSlotPlaces.ts';
@@ -44,7 +45,14 @@ export interface SlotsAuditDeps {
   send: (text: string) => void;
   now?: () => number;
   watch?: (dir: string, seen: (name: string) => void, failed: () => void) => { close(): void };
+  /** The reading, off the event loop (tests give their own). */
+  reads?: { names(dir: string): Promise<string[] | 'gone' | 'failed'>; ownRuns(file: string, logAt: number | undefined, since: number): Promise<OwnRunsRead> };
 }
+
+const threadReads: NonNullable<SlotsAuditDeps['reads']> = {
+  names: (dir) => startCheck('sweep', 'auditNames', dir),
+  ownRuns: (file, logAt, since) => startCheck('sweep', 'readOwnRuns', file, logAt, since),
+};
 
 const watchNames = (dir: string, seen: (name: string) => void, failed: () => void): { close(): void } => {
   const w = fs.watch(dir, { persistent: false }, (event, name) => {
@@ -55,8 +63,6 @@ const watchNames = (dir: string, seen: (name: string) => void, failed: () => voi
 };
 
 const shown = (n: string): string => JSON.stringify(n.slice(0, 80));
-/** At most this many bytes of the own-runs log are read at a look: a worker can write it. */
-const OWN_RUNS_READ = 256 * 1024;
 /** The first look counts the runs this far back: those made while this daemon was away are the ones to see. */
 export const OWN_RUNS_BACK_MS = 48 * 3_600_000;
 
@@ -64,6 +70,7 @@ export const OWN_RUNS_BACK_MS = 48 * 3_600_000;
  * What "on" would refuse in the slots' folder: names no daemon makes, and runs of ffu-slot in a worker's own process (their
  * names look like the daemon's; OWN_RUNS_LOG counts them). The daemon's own lock changes the folder's time all day, so unlike
  * the sandboxes root's audit a watch, not that time, shows a name made and gone between two looks. Deletes nothing.
+ * A check thread reads (w11816), one look at a time: a timer that fires while one waits for the disk starts nothing.
  */
 export class FfuSlotsAudit {
   private had?: Set<string>;
@@ -76,26 +83,41 @@ export class FfuSlotsAudit {
   private failed = 0;
   private started = 0;
   private sent = 0;
+  /** Names the watch told while a look waits for the disk: judged after it, as when a look was one step. */
+  private held?: Set<string>;
   private readonly d: SlotsAuditDeps;
   constructor(d: SlotsAuditDeps) {
     this.d = d;
   }
 
-  look(): void {
+  async look(): Promise<void> {
+    if (this.held) return;
+    const held = (this.held = new Set<string>());
+    try {
+      await this.lookOnce();
+    } finally {
+      this.held = undefined;
+      for (const n of held) this.seen(n);
+    }
+  }
+
+  private async lookOnce(): Promise<void> {
+    const reads = this.d.reads ?? threadReads;
     const dir = slotsBase(this.d.root);
     const now = (this.d.now ?? Date.now)();
-    let names: string[];
-    try {
-      names = fs.readdirSync(dir);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
-      names = [];
-      this.failed++;
-    }
+    const read = await reads.names(dir).catch(() => 'lost' as const);
+    if (read === 'gone') return;
+    if (typeof read === 'string') this.failed++;
+    // The thread ended before it read: what stood stands, so the next look tells none of it as new.
+    const names = read === 'lost' ? [...(this.had ?? [])] : read === 'failed' ? [] : read;
     this.looks++;
     const strays = names.filter((n) => !knownSlotsName(n));
     this.watchFor(dir);
-    this.readOwnRuns(path.join(dir, OWN_RUNS_LOG), now);
+    const runs = await reads.ownRuns(path.join(dir, OWN_RUNS_LOG), this.logAt, now - OWN_RUNS_BACK_MS).catch((): OwnRunsRead => ({ logAt: this.logAt, own: 0, away: 0, failed: true }));
+    this.logAt = runs.logAt;
+    this.own += runs.own;
+    this.away += runs.away;
+    if (runs.failed) this.failed++;
     if (!this.had) {
       this.had = new Set(strays);
       this.started = now;
@@ -123,50 +145,24 @@ export class FfuSlotsAudit {
     this.watcher = undefined;
   }
 
+  private seen(n: string): void {
+    if (knownSlotsName(n)) return;
+    const to = this.held ?? this.fresh;
+    // A name of the last look is one that goes, not a new one.
+    if (to.size < 1000 && !this.had?.has(n)) to.add(n);
+  }
+
   private watchFor(dir: string): void {
     if (this.watcher) return;
     try {
       this.watcher = (this.d.watch ?? watchNames)(
         dir,
-        // A name of the last look is one that goes, not a new one.
-        (n) => void (this.fresh.size < 1000 && !knownSlotsName(n) && !this.had?.has(n) && this.fresh.add(n)),
+        (n) => this.seen(n),
         () => {
           this.failed++;
           this.close();
         },
       );
-    } catch {
-      this.failed++;
-    }
-  }
-
-  /** Counts the lines added since the last look; makes the file, new, when it is not there. Never writes one that is. */
-  private readOwnRuns(file: string, now: number): void {
-    try {
-      const st = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (!st) {
-        writeFresh(file, '');
-        this.logAt = 0;
-        return;
-      }
-      if (!st.isFile()) throw new Error('not a file');
-      const back = this.logAt === undefined ? now - OWN_RUNS_BACK_MS : -Infinity;
-      const from = Math.max(this.logAt === undefined || this.logAt > st.size ? 0 : this.logAt, st.size - OWN_RUNS_READ);
-      this.logAt = st.size;
-      if (st.size === from) return;
-      const buf = Buffer.alloc(st.size - from);
-      const fd = fs.openSync(file, 'r');
-      try {
-        const n = fs.readSync(fd, buf, 0, buf.length, from);
-        for (const l of buf.toString('latin1', 0, n).split('\n')) {
-          const m = /^(\S+) \w+ \S+ (away|direct)$/.exec(l);
-          if (!m || !(Date.parse(m[1]!) >= back)) continue;
-          if (m[2] === 'away') this.away++;
-          else this.own++;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
     } catch {
       this.failed++;
     }

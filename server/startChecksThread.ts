@@ -27,6 +27,7 @@ import { runLinks } from '../machine/runLinks.ts';
 import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
 import { hasSlotMarker, lastTouched, madeSlotCacheDir, plainFolderLook, seedEntriesLook, slotCacheNames, slotFoldersLook } from '../machine/slotCaches.ts';
 import { readMachineConfigReport } from '../machine/machineConfig.ts';
+import { auditFolders, auditNames, readOwnRuns } from '../machine/auditLooks.ts';
 import { asideStands, leavingLook, leavingNames } from '../machine/slotLeavings.ts';
 import { pinnedAgentPython } from './agentPython.ts';
 import { daemonSccacheReady } from './agentSccache.ts';
@@ -122,6 +123,9 @@ const CHECKS = {
   readMachineConfigReport,
   takeToClean,
   giveBack,
+  auditFolders,
+  auditNames,
+  readOwnRuns,
   lowFileWork: (s: Parameters<typeof lowFileWork>[0]) => lowFileWork(s),
 };
 

@@ -98,13 +98,15 @@ export interface ProcFact {
   cpuMs?: number;
 }
 
+type HostSeen = { session: string; pid: number; startedAt?: number };
+
 export interface WinCiFirstDeps {
   settings?: WinCiFirstSettings;
   procs: () => Promise<WinProc[]>;
   /** The runners and their jobs in that listing. */
   census: (procs: WinProc[]) => RunnerCensus;
   /** The agent hosts running now: their session, the host process's pid and when the host said it started. */
-  hosts: () => { session: string; pid: number; startedAt?: number }[];
+  hosts: () => HostSeen[] | Promise<HostSeen[]>;
   /** How old a process listing can be when it is answered (LIST_MAX_AGE_MS). */
   listMaxAgeMs?: number;
   priorityOf: (pid: number) => number | undefined;
@@ -593,7 +595,7 @@ export class WinCiFirst {
     try {
       // a process in a live agent host's tree is an agent's tool too, read environment or not (Git Bash's children show
       // none, machine/leftovers.ts): walked by parent pid, then again by start time, as the lowering walks it
-      const hosts = this.d.hosts().map((h) => h.pid);
+      const hosts = (await this.d.hosts()).map((h) => h.pid);
       const loose = agentTrees(hosts, procs, new Set([this.d.self]), new Map(procs.map((p) => [p.pid, 0])));
       const [facts, envs] = await Promise.all([
         this.d.facts([...new Set([...pids, ...hosts, ...[...loose.values()].flat()])]),
@@ -636,7 +638,7 @@ export class WinCiFirst {
     if (!all.length || !this.d.setPriority) return 0;
     const rec = await this.ownOld(all, procs);
     const pids = [...new Set(rec.map((r) => r.pid))];
-    const stop = new Set<number>([this.d.self, ...this.d.hosts().map((h) => h.pid)]);
+    const stop = new Set<number>([this.d.self, ...(await this.d.hosts()).map((h) => h.pid)]);
     // by parent pid alone, from recorded pids that ended too (what they started runs on with their pid as its parent)
     const loose = agentTrees(pids, procs, stop, new Map([...procs.map((p) => p.pid), ...pids].map((p) => [p, 0])));
     const facts = await this.d.facts([...new Set([...pids, ...[...loose.values()].flat()])]);
@@ -655,7 +657,7 @@ export class WinCiFirst {
     let failed = 0;
     let alive = 0;
     const keep: Lowered = {};
-    const hostSession = new Map(this.d.hosts().map((h) => [h.pid, h.session]));
+    const hostSession = new Map((await this.d.hosts()).map((h) => [h.pid, h.session]));
     const raisedBySession = new Map<string, ProcessThrottleProc[]>();
     const loweredAt = new Map<string, number>(); // session -> when the first of what is raised now was lowered
     const noteRaised = (session: string | undefined, pid: number, img?: string, at?: number) => {
@@ -910,7 +912,7 @@ export class WinCiFirst {
     }
     // A CI job runs. Read the start time and CPU of everything that could be the jobs' or an agent's (by parent pid alone),
     // then walk both again by start time: a child only when its parent started no later than it.
-    const hosts = this.d.hosts();
+    const hosts = await this.d.hosts();
     const listeners = census.listeners.map((l) => l.pid);
     const workers = census.workers.map((w) => w.pid);
     const looseJob = agentTrees(workers, procs, new Set([this.d.self]), new Map(procs.map((p) => [p.pid, 0])));
