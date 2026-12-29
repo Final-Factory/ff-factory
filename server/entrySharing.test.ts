@@ -137,7 +137,7 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   const [ben, loth, kim] = [await login('ben'), await login('loth'), await login('kim')];
   const send = async (cookie: string, method: string, p: string, body?: unknown) => {
     const r = await fetch(`${hub}${p}`, { method, headers: { cookie, origin: hub, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    return { status: r.status, body: (await r.json()) as { error?: string; projects?: { project: string; on: boolean; chosen: boolean; entries: string[] }[] } };
+    return { status: r.status, body: (await r.json()) as { error?: string; person?: string; told?: boolean; projects?: { project: string; name?: string; on: boolean; chosen: boolean; entries: string[]; changed?: { by: string; name?: string; at: string } }[]; accounts?: { name: string; projects: { project: string; percent?: number; changed?: { by: string; name?: string; at: string } }[] }[] } };
   };
   const inCell = () => entriesOf(cellBase).map((e) => e.name).sort().join();
   const settle = (want: string) => until(() => `the project's entries to be [${want}]; they are [${inCell()}]`, () => inCell() === want);
@@ -175,12 +175,70 @@ test('a hub and a project portal: who changes sharing, and leaving out a project
   assert.deepEqual(seen.body.projects, [{ project: 'gizmo', name: 'Gizmo', on: true, chosen: false, entries: ['vault-loth-1'] }]);
   const off = await send(loth, 'PUT', '/api/vault/lending', { project: 'gizmo', on: false });
   assert.equal(off.status, 200, String(off.body.error));
-  assert.deepEqual(off.body.projects, [{ project: 'gizmo', name: 'Gizmo', on: false, chosen: true, entries: [] }]);
+  const { changed: offBy, ...offRow } = off.body.projects![0];
+  assert.deepEqual(offRow, { project: 'gizmo', name: 'Gizmo', on: false, chosen: true, entries: [] });
+  assert.equal(offBy?.by, 'loth');
   await settle('vault-ben-1');
   assert.equal((await send(loth, 'PUT', '/api/vault/lending', { project: 'gizmo', on: null })).status, 200);
   await settle('vault-ben-1,vault-loth-1');
   assert.equal((await send(loth, 'PUT', '/api/vault/lending', { project: 'no-such', on: false })).status, 404);
   assert.equal((await send(kim, 'PUT', '/api/vault/lending', { project: 'gizmo', on: false })).status, 403, 'a member who owns no entry chooses nothing');
+
+  // w11813: the admin sets another owner's choice and limit; nobody else does, and the owner has the last word.
+  const lend = '/api/vault/lending';
+  const caps = '/api/vault/project-limits';
+  hubVault.add({ name: 'vault-kim-1', kind: 'claude', value: tok('d'), owner: 'kim', share: 'owner' }); // kim now lends too, as a member
+  await until(() => 'the portal to read the new entry', () => entriesOf(hubBase).some((e) => e.name === 'vault-kim-1'));
+  for (const who of [loth, kim]) {
+    assert.equal((await send(who, 'GET', `${lend}?person=ben`)).status, 403);
+    assert.equal((await send(who, 'PUT', lend, { person: 'ben', project: 'gizmo', on: false })).status, 403);
+    assert.equal((await send(who, 'GET', `${caps}?person=ben`)).status, 403);
+    assert.equal((await send(who, 'PUT', caps, { person: 'ben', account: 'vault-ben-1', project: 'gizmo', percent: 5 })).status, 403);
+    assert.equal((await send(who, 'PUT', lend, { person: 'no-such', project: 'gizmo', on: false })).status, 403, 'and does not learn who has a login');
+  }
+  assert.equal((await send(ben, 'PUT', lend, { person: 'no-such', project: 'gizmo', on: false })).status, 404);
+  assert.equal((await send(ben, 'GET', `${caps}?person=no-such`)).status, 404);
+  assert.equal((await send(ben, 'PUT', lend, { person: 'loth', project: 'no-such', on: false })).status, 404);
+  assert.equal((await send(ben, 'PUT', lend, { person: 'loth', project: 'gizmo' })).status, 400, 'no "on": another person\'s choice is not reset by a slip');
+  assert.equal((await send(ben, 'PUT', lend, { person: '', project: 'gizmo', on: false })).status, 400);
+  await settle('vault-ben-1,vault-loth-1');
+
+  // loth switched it off; the admin first sets the limit, then switches it on.
+  assert.equal((await send(loth, 'PUT', lend, { project: 'gizmo', on: false })).status, 200);
+  await settle('vault-ben-1');
+  assert.equal((await send(ben, 'PUT', caps, { account: 'vault-loth-1', project: 'gizmo', percent: 70 })).status, 403, 'without person it is the admin\'s own accounts, as before');
+  assert.equal((await send(ben, 'PUT', caps, { person: 'loth', account: 'vault-ben-1', project: 'gizmo', percent: 70 })).status, 404);
+  const limited = await send(ben, 'PUT', caps, { person: 'LOTH', account: 'vault-loth-1', project: 'gizmo', percent: 70 });
+  assert.equal(limited.status, 200, String(limited.body.error));
+  const row = limited.body.accounts!.find((a) => a.name === 'vault-loth-1')!.projects.find((p) => p.project === 'gizmo')!;
+  assert.deepEqual([row.percent, row.changed?.by], [70, 'ben']);
+  const on = await send(ben, 'PUT', lend, { person: 'loth', project: 'gizmo', on: true });
+  assert.equal(on.status, 200, String(on.body.error));
+  assert.deepEqual([on.body.person, on.body.told], ['loth', true]);
+  await settle('vault-ben-1,vault-loth-1');
+  assert.equal((await send(ben, 'PUT', lend, { person: 'loth', project: 'gizmo', on: true })).status, 200); // the same again: no second notice
+  const hers = (await send(loth, 'GET', lend)).body.projects![0];
+  assert.deepEqual([hers.on, hers.changed?.by, hers.changed?.name], [true, 'ben', 'ben']);
+  assert.equal((await send(ben, 'GET', lend)).body.projects![0].chosen, false, "the admin's own choice is untouched");
+  const kept = fs.readFileSync(path.join(hubData, 'claude-lending.json'), 'utf8') + fs.readFileSync(path.join(hubData, 'project-limits.json'), 'utf8');
+  assert.ok(!kept.includes('sk-ant-'), 'no value in either file');
+
+  // One notice per change, in loth's own FF Factory chat.
+  const state = (await send(loth, 'GET', '/api/state')).body as unknown as { sessions: { id: string; kind: string; portal?: boolean; requestedBy?: { userId: string } }[] };
+  const chat = state.sessions.find((s) => s.kind === 'orchestrator' && s.portal && s.requestedBy?.userId === 'loth');
+  assert.ok(chat, 'loth has an FF Factory chat');
+  const told0 = ((await send(loth, 'GET', `/api/sessions/${chat.id}/events`)).body as unknown as { kind: string; text?: string }[]).filter((e) => /the portal's admin/.test(e.text ?? '')).map((e) => e.text!);
+  assert.equal(told0.length, 2, told0.join('\n'));
+  assert.match(told0[0], /^ben, the portal's admin, set a limit on your account vault-loth-1: Gizmo may use 70% of its week\. You can change it again/);
+  assert.match(told0[1], /^ben, the portal's admin, switched on the lending of your Claude and Google sign-ins to Gizmo\. You can change it again/);
+
+  // The admin takes it back; the owner has the last word.
+  assert.equal((await send(ben, 'PUT', lend, { person: 'loth', project: 'gizmo', on: false })).status, 200);
+  await settle('vault-ben-1');
+  assert.equal((await send(loth, 'PUT', caps, { account: 'vault-loth-1', project: 'gizmo', percent: null })).status, 200);
+  const last = await send(loth, 'PUT', lend, { project: 'gizmo', on: true });
+  assert.equal(last.body.projects![0].changed?.by, 'loth');
+  await settle('vault-ben-1,vault-loth-1');
 
   // 3. The hub's vault key goes wrong: it cannot tell which entries gizmo gets, so gizmo hears of no account it does not get.
   const known = () => {

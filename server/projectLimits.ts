@@ -263,6 +263,11 @@ interface LimitsFile {
   version: 1;
   /** vault entry id → project → percent of the account's week. */
   limits: Record<string, Record<string, number>>;
+  /**
+   * w11813: who last changed each limit, and when, for the percent it is about (null: cleared). Beside `limits`, as
+   * claude-lending.json keeps its own (server/claudeLending.ts): the release before reads and keeps it.
+   */
+  changes?: Record<string, Record<string, { percent: number | null; by: string; at: string }>>;
 }
 function checkLimits(v: unknown): string | undefined {
   const c = checkObject(v);
@@ -342,13 +347,24 @@ export class ProjectLimits {
     return Object.keys(this.read().limits).length > 0;
   }
 
+  /** w11813: who last changed the project's limit on the account, and when; undefined when nobody did or it is not known. */
+  changed(entryId: string, project: string): { by: string; at: string } | undefined {
+    const c = this.read().changes?.[entryId]?.[project];
+    if (!c || typeof c.by !== 'string' || typeof c.at !== 'string' || c.percent !== (this.limit(entryId, project) ?? null)) return undefined;
+    return { by: c.by, at: c.at };
+  }
+
   /** Set, change or (null) clear one project's limit on one account. Who may is the caller's check (setBy). */
-  set(entryId: string, project: string, percent: number | null): void {
+  set(entryId: string, project: string, percent: number | null, by?: string): void {
     if (!ID.test(entryId) || !(project === MAIN_WORK || ID.test(project))) throw new Error('a malformed account or project');
     if (percent !== null && !goodPercent(percent)) throw new Error('a limit is a whole percent of the week from 1 to 100, or null for none');
     forgetKey(this.file);
     const f = structuredClone(this.read());
     const mine = { ...(f.limits[entryId] ?? {}) };
+    if (by && (mine[project] ?? null) !== percent) {
+      const changes = isObj(f.changes) ? f.changes : {};
+      f.changes = { ...changes, [entryId]: { ...(changes[entryId] ?? {}), [project]: { percent, by, at: new Date(this.now()).toISOString() } } };
+    }
     if (percent === null) delete mine[project];
     else mine[project] = percent;
     if (Object.keys(mine).length) f.limits[entryId] = mine;
@@ -357,14 +373,18 @@ export class ProjectLimits {
     this.refresh();
   }
 
-  /** `person` sets a limit on an account by its name: only the account's owner may. The reason it was refused, or undefined. */
-  setBy(person: string, account: string, project: string, percent: number | null): { status: number; error: string } | undefined {
+  /**
+   * A limit on `person`'s account, by its name: only the account's owner sets it, or the admin (`by`) for them (w11813; the
+   * caller checks the admin flag). The reason it was refused, or undefined.
+   */
+  setBy(person: string, account: string, project: string, percent: number | null, by: string = person): { status: number; error: string } | undefined {
     const e = this.d.entries().find((x) => x.name.toLowerCase() === account.toLowerCase());
     if (!e) return { status: 404, error: `no Claude or Google sign-in "${account}" in the vault` };
+    if (by !== person && e.owner?.toLowerCase() !== person.toLowerCase()) return { status: 404, error: `${person} owns no Claude or Google sign-in "${account}"` };
     if (!e.owner || e.owner.toLowerCase() !== person.toLowerCase()) return { status: 403, error: `only the owner of ${e.name}${e.owner ? ` (${e.owner})` : ', and it has none,'} sets what a project may use of it` };
     if (project !== MAIN_WORK && !this.d.projects().some((p) => p.id === project)) return { status: 404, error: `no project with a portal of its own by the id "${project}"; "${MAIN_WORK}" is the main portal's own work` };
     if (percent !== null && !goodPercent(percent)) return { status: 400, error: 'percent is a whole number from 1 to 100 (of the account\'s week), or null for no limit' };
-    this.set(e.id, project, percent);
+    this.set(e.id, project, percent, by);
     return undefined;
   }
 
@@ -504,6 +524,7 @@ export class ProjectLimits {
           held: !!r.state?.held,
           ...(r.state ? { line: r.state.line } : {}),
           ...(r.note ? { note: r.note } : {}),
+          ...(this.changed(entry.id, r.project) ? { changed: this.changed(entry.id, r.project) } : {}),
         }),
       ),
     }));

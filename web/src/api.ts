@@ -792,6 +792,7 @@ export function connectSocket(h: SocketHandlers): () => void {
  * The token vault's routes (docs/vault.md) at `where`: 'page' is this page's project's own vault (a cell's, or the hub's on
  * Final Factory's page), 'hub' the portal's, for the master settings in the All projects view (w8937).
  */
+const ofPerson = (person?: string) => (person ? `?person=${encodeURIComponent(person)}` : '');
 export function vaultApi(where: 'hub' | 'page') {
   return {
     // The token vault (docs/vault.md): the owner's only. A value goes in and never comes back; answers carry metadata only.
@@ -808,11 +809,12 @@ export function vaultApi(where: 'hub' | 'page') {
     vaultUpdate: (name: string, patch: Partial<Pick<VaultEntryMeta, 'owner' | 'share' | 'roles' | 'machines' | 'disabled' | 'email' | 'appId' | 'appOwners' | 'uninstallOthers'>>) => request<VaultView>('PATCH', atOrHub(where, `/api/vault/${encodeURIComponent(name)}`), patch),
     vaultRemove: (name: string) => request<VaultView>('DELETE', atOrHub(where, `/api/vault/${encodeURIComponent(name)}`)),
     // w8926: lend the signed-in owner's Claude entries to their projects' cells (main portal only).
-    vaultLending: () => request<{ projects: VaultLending[] }>('GET', atOrHub(where, '/api/vault/lending')),
-    vaultLend: (project: string, on: boolean | null) => request<{ projects: VaultLending[] }>('PUT', atOrHub(where, '/api/vault/lending'), { project, on }),
+    // `person` (w11813): another login's, for the admin only.
+    vaultLending: (person?: string) => request<{ projects: VaultLending[] }>('GET', atOrHub(where, `/api/vault/lending${ofPerson(person)}`)),
+    vaultLend: (project: string, on: boolean | null, person?: string) => request<{ projects: VaultLending[] }>('PUT', atOrHub(where, '/api/vault/lending'), { project, on, ...(person ? { person } : {}) }),
     // w11810: what each project may use of the signed-in person's own accounts (main portal only).
-    projectLimits: () => request<{ accounts: ProjectLimitAccount[] }>('GET', atOrHub(where, '/api/vault/project-limits')),
-    setProjectLimit: (account: string, project: string, percent: number | null) => request<{ accounts: ProjectLimitAccount[] }>('PUT', atOrHub(where, '/api/vault/project-limits'), { account, project, percent }),
+    projectLimits: (person?: string) => request<{ accounts: ProjectLimitAccount[] }>('GET', atOrHub(where, `/api/vault/project-limits${ofPerson(person)}`)),
+    setProjectLimit: (account: string, project: string, percent: number | null, person?: string) => request<{ accounts: ProjectLimitAccount[] }>('PUT', atOrHub(where, '/api/vault/project-limits'), { account, project, percent, ...(person ? { person } : {}) }),
     revokeMachineCredential: (id: string) => request<VaultView>('POST', atOrHub(where, `/api/machines/${encodeURIComponent(id)}/revoke-credential`)),
   };
 }

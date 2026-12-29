@@ -16,6 +16,12 @@ interface LendingFile {
   version: 1;
   /** person → project → whether that person's Claude entries are lent to that project's cell. */
   choices: Record<string, Record<string, boolean>>;
+  /**
+   * w11813: who last changed each choice, and when. Beside `choices`, not in it: a release before w11813 checks only `choices`
+   * and writes the rest of the file back as it read it. `on` is the choice the record is about (null: back to the default), so
+   * a record such a release left behind when it changed the choice is told apart and not shown.
+   */
+  changes?: Record<string, Record<string, { on: boolean | null; by: string; at: string }>>;
 }
 
 const ID = /^[A-Za-z0-9._-]{1,64}$/;
@@ -62,7 +68,8 @@ export class ClaudeLending {
 
   /** The person's own choice for the project, or undefined when they never made one (the default applies). */
   choice(person: string, project: string): boolean | undefined {
-    return this.read().choices[person]?.[project];
+    const mine = this.read().choices[person];
+    return mine && Object.hasOwn(mine, project) ? mine[project] : undefined; // a project may be called "constructor"
   }
 
   /**
@@ -73,17 +80,31 @@ export class ClaudeLending {
     return this.choice(person, project) !== false;
   }
 
-  /** Set the person's own choice (the vault page's switch); `on` undefined forgets it, back to the default (on, w10805). */
-  set(person: string, project: string, on: boolean | undefined): void {
-    if (!ID.test(person) || !ID.test(project)) throw new Error('a malformed person or project');
+  /** w11813: who last changed the person's choice for the project, and when; undefined when nobody did or it is not known. */
+  changed(person: string, project: string): { by: string; at: string } | undefined {
+    const c = this.read().changes?.[person]?.[project];
+    if (!c || typeof c.by !== 'string' || typeof c.at !== 'string' || c.on !== (this.choice(person, project) ?? null)) return undefined;
+    return { by: c.by, at: c.at };
+  }
+
+  /**
+   * Set the person's choice (the vault page's switch); `on` undefined forgets it, back to the default (on, w10805). `by` is
+   * who changes it: the person, or the admin for them (w11813; the caller checks). False when it already was so.
+   */
+  set(person: string, project: string, on: boolean | undefined, by: string = person, now: number = Date.now()): boolean {
+    if (!ID.test(person) || !ID.test(project) || !ID.test(by)) throw new Error('a malformed person or project');
     forgetKey(this.file); // a change starts from the file as it is now
-    const f = this.read();
+    const f = structuredClone(this.read());
+    if (this.choice(person, project) === on) return false;
     const mine = { ...(f.choices[person] ?? {}) };
     if (on === undefined) delete mine[project];
     else mine[project] = on;
     if (Object.keys(mine).length) f.choices[person] = mine;
     else delete f.choices[person];
+    const changes = checkObject(f.changes) ? {} : f.changes!;
+    f.changes = { ...changes, [person]: { ...(changes[person] ?? {}), [project]: { on: on ?? null, by, at: new Date(now).toISOString() } } };
     writeJsonDurable(this.file, f, { indent: 2 });
+    return true;
   }
 }
 

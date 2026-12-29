@@ -89,11 +89,14 @@ test('vault (w785): a Claude token takes the account email at add time; it can b
   await expect(row).toHaveCount(0);
 });
 
+/** No run is on this machine: a turn another test starts meanwhile would use the token, and its use then reads "use not known" (w11813). */
+const NO_RUNS = ['e2e-no-runs'];
+
 test("vault (w11810): an account's owner limits what a project may use of it, and clears the limit", async ({ authed: page }, info) => {
   const name = `vault-e2e-${uniq('p').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const me = (await (await page.request.get('/api/me')).json()) as { username: string; userId?: string };
   const owner = me.userId ?? me.username;
-  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner } });
+  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner, machines: NO_RUNS } });
   expect(add.ok(), await add.text()).toBeTruthy();
   try {
     let vault = (await openPortalSettings(page)).getByTestId('vault');
@@ -112,6 +115,41 @@ test("vault (w11810): an account's owner limits what a project may use of it, an
     await expect(row().getByRole('spinbutton')).toHaveValue('');
     expect((await page.request.put('/api/vault/project-limits', { data: { account: name, project: '@main', percent: 0 } })).status()).toBe(400);
   } finally {
+    await page.request.delete(`/api/vault/${name}`);
+  }
+});
+
+test("vault (w11813): the admin limits another owner's account; the owner sees who did, can clear it, and has no list of people", async ({ authed: page, browser }, info) => {
+  const name = `vault-e2e-${uniq('q').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
+  const me = (await (await page.request.get('/api/me')).json()) as { username: string; userId?: string };
+  const owner = me.userId ?? me.username;
+  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner, machines: NO_RUNS } });
+  expect(add.ok(), await add.text()).toBeTruthy();
+  const boss = await browser.newContext({ baseURL: info.project.use.baseURL, viewport: page.viewportSize() });
+  try {
+    await expect(async () => {
+      const l = await boss.request.post('/api/login', { data: { username: 'boss', password: 'e2e-password-975' } });
+      expect(l.ok(), await l.text()).toBeTruthy();
+    }).toPass({ intervals: [100, 200, 400, 800], timeout: 15_000 });
+    const bossPage = await boss.newPage();
+    await bossPage.goto('/');
+    const vault = (await openPortalSettings(bossPage)).getByTestId('vault');
+    await vault.getByTestId('vault-whose').getByRole('combobox').selectOption(owner);
+    const row = vault.getByTestId(`vault-limit-${name}-@main`);
+    await row.getByRole('spinbutton').fill('70');
+    await row.getByRole('button', { name: 'Set' }).click();
+    await expect(row).toContainText('set by Project Admin');
+    await vault.getByTestId('vault-whose').scrollIntoViewIfNeeded();
+    await info.attach('admin', { body: await bossPage.screenshot({ path: process.env.W11813_STILL }), contentType: 'image/png' });
+
+    const own = (await openPortalSettings(page)).getByTestId('vault');
+    await expect(own.getByTestId(`vault-limit-${name}-@main`)).toContainText('set by Project Admin');
+    await expect(own.getByTestId('vault-whose')).toHaveCount(0);
+    expect((await page.request.get('/api/vault/lending?person=boss')).status()).toBe(403);
+    await own.getByTestId(`vault-limit-${name}-@main`).getByRole('button', { name: 'Clear' }).click();
+    await expect(own.getByTestId(`vault-limit-${name}-@main`)).toContainText('cleared by');
+  } finally {
+    await boss.close();
     await page.request.delete(`/api/vault/${name}`);
   }
 });

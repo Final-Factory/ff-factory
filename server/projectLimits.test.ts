@@ -326,3 +326,46 @@ test('a dispatcher pinned to an account its project may no longer use runs as if
   assert.equal(pinnedDispatcherEntry(cfg, { limitHeld: (n) => (n === 'claude-1' ? { why: 'x' } : undefined) }), undefined);
   assert.equal(pinnedDispatcherEntry(cfg, undefined), 'claude-1');
 });
+
+test('w11813: the admin sets a limit for the owner, before the project is lent the account; the record, an old file and the release before', (t) => {
+  const { w, limits, report, again } = world(t);
+  const file = path.join(w.dir, 'project-limits.json');
+  fs.writeFileSync(file, JSON.stringify({ version: 1, limits: { 'e-claude': { lens: 40 } } }));
+  assert.equal(limits.limit('e-claude', 'lens'), 40);
+  assert.equal(limits.changed('e-claude', 'lens'), undefined, 'an old limit has no record');
+
+  w.lent.game = []; // switched off by the owner
+  w.samples['e-google'] = [sample(START + HOUR_MS, 1), sample(NOW - 60_000, 50)];
+  report('game', {});
+  report('lens', { 'id:e-google': 10 });
+  assert.equal(limits.setBy('ann', 'google-1', 'game', 70, 'loth'), undefined);
+  assert.deepEqual(limits.changed('e-google', 'game'), { by: 'loth', at: iso(NOW) });
+  const first = limits.state('game', 'e-google')!;
+  assert.equal(first.percent, 70);
+  assert.equal(first.held, false, 'nothing used yet');
+  w.lent.game = ['e-google']; // and only then lent
+  limits.refresh();
+  assert.equal(limits.state('game', 'e-google')!.percent, 70);
+  report('game', { 'id:e-google': 1000 });
+  w.samples['e-google'].push(sample(NOW - 30_000, 80));
+  limits.refresh();
+  assert.equal(limits.state('game', 'e-google')!.held, true, 'and it holds');
+  assert.equal(limits.view('ann').find((a) => a.name === 'google-1')!.projects.find((p) => p.project === 'game')!.changed?.by, 'loth');
+
+  assert.equal(limits.setBy('bob', 'google-1', 'game', 5, 'loth')?.status, 404, "the account is not that person's");
+  assert.equal(limits.limit('e-google', 'game'), 70);
+
+  // The release before reads version and limits only, and writes the rest back as it read it.
+  const old = JSON.parse(fs.readFileSync(file, 'utf8')) as { version: number; limits: Record<string, Record<string, number>> };
+  assert.equal(old.version, 1);
+  assert.deepEqual(old.limits, { 'e-claude': { lens: 40 }, 'e-google': { game: 70 } });
+  old.limits['e-google'].game = 30;
+  fs.writeFileSync(file, JSON.stringify(old));
+  assert.equal(again().limit('e-google', 'game'), 30);
+  assert.equal(again().changed('e-google', 'game'), undefined, 'the record is about 70, not 30');
+
+  // The owner has the last word.
+  assert.equal(limits.setBy('ann', 'google-1', 'game', null), undefined);
+  assert.equal(limits.limit('e-google', 'game'), undefined);
+  assert.equal(limits.changed('e-google', 'game')?.by, 'ann');
+});

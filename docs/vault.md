@@ -192,7 +192,8 @@ orchestrator of everyone on the portal pool, on the one Google sign-in it names.
 **Who changes an entry's sharing (w10948).** Only the entry's owner or the admin changes its owner, `share`, roles or machines,
 or switches it back on (`PATCH /api/vault/<name>`, `sharingChanges` in `server/vault.ts`): another portal owner gets a 403
 that names the owner. Another portal owner may still correct its email, switch it off, rotate it and remove it. An entry with
-no owner is any portal owner's to manage. Before, only a Claude entry's owner field was guarded (w8926).
+no owner is any portal owner's to manage. Which projects a person's entries are lent to, and what a project may use of them,
+is likewise the owner's or the admin's to change (w11813, sections 17 and 18). Before, only a Claude entry's owner field was guarded (w8926).
 
 ## 3. Distribution
 
@@ -2483,6 +2484,18 @@ carrying one (a bundle is over its 4096 limit) and keeps what it had until it up
   boolean}}}`). Settings → Vault on the main portal shows "Your Claude and Google sign-ins in the projects": one switch per
   project with a cell, whoever owns it, the entries that go, and "(the default)" until they choose; Default forgets the choice.
   `GET` and `PUT /api/vault/lending` answer a portal owner, and a member who owns a `claude` or `antigravity` entry.
+- **The admin may set another person's choice** (w11813; lothsahn, 2026-12-28): `PUT /api/vault/lending {"person": "ben",
+  "project": "final-factory", "on": true}`, `GET /api/vault/lending?person=ben`, or "Whose accounts the projects may use" on the
+  same page. The choice is per person and project, so it lends **all** of that person's entries that may go there, not one;
+  the project's allowlist or a limit (section 18) narrows it. Anyone else who names another person gets a 403, a portal owner
+  without the admin flag included; an unknown person or a project without a cell a 404. With `person`, `on` must be given:
+  `true`, `false`, or `null` for the default. Without `person` it is the caller's own choice, as before.
+- **Who changed it, and when** (w11813), is kept beside the choices: `changes: {person: {project: {on, by, at}}}` in the same
+  file, whose version stays 1. A file without it reads as before, and a release before w11813 ignores it and keeps it. A
+  record is shown only while it is about the choice in force, so a choice changed by an older release shows no name. The owner
+  sees "switched on by <name>, <time>" and gets one line in their own FF Factory chat when the admin changed it. The owner has
+  the last word: their next switch replaces the admin's. A login without the portal has no chat or Settings page there: the
+  change is made, and the answer says `told: false`, for the admin to tell them.
 - **The default is on** (w10805). w8926 had it off for everyone, because the admin holds every project as owner and so a
   project added later on another machine would get his tokens with no click; ben chose that on 2026-12-23. A person's choice
   covers their own entries only.
@@ -2604,8 +2617,15 @@ remembers it.
 portal's Settings page, "What each project may use of your accounts", for each project on each of their Claude and Google
 accounts; their orchestrator does with
 `portal_action {method: "PUT", path: "/api/vault/project-limits", body: {account: "vault-ben-3", project: "wingman", percent: 40}}`
-(`percent: null` clears it; `GET` lists limits and use). `"@main"` is the main portal's own work. Nobody else may change it, an
-admin included. There is no limit until one is set, and then nothing differs from before.
+(`percent: null` clears it; `GET` lists limits and use). `"@main"` is the main portal's own work. Without `person` it is
+always the caller's own accounts. There is no limit until one is set, and then nothing differs from before.
+
+**The admin may set another owner's limit** (w11813), by the rules of section 17's lending switch: `{"person": "ben", "account":
+"vault-ben-gemini-1", "project": "final-factory", "percent": 70}`, or `GET ...?person=ben`; 403 for anyone else, the account must be
+that person's, who and when is kept (`changes` in `data/project-limits.json`) and shown, the owner gets one line in their
+chat, and the owner can change it again. A limit may be set before the project is lent the account: set it first, then switch
+the lending on. The cell then gets the limit before it gets the account (`CellProxy.pushCell`); when
+the limit does not reach it, a newly lent account with one waits for the next push.
 
 **At its limit** a project is held off that account until the account's weekly reset, wherever a run gets an account there:
 new and resumed workers, orchestrators, the dispatcher, standing agents and the ops worker. A running turn ends as it does at
