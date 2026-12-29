@@ -187,6 +187,8 @@ export interface TestMachineOptions {
   sandboxes?: (string | { name: string; branch?: string })[];
   /** The portal's address when it already serves /machine (the e2e server); else the machine gets a stand-in portal of its own. */
   portalUrl?: string;
+  /** More of the daemon's own settings, given its temporary root. */
+  config?: (root: string) => Partial<ConstructorParameters<typeof Daemon>[0]>;
   /** The pool's limits. */
   maxSandboxes?: number;
   maxAgentsPerSandbox?: number;
@@ -322,7 +324,7 @@ export async function createTestMachine(o: TestMachineOptions = {}): Promise<Tes
       // Never this computer's own Unity MCP entry from ~/.claude.json: a command nothing runs (the fake SDK starts no stdio server).
       const busBefore = new Set(bus.listeners('event'));
       daemon = new Daemon(
-        { portalUrl: url, id, token, agentHosts: false, repoPath: repos.main, appDir, tempDir: path.join(repos.root, 'tmp'), unitySlotsDir: path.join(repos.root, 'slots'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, ...(o.tray ? { tray: true } : {}), sandboxes: settings, sandboxIdleStopMinutes: 0, sandboxCacheTrim: o.cacheTrim ?? false, cleanup: NO_CLEANUP, unityMcpServer: { command: 'no-such-unity-mcp', args: [] } },
+        { portalUrl: url, id, token, agentHosts: false, repoPath: repos.main, appDir, tempDir: path.join(repos.root, 'tmp'), unitySlotsDir: path.join(repos.root, 'slots'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, ...(o.tray ? { tray: true } : {}), sandboxes: settings, sandboxIdleStopMinutes: 0, sandboxCacheTrim: o.cacheTrim ?? false, cleanup: NO_CLEANUP, unityMcpServer: { command: 'no-such-unity-mcp', args: [] }, ...o.config?.(repos.root) },
         o.makeSession,
         FAKE_PROBES,
         poolDeps,

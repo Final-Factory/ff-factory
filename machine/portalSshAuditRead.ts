@@ -51,11 +51,11 @@ export function loginReadCommand(platform: NodeJS.Platform): { cmd: string; args
 export const readsSystemJournal = (groups: string[], uid: number | undefined) => uid === 0 || groups.some((g) => g === 'systemd-journal' || g === 'adm' || g === 'wheel');
 
 /** The authorized_keys files to read: the one root.json records the key in, and the account's own (deduplicated). */
-export function keyFiles(root: string | undefined, home: string, read: (f: string) => string): { files: string[]; blob?: string } {
+export async function keyFiles(root: string | undefined, home: string, read: (f: string) => string | Promise<string>): Promise<{ files: string[]; blob?: string }> {
   const out: string[] = [];
   let blob: string | undefined;
   try {
-    const m = JSON.parse(read(path.join(root ?? '', 'root.json'))) as { outside?: { kind?: string; name?: string; note?: string }[] };
+    const m = JSON.parse(await read(path.join(root ?? '', 'root.json'))) as { outside?: { kind?: string; name?: string; note?: string }[] };
     for (const x of Array.isArray(m.outside) ? m.outside : [])
       if (x?.kind === 'authorized-key' && typeof x.name === 'string') {
         out.push(x.name);
@@ -72,22 +72,22 @@ export function keyFiles(root: string | undefined, home: string, read: (f: strin
 }
 
 /** Reads everything the audit needs and judges it; undefined when no key is known (no portal key, none recorded). */
-export async function readPortalSshAudit(o: { cfg: PortalSshConfig; root?: string; run: ProbeRun; platform?: NodeJS.Platform; home?: string; read?: (f: string) => string; uid?: number }): Promise<{ audit: PortalSshAudit; admin?: boolean } | undefined> {
+export async function readPortalSshAudit(o: { cfg: PortalSshConfig; root?: string; run: ProbeRun; platform?: NodeJS.Platform; home?: string; read?: (f: string) => string | Promise<string>; uid?: number }): Promise<{ audit: PortalSshAudit; admin?: boolean } | undefined> {
   const platform = o.platform ?? process.platform;
-  const read = o.read ?? ((f: string) => fs.readFileSync(f, 'utf8'));
-  const kf = keyFiles(o.root, o.home ?? os.homedir(), read);
+  const read = o.read ?? ((f: string) => fs.promises.readFile(f, 'utf8')) // off the event loop (w11816);
+  const kf = await keyFiles(o.root, o.home ?? os.homedir(), read);
   const blob = o.cfg.blob ?? kf.blob;
   if (!blob) return undefined;
-  const files: PortalSshAuditInput['files'] = kf.files.map((file) => {
+  const files: PortalSshAuditInput['files'] = await Promise.all(kf.files.map(async (file) => {
     try {
-      return { file, text: read(file) };
+      return { file, text: await read(file) };
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       // A missing file holds no key: read as empty. No access is unread (Windows' administrators' file, unelevated).
       if (code === 'ENOENT') return { file, text: '' };
       return { file, unread: code === 'EPERM' || code === 'EACCES' ? 'no access as this account (it needs elevation)' : (code ?? (e as Error).message) };
     }
-  });
+  }));
   let admin: boolean | undefined;
   let sudoNoPassword: boolean | undefined;
   let groups: string[] | undefined;

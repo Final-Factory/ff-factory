@@ -15,22 +15,24 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { isThere } from '../machine/goneSandboxes.ts';
 import { bareEnv } from '../machine/maxEventsFence.ts';
 import { run, type RunResult } from './proc.ts';
 
 export interface GitBashTmpDeps {
   platform: NodeJS.Platform;
   env: NodeJS.ProcessEnv;
-  exists: (p: string) => boolean;
-  mkdir: (p: string) => void;
+  exists: (p: string) => Promise<boolean>;
+  mkdir: (p: string) => Promise<void>;
   run: (cmd: string, args: string[]) => Promise<RunResult>;
 }
 
 export const realGitBashTmpDeps = (): GitBashTmpDeps => ({
   platform: process.platform,
   env: process.env,
-  exists: (p) => fs.existsSync(p),
-  mkdir: (p) => fs.mkdirSync(p, { recursive: true }),
+  // w11816: off the event loop, the daemon asks every five minutes
+  exists: isThere,
+  mkdir: async (p) => void (await fs.promises.mkdir(p, { recursive: true })),
   run: (cmd, args) => run(cmd, args, { timeoutMs: 15_000, env: bareEnv() }), // w11555: a Git the workers write gets no token
 });
 
@@ -56,7 +58,12 @@ export function cygpathCandidates(env: NodeJS.ProcessEnv): string[] {
 /** The Windows folder Git Bash maps /tmp to right now, or undefined (not Windows, no Git, cygpath failed). */
 export async function gitBashTmp(d: GitBashTmpDeps = realGitBashTmpDeps()): Promise<string | undefined> {
   if (d.platform !== 'win32') return undefined;
-  const cygpath = cygpathCandidates(d.env).find((p) => d.exists(p));
+  let cygpath: string | undefined;
+  for (const p of cygpathCandidates(d.env))
+    if (await d.exists(p)) {
+      cygpath = p;
+      break;
+    }
   if (!cygpath) return undefined;
   const r = await d.run(cygpath, ['-w', '/tmp']);
   const dir = r.stdout.trim().split(/\r?\n/).pop()?.trim();
@@ -68,8 +75,8 @@ export async function ensureGitBashTmp(d: GitBashTmpDeps = realGitBashTmpDeps())
   let dir: string | undefined;
   try {
     dir = await gitBashTmp(d);
-    if (!dir || d.exists(dir)) return { dir, made: false };
-    d.mkdir(dir);
+    if (!dir || (await d.exists(dir))) return { dir, made: false };
+    await d.mkdir(dir);
     return { dir, made: true };
   } catch (e) {
     return { dir, made: false, error: (e as Error).message };

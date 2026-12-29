@@ -371,6 +371,8 @@ export interface ReadStat {
   lost: number;
 }
 
+type HostSeen = { session: string; pid: number; startedAt?: number; sandbox?: string };
+
 export interface ReadLogDeps {
   appDir: string;
   /** The worker root; unset (a daemon without one) logs nothing. */
@@ -379,7 +381,7 @@ export interface ReadLogDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   /** The live agent hosts: their processes' descendants are the workers whose reads are logged. */
-  hosts: () => { session: string; pid: number; startedAt?: number; sandbox?: string }[];
+  hosts: () => HostSeen[] | Promise<HostSeen[]>;
   log: (line: string) => void;
   now?: () => Date;
   /** Tests: how long the elevated helper has after its hello to say ready (READY_MS). */
@@ -460,6 +462,7 @@ export class ReadLog {
   private stopped = false;
   private retry?: NodeJS.Timeout;
   private rootsSent = '';
+  private looking = false;
   /** The helper now is the elevated one's pipe. */
   private elevated = false;
   /** Why the elevated helper was not used, the last time. */
@@ -808,7 +811,7 @@ export class ReadLog {
         }, this.d.readyMs ?? READY_MS)
       : undefined;
     ready?.unref?.();
-    this.tick();
+    void this.tick().catch(() => undefined); // the next look says it again
     rl.on('line', (line) => {
       let m: Record<string, unknown>;
       try {
@@ -849,11 +852,20 @@ export class ReadLog {
   }
 
   /** Sends the live hosts to the helper when they changed; the daemon calls it every few seconds. */
-  tick(): void {
-    const child = this.child;
+  async tick(): Promise<void> {
+    // w11816: the hosts' records are read off the event loop, one look at a time however long the disk takes
+    if (this.looking || !this.child?.stdin || this.stopped) return;
+    this.looking = true;
+    let seen: HostSeen[];
+    try {
+      seen = await this.d.hosts();
+    } finally {
+      this.looking = false;
+    }
+    const child = this.child; // the helper as it is now: one started during the look is sent this list
     if (!child?.stdin || this.stopped) return;
     // w6728: a host without a start time is not sent: the helper takes a pid only for the process that started with its host
-    const hosts = this.d.hosts().filter((h) => h.pid > 0 && h.startedAt);
+    const hosts = seen.filter((h) => h.pid > 0 && h.startedAt);
     const now = this.now().getTime();
     for (const h of hosts) this.sessions.set(`${h.pid}:${h.startedAt}`, { session: h.session, ...(h.sandbox ? { sandbox: h.sandbox } : {}), seen: now });
     // a host gone keeps its name a day: its orphaned tools stay followed, each by its own creation time
