@@ -617,9 +617,9 @@ export function noTimedWaitOf(line: string, noTimed: () => Readonly<Record<strin
 // can create a request". A description of the mechanism ("a worker that can't file a follow-up request now hands it up",
 // w2969's own report), a third person ("someone must file") and a quote of an earlier report are not a hand-up: the
 // hand_up_requests tool is the route, and this only catches a worker that wrote the sentence instead of calling it.
-// w11811: a verb never follows an article: "I could not read the open requests", "read the file two requests name".
+// w11811: a verb never follows an article or "other", "all": "read the open requests", "count other open requests".
 const CANNOT_FILE =
-  /\bI\s+(?:couldn'?t|could not|can'?t|cannot|can not|was unable to|am unable to|was not able to|am not able to|have no (?:way|tool) to)\s+(?:[\w-]+\s+){0,3}?(?<!\b(?:the|an?|any|its|their|those|these|this|that)\s+)(?:file|create|open|submit|raise|make(?!\s+(?:out|sense)\b))\s+(?:[\w-]+\s+){0,5}?(?<!pull |merge )(?:requests?|tickets?)\b|\bnone of my tools (?:can|could|lets? me) (?:file|create|open|submit|make)\b|\bI have no tool (?:to|that (?:can|could)) (?:file|create|open|submit) (?:a |any |new )?(?:work )?requests?\b/gi;
+  /\bI\s+(?:couldn'?t|could not|can'?t|cannot|can not|was unable to|am unable to|was not able to|am not able to|have no (?:way|tool) to)\s+(?:[\w-]+\s+){0,3}?(?<!\b(?:the|an?|any|all|every|each|other|its|their|those|these|this|that)\s+)(?:file|create|open|submit|raise|make(?!\s+(?:out|sense)\b))\s+(?:[\w-]+\s+){0,5}?(?<!pull |merge )(?:requests?|tickets?)\b|\bnone of my tools (?:can|could|lets? me) (?:file|create|open|submit|make)\b|\bI have no tool (?:to|that (?:can|could)) (?:file|create|open|submit) (?:a |any |new )?(?:work )?requests?\b/gi;
 /** w2977: inside a quotation on its line (an odd number of quote marks before it) or a > quote line. */
 function quotedAt(text: string, at: number): boolean {
   const lineStart = text.lastIndexOf('\n', at - 1) + 1;

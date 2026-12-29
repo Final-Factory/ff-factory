@@ -91,6 +91,19 @@ test('w11811: opening a request to read it is not a follow-up', () => {
   ]) assert.equal(unfiledFollowUpsIn(text), undefined, text);
 });
 
+// w11811: the two reports the detector itself held on the main portal in December 2026, both dropped as no follow-up:
+// w11637 (2026-12-27 03:58 UTC) and w11690 (16:25 UTC), where "open" describes the requests.
+test('w11811: the real lines of w11637 and w11690 are not follow-ups', () => {
+  for (const text of [
+    "I can't open these requests or their workers' histories.",
+    "I can't count other open requests.",
+    "I can't list all open requests.",
+    "I couldn't check every open request.",
+  ]) assert.equal(unfiledFollowUpsIn(text), undefined, text);
+  assert.equal(unfiledFollowUpsIn("I can't open other requests.")?.count, 1);
+  assert.equal(unfiledFollowUpsIn("I couldn't open all three requests.")?.count, 3);
+});
+
 test('w11811: "open" that means create, and every other verb, is still counted', () => {
   const cases: [string, number][] = [
     ["I couldn't file the five build requests myself, because none of my tools can create a request.", 5],
