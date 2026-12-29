@@ -4,6 +4,46 @@
 import fs from 'node:fs';
 import { writeFresh } from '../server/fsLink.ts';
 
+/** A look that waits this long for the disk is said in the log, once: its audit sees nothing meanwhile. */
+export const AUDIT_STUCK_MS = 10 * 60_000;
+
+/** One look at a time, and what that costs an audit said: the looks passed over while one waits for the disk (w11816). */
+export class OneLook {
+  private since?: number;
+  private told = false;
+  private missed = 0;
+  private readonly warn: (text: string) => void;
+  constructor(warn: (text: string) => void) {
+    this.warn = warn;
+  }
+
+  /** False when a look still waits: this one is passed over and counted. */
+  begin(now: number): boolean {
+    if (this.since === undefined) {
+      this.since = now;
+      this.told = false;
+      return true;
+    }
+    this.missed++;
+    if (!this.told && now - this.since >= AUDIT_STUCK_MS) {
+      this.told = true;
+      this.warn(`WARNING: the look begun ${new Date(this.since).toISOString()} still waits for the disk; nothing is seen until it ends`);
+    }
+    return false;
+  }
+
+  end(): void {
+    this.since = undefined;
+  }
+
+  /** For the audit's line: nothing when no look was passed over. */
+  passedOver(): string {
+    const n = this.missed;
+    this.missed = 0;
+    return n ? `, ${n} looks passed over while one waited for the disk` : '';
+  }
+}
+
 /** A folder's names and modified time; 'gone' when it is not there, 'failed' when it could not be read. */
 export type FolderRead = { names: string[]; mtimeMs: number } | 'gone' | 'failed';
 

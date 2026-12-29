@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { startCheck } from '../server/startChecks.ts';
-import type { OwnRunsRead } from './auditLooks.ts';
+import { OneLook, type OwnRunsRead } from './auditLooks.ts';
 import { BUILD_GATE_CHILD, ensureBuildGateFiles } from './buildGate.ts';
 import { FFU_SLOT_RPC_OWNED, OWN_RUNS_LOG, SLOTS_PROBE, slotsBase } from './ffuSlots.ts';
 import { SET_ASIDE_DIR } from './ffuSlotPlaces.ts';
@@ -50,8 +50,8 @@ export interface SlotsAuditDeps {
 }
 
 const threadReads: NonNullable<SlotsAuditDeps['reads']> = {
-  names: (dir) => startCheck('sweep', 'auditNames', dir),
-  ownRuns: (file, logAt, since) => startCheck('sweep', 'readOwnRuns', file, logAt, since),
+  names: (dir) => startCheck('audit', 'auditNames', dir),
+  ownRuns: (file, logAt, since) => startCheck('audit', 'readOwnRuns', file, logAt, since),
 };
 
 const watchNames = (dir: string, seen: (name: string) => void, failed: () => void): { close(): void } => {
@@ -85,17 +85,19 @@ export class FfuSlotsAudit {
   private sent = 0;
   /** Names the watch told while a look waits for the disk: judged after it, as when a look was one step. */
   private held?: Set<string>;
+  private readonly one = new OneLook((w) => this.d.log(`ffu slots audit (w11592, ${this.d.mode()}): ${w}`));
   private readonly d: SlotsAuditDeps;
   constructor(d: SlotsAuditDeps) {
     this.d = d;
   }
 
   async look(): Promise<void> {
-    if (this.held) return;
+    if (!this.one.begin((this.d.now ?? Date.now)())) return;
     const held = (this.held = new Set<string>());
     try {
       await this.lookOnce();
     } finally {
+      this.one.end();
       this.held = undefined;
       for (const n of held) this.seen(n);
     }
@@ -108,29 +110,31 @@ export class FfuSlotsAudit {
     const read = await reads.names(dir).catch(() => 'lost' as const);
     if (read === 'gone') return;
     if (typeof read === 'string') this.failed++;
+    if (read === 'lost' && !this.had) return void this.looks++; // never the first look: what stands would be told as new
     // The thread ended before it read: what stood stands, so the next look tells none of it as new.
     const names = read === 'lost' ? [...(this.had ?? [])] : read === 'failed' ? [] : read;
     this.looks++;
     const strays = names.filter((n) => !knownSlotsName(n));
+    // At once, before the runs are waited for: a name made again meanwhile is held against this look, not the last one.
+    const first = !this.had;
+    if (!first) for (const n of strays) if (!this.had!.has(n)) this.fresh.add(n);
+    this.had = new Set(strays);
     this.watchFor(dir);
     const runs = await reads.ownRuns(path.join(dir, OWN_RUNS_LOG), this.logAt, now - OWN_RUNS_BACK_MS).catch((): OwnRunsRead => ({ logAt: this.logAt, own: 0, away: 0, failed: true }));
     this.logAt = runs.logAt;
     this.own += runs.own;
     this.away += runs.away;
     if (runs.failed) this.failed++;
-    if (!this.had) {
-      this.had = new Set(strays);
+    if (first) {
       this.started = now;
       this.say(now, `first look at ${dir}: ${strays.length} name(s) there that no daemon makes${strays.length ? ` (${strays.slice(0, 8).map(shown).join(', ')})` : ''}, ${this.runs()} in the last 48 h`);
       this.own = this.away = 0;
       return;
     }
-    for (const n of strays) if (!this.had.has(n)) this.fresh.add(n);
-    this.had = new Set(strays);
     const news = this.fresh.size + this.own + this.away + this.failed;
     if (now - this.sent < (news ? ROOT_AUDIT_SEND_MS : ROOT_AUDIT_QUIET_MS)) return;
     const list = [...this.fresh];
-    this.say(now, `${this.looks} looks since ${new Date(this.started).toISOString()}: ${list.length} new name(s) no daemon makes${list.length ? ` (${list.slice(0, 8).map(shown).join(', ')}${list.length > 8 ? `, ${list.length - 8} more` : ''})` : ''}, ${this.runs()}, ${this.failed} looks failed`);
+    this.say(now, `${this.looks} looks since ${new Date(this.started).toISOString()}: ${list.length} new name(s) no daemon makes${list.length ? ` (${list.slice(0, 8).map(shown).join(', ')}${list.length > 8 ? `, ${list.length - 8} more` : ''})` : ''}, ${this.runs()}, ${this.failed} looks failed${this.one.passedOver()}`);
     this.fresh.clear();
     this.own = this.away = this.failed = this.looks = 0;
     this.started = now;

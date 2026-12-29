@@ -156,10 +156,37 @@ test('w11816: a look waits off the loop: one at a time, a folder made meanwhile 
   read = async () => Promise.reject(new Error('the check thread ended'));
   now += ROOT_AUDIT_SEND_MS;
   await a.look();
-
   assert.match(sent[1]!, /: 1 new name\(s\) no daemon makes \(.*planted.*\), 0 made and gone between two looks, 3 looks failed/, 'one folder failed, then both');
   read = async () => [{ names: ['old', 'mine', 'planted'], mtimeMs: ++mtimeMs }, 'gone'];
   now += ROOT_AUDIT_SEND_MS;
   await a.look();
   assert.match(sent[2]!, /: 0 new .*, 1 made and gone between two looks, 0 looks failed/, 'the last read one is what the next is held against');
+});
+
+test('w11816: a thread lost at the first look leaves the first look to the next one; looks passed over and a look that never ends are said', async () => {
+  const root = path.resolve('sb');
+  let now = Date.UTC(2026, 11, 26);
+  let read: () => Promise<FolderRead[]> = async () => Promise.reject(new Error('the check thread ended'));
+  const sent: string[] = [];
+  const logged: string[] = [];
+  const a = new SandboxRootAudit({ mode: () => 'warn', sandboxRoot: () => root, known: () => [], log: (l) => logged.push(l), send: (s) => sent.push(s), now: () => now, read: () => read() });
+  await a.look();
+  assert.deepEqual(sent, [], 'nothing was read, so nothing is said to be there or not');
+  read = async () => [{ names: ['planted'], mtimeMs: 1 }, 'gone'];
+  await a.look();
+  assert.match(sent[0]!, /first look .*: 1 name\(s\) there that no daemon makes \(.*planted/);
+  let answer = (_: FolderRead[]) => {};
+  read = () => new Promise((r) => (answer = r));
+  const slow = a.look();
+  for (let i = 0; i < 12; i++) {
+    now += 60_000;
+    await a.look();
+  }
+  assert.equal(logged.filter((l) => /WARNING: the look begun .* still waits/.test(l)).length, 1);
+  answer([{ names: ['planted'], mtimeMs: 1 }, 'gone']);
+  await slow;
+  read = async () => [{ names: ['planted'], mtimeMs: 1 }, 'gone'];
+  now += ROOT_AUDIT_SEND_MS;
+  await a.look();
+  assert.match(sent[1]!, /2 looks failed, 12 looks passed over while one waited for the disk$/);
 });

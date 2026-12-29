@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { startCheck } from '../server/startChecks.ts';
-import type { FolderRead } from './auditLooks.ts';
+import { OneLook, type FolderRead } from './auditLooks.ts';
 import { LIGHT_DIR } from './lightFolders.ts';
 import { labelScript, type Exec } from './lowIntegrity.ts';
 
@@ -169,7 +169,7 @@ export class SandboxRootAudit {
   private failed = 0;
   private started?: number;
   private sent?: number;
-  private looking = false;
+  private readonly one = new OneLook((w) => this.d.log(`sandbox root audit (w11589, ${this.d.mode()}): ${w}`));
   private readonly d: RootAuditDeps;
   constructor(d: RootAuditDeps) {
     this.d = d;
@@ -177,18 +177,24 @@ export class SandboxRootAudit {
 
   async look(): Promise<void> {
     const root = this.d.sandboxRoot();
-    if (!root || this.looking) return;
+    if (!root) return;
     const now = (this.d.now ?? Date.now)();
+    if (!this.one.begin(now)) return;
     const dirs = lockedPlaces(root);
     const before = [...this.d.known()];
     let reads: FolderRead[];
-    this.looking = true;
     try {
-      reads = await (this.d.read ?? ((l) => startCheck('sweep', 'auditFolders', l)))(dirs);
+      reads = await (this.d.read ?? ((l) => startCheck('audit', 'auditFolders', l)))(dirs);
     } catch {
       reads = dirs.map(() => 'failed'); // the thread ended: not read, and said as that
+      if (this.started === undefined) {
+        // Never the first look: what stands there would be named by no line at all.
+        this.looks++;
+        this.failed += dirs.length;
+        return;
+      }
     } finally {
-      this.looking = false;
+      this.one.end();
     }
     // A sandbox made or removed while the disk was read is the daemon's own either way.
     this.judge(root, now, dirs, reads, new Set([...before, ...this.d.known()].map((n) => n.toLowerCase())));
@@ -232,7 +238,7 @@ export class SandboxRootAudit {
     const news = this.fresh.size + this.brief + this.failed;
     if (now - this.sent! < (news ? ROOT_AUDIT_SEND_MS : ROOT_AUDIT_QUIET_MS)) return;
     const list = [...this.fresh.keys()];
-    this.say(now, `${this.looks} looks since ${new Date(this.started).toISOString()}: ${list.length} new name(s) no daemon makes${list.length ? ` (${list.slice(0, 8).map(shown).join(', ')}${list.length > 8 ? `, ${list.length - 8} more` : ''})` : ''}, ${this.brief} made and gone between two looks, ${this.failed} looks failed`);
+    this.say(now, `${this.looks} looks since ${new Date(this.started).toISOString()}: ${list.length} new name(s) no daemon makes${list.length ? ` (${list.slice(0, 8).map(shown).join(', ')}${list.length > 8 ? `, ${list.length - 8} more` : ''})` : ''}, ${this.brief} made and gone between two looks, ${this.failed} looks failed${this.one.passedOver()}`);
     this.fresh.clear();
     this.brief = this.failed = this.looks = 0;
     this.started = now;

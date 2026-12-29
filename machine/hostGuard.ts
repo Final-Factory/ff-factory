@@ -317,7 +317,7 @@ export class MachineGuard {
       const what = [agents.length ? `${agents.length} agent(s) (${agents.map((s) => `${s.sandboxId}: ${holdOf(s) ?? s.status}`).join(', ')})` : '', editors.length ? `${editors.length} editor(s) (${editors.map((s) => s.id).join(', ')})` : ''].filter(Boolean).join(' and ');
       return say('Dev Drive: grow pending', `the Dev Drive grows from ${p.maxGB} to ${p.wantGB} GB once no agent that would lose work and no editor is in a sandbox; ${what} there now`);
     }
-    if (this.monitor.status.sandboxRoot !== 'ok' || now < this.growRetryAt) return;
+    if (this.monitor.status.sandboxRoot !== 'ok' || this.monitor.looking || now < this.growRetryAt) return;
     // w3721, w11541: the grow detaches the drive (ffsb-helper.ps1 grow: Dismount-DiskImage) and ends no process itself. A CI
     // runner's listener run from it either ends there, or lives on over a file mapping that is gone and crashes later
     // (LothDesktop 2026-12-25: detached 23:12:33Z, Runner.Listener.exe c0000006 / STATUS_VOLUME_DISMOUNTED at 23:23Z and
@@ -343,6 +343,8 @@ export class MachineGuard {
       const back = this.ports.sessions().filter((s) => s.sandboxId && HOLDS_SANDBOX.has(s.status) && !idle.some((x) => x.id === s.id));
       if (back.length) return;
     }
+    // Another poll's look still waits for the disk (w11816): it would find the drive gone in the middle of the grow.
+    if (this.monitor.looking) return;
     this.growing = p.wantGB;
     this.runnersTaken = true;
     const stopped: string[] = [];

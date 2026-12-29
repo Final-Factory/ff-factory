@@ -379,7 +379,7 @@ test("w1918: a wanted Dev Drive maximum waits while an agent or editor is in a s
   await g.tick();
   assert.equal(w.log.filter((l) => l === 'helper grow').length, 2);
   assert.ok(w.reports.includes('Dev Drive: grown'));
-  assert.equal(g.pendingGrow(), undefined);
+  assert.equal(await g.pendingGrow(), undefined);
   assert.equal(growth(), 52, 'and by the 112 GB one after it, before any update writes daemon.json again');
   await g.tick();
   assert.equal(w.log.filter((l) => l === 'helper grow').length, 2, 'nothing more to do');
@@ -830,4 +830,30 @@ test('w8413: listeners a Dev Drive grow ended on a machine that runs no CI runne
   assert.deepEqual(restarted, [], 'never started');
   assert.ok(logged.some((l) => /host guard: the grow ended 1 CI runner listener\(s\).*not started: this machine runs no CI runner \(w8413\)/.test(l)), logged.join('\n'));
   assert.ok(!w.reports.includes('Dev Drive: CI runners wait for the hold'), 'not told as a hold');
+});
+
+test('w11816: no grow begins while another poll still waits for the disk to answer', async () => {
+  const { w, fx, ports } = world();
+  let answer: (() => void) | undefined;
+  let slow = false;
+  const g = new MachineGuard({ ...SETTINGS, hostDiskPaths: ['C:/', 'D:/'], devDriveVhdx: 'D:/work/ffw/devdrive.vhdx', devDriveMaxGB: 80 }, 'F:/ffsb', {
+    ...fx,
+    fileBytes: () => (slow ? new Promise((r) => (answer = () => r(60 * GB))) : 60 * GB),
+    readJson: () => (slow ? { maxGB: 80, wantGB: 112 } : undefined),
+    runHelper: async (a) => (w.log.push(`helper ${a}`), { action: a, ok: true, at: new Date(w.now).toISOString(), detail: '' }),
+  }, ports);
+  w.sandboxes = [];
+  w.sessions = [];
+  await g.tick();
+  slow = true;
+  const first = g.tick();
+  await g.tick();
+  assert.equal(w.log.filter((l) => l === 'helper grow').length, 0, 'the look under way would find the drive gone');
+  slow = false;
+  answer!();
+  slow = true;
+  const poll = setInterval(() => answer?.(), 5);
+  await first;
+  clearInterval(poll);
+  assert.equal(w.log.filter((l) => l === 'helper grow').length, 1);
 });

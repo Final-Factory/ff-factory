@@ -4024,7 +4024,7 @@ export class Daemon {
       tempPaths: () => [env.tmp],
       statfs: volumeStat,
       pass: async (low, opts) => {
-        await this.ensureBashTmp();
+        await this.bashTmpNow();
         // w5795: the daemon's own steps said too, the last steps done carried (cleanupPass reports its own).
         let lastDone: Record<string, number> = {};
         let lastSoFar: Parameters<NonNullable<typeof opts.step>>[2];
@@ -6342,6 +6342,11 @@ export class Daemon {
     return (this.bashTmpLook ??= this.lookBashTmp().finally(() => (this.bashTmpLook = undefined))); // one at a time (w11816)
   }
   private bashTmpLook?: Promise<void>;
+  /** For what deletes temp folders: a look begun now. One still waiting may have asked before /tmp moved (w3559, w11816). */
+  private async bashTmpNow(): Promise<void> {
+    await this.bashTmpLook?.catch(() => undefined);
+    await this.ensureBashTmp();
+  }
   private async lookBashTmp(): Promise<void> {
     if (!this.probes.bashTmp) return;
     const r = await this.probes.bashTmp();
@@ -13962,7 +13967,7 @@ export class Daemon {
           return;
         }
         const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
-        void this.ensureBashTmp()
+        void this.bashTmpNow()
           .catch(() => undefined)
           .then(() => (this.bashTmp && same(this.bashTmp, temp) ? this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: "it is every Git Bash's /tmp here now (w603)" }) : this.removeSessionTemp(msg.sessionId, temp, erase, by, waits)))
           .catch(() => undefined);

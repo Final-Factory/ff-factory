@@ -139,3 +139,27 @@ test('w11816: a look waits off the loop: one at a time, a name told meanwhile co
   await a.look();
   assert.match(sent[3]!, /: 0 new name\(s\) no daemon makes, .*, 0 looks failed/, 'a lost read makes nothing that stood new');
 });
+
+test('w11816: a thread lost at the first look is not the first look; a stray removed, then made and gone again while the runs are read, counts', async () => {
+  let now = Date.UTC(2026, 11, 26);
+  let names: () => Promise<string[]> = async () => Promise.reject(new Error('the check thread ended'));
+  let during = () => {};
+  let seen = (_: string) => {};
+  const sent: string[] = [];
+  const a = new FfuSlotsAudit({
+    mode: () => 'warn', lease: () => true, root: path.resolve('ffu-root'), log: () => {}, send: (s) => sent.push(s), now: () => now, watch: (_d, s) => ((seen = s), { close() {} }),
+    reads: { names: () => names(), ownRuns: async () => (during(), { logAt: 0, own: 0, away: 0, failed: false }) },
+  });
+  await a.look();
+  assert.deepEqual(sent, []);
+  names = async () => ['x'];
+  await a.look();
+  assert.match(sent[0]!, /first look .*: 1 name\(s\)/);
+  names = async () => [];
+  during = () => seen('x');
+  await a.look();
+  during = () => {};
+  now += ROOT_AUDIT_SEND_MS;
+  await a.look();
+  assert.match(sent[1]!, /: 1 new name\(s\) no daemon makes \("x"\)/);
+});

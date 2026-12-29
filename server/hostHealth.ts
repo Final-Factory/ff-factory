@@ -163,6 +163,10 @@ export class HostHealthMonitor {
   private criticalSince = 0;
   private lastReapAt = 0;
   private ticking = false;
+  /** A look still runs: what it reads of the drive must not be overtaken by a grow that takes it away (w11816). */
+  get looking(): boolean {
+    return this.ticking;
+  }
   /** The drive was missing when this server started (a reboot or a power cut), not lost while it ran. */
   private bootMissing = false;
 
