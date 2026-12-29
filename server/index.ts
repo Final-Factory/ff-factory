@@ -6225,7 +6225,7 @@ function stopServer(req: RestartRequest, drained: ReadonlySet<string> = new Set(
   if (stopping) return;
   stopping = true;
   if (!isDryRun) deployNotice.stopping();
-  console.log(`stopping (${req.reason}): stopping the portal's agent processes ${keepDaemonAgents() ? "(the machines' agents and editors are their daemons')" : "and the machines' agents (machines.keepAgentsOnRestart is off); the editors are the daemons'"}`);
+  console.log(`stopping (${req.reason}): stopping the portal's agent processes (the machines' agents and editors are their daemons')`);
   try {
     const f = agents.resumeFile(req, drained, bootHead);
     writeResumeFile(cfg.dataDir, f);
