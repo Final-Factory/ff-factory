@@ -66,6 +66,12 @@ export interface TestFailure {
   base?: string;
   /** PR head sha if recorded. */
   head?: string;
+  /** w11841: PR target branch (`base.ref`), when read from GitHub (another PR's branch when stacked). */
+  baseRef?: string;
+  /** w11841: worker session id(s) owning this PR in the ledger, when known. */
+  sessions?: string[];
+  /** w11841: unmerged commit SHAs on this PR (not on trunk), when read from GitHub. */
+  commits?: string[];
 }
 
 /** w10234: the method and the module or class of a Rust (`crate/mod::fn`) or NUnit (`Tests.Ns.Class.Method(...)`) test name. */
@@ -173,6 +179,12 @@ export interface BuildFailure {
   trunk?: boolean;
   /** The run's head commit (a pull request's head). */
   head?: string;
+  /** w11841: PR target branch (`base.ref`), when read from GitHub (another PR's branch when stacked). */
+  baseRef?: string;
+  /** w11841: worker session id(s) owning this PR in the ledger, when known. */
+  sessions?: string[];
+  /** w11841: unmerged commit SHAs on this PR (not on trunk), when read from GitHub. */
+  commits?: string[];
 }
 
 // Escape sequences, and the timestamp GitHub puts before each log line.
@@ -245,20 +257,106 @@ export function firstBuildError(log: string, lang: RepoCi['lang']): Omit<BuildFa
   return undefined;
 }
 
+/** w11841: fields used to group stacked or same-worker PR failures into one failing source. */
+export interface FailureOrigin {
+  branch: string;
+  head?: string;
+  baseRef?: string;
+  sessions?: readonly string[];
+  commits?: readonly string[];
+}
+
 /**
- * The break `fails` show, or undefined: the newest key that two different branches failed on within TRUNK_DETECT_WINDOW_MS,
- * among failures created after `since` (the last trunk-red hold of the repo cleared then: failures from before its fix do
- * not hold again); or, with `trunkGate`, the newest trunk run's own build error when the newest finished trunk run failed so.
+ * w11841: count how many genuinely independent failing sources `fs` represent on `trunk`.
+ * Excludes PRs known to target a non-default base branch (`baseRef !== trunk`), then unions failures that belong to the
+ * same stack or worker:
+ * - same head branch, or one PR's `baseRef` is another's head `branch` (or both share the same non-trunk `baseRef`),
+ * - same head commit SHA,
+ * - any shared unmerged non-trunk commit SHA (including one head appearing in another's unmerged commits),
+ * - any shared ledger worker session id.
  */
-export function detectBreak(fails: readonly BuildFailure[], o: { since?: string; now: number; newestTrunk?: { run: number; failed: boolean } }): TrunkBreak | undefined {
+export function independentSourceCount(fs: readonly FailureOrigin[], trunk?: string, opts?: { excludeNonTrunkBase?: boolean }): number {
+  const excludeNonTrunk = opts?.excludeNonTrunkBase ?? true;
+  const eligible = trunk && excludeNonTrunk ? fs.filter((f) => !f.baseRef || f.baseRef === trunk) : fs;
+  const n = eligible.length;
+  if (n <= 1) return n;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const unite = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+
+  // Precompute normalized commit sets (unmerged commits + head) and session sets per failure.
+  const commitsOf = eligible.map((f) => {
+    const set = new Set<string>();
+    for (const c of f.commits ?? []) if (c) set.add(c.toLowerCase());
+    if (f.head) set.add(f.head.toLowerCase());
+    return set;
+  });
+  const sessionsOf = eligible.map((f) => new Set((f.sessions ?? []).filter(Boolean)));
+
+  const shareCommit = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+    if (!a.size || !b.size) return false;
+    for (const x of a) {
+      if (b.has(x)) return true;
+    }
+    // Fallback for abbreviated SHAs (e.g., 10-char vs 40-char).
+    for (const x of a) {
+      for (const y of b) {
+        if (sameSha(x, y)) return true;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const a = eligible[i];
+    for (let j = i + 1; j < n; j++) {
+      if (find(i) === find(j)) continue;
+      const b = eligible[j];
+      const sameBranch = a.branch === b.branch;
+      const stackedBranch =
+        (!!a.baseRef && a.baseRef === b.branch) ||
+        (!!b.baseRef && b.baseRef === a.branch) ||
+        (!!trunk && !!a.baseRef && a.baseRef === b.baseRef && a.baseRef !== trunk);
+      const sameHead = sameSha(a.head, b.head);
+      const sharedSession = [...sessionsOf[i]].some((s) => sessionsOf[j].has(s));
+      if (sameBranch || stackedBranch || sameHead || sharedSession || shareCommit(commitsOf[i], commitsOf[j])) {
+        unite(i, j);
+      }
+    }
+  }
+
+  const roots = new Set<number>();
+  for (let i = 0; i < n; i++) roots.add(find(i));
+  return roots.size;
+}
+
+/**
+ * The break `fails` show, or undefined: the newest key that two independent branches/PR stacks failed on within
+ * TRUNK_DETECT_WINDOW_MS, among failures created after `since` (the last trunk-red hold of the repo cleared then:
+ * failures from before its fix do not hold again); or, with `trunkGate`, the newest trunk run's own build error when
+ * the newest finished trunk run failed so.
+ */
+export function detectBreak(fails: readonly BuildFailure[], o: { since?: string; now: number; trunk?: string; newestTrunk?: { run: number; failed: boolean } }): TrunkBreak | undefined {
   const since = Date.parse(o.since ?? '') || 0;
   const fresh = fails.filter((f) => (Date.parse(f.at) || 0) > since && o.now - (Date.parse(f.at) || 0) <= TRUNK_DETECT_WINDOW_MS);
   // A trunk run's own failure: only while it is the newest finished trunk run (a later green trunk run means it was fixed).
   const own = fresh.filter((f) => f.trunk && o.newestTrunk?.failed && o.newestTrunk.run === f.run);
   if (own.length) return breakOf(own);
   const byKey = new Map<string, BuildFailure[]>();
-  for (const f of fresh.filter((x) => !x.trunk)) byKey.set(f.key, [...(byKey.get(f.key) ?? []), f]);
-  const hits = [...byKey.values()].filter((fs) => new Set(fs.map((f) => f.branch)).size >= 2);
+  for (const f of fresh.filter((x) => !x.trunk && (!o.trunk || !x.baseRef || x.baseRef === o.trunk))) {
+    byKey.set(f.key, [...(byKey.get(f.key) ?? []), f]);
+  }
+  const hits = [...byKey.values()].filter((fs) => independentSourceCount(fs, o.trunk) >= 2);
   if (!hits.length) return undefined;
   hits.sort((a, b) => newest(b) - newest(a));
   return breakOf(hits[0]);
@@ -282,18 +380,23 @@ function breakOf(fs: readonly BuildFailure[]): TrunkBreak {
 }
 
 /**
- * w10234: detect a test broken on the trunk when at least TRUNK_TEST_BRANCHES distinct branches fail the exact same test
- * in PR gates within TRUNK_DETECT_WINDOW_MS (after `since`, when the last trunk-red hold cleared).
+ * w10234: detect a test broken on the trunk when at least TRUNK_TEST_BRANCHES independent branches/PR stacks fail the
+ * exact same test in PR gates within TRUNK_DETECT_WINDOW_MS (after `since`, when the last trunk-red hold cleared).
  */
-export function detectTestBreak(fails: readonly TestFailure[], o: { since?: string; now: number; minBranches?: number }): TrunkBreak | undefined {
+export function detectTestBreak(fails: readonly TestFailure[], o: { since?: string; now: number; trunk?: string; minBranches?: number }): TrunkBreak | undefined {
   const since = Date.parse(o.since ?? '') || 0;
   const minBranches = o.minBranches ?? TRUNK_TEST_BRANCHES;
   const fresh = fails.filter((f) => !!f.branch && (Date.parse(f.at) || 0) > since && o.now - (Date.parse(f.at) || 0) <= TRUNK_DETECT_WINDOW_MS);
   const byTest = new Map<string, TestFailure[]>();
   for (const f of fresh) byTest.set(f.test, [...(byTest.get(f.test) ?? []), f]);
-  const hits = [...byTest.values()].filter((fs) => new Set(fs.map((f) => f.branch)).size >= minBranches);
+  const count = (fs: readonly TestFailure[]) => independentSourceCount(fs, o.trunk, { excludeNonTrunkBase: false });
+  const hits = [...byTest.values()].filter((fs) => count(fs) >= minBranches);
   if (!hits.length) return undefined;
-  hits.sort((a, b) => new Set(b.map((f) => f.branch)).size - new Set(a.map((f) => f.branch)).size || Math.max(...b.map((f) => Date.parse(f.at) || 0)) - Math.max(...a.map((f) => Date.parse(f.at) || 0)));
+  hits.sort(
+    (a, b) =>
+      count(b) - count(a) ||
+      Math.max(...b.map((f) => Date.parse(f.at) || 0)) - Math.max(...a.map((f) => Date.parse(f.at) || 0)),
+  );
   const s = [...hits[0]].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
   const file = s.find((f) => f.file)?.file ?? '';
   return {

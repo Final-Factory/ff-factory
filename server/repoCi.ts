@@ -443,6 +443,16 @@ export async function prBaseBranch(gh: Runner, c: RepoCi, pr: number): Promise<s
   return ref;
 }
 
+/** w11841: commit SHAs on `head` that are not on `c.trunk` (up to 250, as GitHub's compare API returns). */
+export async function unmergedCommits(gh: Runner, c: RepoCi, head: string): Promise<string[]> {
+  const j = await ghJson<{ commits?: { sha?: string }[] }>(gh, [
+    `repos/${c.repo}/compare/${c.trunk}...${head}`,
+    '--jq',
+    '{commits: [.commits[]? | {sha}]}',
+  ]);
+  return (j.commits ?? []).map((k) => k.sha ?? '').filter(Boolean);
+}
+
 type Patched = { patch?: string }[];
 /** Whether a diff adds or removes a line with `word` in it. */
 const names = (files: Patched | undefined, word: string) =>
