@@ -14101,7 +14101,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * held, started, closed) is taken out before it can start. One alone, a request in no group, or a member started past its
    * lead: just itself. A started group whose worker is gone starts again as one.
    */
-  groupToStart(lead: WorkItem): WorkItem[] {
+  groupToStart(lead: WorkItem, machine?: string): WorkItem[] {
     if (lead.group?.state === 'started') return [lead, ...this.groupLeftWith(lead)];
     if (lead.group?.state !== 'confirmed' || lead.group.lead !== lead.id) return [lead];
     if (this.groupingMode() === 'off') return [lead];
@@ -14115,7 +14115,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     for (const m of this.groupMembers(lead)) {
       if (m.id === lead.id) continue;
-      const why = this.groupProblem(m, facts, lead) ?? (groupBucket(m) !== groupBucket(lead) || (groupNeeds(m) && groupNeeds(m) !== groupNeeds(lead)) ? 'it now differs from the others in its people, repository or place' : undefined);
+      // Non-exclusive queuedFor.needs on the lead can drift while it waits (re-queued, w6754 widening); only a hard needs_only
+      // restriction on the member (or a pin, checked in groupProblem above) bars it from starting on this computer.
+      const only = m.groupHeld?.only && m.groupHeld.needs?.length ? m.groupHeld.needs : undefined;
+      const wrongPlace = only ? (machine ? !only.some((n) => n.toLowerCase() === machine.toLowerCase()) : groupNeeds(m) !== groupNeeds(lead)) : false;
+      const why = this.groupProblem(m, facts, lead) ?? (groupBucket(m) !== groupBucket(lead) || wrongPlace ? 'it now differs from the others in its people, repository or place' : undefined);
       if (why) this.leaveGroup(m, why);
     }
     return lead.group ? this.groupMembers(lead) : [lead];

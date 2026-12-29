@@ -16520,7 +16520,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // An intake request always carries its rules (untrusted text, posting limits, the markers), whatever the brief says.
       // The request as filed goes with every brief (w496), then the intake rules and the PR line.
       // w11771: a group's lead brings every member: each one's request as filed, what it builds on, its files and its PR line.
-      const group = w && role === 'dispatcher' ? this.orchestrators.groupToStart(this.store.work.get(w.id) ?? w) : [];
+      const group = w && role === 'dispatcher' ? this.orchestrators.groupToStart(this.store.work.get(w.id) ?? w, this.target(a.sandbox, a.machine).machine) : [];
       const mates = group.slice(1);
       const again = w?.group?.state === 'started';
       const matesText = mates.map((m) => [requestAsFiled(m), ...relatedLines(m, this.relatedOf(m)), ...(again ? [this.handoverFor(m, this.target(a.sandbox, a.machine), handed.branch)] : [])].join('\n')).join('');
