@@ -180,7 +180,7 @@ function daemonIn(t: Parameters<typeof tmpDir>[1] & { after(fn: () => void): voi
   const run = (id: string, spec: Partial<LaunchSpec> = {}, more: object = {}) =>
     x.onMessage({ type: 'send', info: { id, kind: 'standing', title: id, status: 'idle', pendingPermissions: [] }, lastSeq: 0, spec: { cwd: path.join(agents, 'watcher'), append: '', mcp: {}, ...spec }, text: 'go', from: 'human', ...more });
   const intact = () => assert.deepEqual([fs.readdirSync(top).sort(), fs.readdirSync(victim), fs.readFileSync(path.join(victim, 'thesis.txt'), 'utf8')], [['ffw', 'victim'], ['thesis.txt'], 'mine']);
-  return { top, root, victim, agents, x, sent, started, run, intact };
+  return { top, root, victim, agents, d, x, sent, started, run, intact };
 }
 
 test('w11566: a real daemon refuses a worker whose id or folder leads out, answers it, and touches nothing', (t) => {
@@ -258,7 +258,7 @@ test('w11566: each refused message with an answer gets it', (t) => {
   c.x.onMessage(null);
 });
 
-test('w11566: a mistyped nightly folder is refused by itself, and the clean-up keeps its other settings', (t) => {
+test('w11566: a mistyped nightly folder is refused by itself, and the clean-up keeps its other settings', async (t) => {
   const good = ['F:\\ffw\\nightly', '/home/ben/ffw/nightly'];
   const bad = ['~/nightly', 'nightly', '\\\\nas\\nightly', '/home/ben/ffw/../..', '/\\nas\\share\\x', '/x\\..\\..\\Users'];
   const r = withoutBadRoots({ mode: 'on', staleOutput: { mode: 'on', nightlyRoots: [good[0], ...bad, good[1]] } });
@@ -266,6 +266,7 @@ test('w11566: a mistyped nightly folder is refused by itself, and the clean-up k
   assert.equal(r.refused.length, bad.length);
   const c = daemonIn(t);
   c.x.onMessage({ type: 'cleanup_config', config: { everyMinutes: 77, staleOutput: { nightlyRoots: [c.victim, '~/nightly'] } } });
+  await c.d.written();
   const kept = JSON.parse(fs.readFileSync(path.join(c.root, 'daemon', 'cleanup.json'), 'utf8'));
   assert.equal(kept.everyMinutes, 77);
   assert.deepEqual(kept.staleOutput.nightlyRoots, [c.victim]);

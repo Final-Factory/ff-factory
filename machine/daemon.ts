@@ -223,7 +223,7 @@ import { installRunsShim } from './ghRuns.ts';
 import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers, signInRefusalOf } from './evalRuns.ts';
 import { installEvalShim } from './evalCli.ts';
 import { SleeperClock } from './ffuSlotPlaces.ts';
-import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, slotTakeUnderWay, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
+import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, slotTakeUnderWay, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
 import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, readPlacementsAsync, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
@@ -251,7 +251,7 @@ import { LOOK_MS, TicketLook } from './ticketLook.ts';
 import { benchLockDir, readBenchLock, readBenchQueue, timedHolder, turnDraining, turnNearEnd } from './benchLock.ts';
 import { editorBenchSession, editorSessions, passedShared, raisedSessions, type PassedMark } from './benchRaise.ts';
 import { readBenchWarnings } from './benchWarnings.ts';
-import { CiMemory, ciMemoryAvailGB, liveCiMemory, writeCiMemory } from './ciMemory.ts';
+import { CiMemory, ciMemoryAvailGB, liveCiMemory } from './ciMemory.ts';
 import { memOfPids } from './procMemory.ts';
 import { BenchQuiet, exitAfterQuiet, fileQuietLock, fileQuietOrphans, nightlyQuietHolder, quietResumedOrCap, readQuietFile, SUSPEND_SETTLE_CAP_MS, writeQuietFile, type QuietHolder, type QuietState } from './benchQuiet.ts';
 import { quietSignal } from './quietSignal.ts';
@@ -358,7 +358,6 @@ import { projectToolsFlag, projectToolsLogLine, stampedLfsDir, type ProjectToolL
 import { bringMovedNotes } from './movedNotes.ts';
 import { sharedBench, type BenchWord } from './sharedBench.ts';
 import { PEER_OWNS, SHARED_ROOT, SharedRootPeers, forgetLightFolder, mainFence, readSharedRootFacts, sharedRootFactsFile, sharedRootFactsSettled, withLastWord, writeSharedRootFacts, writeSharedRootFactsSoon, type PeerSandbox, type SharedRootFacts, type SharedRootPeer } from './sharedRoot.ts';
-import { saveCellSecret } from './cellSecrets.ts';
 
 /**
  * w7004 step 5: every agent's claude stays the version the installer placed. Claude Code's own updater would write a newer
@@ -2409,7 +2408,7 @@ export class Daemon {
         timedRun: !!this.timed?.busy(),
       };
       const facts = withLastWord(own, this.lastWord(file));
-      if (soon) void writeSharedRootFactsSoon(file, facts).catch(failed);
+      if (soon) void this.whileWriting(writeSharedRootFactsSoon(file, facts).catch(failed));
       else writeSharedRootFacts(file, facts);
     } catch (e) {
       failed(e as Error);
@@ -8354,10 +8353,10 @@ export class Daemon {
     this.ciMemoryMarks = sent as string;
     if (was === sent) return;
     log(`ci memory: this computer's marks are ${sent} now (were ${was}; machine_settings ciMemoryGB, w10898)`);
-    try {
-      if (this.cfg.root) writeCiMemory(this.cfg.root, sent as string);
-    } catch (e) {
-      log(`ci memory: could not keep the marks for a restart: ${(e as Error).message} (w10898)`);
+    if (this.cfg.root) {
+      void this.whileWriting(
+        startCheck('notes', 'writeCiMemory', this.cfg.root, sent as string).catch((e: Error) => log(`ci memory: could not keep the marks for a restart: ${e.message} (w10898)`)),
+      );
     }
   }
 
@@ -8376,16 +8375,16 @@ export class Daemon {
     const count = ffuSlotCountIn(sent);
     if (!root || count === undefined) return;
     if (!this.cleansRoot()) return; // w11545: the computer's count is its own portal's, never a project's
-    const was = liveFfuSlotMax(root);
-    try {
-      writeFfuSlotCount(root, count);
-    } catch (e) {
-      log(`ffu slots: could not keep the count of ${count}: ${(e as Error).message}; ${was} stays until the portal sends it again (w10899)`);
-      return;
-    }
-    if (was === count) return;
-    log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
-    this.ffuReportAt = 0;
+    void this.whileWriting(
+      startCheck('notes', 'keepFfuSlotCount', root, count).then(
+        (was) => {
+          if (was === count) return;
+          log(`ffu slots: this computer's count is ${count} now (was ${was}; machine_settings ffuBuildSlots, w10899)`);
+          this.ffuReportAt = 0;
+        },
+        (e: Error) => log(`ffu slots: could not keep the count of ${count}: ${e.message} (w10899)`),
+      ),
+    );
   }
 
   /** w11648: this computer's memory pressure as last read (a Mac says it), when it is not normal. */
@@ -12933,11 +12932,9 @@ export class Daemon {
     this.agentsHoldNow = why ? { why, ...(typeof msg.until === 'string' ? { until: msg.until } : {}) } : {};
     if (same) return;
     if (was !== why) log(`agents: ${why ? `held for every project here: ${why}` : 'no hold on new ones any more'} (w11545)`);
-    try {
-      fs.writeFileSync(this.agentsHoldFile(), JSON.stringify(this.agentsHoldNow));
-    } catch (e) {
-      log(`agents: could not keep their hold for a restart: ${(e as Error).message} (w11545)`);
-    }
+    void this.whileWriting(
+      startCheck('notes', 'writeSmallFile', this.agentsHoldFile(), JSON.stringify(this.agentsHoldNow)).catch((e: Error) => log(`agents: could not keep their hold for a restart: ${e.message} (w11545)`)),
+    );
   }
 
   /**
@@ -13340,18 +13337,13 @@ export class Daemon {
       }
       case 'outside_watch': {
         const file = outsideWatchFile(appDirOfConfig(this.cfg));
-        try {
-          if (!msg.config) {
-            fs.rmSync(file, { force: true });
-            this.outsideWatch = undefined;
-          } else {
-            fs.mkdirSync(path.dirname(file), { recursive: true });
-            fs.writeFileSync(file, JSON.stringify(msg.config, null, 2), { mode: 0o600 });
-            if (this.outsideWatch) this.outsideWatch.cfg = msg.config;
-            else this.outsideWatch = new OutsideWatch(msg.config);
-          }
-        } catch (e) {
-          log(`outside watch: could not keep its config: ${(e as Error).message}`);
+        if (!msg.config) {
+          this.outsideWatch = undefined;
+          void this.whileWriting(startCheck('notes', 'removeSmallPath', file).catch((e: Error) => log(`outside watch: could not keep its config: ${e.message}`)));
+        } else {
+          if (this.outsideWatch) this.outsideWatch.cfg = msg.config;
+          else this.outsideWatch = new OutsideWatch(msg.config);
+          void this.whileWriting(startCheck('notes', 'writeSmallFile', file, JSON.stringify(msg.config, null, 2), 0o600).catch((e: Error) => log(`outside watch: could not keep its config: ${e.message}`)));
         }
         return;
       }
@@ -13397,12 +13389,10 @@ export class Daemon {
         if (refused.length) log(`clean-up: ${refused.length} of its nightly folders refused, the rest of its settings taken: ${refused.join('; ')} (w11566)`);
         this.cleanupSettings = { ...config };
         this.keepCheckoutPin();
-        try {
-          fs.mkdirSync(appDirOfConfig(this.cfg), { recursive: true });
-          fs.writeFileSync(cleanupConfigFile(appDirOfConfig(this.cfg)), JSON.stringify(config, null, 2));
-        } catch (e) {
-          log(`clean-up: could not keep its settings: ${(e as Error).message}`);
-        }
+        // w11842: write off the event loop on the small-file thread so fenceGuard realpaths cannot stall the daemon on a busy disk.
+        void this.whileWriting(
+          startCheck('notes', 'writeSmallFile', cleanupConfigFile(appDirOfConfig(this.cfg)), JSON.stringify(config, null, 2)).catch((e: Error) => log(`clean-up: could not keep its settings: ${e.message}`)),
+        );
         return;
       }
       case 'ffu_slot_count':
@@ -13511,18 +13501,16 @@ export class Daemon {
         const portal = this.portals.only;
         // Each worker's request priority (w1628): the game repo's bench_queue.py orders tickets by it first.
         portal.bench = { sessions: msg.sessions, sent: { singleWorker: msg.singleWorker, noTimedRuns: msg.noTimedRuns, timedAsk: msg.timedAsk, workBars: msg.workBars } };
-        this.writeSharedRootFacts();
+        this.writeSharedRootFacts(true);
         this.benchPriorities();
         this.keepHeavyBar(portal.scope(), msg.heavyBar);
         // w1894: this machine's machines.personPlay, kept for a restart before the portal answers; of this daemon's own portal only (w11567)
         if (msg.personPlay && portal.scope() === scopeOf(this.cfg) && JSON.stringify(msg.personPlay) !== JSON.stringify(this.personSettings)) {
           this.personSettings = { enabled: !!msg.personPlay.enabled, graceMinutes: Number(msg.personPlay.graceMinutes) || GRACE_MIN, ...(msg.personPlay.who ? { who: String(msg.personPlay.who).slice(0, 40) } : {}) };
           log(`person play: ${this.personSettings.enabled ? `on (${this.personSettings.who ?? 'someone'}, ${this.personSettings.graceMinutes} min of grace)` : 'off'} on this machine (machines.personPlay)`);
-          try {
-            fs.writeFileSync(path.join(appDirOfConfig(this.cfg), 'person-play.json'), JSON.stringify(this.personSettings));
-          } catch (e) {
-            log(`person play: could not keep its settings: ${(e as Error).message}`);
-          }
+          void this.whileWriting(
+            startCheck('notes', 'writeSmallFile', path.join(appDirOfConfig(this.cfg), 'person-play.json'), JSON.stringify(this.personSettings)).catch((e: Error) => log(`person play: could not keep its settings: ${e.message}`)),
+          );
         }
         return;
       }
@@ -13604,7 +13592,7 @@ export class Daemon {
         this.portals.only.takeResumable(msg);
         this.noteClosed();
         this.writeSlotWord();
-        this.writeSharedRootFacts();
+        this.writeSharedRootFacts(true);
         this.writeCleanupFacts();
         return;
       case 'marked':
@@ -13649,11 +13637,11 @@ export class Daemon {
           }
         }
         this.pool.settle();
-        this.noteWorkers();
+        void this.whileWriting(this.noteWorkersAgain());
         this.resumeRevokesOnce();
         void this.workersOf.look();
         this.writeSlotWord();
-        this.writeSharedRootFacts();
+        this.writeSharedRootFacts(true);
         this.writeCleanupFacts(); // w10337: with the portal's pool settings and owners at once, not at the next pass
         this.sayUnknownRule();
         for (const id of dropped) {
@@ -13814,7 +13802,7 @@ export class Daemon {
           if (why) return deliver();
           let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
           try {
-            if (!fencesAll(this.cfg)) fs.mkdirSync(msg.spec.cwd, { recursive: true }); // a light child's is made inside the fence (fetchInto)
+            if (!fencesAll(this.cfg)) await fs.promises.mkdir(msg.spec.cwd, { recursive: true }); // a light child's is made inside the fence (fetchInto)
             // w61: a large file takes minutes; the portal shows the agent starting meanwhile, not Stopped with 0 turns.
             this.reportFetching(msg.info, files);
             fetched = await fetchAttachments(this.cfg.portalUrl, this.cfg.token, msg.spec.cwd, files, {}, fencesAll(this.cfg) ? (ref) => this.fetchInto(msg.spec.cwd, ref) : undefined);
@@ -13858,15 +13846,24 @@ export class Daemon {
       // w8913 S5a: the hub's secret of a remote cell on this machine (an instance under the hub); never logged.
       case 'cell_secret': {
         const project = typeof msg.project === 'string' ? msg.project.slice(0, 40) : '?';
-        try {
-          if (!this.children || !this.cfg.root) throw new Error('only a worker root install keeps cell secrets');
-          const r = saveCellSecret(this.cfg.root, msg.project, msg.secret);
-          if (r.changed) log(`cell secrets: kept the hub's secret for ${project} in ${r.file}`);
-          this.send({ type: 'cell_secret_saved', project, ok: true, file: r.file });
-        } catch (e) {
-          log(`cell secrets: could not keep the hub's secret for ${project}: ${(e as Error).message}`);
-          this.send({ type: 'cell_secret_saved', project, ok: false, why: (e as Error).message.slice(0, 300) });
+        if (!this.children || !this.cfg.root) {
+          const why = 'only a worker root install keeps cell secrets';
+          log(`cell secrets: could not keep the hub's secret for ${project}: ${why}`);
+          this.send({ type: 'cell_secret_saved', project, ok: false, why });
+          return;
         }
+        void this.whileWriting(
+          startCheck('notes', 'saveCellSecret', this.cfg.root, msg.project, msg.secret).then(
+            (r) => {
+              if (r.changed) log(`cell secrets: kept the hub's secret for ${project} in ${r.file}`);
+              this.send({ type: 'cell_secret_saved', project, ok: true, file: r.file });
+            },
+            (e: Error) => {
+              log(`cell secrets: could not keep the hub's secret for ${project}: ${e.message}`);
+              this.send({ type: 'cell_secret_saved', project, ok: false, why: e.message.slice(0, 300) });
+            },
+          ),
+        );
         return;
       }
       case 'switch': {
@@ -14006,7 +14003,7 @@ export class Daemon {
               return text;
             }).then((text) => {
               void this.dropLightCache(msg.sandbox);
-              if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts();
+              if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts(true);
               if (left) {
                 this.forgetLeft(msg.sandbox);
                 this.reportSandboxes();
@@ -14137,9 +14134,9 @@ export class Daemon {
         e?.s.dispose?.();
         this.entries.delete(msg.sessionId);
         this.awake();
-        // Its own GitHub App tokens file goes too (w5547).
+        // Its own GitHub App tokens file goes too (w5547), on the small-file thread after any queued saveGhAppTokens (w11842).
         const own = sessionTokensDir(ghAppPaths(appDirOfConfig(this.cfg)).sessions, msg.sessionId);
-        if (own) fs.rmSync(own, { recursive: true, force: true });
+        if (own) void this.whileWriting(startCheck('notes', 'removeSmallPath', own, true).catch((e: Error) => log(`github apps: could not remove tokens for ${msg.sessionId}: ${e.message}`)));
         const by = msg.by ?? 'the portal, which removed the worker';
         if (!known) {
           const at = this.sessionTemp(msg.sessionId);

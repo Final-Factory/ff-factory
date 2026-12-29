@@ -100,7 +100,7 @@ test("a project daemon's read fence stays on at its first start in a fresh folde
     ...(process.platform === 'darwin' ? { workerFence: 'seatbelt' } : win ? { workerIntegrity: 'low' } : { writeLock: true, transcriptLock: 'on' }),
   } as never);
   useChildLogins(cfg);
-  type Inside = { fenceSetup(): Promise<void>; probeReadFence(): Promise<void>; onMessage(m: unknown): void; readProbeBlocks: boolean; timers: NodeJS.Timeout[] };
+  type Inside = { fenceSetup(): Promise<void>; probeReadFence(): Promise<void>; onMessage(m: unknown): void; written(): Promise<void>; readProbeBlocks: boolean; timers: NodeJS.Timeout[] };
   const daemons: Inside[] = [];
   t.after(async () => {
     for (const d of daemons) d.timers.forEach((x) => clearInterval(x));
@@ -108,13 +108,13 @@ test("a project daemon's read fence stays on at its first start in a fresh folde
     guardFiles()();
     await stopLanesForTests();
   });
-  const start = async (portal: (d: Inside) => void) => {
+  const start = async (portal: (d: Inside) => Promise<void> | void) => {
     lines.length = 0;
     const d = new Daemon(cfg, (() => ({ stop() {} })) as never, { gh: async () => ({ status: 0, stdout: '', stderr: '' }) } as never) as unknown as Inside;
     daemons.push(d);
     await d.fenceSetup();
     if (win) assert.ok(lines.some((l) => l.includes('the read fence is on: No-Read-Up labels set')), lines.join('\n'));
-    portal(d);
+    await portal(d);
     await d.probeReadFence();
     const said = lines.join('\n');
     const probe = lines.find((l) => l.includes(`read fence (on, ${process.platform}) probe: `)) ?? '';
@@ -128,9 +128,10 @@ test("a project daemon's read fence stays on at its first start in a fresh folde
 
   const files = ['person-play.json', 'cleanup.json'].map((f) => path.join(appDir, f));
   for (const f of files) assert.ok(!fs.existsSync(f), `${f} is there before the portal's first words`);
-  const first = await start((d) => {
+  const first = await start(async (d) => {
     d.onMessage({ type: 'cleanup_config', config: { everyMinutes: 0, softFreeGB: 0 } });
     d.onMessage({ type: 'bench_priorities', sessions: {}, personPlay: { enabled: true, graceMinutes: 7 } });
+    await d.written();
     for (const f of files) assert.ok(fs.existsSync(f), `${f} is made by the portal's words`);
   });
   const again = await start(() => {});

@@ -2,6 +2,10 @@
 import { bridgeInfo, bridgeUpSince } from './unityHang.ts';
 import { notesLook, workerNotes } from '../machine/sandboxWorkers.ts';
 import fs from 'node:fs';
+import path from 'node:path';
+import { saveCellSecret } from '../machine/cellSecrets.ts';
+import { writeCiMemory } from '../machine/ciMemory.ts';
+import { liveFfuSlotMax, writeFfuSlotCount } from '../machine/ffuSlots.ts';
 import { hostLookNow } from '../machine/hostLook.ts';
 import { installLook, probeTools } from '../machine/baseline.ts';
 import { saveGhAppTokens } from '../machine/ghApp.ts';
@@ -85,6 +89,21 @@ const CHECKS = {
   writeBenchPriorities,
   writeCheckoutPinFile,
   writeRescueRefusals,
+  /** w11842: small portal-driven persistence files, kept off the event loop so fenceGuard realpaths never stall it. */
+  writeSmallFile: (file: string, data: string, mode?: number) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data, mode !== undefined ? { mode } : undefined);
+  },
+  removeSmallPath: (target: string, recursive = false) => {
+    fs.rmSync(target, { recursive, force: true });
+  },
+  writeCiMemory,
+  keepFfuSlotCount: (root: string, count: number) => {
+    const was = liveFfuSlotMax(root);
+    writeFfuSlotCount(root, count);
+    return was;
+  },
+  saveCellSecret,
   isLink: (p: string) => isLink(p),
   insideRoot: (dir: string, root: string | undefined) => insideRoot(dir, root),
   readText: (file: string) => readText(file),
