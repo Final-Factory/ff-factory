@@ -421,6 +421,27 @@ export class AttachmentStore {
   }
 
   /**
+   * w11838: the newest publishedPlayer record for cache entry `key` (`<40 hex sha>-<win|mac|linux>`) whose stored blob
+   * exists on disk with that exact size, or undefined.
+   */
+  async publishedPlayerByKey(key: string): Promise<AttachmentRecord | undefined> {
+    const name = `player-${key}.tar.gz`;
+    if (!playerAttachmentOf(name)) return undefined;
+    let best: AttachmentRecord | undefined;
+    for (const r of this.records.values()) {
+      if (!r.publishedPlayer || r.name !== name) continue;
+      if (!best || r.createdAt >= best.createdAt) best = r;
+    }
+    if (!best) return undefined;
+    try {
+      const st = await fs.promises.stat(this.blobPath(best.sha256));
+      return st.isFile() && st.size === best.size ? best : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * w11377: the newest non-player record whose content has this SHA-256 and size, AND whose stored blob exists on disk
    * with that exact size, or undefined. Packed game players expire sooner (PLAYER_RETENTION_DAYS), so they never count.
    */
@@ -793,6 +814,16 @@ export function attachmentForMachine(store: AttachmentStore, machineId: string, 
 export function publishedFilesBlock(records: readonly Pick<AttachmentRecord, 'id' | 'name' | 'size'>[], whose: string): string {
   if (!records.length) return '';
   return `Published files of ${whose} (publish_attachment; hand one on with attachments: [id], or get your own copy with fetch_attachment): ${records.map((r) => `${r.name} (${fmtBytes(r.size)}) ${r.id}`).join('; ')}.`;
+}
+
+/**
+ * w11838: before packing a ~2 GB player, the daemon may ask if the portal already holds a live publishedPlayer for
+ * cache entry `key` (`<40 hex sha>-<win|mac|linux>`). Touches `lastUsedAt` when found.
+ */
+export async function checkPlayerForMachine(store: AttachmentStore, key: unknown): Promise<string> {
+  const existing = await store.publishedPlayerByKey(String(key ?? '').trim());
+  if (existing) store.touch([existing.id]);
+  return JSON.stringify({ existing: existing ? publicRef(existing) : null });
 }
 
 /**

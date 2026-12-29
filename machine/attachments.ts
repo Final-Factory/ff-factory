@@ -176,6 +176,7 @@ export async function publishAttachmentFromMachine(
   const u = JSON.parse(await plan({ name: path.basename(f.path), size: f.size, sha256, ...(args.player ? { player: args.player } : {}) })) as { uploadId: string; size: number; chunkBytes?: number };
   if (u.size !== f.size) throw new Error('the portal answered an upload of another size');
   const url = `${portalUrl.replace(/\/+$/, '')}/machine/attachments/uploads/${encodeURIComponent(u.uploadId)}`;
+  o.onProgress?.(0, f.size);
   const body = await sendChunks(url, token, f.path, f.size, u.chunkBytes, o, (b) => !!b.attachment);
   const ref = body.attachment as AttachmentRef;
   if (ref.sha256 !== sha256) throw new Error(`${path.basename(f.path)}: the portal stored other bytes (sha256 ${String(ref.sha256).slice(0, 12)}…); publish it again`);

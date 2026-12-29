@@ -242,7 +242,8 @@ import { postImagesFromFiles, postTextFromFile } from '../server/ffboxPostFile.t
 import { DaemonVoice, type DaemonVoiceSettings } from './voice.ts';
 import type { ToolDirs } from './projectTools.ts';
 import type { NightsLook } from './statsReads.ts';
-import { installPlayer, packPlayer, playerCacheRoot } from './playerCache.ts';
+import { installPlayer, playerCacheRoot } from './playerCache.ts';
+import { PlayerPublishJobs } from './playerPublish.ts';
 import type { WorkBars } from '../shared/workSettings.ts';
 import { CLAIM_REFRESH_MS, UnityMemory } from './memClaims.ts';
 import { CiJobMemory } from './ciJobMemory.ts';
@@ -9399,21 +9400,22 @@ export class Daemon {
       if (!folder) throw new Error('this session has no working folder on this machine yet');
       const temp = this.sessionTemp(sessionId);
       const roots = [folder, temp];
-      // w4613: a player from this computer's shared player cache, packed into the session's temp folder and sent up.
+      // w4613, w11838: a player from this computer's shared player cache, packed and uploaded in the background so
+      // large Windows players (~750 MB) never hit the 3m0s MCP client timeout; concurrent/repeat calls attach or reuse.
       if (args.player !== undefined && args.player !== '') {
         if (typeof args.file === 'string' && args.file.trim()) throw new Error('give file or player, not both');
-        const t0 = Date.now();
         // As in fetch_attachment above: it keeps no game players, and tar would follow a link of the run's (w11555).
         if (fencesAll(this.cfg)) throw new Error("this is a project's daemon with light agent folders only: it keeps no game players (w11555)");
-        const packed = await packPlayer(playerCacheRoot(this.cfg.root), args.player, temp);
-        try {
-          const packSecs = Math.round((Date.now() - t0) / 1000);
-          const out = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, folder, roots, { file: packed.file, player: packed.key }, call('publish_attachment', 120_000));
-          log(`player cache: published ${packed.key} (packed in ${packSecs} s, ${Math.round((Date.now() - t0) / 1000)} s in all)`);
-          return `${out}\nPacked from this computer's player cache entry ${packed.key} in ${packSecs} s (w4613). Hand it to a pair run with request_pair's player, or to a worker on a ${packed.key.slice(41)} computer, whose fetch_attachment unpacks it into its own player cache.`;
-        } finally {
-          fs.rmSync(packed.file, { force: true });
-        }
+        return this.playerPublishes.publish({
+          root: playerCacheRoot(this.cfg.root),
+          commit: args.player,
+          cwd: folder,
+          tempDir: temp,
+          roots,
+          portalUrl: this.cfg.portalUrl,
+          token: this.cfg.token,
+          plan: call('publish_attachment', 120_000),
+        });
       }
       const out = await publishAttachmentFromMachine(this.cfg.portalUrl, this.cfg.token, folder, roots, { file: args.file }, call('publish_attachment'));
       if (typeof args.file === 'string') recordPublished(publishedFile(appDirOfConfig(this.cfg)), [path.resolve(folder, args.file)]);
@@ -9424,6 +9426,8 @@ export class Daemon {
 
   /** w10379: the sandboxes (lowercased) a worker is starting in, and until when that counts if it never comes up. */
   private startingIn = new Map<string, number>();
+  /** w11838: background pack+upload jobs for publish_attachment(player), deduplicated by player cache key. */
+  private readonly playerPublishes = new PlayerPublishJobs({ log: (line) => log(line) });
   /** w11679: the workers whose process is about to start, and until when that counts if it never comes up. */
   private readonly comingUp = new Map<string, number>();
   private comingUpNow(): string[] {
