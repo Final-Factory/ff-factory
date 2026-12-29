@@ -13,6 +13,7 @@ import {
   parseRestartRequest,
   readUpdateResult,
   restartSummary,
+  keepsDaemonAgents,
   survivesRestart,
   versionLine,
   resumeMessage,
@@ -475,4 +476,12 @@ test('restart.request: auto is read from the updater (w1634); update.wanted carr
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("w11567: a project's portal leaves its machines' agents running through its restart, with no key in its config", () => {
+  assert.equal(keepsDaemonAgents({ cellMode: { project: 'p' } }), true, 'as fff-cell writes it');
+  assert.equal(keepsDaemonAgents({ cellMode: { project: 'p' }, machines: {} }), true);
+  assert.equal(keepsDaemonAgents({ cellMode: { project: 'p' }, machines: { keepAgentsOnRestart: false } }), false, 'its config decides');
+  assert.equal(keepsDaemonAgents({ machines: { keepAgentsOnRestart: true } }), true);
+  assert.equal(keepsDaemonAgents({}), false, 'any other portal: as before');
 });
