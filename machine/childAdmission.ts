@@ -279,6 +279,8 @@ export interface AdmissionChannel {
 
 /** What a child reports: its census, link status, and (w8946) full-profile grow/editor coordination. */
 export interface ChildReport {
+  /** w11819: its portal has told it which workers it has. Stays so while the link is down, unlike `linked`. */
+  knowsWorkers?: boolean;
   counted: string[];
   linked?: boolean;
   version?: string;
@@ -342,7 +344,7 @@ export interface AdmissionServerDeps {
   /** A child's report (after its census is taken). */
   reported?(project: string, r: ChildReport): void;
   /** w8946: optional parent state piggybacked onto POST /report responses. */
-  reportReply?(project: string, linked?: boolean): Omit<ChildReportReply, 'ok'>;
+  reportReply?(project: string, knowsWorkers?: boolean): Omit<ChildReportReply, 'ok'>;
   log(line: string): void;
   now?(): number;
 }
@@ -402,7 +404,7 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(body.drained === true ? { drained: true } : {}),
           ...(Array.isArray(body.running) ? { running: leavingRuns(body.running) } : {}),
         });
-        const extra = d.reportReply?.(project, body.linked === true) ?? {};
+        const extra = d.reportReply?.(project, body.knowsWorkers === true) ?? {};
         return reply(200, { ok: true, ...extra });
       }
       const sessionId = typeof body.sessionId === 'string' && body.sessionId.length <= 200 ? body.sessionId : undefined;

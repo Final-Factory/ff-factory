@@ -18,10 +18,10 @@ const THEIRS = 'e3fcc507';
 interface Inner {
   cfg: { slotGrowthHandMode?: string };
   children?: unknown;
-  slotGrowthStop: { tick(): Promise<string | undefined>; d: { capBytes(): number } };
+  slotGrowthStop: { tick(): Promise<string | undefined>; handing?: Promise<string | undefined>; d: { capBytes(): number } };
   makeSlotGrowthStop(): Inner['slotGrowthStop'];
   growthTaker?: { take(o: GrowthOrder): Promise<number[]> };
-  growthOrderFor(project: string, linked: boolean): { growth?: GrowthOrder };
+  growthOrderFor(project: string, knowsWorkers: boolean): { growth?: GrowthOrder };
   sandboxFree: () => Promise<number>;
   procs(): Promise<unknown>;
   freshProcs?: unknown;
@@ -73,22 +73,26 @@ test('w11819: each daemon ends its own worker\'s runaway build and no other, in 
   assert.equal(main.growthTaker, undefined, 'the main daemon follows no order');
   main.children = { growthProjects: () => [{ project: 'ff', runs: true }], stopAll: async () => undefined };
 
+  const look = async () => {
+    const own = await main.slotGrowthStop.tick();
+    return (await main.slotGrowthStop.handing) ?? own;
+  };
   const restart = () => {
     main.slotGrowthStop = main.makeSlotGrowthStop();
     main.slotGrowthStop.d.capBytes = () => 16 * 1024;
   };
   restart();
-  assert.equal(await main.slotGrowthStop.tick(), 'slot2', 'its own ended first, the smaller one as it is');
+  assert.equal(await look(), 'slot2', 'its own ended first, the smaller one as it is');
   await until('its own build ended', () => !cargo.slot2!.alive());
   assert.equal(main.growthOrderFor('ff', true).growth, undefined, 'its own ended: a minute first for the space to show');
   main.cfg.slotGrowthHandMode = 'on';
   main.welcomed = false;
   restart();
-  assert.equal(await main.slotGrowthStop.tick(), undefined, 'before the welcome every worker looks like another portal\'s');
+  assert.equal(await look(), undefined, 'before the welcome every worker looks like another portal\'s');
   main.welcomed = true;
   main.cfg.slotGrowthHandMode = undefined;
   restart();
-  assert.equal(await main.slotGrowthStop.tick(), undefined, 'warn (the default) only names theirs');
+  assert.equal(await look(), undefined, 'warn (the default) only names theirs');
   const timed = main.timed;
   main.timed = { busy: () => true }; // a timed run holds no order back: the look that gave it went by the same line
   assert.equal(main.growthOrderFor('ff', false).growth, undefined, 'not to a daemon that has no word of its portal yet');
@@ -100,7 +104,7 @@ test('w11819: each daemon ends its own worker\'s runaway build and no other, in 
 
   main.cfg.slotGrowthHandMode = 'on';
   restart();
-  assert.equal(await main.slotGrowthStop.tick(), 'slot1');
+  assert.equal(await look(), 'slot1');
   assert.ok(cargo.slot1!.alive(), 'the main daemon ends nothing of theirs');
   const order = main.growthOrderFor('ff', true).growth!;
   const stranger = daemon(t, root, 'daemon-other', 'a04b9811', { sharedRoot: true, project: 'other', parentAdmission: path.join(root, 'none.json') });

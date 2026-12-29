@@ -6920,6 +6920,8 @@ agents.tokenStopped = (account) => {
 // w1717: who owns the vault token a live process runs on, so a pool setting change moves an idle worker at its next message.
 // w11675: a process keeps the key of the value it started with; every lookup here goes through the vault, which knows a rotated entry's earlier values.
 agents.tokenOwner = (account) => (account.startsWith('token:') ? vault.accountEntry(account)?.owner : undefined);
+agents.vaultEntry = (name) => vault.list().find((e) => e.name === name);
+agents.isAdmin = (userId) => auth.isAdmin(userId);
 agents.tokenServes = (account, person) => vault.claudeServes(account, person, agents.poolOf(person));
 agents.tokenGone = (account) => vault.gone(account);
 agents.tokenReplaced = (account) => vault.currentKey(account) !== account;

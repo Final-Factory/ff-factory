@@ -2598,12 +2598,12 @@ export class Daemon {
         steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         slotHolders: () => this.ffuSlotHolders(),
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
-        reportReply: (project, linked) => ({
+        reportReply: (project, knowsWorkers) => ({
           paused: this.pause.current(),
           // w11545: and from when a grow asked for it, until it has not asked for some looks
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
-          ...this.growthOrderFor(project, linked === true),
+          ...this.growthOrderFor(project, knowsWorkers === true),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
           // w11634: only a full-profile project is shown the runners' names and folders
           ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
@@ -4375,8 +4375,8 @@ export class Daemon {
   }
 
   /** w11819: a project's order, for its daemon's report. Not before its own portal told it its workers: it would end none, and the order would be gone. */
-  private growthOrderFor(project: string, linked: boolean) {
-    const growth = linked ? this.growthOrders.take(project) : undefined;
+  private growthOrderFor(project: string, knowsWorkers: boolean) {
+    const growth = knowsWorkers ? this.growthOrders.take(project) : undefined;
     return growth ? { growth } : {};
   }
 
@@ -12850,6 +12850,7 @@ export class Daemon {
     const idleForGrow = this.cfg.sharedRoot ? liveEditors === 0 && liveSandboxWorkers === 0 : undefined;
     void reportToParentFull(file, {
       counted,
+      ...(this.welcomed ? { knowsWorkers: true } : {}),
       ...(linked ? { linked: true, version: (this.versionSaid ??= readVersion()) } : {}),
       ...(idleForGrow !== undefined ? { idleForGrow } : {}),
       ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),

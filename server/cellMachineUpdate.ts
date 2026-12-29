@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readJsonDurable } from './durable.ts';
 import { saveJsonSoon } from './writeLane.ts';
-import { ROLLOUT_LIMITS, linkReportSummary } from './machineRollout.ts';
+import { ROLLOUT_LIMITS, linkReportSummary, linkSlotsNotFilled } from './machineRollout.ts';
 import type { LinkUpdateFlags, LinkUpdateReport } from './machineProtocol.ts';
 import { MACHINE_ID } from './machineTokens.ts';
 import { trimLog } from './updateLog.ts';
@@ -365,7 +365,10 @@ export function formatCellMachineUpdateReport(project: string, workId: string, s
   }
   if (snap.toolsReport) {
     const t = snap.toolsReport;
-    const head = t.ok
+    const unfilled = t.ok ? linkSlotsNotFilled(t) : undefined;
+    const head = unfilled
+      ? `Agent tools step on ${snap.machine} put the plugins on master, but ${unfilled}.`
+      : t.ok
       ? `Agent tools step succeeded on ${snap.machine}.`
       : `Agent tools step FAILED on ${snap.machine}: ${t.note ?? `its job exited ${t.exit}`}.`;
     const lines = linkReportSummary(t).summary.map((l) => `    ${l}`);

@@ -69,7 +69,26 @@ export const REGISTER_ENV = { CLAUDE_CODE_PLUGIN_PREFER_HTTPS: '1', CLAUDE_CODE_
 export type Versions = Record<string, string | undefined>;
 
 /** The lines `worker.ts tools` prints and the machine rollout reads back. */
-export const LINE = { before: 'Agent tools before:', after: 'Agent tools after:', latest: 'Agent tools latest:', checkout: 'Agent tools checkout:' } as const;
+export const LINE = { before: 'Agent tools before:', after: 'Agent tools after:', latest: 'Agent tools latest:', checkout: 'Agent tools checkout:', slots: 'Agent tools slots:' } as const;
+
+/**
+ * w11818: how the slot homes' fill went, in one line the rollout reads back: "Agent tools slots: 3 of 100 filled; first failure:
+ * slot agent1: ...". Every slot of a machine failed with only WARNING lines, and the rollout said "agent tools ok".
+ */
+export interface SlotFill {
+  filled: number;
+  total: number;
+  /** The first failure, when there is one. */
+  why?: string;
+}
+export const formatSlotFill = (s: SlotFill) => `${s.filled} of ${s.total} filled${s.why ? `; first failure: ${s.why.replace(/\s+/g, ' ').slice(0, 300)}` : ''}`;
+/** The last such line in a tools run's output. */
+export function parseSlotFill(out: string): SlotFill | undefined {
+  const m = [...out.matchAll(/^\s*Agent tools slots: (\d+) of (\d+) filled(?:; first failure: (.*?))?\s*$/gm)].at(-1);
+  return m && { filled: Number(m[1]), total: Number(m[2]), ...(m[3] ? { why: m[3] } : {}) };
+}
+/** Half of the slots or more were not filled: the run is then not reported as ok. */
+export const slotsNotFilled = (s: SlotFill | undefined): s is SlotFill => !!s && s.total > 0 && (s.total - s.filled) * 2 >= s.total;
 
 /**
  * FF Factory's own checkout of final-factory-agents in a worker root: `<root>/tools-medium/final-factory-agents` (w5597), in
@@ -378,7 +397,8 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
     if (code !== EXIT.ok) return code;
     // w5616: each sandbox slot's own Claude Code home (server/claudeHome.ts slotClaudeDir), after the shared one. A slot that
     // fails is a warning, not a failed run: its plugins then differ from the shared home's, so slotHomeReady keeps its agents
-    // in the shared home until the next publish.
+    // in the shared home until something fills it: the next publish, the daemon's start (startSlotHomes) or the launch of an
+    // agent in it (launch.ts buildOptions), which try again. The count goes in one line for the rollout (w11818, SlotFill).
     // w7408 (review w7400): never by running registerAgents.sh with the slot home as CLAUDE_CONFIG_DIR. A worker can write
     // ff-slots, so it could swap the home (or a folder in it) for a link while that install ran for minutes, outside every
     // fence, and have it write plugins and settings where the link leads. The slot is filled from the Medium agents' folder
@@ -392,11 +412,14 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
       return !!dir && fs.existsSync(dir);
     });
     if (d.platform === 'win32' && slotList.length && medium) labelHelper(base, (line) => d.say(line));
+    const fill: SlotFill = { filled: 0, total: slotList.length };
+    const missed = (slot: string, why: string) => (fill.why ??= `slot ${slot}: ${why}`);
     const seedOne = async (slot: string) => {
       const dir = slotClaudeDir(claudeDir, slot);
       if (!dir || !fs.existsSync(dir)) return;
       const label = ` (slot ${slot}, ${dir})`;
       if (!medium) {
+        missed(slot, "there is no Medium agents' folder to fill it from");
         d.say(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins: there is no Medium agents' folder to fill it from (w7408); its agents start in the shared home (${claudeDir}).`);
         return;
       }
@@ -405,12 +428,17 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
         const r = await ensureSlotHomeAsync(claudeDir, slot, undefined, { now: Date.now(), medium, owner: d.owner });
         for (const did of r?.did ?? []) lines.push(`slot ${slot}: ${did}`);
       } catch (e) {
+        missed(slot, (e as Error).message);
         lines.push(`WARNING: slot ${slot}'s Claude Code home: ${(e as Error).message} (w7408).`);
         for (const l of lines) d.say(l);
         return;
       }
       lines.push(`${LINE.after.replace(/:$/, label + ':')} ${formatVersions(installedVersions(readJson(path.join(dir, 'plugins', 'installed_plugins.json'))))}`);
-      if (!slotHomeReady(dir, claudeDir)) lines.push(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins; its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
+      if (slotHomeReady(dir, claudeDir)) fill.filled++;
+      else {
+        missed(slot, "its plugins are not the shared home's");
+        lines.push(`WARNING: slot ${slot}'s Claude Code home was not brought to master's plugins; its agents start in the shared home (${claudeDir}) until the next publish brings it level (w5616).`);
+      }
       for (const l of lines) d.say(l);
     };
     const concurrency = Math.min(4, Math.max(1, slotList.length));
@@ -420,6 +448,7 @@ export async function publishAgentTools(root: string, d: PublishDeps, o: { claud
         while (nextSlot < slotList.length) await seedOne(slotList[nextSlot++]!);
       }),
     );
+    if (slotList.length) d.say(`${LINE.slots} ${formatSlotFill(fill)}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

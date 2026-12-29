@@ -97,8 +97,9 @@ export function childFiles(root: string) {
   };
 }
 
-/** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's. */
-const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'ffuTakeAdmissionMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'memGate', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
+/** What the child takes from its parent's config as it is: the worker fence and the agents' settings, which are the machine's.
+ * `ffuTakeSweepMode` is here because the take itself does that sweep: with it off, no slot was swept when a project's worker took it (w11648). */
+const COPIED = ['projectsWithoutSocketFence', 'closedCloneRepos', 'ffuTakeAdmissionMode', 'ffuTakeSweepMode', 'workerFence', 'ownTemp', 'sandboxRootLock', 'ffuSlotsLock', 'workerPrefFence', 'workerIntegrity', 'writeLock', 'workerCaps', 'rustBuildJobs', 'memGate', 'pathFence', 'mediumAgentFolders', 'mediumAgentCaches', 'sessionGitBash', 'agentHosts', 'claude', 'pinnedClaude', 'pinnedPortalHosts', 'updateOrigin'] as const;
 
 /**
  * w11579: what a full-profile child takes besides, since its workers are the computer's own kind: they share the main
@@ -169,7 +170,6 @@ export const MACHINE_WIDE_OFF = {
   ffuFirstSweepMode: 'off',
   helperHeal: 'off',
   liveRunGuard: 'off',
-  ffuTakeSweepMode: 'off',
   slotGrowthStopMode: 'off',
   slotGrowthHandMode: 'off', // w11819: it follows what the main daemon hands it, which says the mode
   deadSlotCacheMode: 'off',
@@ -347,7 +347,7 @@ export interface ChildDaemonsDeps {
   /** w11579: the locks on the shared folders as the parent decided them for this run, which a full-profile child takes over. */
   locks?(): Pick<DaemonConfig, 'sharedLock' | 'storeLock'>;
   /** w8946: parent control state piggybacked onto /report responses. */
-  reportReply?(project: string, linked?: boolean): Omit<ChildReportReply, 'ok'>;
+  reportReply?(project: string, knowsWorkers?: boolean): Omit<ChildReportReply, 'ok'>;
   /** w11545: why the parent's game sandboxes cannot change hands yet (a worker holds one, one is being made), or undefined. */
   handoverBlock?(): string | undefined;
   /** w11545: "<session> <sandbox>" of each of the parent's workers that keeps a game sandbox now; undefined: not known yet. */
@@ -1232,7 +1232,7 @@ export class ChildDaemons {
       projectOf: (token) => [...this.children.values()].find((c) => c.token && sameToken(c.token, token))?.rec.project,
       holds: () => this.d.holds(),
       reported: (project, r) => this.reported(project, r),
-      ...(this.d.reportReply ? { reportReply: (project, linked) => this.d.reportReply!(project, linked) } : {}),
+      ...(this.d.reportReply ? { reportReply: (project, knowsWorkers) => this.d.reportReply!(project, knowsWorkers) } : {}),
       log: (line) => this.d.log(line),
       now: this.now,
     }).then(

@@ -29,6 +29,7 @@ function computer(o: { mode?: string; hand?: string; runs?: string[]; owner: Rec
     born: (pid: number) => pid * 10_000,
     ended: [] as string[],
     walks: [] as string[],
+    walk: undefined as Promise<void> | undefined,
     log: [] as string[],
     entries: [] as Record<string, unknown>[],
   };
@@ -58,7 +59,7 @@ function computer(o: { mode?: string; hand?: string; runs?: string[]; owner: Rec
     mode: () => mode,
     floorBytes: () => 30 * GB,
     capBytes: () => 16 * GB,
-    targetBytes: async (t) => (w.walks.push(t), (w.sizes[path.dirname(t)] ?? 0) * GB),
+    targetBytes: async (t) => (w.walks.push(t), t.startsWith(LIGHT) && (await w.walk), (w.sizes[path.dirname(t)] ?? 0) * GB),
     sweepWaits: () => true,
     sweep: async () => undefined,
     handMode: () => slotGrowthHandMode(mode, o.hand),
@@ -76,7 +77,12 @@ function computer(o: { mode?: string; hand?: string; runs?: string[]; owner: Rec
     const order = orders.take(p, w.now);
     return order ? takers[p].take(order) : undefined;
   };
-  return { w, main, orders, takers, ask };
+  /** One look, with the hand-over it started. */
+  const tick = async () => {
+    const own = await main.tick();
+    return (await main.handing) ?? own;
+  };
+  return { w, main: { tick, stop: main }, orders, takers, ask };
 }
 
 test('w11819: the main daemon ends its own worker\'s build as before, and asks nobody', async () => {
@@ -222,16 +228,17 @@ test('w11819: the order crosses the channel whole, and one of another shape is n
     projectOf: (t) => ({ a: 'lens', b: 'full' })[t],
     holds: () => ({ total: 4, parentUsed: 0 }),
     reported: () => undefined,
-    reportReply: (project) => ({ growth: orders.take(project) }),
+    reportReply: (project, knowsWorkers) => ({ growth: knowsWorkers ? orders.take(project) : undefined }),
     log: () => undefined,
   });
   const dir = tmpDir('ff-w11819-');
   try {
-    const report = async (token: string) => {
+    const report = async (token: string, knows = true) => {
       const file = path.join(dir, `${token}.json`);
       fs.writeFileSync(file, JSON.stringify({ url: srv.url, token }));
-      return (await reportToParentFull(file, { counted: [], linked: true }))?.growth;
+      return (await reportToParentFull(file, { counted: [], ...(knows ? { knowsWorkers: true } : {}) }))?.growth;
     };
+    assert.equal(await report('a', false), undefined, 'its portal has not told it its workers yet');
     assert.equal(await report('b'), undefined, 'another project\'s order is not shown');
     const { at, ...rest } = (await report('a'))!;
     assert.ok(at > 9);
@@ -241,4 +248,41 @@ test('w11819: the order crosses the channel whole, and one of another shape is n
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('w11819: a long walk of another folder keeps no own build waiting', async () => {
+  const c = computer({ owner: { 200: 'main', 300: 'lens' } });
+  c.w.procs = build(LIGHT, 'slot1', 300);
+  let go = () => undefined as void;
+  c.w.walk = new Promise<void>((r) => (go = r));
+  await c.main.stop.tick();
+  c.w.procs = [...c.w.procs, ...build(MAIN, 'slot2', 200)];
+  c.w.now += 30_000;
+  assert.equal(await c.main.stop.tick(), 'slot2');
+  assert.equal(c.w.walks.filter((p) => p.startsWith(LIGHT)).length, 1, 'one walk at a time');
+  go();
+  await c.main.stop.handing;
+  assert.deepEqual(c.w.ended, ['main:200']);
+});
+
+test('w11819: own builds started again after each end do not keep a hand-over waiting for ever', async () => {
+  const c = computer({ hand: 'on', owner: { 100: 'full', 200: 'main' } });
+  let handed = 0;
+  for (let n = 0; n < 12; n++) {
+    c.w.procs = [...build(MAIN, 'slot1', 100), ...build(MAIN, 'slot2', 200)];
+    if ((await c.main.tick()) === 'slot1') handed++;
+    c.w.now += 60_000;
+  }
+  assert.equal(c.w.ended.length, 12, 'and every own end still comes');
+  assert.ok(handed >= 1 && handed <= 3, `${handed}`);
+});
+
+test('w11819: every slot of a project gets its turn, though each look gives all orders again', () => {
+  const orders = new GrowthOrders(() => undefined);
+  const seen = new Set<string>();
+  for (let t = 0; t < 10; t++) {
+    if (t % 2 === 0) for (const n of [1, 2, 3, 4, 5]) orders.give('p', { mode: 'warn', slot: `slot${n}`, builds: [{ pid: 9, born: 1 }], targetBytes: 1, capBytes: 1, criticalBytes: 1, at: t * 15_000 + 1 });
+    seen.add(orders.take('p', t * 15_000 + 1)!.slot);
+  }
+  assert.equal(seen.size, 5);
 });

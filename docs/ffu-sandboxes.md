@@ -1057,6 +1057,7 @@ busy: its 02:49Z pass on 2026-12-06 planned nothing while about 10 GB of units u
 by hand). Each holder builds with its own `CARGO_HOME`, which is part of cargo's unit hash, so the last holder's units are dead
 weight to the next one when the home changed (the line says whether it did: under the lease and for a sandbox's own reused home it stays the same, and then the 1 h window may take units the next holder could reuse); a per-slot cargo home (`ffuSlotLease` `on`) would leave fewer of them. Recovery: `off` and restart
 the daemon (the file reaches running agents); a unit swept by mistake is rebuilt by the next build. From the portal: `ops_worker machine_update` with `ffu_take_sweep: "off"` (w8623).
+A project's daemon takes the main daemon's `ffuTakeSweepMode` (w11648): it was written `off` there, so a take by a project's worker swept nothing whatever the computer's setting. A worker whose host started under the old `off` keeps it until that host restarts.
 
 **While a worker asks for a slot the disk cannot hold, placement sends no new FFU worker there (w10073).** It counts one only
 while it is asking (seen within 3 minutes of the slot report, w10337): one that stopped keeps its place in line for 30 minutes,

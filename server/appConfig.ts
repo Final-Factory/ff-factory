@@ -1496,6 +1496,18 @@ export function setMachineAppConfigFields(file: string, cfg: Config, id: string,
   }
 }
 
+/**
+ * w11815: the vault entries whose weekly cap setting vault.pool.weeklyCapPercent to `value` would add, change or drop; null
+ * drops every one. Both the caps in effect and those saved in `file` count: setAppConfig writes the merged map over the file's.
+ */
+export function weeklyCapChanges(cfg: Config, value: unknown, file?: string): string[] {
+  const capsIn = (c: unknown) => ({ ...((getPath((c ?? {}) as Record<string, unknown>, 'vault.pool.weeklyCapPercent') as object | undefined) ?? {}) }) as Record<string, unknown>;
+  const live = capsIn(cfg);
+  const saved = file ? capsIn(JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))) : live;
+  const after = (normalizeSetting('vault.pool.weeklyCapPercent', value, cfg) ?? {}) as Record<string, unknown>;
+  return [...new Set([live, saved, after].flatMap((m) => Object.keys(m)))].filter((n) => live[n] !== after[n] || saved[n] !== after[n]).sort();
+}
+
 export function setAppConfig(file: string, cfg: Config, key: SettableKey, value: unknown, opts: { machine?: string; users?: readonly string[] } = {}): { before: unknown; after: unknown } {
   if (!SETTABLE_KEYS.includes(key)) throw new Error(`${key} cannot be changed by an agent; allowed: ${SETTABLE_KEYS.join(', ')}`);
   // w8913 (docs/multi-project.md §3.1): a cell's publicUrl is the hub's to set, over /internal/project.

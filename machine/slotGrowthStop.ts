@@ -193,6 +193,10 @@ export class SlotGrowthStop {
   /** When a build really ended, and when one was handed over to be ended: a hand-over keeps none of this portal's builds waiting. */
   private lastFreed = -Infinity;
   private lastHand = -Infinity;
+  /** Since when own ends keep the hand-overs waiting. */
+  private handWaits?: number;
+  /** The hand-over going on now, and the slot it handed. */
+  handing?: Promise<string | undefined>;
   /** When each slot's build was last handed to another daemon. */
   private handedAt = new Map<string, number>();
   private d: SlotGrowthStopDeps;
@@ -216,6 +220,7 @@ export class SlotGrowthStop {
         this.watch.clear();
         this.said.clear();
         this.handedAt.clear();
+        this.handWaits = undefined;
         return undefined;
       }
       const hold = this.d.holdFloorBytes();
@@ -234,8 +239,17 @@ export class SlotGrowthStop {
       over.sort((a, b) => b.bytes - a.bytes);
       let acted: string | undefined;
       if (critical && now - this.lastEnd >= GROWTH_STOP_EVERY_MS) for (const o of over) if ((acted = await this.stop(o, { mode, cap, now }))) break;
-      // Its own come first, and wait for nobody: another folder is measured, and a build handed over, only when none of them ended just now.
-      if (critical && this.handMode() !== 'off' && now - this.lastFreed >= GROWTH_STOP_EVERY_MS && now - this.lastHand >= GROWTH_STOP_EVERY_MS) acted = (await this.handAll([...over], procs, { cap, now })) ?? acted;
+      // Its own come first, and wait for nobody: the walk of other folders and the hand-over go on beside the next looks. After an own
+      // end they wait a minute for the space to show, but not for ever: a worker may start its build again after each end.
+      if (critical && this.handMode() !== 'off' && !this.handing) {
+        if (now - this.lastFreed < GROWTH_STOP_EVERY_MS) this.handWaits ??= now;
+        if (now - this.lastHand >= GROWTH_STOP_EVERY_MS && (now - this.lastFreed >= GROWTH_STOP_EVERY_MS || now - this.handWaits! >= HANDED_LAST_MS)) {
+          this.handWaits = undefined;
+          this.handing = this.handAll([...over], procs, { cap, now })
+            .catch((e) => void this.d.log(`slot growth: the hand-over failed (w11819): ${(e as Error).message}`))
+            .then((key) => ((this.handing = undefined), key ?? undefined));
+        }
+      }
       if (mode === 'on') {
         for (const o of over) this.watch.set(o.id, now);
         await this.sweepGap(now, cap, size, clock);

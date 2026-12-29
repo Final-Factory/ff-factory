@@ -57,8 +57,10 @@ export class GrowthOrders {
   }
 
   give(project: string, order: GrowthOrder): void {
-    this.waiting = this.waiting.filter((w) => w.project !== project || w.order.slot !== order.slot);
-    this.waiting.push({ project, order });
+    // A newer one keeps its place in line: every look gives them all again, and the daemon takes one a report.
+    const w = this.waiting.find((x) => x.project === project && x.order.slot === order.slot);
+    if (w) w.order = order;
+    else this.waiting.push({ project, order });
   }
 
   /** The project's oldest order, once, while it is fresh. */
