@@ -5204,7 +5204,7 @@ person's own personal orchestrator takes them (a worker, a standing agent or the
     unless it is the person's own yes ("once you agree") or the fact the call itself waits for (`waitsFor`). A new way to say "call it off" in that sentence needs no new word in a list. Text the message quotes, strikes out or hides
     proposes nothing (`ownWords`), nor does a reported question ("Ben asked: may I deploy?"). A deploy and a restart are the portal's own:
     "Shall I restart the worker on w5?" is neither. The lists of ways to hold an action back still refuse as well.
-    A line behind a label that names a person or a new request ("Ben: can we deploy?", "New request w7: Can we restart the server?")
+    A line behind a label at its start that names a person or a new request ("Ben: can we deploy?", "New request w7: Can we restart the server?")
     proposes nothing either.
     Limit: a statement in a sentence of its own is read only for the ways to say no that the lists know ("No.", "Not yet.", "Only if CI goes
     green.", "But CI is red.", "I think it is a bad idea."; `turnsIt`), so
