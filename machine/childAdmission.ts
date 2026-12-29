@@ -3,6 +3,7 @@ import { ciRunnersReportOf, type CiRunnersReport } from '../shared/ciRunnerCount
 import { runnerHoldReportOf, type RunnerHoldReport } from '../shared/runnerHold.ts';
 import fs from 'node:fs';
 import http from 'node:http';
+import { growthOrderOf, type GrowthOrder } from './slotGrowthHand.ts';
 
 /**
  * w8913 S3 (docs/multi-project.md §5, review F12 and F13): the machine's admission. A machine assigned to other projects runs
@@ -278,6 +279,8 @@ export interface AdmissionChannel {
 
 /** What a child reports: its census, link status, and (w8946) full-profile grow/editor coordination. */
 export interface ChildReport {
+  /** w11819: its portal has told it which workers it has. Stays so while the link is down, unlike `linked`. */
+  knowsWorkers?: boolean;
   counted: string[];
   linked?: boolean;
   version?: string;
@@ -329,6 +332,8 @@ export interface ChildReportReply {
   ciRunners?: CiRunnersReport;
   /** w11634: what a hold or a pause does to them; null: none. */
   runnerHold?: RunnerHoldReport | null;
+  /** w11819: a build of one of this project's workers that fills the disk (machine/slotGrowthHand.ts): the main daemon never ends it itself. */
+  growth?: GrowthOrder;
 }
 
 export interface AdmissionServerDeps {
@@ -339,7 +344,7 @@ export interface AdmissionServerDeps {
   /** A child's report (after its census is taken). */
   reported?(project: string, r: ChildReport): void;
   /** w8946: optional parent state piggybacked onto POST /report responses. */
-  reportReply?(project: string): Omit<ChildReportReply, 'ok'>;
+  reportReply?(project: string, knowsWorkers?: boolean): Omit<ChildReportReply, 'ok'>;
   log(line: string): void;
   now?(): number;
 }
@@ -399,7 +404,7 @@ export function startAdmissionServer(d: AdmissionServerDeps, port = 0): Promise<
           ...(body.drained === true ? { drained: true } : {}),
           ...(Array.isArray(body.running) ? { running: leavingRuns(body.running) } : {}),
         });
-        const extra = d.reportReply?.(project) ?? {};
+        const extra = d.reportReply?.(project, body.knowsWorkers === true) ?? {};
         return reply(200, { ok: true, ...extra });
       }
       const sessionId = typeof body.sessionId === 'string' && body.sessionId.length <= 200 ? body.sessionId : undefined;
@@ -450,10 +455,12 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
   if (r.status !== 200) throw new Error(`the parent answered ${r.status}${typeof j.why === 'string' ? `: ${j.why}` : ''}`);
   const ciRunners = ciRunnersReportOf(j.ciRunners);
   const runnerHold = runnerHoldReportOf(j.runnerHold);
+  const growth = growthOrderOf(j.growth);
   return {
     ok: j.ok === true,
     ...(ciRunners ? { ciRunners } : {}),
     ...(runnerHold !== undefined ? { runnerHold } : {}),
+    ...(growth ? { growth } : {}),
     ...(typeof j.why === 'string' ? { why: j.why } : {}),
     ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
     ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),

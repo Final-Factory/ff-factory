@@ -329,28 +329,19 @@ export function playersBroker(d: PlayersBrokerDeps): {
    * older than UNKNOWN_START_LEASE_MS: a reused pid of a protected process (no CreationDate in WMI) kept one alive for days.
    * Another computer's lease is never judged or removed here.
    */
-  const liveLeases = async (dir: string) => {
+  const liveLeases = async (dir: string) => (await judgeLeases(dir)).live;
+  /** liveLeases, and how many dead ones it removed. */
+  const judgeLeases = async (dir: string, tries = 3): Promise<{ live: Lease[]; removed: number }> => {
     const ld = path.join(dir, "leases");
-    let names: string[] = [];
-    try {
-      names = fs.readdirSync(ld).filter((n) => n.endsWith(".json"));
-    } catch {
-      return [];
-    }
-    const out: {
-      file: string;
-      pid: number;
-      session?: string;
-      host?: string;
-    }[] = [];
+    const files = await startCheck("soon", "leaseFiles", ld);
+    const out: Lease[] = [];
     /** Per local lease: its holder's recorded start (pid_created, exact), or the latest moment it was written (after). */
     const written = new Map<string, { at: number; exact: boolean; eperm: boolean }>();
     /** Local leases found dead, with why: removed below. */
     const dead: { file: string; why: string }[] = [];
-    for (const n of names) {
+    for (const { name: n, text, mtimeMs } of files) {
       try {
-        const f = path.join(ld, n);
-        const l = JSON.parse(fs.readFileSync(f, "utf8")) as {
+        const l = JSON.parse(text) as {
           pid?: number;
           session?: string;
           host?: string;
@@ -375,7 +366,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
           written.set(n, {
             ...(created !== undefined
               ? { at: created, exact: true }
-              : { at: Math.max(num(l.time) ?? 0, num(l.held) ?? 0, fs.statSync(f).mtimeMs), exact: false }),
+              : { at: Math.max(num(l.time) ?? 0, num(l.held) ?? 0, mtimeMs), exact: false }),
             eperm: a === "eperm",
           });
         out.push({
@@ -385,7 +376,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
           ...(l.host ? { host: l.host } : {}),
         });
       } catch {
-        // half-written or gone
+        // half-written
       }
     }
     let live = out;
@@ -422,10 +413,18 @@ export function playersBroker(d: PlayersBrokerDeps): {
         return false;
       });
     }
+    let removed = 0;
+    /** One was written again since it was read: its new holder is judged too. */
+    let again = false;
     for (const x of dead) {
       const f = path.join(ld, x.file);
       try {
-        fs.rmSync(f, { force: true });
+        // Checked and removed in one step off the event loop: one written again since it was judged is its new holder's.
+        if (!(await startCheck("soon", "dropLease", f, files.find((y) => y.name === x.file)!.text))) {
+          again = true;
+          continue;
+        }
+        removed++;
         d.log(`players broker: ${path.basename(dir)}'s lease ${x.file} is dead: ${x.why}; removed it (w9939)`);
       } catch (e) {
         if (!unremovedLogged.has(f)) {
@@ -434,7 +433,11 @@ export function playersBroker(d: PlayersBrokerDeps): {
         }
       }
     }
-    return live;
+    if (again && tries > 1) {
+      const next = await judgeLeases(dir, tries - 1);
+      return { live: next.live, removed: removed + next.removed };
+    }
+    return { live, removed };
   };
   const ownTemp = (c: Caller) =>
     path.join(d.tempDir ?? path.join(d.root, "tmp"), `ffa-${c.session.replace(/[^\w-]/g, "").slice(0, 40)}`);
@@ -805,13 +808,8 @@ export function playersBroker(d: PlayersBrokerDeps): {
     for (const s of await startCheck("sweep", "playerSlots", d.root)) {
       const slotDir = path.join(players, s);
       if (!(await startCheck("sweep", "holdsLeases", slotDir))) continue;
-      const count = () => leaseCount(path.join(slotDir, "leases"));
       // in the broker's one queue, so an install or launch in that slot never reads it half-swept
-      removed += await serial(async () => {
-        const before = count();
-        await liveLeases(slotDir);
-        return Math.max(0, before - count());
-      });
+      removed += await serial(async () => (await judgeLeases(slotDir)).removed);
     }
     return removed;
   };
@@ -825,6 +823,44 @@ const leaseCount = (dir: string): number => {
     return 0;
   }
 };
+
+interface Lease {
+  file: string;
+  pid: number;
+  session?: string;
+  host?: string;
+}
+
+/** Each lease file of a slot's leases folder with its text and time; one that goes meanwhile is left out. */
+export function leaseFiles(dir: string): { name: string; text: string; mtimeMs: number }[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  return names.flatMap((name) => {
+    try {
+      const f = path.join(dir, name);
+      return [{ name, text: fs.readFileSync(f, "utf8"), mtimeMs: fs.statSync(f).mtimeMs }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Removes a lease that still holds `text` (or is gone already): true. One written again since stays: false. */
+export function dropLease(file: string, text: string): boolean {
+  let now: string | undefined;
+  try {
+    now = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (now !== undefined && now !== text) return false;
+  fs.rmSync(file, { force: true });
+  return true;
+}
 
 /** The player slots in `<root>/players`; none when that is a link or cannot be read. */
 export function playerSlots(root: string): string[] {

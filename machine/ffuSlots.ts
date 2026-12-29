@@ -3901,17 +3901,18 @@ export async function dropRetiredSlots(root: string, rm: (p: string) => Promise<
   const base = path.join(slotsBase(root), RETIRED_DIR);
   const gone: string[] = [];
   const failed: string[] = [];
-  if (!fs.lstatSync(base, { throwIfNoEntry: false })?.isDirectory()) return { gone, failed };
-  for (const e of fs.readdirSync(base, { withFileTypes: true })) {
+  const there = (p: string) => fs.promises.access(p).then(() => true, () => false);
+  if (!(await fs.promises.lstat(base).catch(() => undefined))?.isDirectory()) return { gone, failed };
+  for (const e of await fs.promises.readdir(base, { withFileTypes: true })) {
     if (!e.isDirectory() || !RETIRED_NAME.test(e.name)) continue;
     try {
       const dir = path.join(base, e.name);
       const was = path.join(slotsBase(root), e.name.replace(/-\d+$/, ''));
       const lent = await borrowers?.of(dir, was);
-      if (lent && (lent.by.length || fs.existsSync(path.join(dir, LENDS_MARK))) && !fs.existsSync(was)) {
+      if (lent && (lent.by.length || (await there(path.join(dir, LENDS_MARK)))) && !(await there(was))) {
         const target = path.join(dir, 'target');
         if (!(await borrowers!.of(target, path.join(was, 'target')))) await rm(target);
-        fs.writeFileSync(path.join(dir, LENDS_MARK), 'A clone elsewhere borrows git objects from this checkout (w11049).\n');
+        await fs.promises.writeFile(path.join(dir, LENDS_MARK), 'A clone elsewhere borrows git objects from this checkout (w11049).\n');
         await fs.promises.rename(dir, was);
       }
       if (lent) throw new Error(lent.why);
@@ -4621,8 +4622,8 @@ export function installFfuSlotShim(bin: string, factsFile: string, max: number, 
  * hold the daemon's event loop, with each target's size as the last clean-up pass measured it (`sizes`, never a du here).
  * Undefined when no slot was made here yet, or the run failed (said in `log`).
  */
-export function readFfuSlotsReport(o: { root: string; factsFile: string; max: number; sizes?: ReadonlyMap<string, { bytes: number; at: string }>; log?: (s: string) => void; script?: string }): Promise<FfuSlotsReport | undefined> {
-  if (!fs.existsSync(stateFile(o.root))) return Promise.resolve(undefined);
+export async function readFfuSlotsReport(o: { root: string; factsFile: string; max: number; sizes?: ReadonlyMap<string, { bytes: number; at: string }>; log?: (s: string) => void; script?: string }): Promise<FfuSlotsReport | undefined> {
+  if (!(await fs.promises.access(stateFile(o.root)).then(() => true, () => false))) return undefined;
   const env = { ...projectEnv(), FF_WORKER_ROOT: o.root, FF_CLEANUP_FACTS: o.factsFile, FF_FFU_SLOTS_MAX: String(o.max), FF_SESSION_ID: '' };
   const args = [...process.execArgv.filter((a) => /strip-types|transform-types/.test(a)), o.script ?? import.meta.filename, 'list', '--json'];
   return new Promise((resolve) => {

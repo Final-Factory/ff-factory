@@ -5591,7 +5591,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const withdrawn = payer && this.googleWithdrawn(i.account, payer, this.dispatcherGooglePool());
       if (withdrawn) return `${withdrawn}, so it restarts on one they may use before this message (w11685)`;
       const held = payer ? this.googleHeld(i.account, payer, this.dispatcherGooglePool()) : undefined;
-      return held ? `${held} before this message (w10804)` : this.replacedMove(i);
+      if (held) return `${held} before this message (w10804)`;
+      const back = this.dispatcherClaudeBack(i) ?? this.dispatcherGoogleBack(i.account);
+      return back ? `${back}, so it restarts there before this message (w11823)` : this.replacedMove(i);
     }
     // w5921: the dispatcher follows its own config (a pinned token, one person's pool, or the payer's), and moves within its
     // pool off a token that is out; index.ts reads the vault for it.
@@ -5675,7 +5677,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       // person's (the dispatcher's: the system payer's) by their setting.
       const google = () => {
         const run = this.coordinatorAgyRun(dispatcher ? undefined : this.orchestrators.ownerOf(i)?.userId);
-        return run.signIn ? undefined : this.googleWithdrawn(i.account!, run.payer, run.poolPref);
+        return run.signIn ? undefined : (this.googleWithdrawn(i.account!, run.payer, run.poolPref) ?? (dispatcher ? this.dispatcherGoogleBack(i.account!) : undefined));
       };
       const why = onAgy ? google() : dispatcher ? (move && !move.out ? move.why : undefined) : this.personPoolMove(h);
       if (!why) continue;
@@ -6195,6 +6197,13 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const ctx = vaultContext();
     if (!ctx) return { out: 'no vault' };
     const pin = o.coordinator ? this.coordinatorSignIn(o.dispatcher ? undefined : o.person) : undefined;
+    // w11823: own accounts first, for the dispatcher: orchestrator.agySignIn still says which Google account it runs on, so
+    // that one is the payer's own or there is none of their own to use.
+    if (o.dispatcher && o.ownPool && pin) {
+      const payer = this.identity.systemPayer().userId;
+      const owner = pin.trim().startsWith('pool:') ? pin.trim().slice(5) : ctx.vault.agyForPin?.(pin)?.entry.owner;
+      if (!isSamePerson(owner ?? '', payer)) return { out: `config orchestrator.agySignIn (${pin}) is no account of ${payer}'s own` };
+    }
     if (pin && !pin.trim().startsWith('pool:')) {
       // config orchestrator.agySignIn: a specific pinned sign-in for every coordinator (w8996)
       const got = ctx.vault.agyForPin?.(pin);
@@ -6213,8 +6222,9 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       whose = `config orchestrator.agySignIn (${pin})`;
     } else if (o.dispatcher) {
       person = this.identity.systemPayer().userId;
-      poolPref = this.dispatcherGooglePool();
-      whose = "the system payer's pool";
+      poolPref = o.ownPool ? person : this.dispatcherGooglePool();
+      ownPoolOnly = !!o.ownPool;
+      whose = ownPoolOnly ? `${person}'s own accounts` : "the system payer's pool";
     } else {
       person = o.person;
       poolPref = o.person ? (o.ownPool ? o.person : (ctx.poolOf?.(o.person) ?? o.person)) : undefined;
@@ -6280,12 +6290,14 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // w11696 (lothsahn: "it's about fully using all my own subs first before falling back. The pool setting should have
     // priority over the model selection"): under own-first the whole list is tried on the person's own accounts, every
     // provider's, before any of it is tried on a shared one. A check that throws is no proof of room there.
-    if (person && !dispatcher && this.ownFirst(person)) {
+    // w11823: the dispatcher too, on the system payer's accounts, unless its config names an account or a pool of its own.
+    const first = dispatcher ? this.dispatcherOwnFirst() : person && this.ownFirst(person) ? person : undefined;
+    if (first) {
       const own = resolveModelTiers(
         tiers,
         (_m, engine) => {
           try {
-            return engine === 'agy' ? this.gemini({ person, ownPool: true, coordinator: kind === 'chat', sessionId }) : this.claudePool(person, true, { worker, machine });
+            return engine === 'agy' ? this.gemini({ person: first, ownPool: true, dispatcher, coordinator: dispatcher || kind === 'chat', sessionId }) : this.claudePool(first, true, { worker, machine });
           } catch (e) {
             return { out: `availability check failed: ${(e as Error).message}` };
           }
@@ -6329,6 +6341,63 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (!isSpecialPool(pool) && !isSamePerson(pool, payer)) return { pool, named: false };
     // A payer who owns no Claude token (a cell on lent ones): the portal pool is what is shared with them, as their start took.
     return { pool: payer, named: false, ...(vaultContext()?.vault.hasClaudeFor?.(payer) === false ? { shared: true, words: `the accounts shared with ${payer}` } : {}) };
+  }
+
+  /**
+   * w11823: the system payer, when the dispatcher follows their "Use my own accounts first": no account or pool of its own in
+   * claudeAccounts.dispatcher. Its list is then tried on all of their own accounts before a shared or lent one.
+   */
+  private dispatcherOwnFirst(): string | undefined {
+    const payer = this.identity.systemPayer().userId;
+    return !dispatcherOwnAccount(this.cfg) && this.ownFirst(payer) ? payer : undefined;
+  }
+
+  /**
+   * w11823: why a dispatcher on somebody else's Google account goes back to one of the system payer's own: own accounts first,
+   * and one of theirs has room. Its start picks by the same rule (Vault.pickAgy), so it lands there. Under
+   * orchestrator.agySignIn that sign-in stays. A move back to their Claude account is its model list's (dispatcherClaudeBack, applyAccountConfig).
+   */
+  private dispatcherGoogleBack(account: string): string | undefined {
+    const payer = this.cfg.orchestrator.agySignIn ? undefined : this.dispatcherOwnFirst();
+    const ctx = vaultContext();
+    const on = payer && onGoogle(account) ? ctx?.vault.accountEntry?.(account) : undefined;
+    if (!on || isSamePerson(on.owner ?? '', payer!)) return undefined;
+    const own = this.cachedPickAgy(ctx!, payer, payer, true)?.entry;
+    return own ? `its process runs on Google sign-in ${on.name}, and ${payer}'s setting is their own accounts first, where ${own.name} has room` : undefined;
+  }
+
+  /**
+   * w11823: why a dispatcher on somebody else's Google account goes back to the system payer's own Claude account before this
+   * message, as applyAccountConfig moves an idle one: a busy dispatcher may never be idle at its 30 s pass.
+   */
+  private dispatcherClaudeBack(i: SessionInfo): string | undefined {
+    const payer = this.dispatcherOwnFirst();
+    const on = payer && i.account ? vaultContext()?.vault.accountEntry?.(i.account) : undefined;
+    if (!on || isSamePerson(on.owner ?? '', payer!)) return undefined;
+    const r = this.coordinatorModels(i);
+    return r && !r.none && r.engine !== 'agy' ? `its model list picks ${r.model} now, on ${payer}'s own accounts first` : undefined;
+  }
+
+  /**
+   * w11823: which accounts the dispatcher runs on when claudeAccounts.dispatcher names none, for system_status: what
+   * dispatcherAccount, dispatcherGooglePool and resolveModels do.
+   */
+  dispatcherAccountWords(): string {
+    const payer = this.identity.systemPayer().userId;
+    const c = this.dispatcherAccount();
+    const first = this.dispatcherOwnFirst();
+    const claude = c.pinned ? `the account ${c.pinned.by ?? 'claudeAccounts.dispatcher'} pins, ${c.pinned.name}` : c.shared ? `the Claude accounts shared with ${payer}, who has none of their own` : `${c.pool}'s own Claude accounts, never a shared or lent one`;
+    const signIn = this.cfg.orchestrator.agySignIn;
+    const pool = this.dispatcherGooglePool();
+    const google = signIn
+      ? `the Google account config orchestrator.agySignIn names (${signIn})`
+      : pool.toLowerCase().startsWith('vault:')
+        ? 'no Google account but one that setting pins'
+        : isSpecialPool(pool) || isSamePerson(pool, payer)
+          ? `a Google account of ${payer}'s own, or one shared with or lent to them`
+          : `${pool}'s Google accounts`;
+    const order = first ? `. Own accounts first: its whole model list is tried on ${payer}'s own accounts before any shared or lent one, and it goes back between turns once one of their own has room` : '; its model list picks between them';
+    return `the system payer's accounts by their pool setting (${payer}; claudeAccounts.dispatcher pins none): for a Claude model, ${claude}; for a Gemini model, ${google}${order}`;
   }
 
   /** w11700: the Google pool of the dispatcher with no orchestrator.agySignIn: the system payer's, by their pool setting unless claudeAccounts.dispatcher overrides it. */

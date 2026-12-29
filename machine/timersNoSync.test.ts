@@ -17,20 +17,8 @@ import path from 'node:path';
 import test from 'node:test';
 import type { Config } from '../server/config.ts';
 
-/** "function file" among the call's three nearest frames → why it may stay. All of these run on every OS, none is Windows-only. */
-const KNOWN: Record<string, string> = {
-  'writeClosedFile machine/benchTurn.ts': 'the closed file must be on disk before the turn starts; written only when the turn changes',
-  'Daemon.hasFfuSlots machine/daemon.ts': 'one existsSync of the ffu slots folder, before each clean-up is due (follow-up)',
-  'playerSlotRoots server/ownLeftovers.ts': 'the player slots, read as the leftover reaper decides what to end (follow-up)',
-  'installOf machine/selfUpdate.ts': 'the install record, once per update offer (follow-up)',
-  'keepRootJson machine/selfUpdate.ts': 'root.json, once per update offer (follow-up)',
-  'LightFolders.read machine/lightFolders.ts': 'the light folders, read right before one is handed out or judged free (follow-up)',
-  'hostFolders machine/agentHost.ts': "HostFolderList's fallback when its list, kept off the loop, is over a minute old",
-  'workersNoted machine/sandboxWorkers.ts': "a sandbox's worker notes, read right before it is judged free (follow-up)",
-  'runningNights machine/switchHolds.ts': 'the running nightlies, read right before a branch switch is allowed (follow-up)',
-  'readFfuSlotsReport machine/ffuSlots.ts': "the ffu slots' report, one small file (follow-up)",
-  'dropRetiredSlots machine/ffuSlots.ts': 'the retired ffu slots, once per report (follow-up)',
-};
+/** "function file" among the call's three nearest frames → why it may stay. None since w11820. */
+const KNOWN: Record<string, string> = {};
 
 const LATER = 'a timeout that runs once, not a repeating timer';
 const OTHER_OS = 'not started on Windows, or only beside a CI runner on another OS';
@@ -43,9 +31,9 @@ const NOT_STARTED: Record<string, string> = {
   'abandonedGit.tick': SERVICE, 'ciRunnerScale.tick': SERVICE, 'compileBreaker.tick': SERVICE, 'noCiRunners.tick': SERVICE,
   'runnerCache.tick': SERVICE, 'runnerEnv.tick': SERVICE, 'runnerListenerHeal.tick': SERVICE, 'runnerPriority.tick': SERVICE,
   'steamClient.tick': SERVICE, 'procsBroker.tick': SERVICE, 'diskUsage.tick': SERVICE, recordUsageSample: SERVICE,
-  parentReport: PROJECT, recheckProjectTools: PROJECT, fillProjectPlugins: PROJECT, readBackWatch: PROJECT,
-  'hostWatch.tick': 'needs agent hosts, off in a test machine', 'maxTail.poll': "reads a person's Max chat, off in tests",
-  playersLeaseSweep: 'needs the players broker service (every OS)', trayState: 'needs the tray icon; it only sends a line to it',
+  parentReport: PROJECT, recheckProjectTools: PROJECT, fillProjectPlugins: PROJECT, readBackWatch: `${PROJECT}; the w11820 test below runs its fence read`,
+  'hostWatch.tick': 'needs agent hosts, off in a test machine; the w11820 test below runs its look', 'maxTail.poll': "reads a person's Max chat, off in tests",
+  playersLeaseSweep: 'needs the players broker service; the w11820 test below runs it', trayState: 'needs the tray icon; it only sends a line to it',
   strayServerWatch: 'ends other processes; it reads the process list only', strayLowServers: 'ends other processes; it reads the process list only',
   loginRelabel: 'relabels real logins; machine/loginsOffLoop tests hold it off the loop (w11807)',
   'winCiFirst.held': 'reads what ticketLook keeps', 'winCiFirst.tick': 'its one disk read, the live hosts, is the test below',
@@ -239,4 +227,86 @@ test('w11816: the Windows-only looks a test machine does not start make no sync 
 
   // the portal's SSH key audit
   assert.deepEqual(await watched('portalSshAudit', () => readPortalSshAudit({ cfg: { blob: 'AAAA', addrs: [] } as never, root, home: root, platform: 'win32', run: async () => ({ code: 0, stdout: '', stderr: '' }) as never })), []);
+});
+
+test('w11820: the every-OS looks a test machine does not start make no sync file call', async (t) => {
+  const { tmpDir } = await import('../server/testTmp.ts');
+  const { hostFiles } = await import('./agentHost.ts');
+  const { ChildFenceFile } = await import('./childFence.ts');
+  const { playersBroker } = await import('./playersBroker.ts');
+  const { SharedRootPeers, SHARED_ROOT } = await import('./sharedRoot.ts');
+  const { DaemonVoice } = await import('./voice.ts');
+  const { startCheck } = await import('../server/startChecks.ts');
+  const root = tmpDir('any-looks-', t);
+
+  // playersLeaseSweep: the dead lease goes, one half written stays
+  const leases = path.join(root, 'players', 'slot2-0', 'leases');
+  fs.mkdirSync(leases, { recursive: true });
+  fs.writeFileSync(path.join(leases, 'h-40792-1.json'), JSON.stringify({ pid: 40792, host: 'h', session: 's', time: 1 }));
+  fs.writeFileSync(path.join(leases, 'half.json'), '{ not');
+  const broker = playersBroker({
+    root, host: 'h', sandboxPath: () => undefined, copy: async () => undefined, removeTree: async () => {}, launch: async () => ({ refused: 'not here' }), alive: () => false,
+    startedAt: async () => new Map(), log: () => {}, now: () => Date.now(),
+  });
+  let swept: unknown;
+  assert.deepEqual(await watched('playersLeaseSweep', async () => (swept = await broker.sweepLeases())), []);
+  assert.deepEqual([swept, fs.readdirSync(leases)], [1, ['half.json']]);
+
+  // readBackWatch: no fence, then the parent's, both as fresh() read them
+  const app = path.join(root, 'app');
+  fs.mkdirSync(app);
+  let now = 0;
+  const fence = new ChildFenceFile(() => app, () => now);
+  const seen: unknown[] = [];
+  const look = async () => { await fence.fresh(); seen.push(fence.get()); };
+  assert.deepEqual(await watched('readBackWatch', look), []);
+  assert.deepEqual(seen, [undefined]);
+  // One that did not wait for fresh() still reads the file itself once that look is old.
+  now += 1001;
+  assert.equal((await watched('readBackWatch', async () => void fence.get())).length, 1);
+
+  // rootPeers.view(): late facts answer as they were while they are read again
+  const file = path.join(root, 'peer.json');
+  let clock = Date.now();
+  const peers = new SharedRootPeers(() => [{ file }], () => clock);
+  await peers.refresh();
+  clock += SHARED_ROOT.LOOK_KEPT_MS + 1;
+  assert.deepEqual(await watched('rootPeers', async () => { peers.view(); await peers.refresh(); await peers.readAgain(); peers.view(); }), []);
+
+  // voice onStats: the setup is looked at on the check thread
+  const engine = { loaded: false, loading: false, busy: false, load: async () => ({}), unload: () => {}, transcribe: async () => ({}) };
+  const voice = new DaemonVoice({ enabled: true, dir: path.join(root, 'voice') } as never, root, { log: () => {}, stats: () => undefined, changed: () => {}, engine: engine as never } as never);
+  assert.equal((voice as unknown as { untrusted?: string }).untrusted, undefined, 'its folder is one the check looks at');
+  assert.deepEqual(await watched('voice', () => voice.onStats()), []);
+
+  // hostWatch, the clean-up and the shared root: every host folder in one look
+  const host = path.join(root, 'hosts', 's1');
+  fs.mkdirSync(host, { recursive: true });
+  fs.writeFileSync(hostFiles(host).host, JSON.stringify({ pid: process.pid, startedAt: '2026-12-28T10:00:00.000Z' }));
+  let hosts: Map<string, { rec?: { pid: number } }> | undefined;
+  assert.deepEqual(await watched('hostWatch.tick', async () => (hosts = (await startCheck('soon', 'hostsLooked', path.join(root, 'hosts'))) as typeof hosts)), []);
+  assert.deepEqual([...hosts!.keys()], ['s1']);
+  assert.equal(hosts!.get('s1')?.rec?.pid, process.pid);
+});
+
+test('w11820: only a fence file that is not there is no fence; one half written is read again by the next call', async (t) => {
+  const { tmpDir } = await import('../server/testTmp.ts');
+  const { ChildFenceFile, childFenceFile } = await import('./childFence.ts');
+  const app = tmpDir('fence-', t);
+  const fence = new ChildFenceFile(() => app, () => 0);
+  fs.writeFileSync(childFenceFile(app), '{ "secr');
+  await fence.fresh();
+  fs.writeFileSync(childFenceFile(app), JSON.stringify({ secrets: [path.join(app, 'secrets')], codeAppDir: app }));
+  assert.deepEqual(fence.get()?.secrets, [path.join(app, 'secrets')]);
+});
+
+test('w11820: a lease written again after it was judged dead stays with its new holder', async (t) => {
+  const { tmpDir } = await import('../server/testTmp.ts');
+  const { dropLease } = await import('./playersBroker.ts');
+  const f = path.join(tmpDir('lease-', t), 'l.json');
+  fs.writeFileSync(f, 'new');
+  assert.equal(dropLease(f, 'old'), false);
+  assert.ok(fs.existsSync(f));
+  assert.equal(dropLease(f, 'new'), true);
+  assert.equal(dropLease(f, 'new'), true, 'gone already');
 });

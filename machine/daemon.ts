@@ -26,7 +26,7 @@ import { probeFence, probeFenceAsync } from './fenceProbe.ts';
 import { integrityArgv, lowSlotStatus, measureAgentIntegrity, slotStatusArgv } from './agentIntegrity.ts';
 import { bareEnv, maxProbeArgv, probeMaxEvents } from './maxEventsFence.ts';
 import { FenceGate, fenceKindFor, fenceWanted } from './fenceGate.ts';
-import { ShellGroupTracker, installShellGroups, readShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
+import { ShellGroupTracker, installShellGroups, shellGroupEnv, shellGroupsDir, shellGroupsSlotDir, type KnownSessionHost, type ShellGroup } from './shellGroups.ts';
 import { liveSessionIds, lockTranscripts, probeTranscriptLockAsync, unlockTranscripts } from '../server/transcriptLabels.ts';
 import type { LoginLook, ReadLabelInput } from './readLabelLook.ts';
 import { labelFresh, checkedLowAgy, deleteGenericCreds, keepRunnerMedium, runnerStageCheck, ghConfigDirFor, isLabelledMedium, labelLow, labelMadeLater, labelNoReadUp, unlabelNoReadUp, noReadUpTargets, onSystemDrive, openNoReadUp, relabelInside, NO_READ_UP, type Exec, LowCopies, lowCopiesWanted, currentAccount, ownerGameDataLock, lowDiskImages, toolsDiskPlan, type ToolsDiskLockMode, pickEnv, PROBE_ENV_KEYS, removeEntry, toolsShimsDir, windowsShims, windowsShimsDir, dropOldToolsShims, lowToolsDir, quarantineStrayShims, lowEnv, lowRunners, lowTargets, openKeptTools, lowUnityDir, lowUnityJunctions, strayLowServers } from './lowIntegrity.ts';
@@ -86,15 +86,15 @@ import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheR
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostPlaceAsync, hostsDir, hostsWithPathDir, hostsWithPathDirAsync, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
-import { capsModeOf, jobHelper, keepCapsLines } from './workerCaps.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostPlaceAsync, placeIn, hostsDir, hostsWithPathDir, hostsWithPathDirAsync, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
+import { capsModeOf, jobHelper } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
 import { SelfUpdater, readJson as readJsonFile, readJsonLater, type PublishedOrigin } from './selfUpdate.ts';
 import { installSshOf } from './installSsh.ts';
 import { PortalPin, hostOf, onPortalRedirect, pinnedHosts } from './portalPin.ts';
 import { LEFT_HOSTS, LeftHosts } from './leftHosts.ts';
-import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, lingeringRefusal, realHostProcs, removeHostDir, trimOutbox, unsentBytes, type HostProcs, type LingeringHost } from './hostWatch.ts';
+import { HOST_WATCH, HostWatch, endHostTree, folderLastWrite, hostIdentity, hostLooked, hostsLooked, type HostLooked, lingeringRefusal, realHostProcs, removeHostDir, trimOutbox, unsentBytes, type HostProcs, type LingeringHost } from './hostWatch.ts';
 /** The exit code of a daemon that ends for a newer one of its machine: its supervisor stops instead of starting it again. */
 export const DAEMON_YIELD_EXIT = 75;
 import { MachineGuard, realGuardEffects, runnerRestartScript, type MachineGuardEffects, type MachineGuardSettings } from './hostGuard.ts';
@@ -197,7 +197,8 @@ import { clearFfuSlots } from './ffuSlotClear.ts';
 import { SteadySlotTrim, steadySlotTrimMode } from './steadySlotTrim.ts';
 import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
-import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
+import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode, type Handed, type SlotGrowthStopDeps } from './slotGrowthStop.ts';
+import { GrowthOrders, GrowthOrderTaker, slotGrowthHandLine, slotGrowthHandMode } from './slotGrowthHand.ts';
 import { holdOf as holdOfItem, rebuildableCachesMode } from '../server/rebuildableCaches.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
@@ -211,7 +212,7 @@ import { unknownWorkerWhy } from '../server/knownWorker.ts';
 import { daemonPlayerCacheAsk, playerCacheBusyNow } from '../server/playerCacheRule.ts';
 import { smallLeavingBusyNow } from '../server/smallLeavings.ts';
 import { movedRequestsOf, type SessionOwner } from '../server/resumable.ts';
-import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readLeases, readRunnerTemps, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
+import { DAEMON_SCOPE_ENV, LeftoverReaper, answerProcsAsk, installLeftoversShim, readEnvs, readRunnerTemps, realInspect, sameRoot as sameWorkerRoot, type LeftoverDeps, type ProcEnv } from './leftovers.ts';
 import { DaemonMeter, realDaemonMeterDeps } from './daemonMeter.ts';
 import { McpEditorList } from './mcpEditorList.ts';
 import { takeListings } from './procListings.ts';
@@ -223,7 +224,7 @@ import { EVAL_BODY_LIMIT, credentialOf, evalRunsRpcHandlers, signInRefusalOf } f
 import { installEvalShim } from './evalCli.ts';
 import { SleeperClock } from './ffuSlotPlaces.ts';
 import { FFU_SLOTS_DIR, FFU_SLOT_LEASE_VAR, LEASE_AT_START_BOUND_MS, ffuLeaseOn, heldSlots, lastBranchOf, leaseAtStart, startLease, wantsLeaseAtStart, FFU_SLOTS_DEFAULT_MAX, dropRetiredSlots, liveFfuSlotMax, liveFfuSlotMaxLater, writeFfuSlotCount, FFU_FIRST_CLEANUP_RPC, WAITER_ACTIVE_MS, ffuSlotOwnedPaths, ffuSlotRpcHandler, installFfuSlotShim, readFfuSlotsReport, readSlotState, readSlotStateStrict, slotTakeUnderWay, runFfuSlotSweep, slotCheckout, slotDir, slotLeaseCargoHome, slotStores, slotsBase } from './ffuSlots.ts';
-import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, type RescueTarget } from './moveRescue.ts';
+import { clonesIn, githubRepoOf, removeScratch, scratchProblem, RESCUE_BUDGET_MS, RESCUE_KEPT, RESCUE_SCRATCH, rescueCheckout, rescueTimeouts, runMoveRescue, MOVE_RESCUE_HELLO, sandboxTarget, sweepScratch, notePlacement, placedAt, PLACEMENTS_FILE, readPlacements, readPlacementsAsync, type RescueTarget } from './moveRescue.ts';
 import { cloneStranger, SandboxWorkers, UNRECORDED, everyWorkerNoted, workersNoted } from './sandboxWorkers.ts';
 import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep, slotGivenBack } from './ffuSlotAutoSweep.ts';
@@ -296,7 +297,7 @@ import { RunnerPriority, parseProcRows, parseTaskRows, processPriorityScript, ru
 import { followListenerLog, WinSuspender } from './runnerDrain.ts';
 import { cpuSampler, DRAIN_LOOK_MS, LOAD_GATES, LoadGate, readLoadGateFile, winSuspendScript, writeLoadGateFileLater } from './loadRunners.ts';
 import { memGateNumbers, memGateOf, readMemTraffic, unityPlentyGB, type MemGateNumbers, type MemSnapshot } from './memGate.ts';
-import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, writeClosedFile, type Holder } from './benchTurn.ts';
+import { askPlayerToQuit, BenchTurn, benchBuildExempt, benchOutranks, closedDetail, holderSandboxes, type Holder } from './benchTurn.ts';
 import { GRACE_MIN, PersonPlay, personEnds, personHolderText, personHoldText, personTicket, priorityOf, setPriorityOf, treeOf, type PersonPlaySettings } from './personPlay.ts';
 import { benchTicketFor, pythonExe, queueTickets, refreshTrustedBenchAsync, type QueueTicket } from './benchQueue.ts';
 import { BenchOverlap, OVERLAP_WRITE_MS, readOverlap, writeOverlap, writeQuietWatch } from './benchOverlap.ts';
@@ -694,6 +695,12 @@ export interface DaemonConfig {
    * "on" (the default when unset): ended; "warn": only logged; "off": not looked at. Read once at the daemon's start.
    */
   slotGrowthStopMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11819: such a build of another project's worker, which only that project's daemon may end (machine/slotGrowthHand.ts). "warn"
+   * (the default when unset): both daemons only log it; "on": the main daemon hands it over and its own daemon ends it; "off": not
+   * looked at. Never more than slotGrowthStopMode. Read once at the main daemon's start.
+   */
+  slotGrowthHandMode?: 'off' | 'warn' | 'on';
   /**
    * w8741: the rule ffu-runner-target (w6291, server/installLeftovers.ts runnerTargetMode): an idle FFU CI runner's cargo
    * target outside a low pass, its stale units at 48 h, the window narrowing over the 24 GB cap, then the whole target.
@@ -1528,13 +1535,14 @@ export class Daemon {
    * w9136: live/stopping agent hosts this daemon owns, for verifying that a shell-group record's leader descends
    * from its session's known host (machine/shellGroups.ts).
    */
-  private knownShellHosts(): KnownSessionHost[] {
+  private async knownShellHosts(): Promise<KnownSessionHost[]> {
     const out: KnownSessionHost[] = [];
-    for (const [session, h] of this.hostSessions) {
-      if ((!h.live && !h.followed) || !h.hostPid) continue;
-      const sandbox = this.entries.get(session)?.spec?.sandbox ?? hostPlace(h.dir)?.sandbox;
-      const startedAt = hostStartedAt(h.dir);
-      out.push({ session, pid: h.hostPid, ...(startedAt !== undefined ? { startedAt } : {}), ...(sandbox ? { sandbox } : {}) });
+    for (const [session, h] of [...this.hostSessions]) {
+      if (!h.live && !h.followed) continue;
+      const { pid, startedAt } = await h.hostSeen();
+      if (!pid || (!h.live && !h.followed)) continue;
+      const sandbox = this.entries.get(session)?.spec?.sandbox ?? (await hostPlaceAsync(h.dir))?.sandbox;
+      out.push({ session, pid, ...(startedAt !== undefined ? { startedAt } : {}), ...(sandbox ? { sandbox } : {}) });
     }
     return out;
   }
@@ -1542,15 +1550,11 @@ export class Daemon {
    * w9136: read shell-group records for this daemon. Under `slot_fence` on, the shared top folder is no longer read;
    * in a sandbox subfolder `shell-groups/<sandbox>`, only sessions known to run (or already verified) there are read.
    */
-  private readDaemonShellGroups(o: { session?: string; prune?: boolean } = {}): ShellGroup[] {
-    const hosts = this.knownShellHosts();
-    const liveInSandbox = new Set(hosts.filter((h) => h.sandbox).map((h) => `${h.sandbox}\0${h.session}`));
+  private async readDaemonShellGroups(o: { session?: string; prune?: boolean } = {}): Promise<ShellGroup[]> {
+    const hosts = await this.knownShellHosts();
+    const liveInSandbox = hosts.filter((h) => h.sandbox).map((h) => `${h.sandbox}\0${h.session}`);
     const skipTop = slotFenceMode(slotFenceSetting(this.cfg.slotFence)) === 'on';
-    return readShellGroups(shellGroupsDir(this.slotMailbox), {
-      ...o,
-      skipTop,
-      allowSession: (sandbox, session) => liveInSandbox.has(`${sandbox}\0${session}`) || this.shellGroupTracker.hasVerified(sandbox, session),
-    });
+    return startCheck('soon', 'shellGroupsLook', shellGroupsDir(this.slotMailbox), { ...o, skipTop }, [...liveInSandbox, ...this.shellGroupTracker.verifiedNow()]);
   }
   /** w1962: the passed shared tickets, and what was written last. */
   private benchPassed?: Record<string, PassedMark>;
@@ -1706,6 +1710,12 @@ export class Daemon {
   private ffuFloorRetry?: FfuFloorRetry;
   private steadySlotTrim?: SteadySlotTrim;
   private slotGrowthStop?: SlotGrowthStop;
+  /** w11819: in the main daemon, what it hands to the projects' daemons. */
+  private readonly growthOrders = new GrowthOrders((line) => log(line));
+  /** w11819: in a project's daemon, what follows them. */
+  private growthTaker?: GrowthOrderTaker;
+  /** The builds last said to be another portal's: said once, not at every look. */
+  private growthLeftSaid = '';
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
   private mediumUvPruner?: UvCachePruner;
@@ -2134,7 +2144,9 @@ export class Daemon {
   private peerFolders = '';
   /** w10397: the light folders, then the other daemons' words, read off the loop for all who ask in the next seconds (ownLight needs that order). */
   private async sharedLook(): Promise<void> {
-    if (this.hosted) await this.hostList.refresh();
+    if (this.cfg.parentAdmission) await this.childFence.fresh();
+    await this.hostList.refresh();
+    if (this.hosted) this.hostsSeen = (await startCheck('notes', 'hostsLooked', this.hostsRoot).catch(() => undefined)) ?? this.hostsSeen;
     await this.light.refresh();
     await this.rootPeers.refresh();
   }
@@ -2147,7 +2159,7 @@ export class Daemon {
     try {
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([this.sharedLook(), new Promise<void>((done) => (timer = setTimeout(done, 10_000)))]).finally(() => clearTimeout(timer));
-      this.sharedRootTick(true);
+      this.under({ hosts: this.hostsSeen }, () => this.sharedRootTick(true));
       this.recordLightHere();
     } catch (e) {
       log(`shared root: ${(e as Error).message}`);
@@ -2585,11 +2597,12 @@ export class Daemon {
         steady: () => !!this.currentPool()?.steadyFfu && this.lastStats?.stats.memPressure !== undefined,
         slotHolders: () => this.ffuSlotHolders(),
         locks: () => ({ sharedLock: this.sharedLock, storeLock: this.storeLock.locked ? 'on' : 'off' }),
-        reportReply: (project) => ({
+        reportReply: (project, knowsWorkers) => ({
           paused: this.pause.current(),
           // w11545: and from when a grow asked for it, until it has not asked for some looks
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
+          ...this.growthOrderFor(project, knowsWorkers === true),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
           // w11634: only a full-profile project is shown the runners' names and folders
           ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
@@ -2785,7 +2798,7 @@ export class Daemon {
       });
     }
     const unityHands = realUnityDeps(platform);
-    const slotRoots = () => playerSlotRoots({ platform: process.platform, home: HOME, workerRoot: cfg.root, env: process.env });
+    const slotRoots = () => startCheck('soon', 'playerSlotRoots', { platform: process.platform, home: HOME, workerRoot: cfg.root, env: { FF_PLAYER_SLOT_ROOT: process.env.FF_PLAYER_SLOT_ROOT, ProgramData: process.env.ProgramData } });
     try {
       this.personSettings = { ...this.personSettings, ...JSON.parse(fs.readFileSync(path.join(appDirOfConfig(cfg), 'person-play.json'), 'utf8')) };
     } catch {
@@ -2896,6 +2909,7 @@ export class Daemon {
           }
         : {}),
       sessionLive: (id) => this.sessionLive(id),
+      judged: (sandboxes, f) => this.judged(() => sandboxes, f),
       sessionKnown: (id) => this.entries.has(id) || this.portalSessions.has(id) || this.hostSessions.has(id),
       stranger: (id) => (this.ownPortalKnows(id) ? undefined : unknownWorkerWhy(id)),
       strangerAt: (sandbox) => (sandbox || this.rootShared() ? this.unknownWork(sandbox) : undefined),
@@ -2912,7 +2926,7 @@ export class Daemon {
       slotRoots,
       tempRoot: () => agentTempRoot(cfg.tempDir),
       mediumTempRoot: () => this.mediumFolders().tempRoot,
-      leases: () => readLeases(slotRoots()),
+      leases: async () => startCheck('soon', 'readLeases', await slotRoots()),
       protectedPaths: () => [cfg.repoPath, appDirOfConfig(cfg), ...(this.currentPool()?.protectedPaths ?? [])],
       places: () => this.pool.list().map((sb) => ({ id: sb.id, path: sb.path })),
       self: () => [process.pid, process.ppid],
@@ -2957,12 +2971,12 @@ export class Daemon {
             answer: answerProcsAsk(platform, undefined, {
               root: this.cfg.root,
               groups: (session) => this.readDaemonShellGroups({ session }),
-              verify: () => ({ tracker: this.shellGroupTracker, hosts: this.knownShellHosts() }),
+              verify: async () => ({ tracker: this.shellGroupTracker, hosts: await this.knownShellHosts() }),
             }),
             log: (line) => log(line),
           })
         : undefined;
-    this.reaper.unknownWork = (sandbox, session) => this.unknownWork(sandbox, session);
+    this.reaper.unknownWork = (sandbox, session) => this.unknownWorkSoon(sandbox, session);
     this.benchTurn = new BenchTurn({
       // w1894: a timed run's turn first (it ends within its 30 minutes; no new one is granted while a person plays), then a
       // person's game
@@ -2992,7 +3006,7 @@ export class Daemon {
       exemptSandbox: (id, holder, buildSession, startPriority, ranked, keepFrantic) => benchBuildExempt(this.allBenchMarks(), this.placedIn(id), holder, buildSession, startPriority, ranked, keepFrantic),
       outranksHolder: (sandbox, holder, session) => benchOutranks(this.allBenchMarks(), [...(sandbox ? this.placedIn(sandbox) : []), session], holder),
       stopBuild: (pid, _sandbox, why) => this.reaper.endBatch(pid, why),
-      unknownWork: (sandbox, session) => this.unknownWork(sandbox, session),
+      unknownWork: (sandbox, session) => this.unknownWorkSoon(sandbox, session),
       lowerBuild: (pid, procs) => {
         const tree = treeOf(pid, procs);
         const n = tree.filter((p) => setPriorityOf(p, os.constants.priority.PRIORITY_LOW)).length;
@@ -3009,7 +3023,8 @@ export class Daemon {
       writeClosed: (marks) => {
         const own = new Set(this.pool.list().map((s) => s.id));
         const theirs = (this.rootPeers.view()?.pool ?? []).map((s) => s.id).filter((id) => !own.has(id));
-        if (cfg.root) writeClosedFile(cfg.root, marks, log, new Set(theirs));
+        const file = 'bench turn: could not write the closed file';
+        return cfg.root ? startCheck('notes', 'writeClosedFile', cfg.root, marks, theirs).then((said) => said && log(said), (e: Error) => log(`${file}: ${e.message}`)) as Promise<void> : undefined;
       },
       log: (line) => log(line),
       now: () => Date.now(),
@@ -3020,7 +3035,11 @@ export class Daemon {
     log(ffuFirstSweepModeLine(cfg));
     log(ffuSlotLowModeLine(cfg));
     log(ffuFloorModeLine(cfg));
-    log(slotGrowthStopLine(cfg.slotGrowthStopMode)); // w10337
+    if (cfg.parentAdmission) log("a build of this project's worker that takes the disk under its critical line: the main daemon measures, and this one ends it when the main daemon's mode says so (w11819)");
+    else {
+      log(slotGrowthStopLine(cfg.slotGrowthStopMode)); // w10337
+      log(slotGrowthHandLine(slotGrowthStopMode(cfg.slotGrowthStopMode), cfg.slotGrowthHandMode));
+    }
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
     log(ffuNestedTargetModeLine(cfg)); // w10356
@@ -3862,7 +3881,7 @@ export class Daemon {
         settings: withStandardDiskLines(cfg.sandboxes),
         awaitConfigure: true,
         idleStopMinutes: cfg.sandboxIdleStopMinutes,
-        activity: (id) => this.sandboxActivity(id),
+        activity: (id) => this.activitySoon(id),
         liveAgents: (id) => this.liveIn(id),
         // w5614: while the store lock holds, a new sandbox is a slot repo whatever slot_repos says (a worktree's git data is in the store).
         storeLocked: () => this.storeLockMemo?.locked === true,
@@ -3875,7 +3894,7 @@ export class Daemon {
         // w1668: urgent releases build in slot1 of a build computer (placement.build's default list): its caches stay warm.
         warm: DEFAULT_BUILD.includes(cfg.id.toLowerCase()) ? [RELEASE_SANDBOX] : [],
         releaseSweep: (sandboxPath) => this.releaseSweep(sandboxPath),
-        keptFor: (id) => this.unknownWork(id) ?? this.workersOf.kept(id),
+        keptFor: (id) => this.judged(() => [id], () => this.unknownWork(id) ?? this.workersOf.kept(id)),
         alone: (id, op) =>
           this.workersOf.alone(id, async () => {
             const runs = this.workersOf.running(id);
@@ -3890,6 +3909,7 @@ export class Daemon {
         // w6411: the commit check is warn-only: the gate is the host guard's and a person's, whatever it says (commitCharge.ts)
         startGate: () => editorStartGate({ base: (commit) => this.guard?.blockReason('editor', { commit, ram: this.currentPool()?.maxUnity === undefined }) ?? this.personStartGate(), check: this.commitCheck, log }),
         onChange: () => this.reportSandboxes(),
+        onLook: () => this.judged(() => this.pool.list().map((s) => s.id), () => this.reportSandboxes()),
         onEvent: (e) => {
           log(`sandboxes: ${e.text}`);
           if (e.unity) this.send({ type: 'unity_event', text: e.text, restarted: !!e.restarted, sandbox: e.sandbox });
@@ -3983,6 +4003,7 @@ export class Daemon {
     this.ffuFloorRetry = this.makeFfuFloorRetry();
     this.steadySlotTrim = this.makeSteadySlotTrim();
     this.slotGrowthStop = this.makeSlotGrowthStop();
+    if (this.cfg.parentAdmission && this.cfg.root) this.growthTaker = new GrowthOrderTaker(this.growthDeps());
     this.computerFiles = new ComputerFiles({
       root: cfg.root,
       folders: () => [...this.pool.list(), ...this.light.list()].map((s) => ({ id: s.id, path: s.path })),
@@ -4281,7 +4302,9 @@ export class Daemon {
       return e?.session && !e.person && !e.run && sameWorkerRoot(e.root, this.cfg.root, platform) ? [{ pid, stranger: this.hostStranger(e.session) }] : [];
     });
     const left = workers.filter((w) => w.stranger);
-    if (left.length) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} left running: ${left[0].stranger} (w11563)`);
+    const what = left.map((w) => `${w.pid}: ${w.stranger}`).join();
+    if (left.length && what !== this.growthLeftSaid) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} is not this daemon's to end: ${left[0].stranger} (w11563)`);
+    if (left.length) this.growthLeftSaid = what;
     return new Set(workers.filter((w) => !w.stranger).map((w) => w.pid));
   }
 
@@ -4289,14 +4312,57 @@ export class Daemon {
   private makeSlotGrowthStop(): SlotGrowthStop | undefined {
     if (!this.cfg.root) return undefined;
     return new SlotGrowthStop({
+      ...this.growthDeps(),
       mode: () => slotGrowthStopMode(this.cfg.slotGrowthStopMode),
+      floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
+      capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
+      targetBytes: (target) => sizeOf(target, 1_000_000, new Set()), // cargo hard-links its outputs: each file once
+      sweepWaits: () => this.cleaner.inPass || !!this.ffuRetry?.busy || !!this.ffuFloorRetry?.turn,
+      sweep: async (slots) => this.ffuRetry?.tryNow(slots),
+      ...(this.children
+        ? {
+            // Before its portal said which workers it has, its own look like another's.
+            handMode: () => (!this.welcomed ? 'off' : slotGrowthHandMode(slotGrowthStopMode(this.cfg.slotGrowthStopMode), this.cfg.slotGrowthHandMode)),
+            otherSlots: () => this.children!.growthProjects().flatMap((p) => (p.root ? [{ project: p.project, dir: path.join(p.root, FFU_SLOTS_DIR) }] : [])),
+            sessions: async (pids: number[], slots: string) => {
+              const platform = process.platform as 'win32' | 'darwin' | 'linux';
+              const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
+              return new Map([...env].flatMap(([pid, e]) => (e.session && !e.person && !e.run && sameWorkerRoot(e.root, path.dirname(slots), platform) ? [[pid, e.session] as const] : [])));
+            },
+            hand: (h: Handed) => this.handGrowth(h),
+          }
+        : {}),
+    });
+  }
+
+  /** w11819: gives a build of another portal's worker to the projects' daemons on its install folder. Each ends only its own workers'. */
+  private handGrowth(h: Handed): { whose: string; projects: string[]; not?: string } {
+    const { project, builds, ...order } = h;
+    const on = this.children?.growthProjects().filter((p) => (project ? p.project === project : !p.root)) ?? [];
+    const running = on.filter((p) => p.runs);
+    for (const p of running) this.growthOrders.give(p.project, { ...order, builds: builds.map(({ pid, born }) => ({ pid, born })) });
+    // The take's label says the project, when it is this session's (w11567). Else only that it is one of those.
+    const slots = !project && this.cfg.root ? readSlotState(this.cfg.root).slots : [];
+    const named = builds.map((b) => {
+      const label = slots.find((s) => s.id === h.slot)?.label;
+      const of = project ?? (label?.session === b.session && label.scope !== 'hub' ? label.scope : undefined);
+      return `worker ${b.session} (${of ? `project ${of}` : `project not known${on.length ? `, asked: ${on.map((p) => p.project).join(', ')}` : ''}`})`;
+    });
+    return {
+      whose: named.join(', '),
+      projects: running.map((p) => p.project),
+      ...(running.length ? {} : { not: on.length ? `the daemon of project ${on.map((p) => p.project).join(', ')} does not run` : 'no project of this computer has that install folder' }),
+    };
+  }
+
+  /** w11819: what the main daemon's growth stop and a project's order taker both do: read, tell its own workers' builds, end, say. */
+  private growthDeps(): Pick<SlotGrowthStopDeps, 'free' | 'criticalBytes' | 'slotsDir' | 'procs' | 'workers' | 'born' | 'end' | 'holdFloorBytes' | 'log' | 'record'> {
+    return {
       free: () => this.sandboxFree(),
       criticalBytes: () => (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) * 1024 ** 3,
-      floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
       slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
-      capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
-      procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
-      targetBytes: (target) => sizeOf(target, 1_000_000, new Set()), // cargo hard-links its outputs: each file once
+      // A project's daemon has no `freshProcs`; a list some seconds old would show a build that is over by now.
+      procs: () => (this.freshProcs ?? (this.realRun ? () => realUnityDeps(process.platform as 'win32' | 'darwin' | 'linux').procs() : this.procs))().catch(() => undefined),
       workers: async (pids) => {
         const platform = process.platform as 'win32' | 'darwin' | 'linux';
         const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
@@ -4305,14 +4371,18 @@ export class Daemon {
       born: async (pids) => new Map((await realInspect(process.platform as 'win32' | 'darwin' | 'linux')(pids).catch(() => [])).flatMap((f) => (f.startedAt === undefined ? [] : [[f.pid, f.startedAt] as const]))),
       end: (pid, same) => endPid(pid, undefined, same),
       holdFloorBytes: () => this.timedHoldBytes(),
-      sweepWaits: () => this.cleaner.inPass || !!this.ffuRetry?.busy || !!this.ffuFloorRetry?.turn,
-      sweep: async (slots) => this.ffuRetry?.tryNow(slots),
       log,
       record: (e) => {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
-    });
+    };
+  }
+
+  /** w11819: a project's order, for its daemon's report. Not before its own portal told it its workers: it would end none, and the order would be gone. */
+  private growthOrderFor(project: string, knowsWorkers: boolean) {
+    const growth = knowsWorkers ? this.growthOrders.take(project) : undefined;
+    return growth ? { growth } : {};
   }
 
   /** w10337: the floor step again between passes (machine/ffuFloorRetry.ts), for released slots that settled since the last one. */
@@ -4545,6 +4615,11 @@ export class Daemon {
     if (this.ffuSlotsHere === undefined) return (this.ffuSlotsHere = fs.existsSync(dir));
     void isThere(dir).then((yes) => (this.ffuSlotsHere = yes));
     return this.ffuSlotsHere;
+  }
+
+  /** hasFfuSlots looked at off the event loop, before a clean-up look asks it. */
+  private async lookFfuSlots(): Promise<void> {
+    if (this.cfg.root && this.ffuSlotsHere === undefined) this.ffuSlotsHere = await isThere(path.join(this.cfg.root, 'ffu-sandboxes'));
   }
 
   /** w10337: the line this computer's passes start at while its ffu slots need room; none without slots or with ffuFloorMode off. */
@@ -5176,6 +5251,7 @@ export class Daemon {
     // One whose requests are partly in another portal, and that runs here now, may switch and save its own sandbox.
     stranger: (id) => (this.entries.get(id)?.s.live && !this.strangers.has(id) ? undefined : this.hostStranger(id)),
     remembered: (sandbox) => this.rememberedIn(sandbox),
+    rememberedSoon: () => this.rememberedSoon(),
     running: (sandbox, but) => this.strangerIn(sandbox, but),
     processIn: (sandbox, dir) => this.processIn(sandbox, dir),
     hostDir: (id) => (this.hosted ? path.join(this.hostsRoot, id) : undefined),
@@ -5193,7 +5269,7 @@ export class Daemon {
   /** w11563: why the clean-up leaves a game sandbox alone. One only the other daemon lists is judged by its own note of who was there. */
   private sandboxKept(sb: { id: string; path: string }): string | undefined {
     if (this.pool.list().some((s) => s.id === sb.id)) return this.workersOf.kept(sb.id);
-    const noted = workersNoted(sb.path);
+    const noted = this.workersOf.notedIn(sb.path);
     const strange = noted?.filter((id) => !this.portalKnows(id));
     if (noted?.length && !strange?.length) return undefined;
     return `it is another project's sandbox, and may hold work of ${strange?.length ? `worker ${strange.join(', ')}` : 'a worker nobody has a record of'} (w11563)`;
@@ -5230,15 +5306,73 @@ export class Daemon {
   }
 
   /** w11563: the workers this daemon remembers in a sandbox that has no note of them. Where another daemon uses it too, that is not everyone. */
-  private rememberedIn(sandbox: string): Map<string, number> {
-    const placed = readPlacements(path.join(appDirOfConfig(this.cfg), PLACEMENTS_FILE));
+  private rememberedIn(
+    sandbox: string,
+    placed = readPlacements(path.join(appDirOfConfig(this.cfg), PLACEMENTS_FILE)),
+    hosts = hostFolders(this.hostsRoot).map((h) => ({ id: h.sessionId, sandbox: hostPlace(h.dir)?.sandbox, at: fs.statSync(h.dir, { throwIfNoEntry: false })?.mtimeMs ?? 0 })),
+  ): Map<string, number> {
     const who = new Map<string, number>();
     const add = (id: string, at: number) => who.set(id, Math.max(at, who.get(id) ?? 0));
     for (const id of Object.keys(placed)) if (placed[id][sandbox] !== undefined) add(id, placed[id][sandbox] * 1000);
-    for (const h of hostFolders(this.hostsRoot)) if (hostPlace(h.dir)?.sandbox === sandbox) add(h.sessionId, fs.statSync(h.dir, { throwIfNoEntry: false })?.mtimeMs ?? 0);
+    for (const h of hosts) if (h.sandbox === sandbox) add(h.id, h.at);
     for (const [id, e] of this.entries) if (e.spec?.sandbox === sandbox) add(id, 0);
     if (this.rootShared()) add(UNRECORDED, Date.now());
     return who;
+  }
+
+  /** w11820: rememberedIn, with its files read off the event loop. */
+  private async rememberedSoon(): Promise<(sandbox: string) => Map<string, number>> {
+    const placed = await readPlacementsAsync(path.join(appDirOfConfig(this.cfg), PLACEMENTS_FILE));
+    const names = await fs.promises.readdir(this.hostsRoot).catch(() => [] as string[]);
+    const hosts = await Promise.all(names.map(async (id) => {
+      const dir = path.join(this.hostsRoot, id);
+      return { id, sandbox: (await hostPlaceAsync(dir))?.sandbox, at: (await fs.promises.stat(dir).catch(() => undefined))?.mtimeMs ?? 0 };
+    }));
+    return (sandbox) => this.rememberedIn(sandbox, placed, hosts);
+  }
+
+  /** w11820: what was read off the event loop for the synchronous step that runs now (judged, under). */
+  private seen?: { hosts?: ReadonlyMap<string, HostLooked>; nights?: () => ReturnType<typeof runningNights> };
+  /** The agent hosts as the shared root's pass last looked at them. */
+  private hostsSeen?: ReadonlyMap<string, HostLooked>;
+  private under<T>(seen: NonNullable<Daemon['seen']>, f: () => T): T {
+    const was = this.seen;
+    this.seen = seen;
+    try {
+      return f();
+    } finally {
+      this.seen = was;
+    }
+  }
+
+  /**
+   * w11820: a timer's judgement of the sandboxes and light folders `of` names (ids or paths): their notes, the light folders, the agent
+   * hosts and, where asked, the nights are read off the event loop, then `f` decides by them in one synchronous step. What a person or the
+   * portal asks for, and the last check before something is ended or deleted, still reads for itself.
+   */
+  private judged<T>(of: () => readonly string[], f: () => T, nights = false): Promise<Awaited<T>> {
+    let seen: NonNullable<Daemon['seen']> = {};
+    const dirs = () => {
+      const want = new Set(of());
+      const placed = [...this.pool.list(), ...this.light.list()].filter((s) => want.has(s.id)).map((s) => s.path);
+      return [...placed, ...[...want].filter((x) => path.isAbsolute(x))];
+    };
+    const look = async () => {
+      const [hosts, night] = await Promise.all([
+        this.hosted ? startCheck('notes', 'hostsLooked', this.hostsRoot) : undefined,
+        nights ? this.nightsLater() : undefined,
+        this.light.refresh(),
+        this.hostList.refresh(),
+      ]);
+      let is: ReturnType<typeof runningNights> | undefined;
+      seen = { hosts, ...(night ? { nights: () => (is ??= night()) } : {}) };
+    };
+    return this.workersOf.over(dirs, () => this.under(seen, f), look) as Promise<Awaited<T>>;
+  }
+
+  /** unknownWork for a timer. */
+  private unknownWorkSoon(sandbox: string | undefined, session?: string): string | undefined | Promise<string | undefined> {
+    return session || !sandbox ? this.unknownWork(sandbox, session) : this.judged(() => [sandbox], () => this.unknownWork(sandbox));
   }
 
   /** w11563: a process that names a path in the sandbox or runs in it, unless an agent of this daemon runs there (it is that agent's then). git's own looks do not count. */
@@ -5292,6 +5426,7 @@ export class Daemon {
     if (!this.welcomed || !this.gameOwner()) return;
     if (this.notingAll) return;
     this.notingAll = true;
+    await this.light.refresh();
     await this.workersOf.noteAllLater().catch((x: Error) => log(`notes of workers: ${x.message}`));
     this.notingAll = false;
     void this.workersOf.look();
@@ -5530,7 +5665,7 @@ export class Daemon {
    */
   private lightWorkersOf(p: string, ask?: LightSweepAsk): Map<string, LightHold> {
     const of = ask ? new Map(ask.workers.map((w): [string, LightHold] => [w, ask.left.includes(w) ? 'left' : 'here'])) : (this.lightWorkers.get(p) ?? new Map<string, LightHold>());
-    for (const w of workersNoted(p) ?? []) if (!of.has(w)) of.set(w, ask ? 'moved' : 'here');
+    for (const w of this.workersOf.notedIn(p) ?? []) if (!of.has(w)) of.set(w, ask ? 'moved' : 'here');
     this.lightWorkers.set(p, of);
     return of;
   }
@@ -6313,7 +6448,8 @@ export class Daemon {
     this.factsWriting = this.whileWriting(
       this.factsLook()
         .then(() => fs.promises.mkdir(path.dirname(file), { recursive: true }))
-        .then(() => offLoop('writeInPlace', file, JSON.stringify(this.cleanupFacts())))
+        .then(() => this.judged(() => this.rootSandboxes().map((s) => s.path), () => this.cleanupFacts()))
+        .then((facts) => offLoop('writeInPlace', file, JSON.stringify(facts)))
         .catch((e: Error) => log(`clean-up facts: could not write ${file}: ${e.message}`))
         .finally(() => {
           this.factsWriting = undefined;
@@ -6327,7 +6463,7 @@ export class Daemon {
   /** w10397: what cleanupFacts reads from the disk, read off the loop just before. */
   private async factsLook(): Promise<void> {
     const { root } = this.cfg;
-    if (this.hosted) await this.hostList.refresh();
+    await this.hostList.refresh();
     this.slotAside = root ? await quickLook('slotSetAside', root, Date.now()).catch(() => true) : false;
   }
 
@@ -6641,7 +6777,7 @@ export class Daemon {
     if (this.gameOwner() && !this.pauseTimerState().quiet) void this.pool.tick();
     // w4672: a hello that offered no update over the link (root.json unreadable then: its Dev Drive not yet attached) is
     // offered again once the install record is back, without waiting for the next reconnect.
-    this.timers.push(setInterval(this.timerFn('offerSelfUpdate', () => this.offerSelfUpdate()), REOFFER_MS.value));
+    this.timers.push(setInterval(this.timerFn('offerSelfUpdate', () => void this.offerSelfUpdate().catch((e: Error) => log(`self update: could not look at the install record: ${e.message}`))), REOFFER_MS.value));
     // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
     this.timers.push(setInterval(this.timerFn('resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     if (this.cfg.parentAdmission) this.timers.push(setInterval(this.timerFn('recheckProjectTools', () => void this.recheckProjectTools()), 5 * 60_000));
@@ -6862,7 +6998,8 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
     // w11545: also while paused, or the other daemon on this root could judge nothing
     this.timers.push(setInterval(this.timerFn('writeSharedRootFacts', () => void this.sharedRootPass()), SHARED_ROOT.WRITE_MS));
-    this.timers.push(setInterval(this.timerFn('sharedLook', () => void this.sharedLook().catch((e: Error) => log(`shared root: ${e.message}`))), SHARED_ROOT.LOOK_MS));
+    let looking: Promise<void> | undefined;
+    this.timers.push(setInterval(this.timerFn('sharedLook', () => void (looking ??= this.sharedLook().catch((e: Error) => log(`shared root: ${e.message}`)).finally(() => (looking = undefined)))), SHARED_ROOT.LOOK_MS));
     this.writeSharedRootFacts();
     if (!this.pause.paused) this.writeCleanupFacts();
     // Agent hosts nobody follows (w799): an orphan is stopped, a gone host's folder removed after a while.
@@ -6873,11 +7010,14 @@ export class Daemon {
         protocol: HOST_PROTOCOL,
         followed: (id) => !!this.hostSessions.get(id)?.followed || this.leftHosts.isStarting(id),
         stranger: (id) => this.hostStranger(id),
-        sandboxOf: (dir) => hostPlace(dir)?.sandbox,
-        lastWrite: folderLastWrite,
+        sandboxOf: async (dir) => (await hostPlaceAsync(dir))?.sandbox,
+        lastWrite: (dir) => startCheck('sweep', 'folderLastWrite', dir),
         // A gone host's caps lines outlast its folder, in daemon.log (w5768).
-        removeDir: (dir) => (keepCapsLines(dir, (line) => log(line)), removeHostDir(dir)),
-        unsent: unsentBytes,
+        leaving: async (dir) => {
+          for (const line of await startCheck('sweep', 'keptCapsLines', dir)) log(line);
+        },
+        removeDir: (dir, stop) => removeHostDir(dir, { stop, rm: (d) => fs.promises.rm(d, { recursive: true, force: true }) }),
+        unsent: (dir) => startCheck('sweep', 'unsentBytes', dir),
         lingering: (l, on) => this.setLingering(l, on),
         log: (line) => log(line),
         event: (text, sandbox) => this.send({ type: 'sandbox_event', text, ...(sandbox ? { sandbox } : {}) }),
@@ -6970,12 +7110,12 @@ export class Daemon {
       this.timers.push(setTimeout(leavingsTick, LEAVINGS_FIRST_MS).unref());
       this.timers.push(setInterval(leavingsTick, LEAVINGS_MS).unref());
       // A stopped worker's temp folder (w913): swept a few minutes after its process ended, its clones after six hours.
-      this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void this.lookTempIds().then(() => (this.noteClosed(), this.sweeper.tick())).catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
+      this.timers.push(setInterval(this.timerFn('sweeper.tick', () => void this.lookTempIds().then(() => this.judged(() => this.light.list().map((l) => l.id), () => (this.noteClosed(), this.sweeper.tick()))).catch((e) => log(`session sweep failed: ${(e as Error).message}`))), 30_000));
       // Clean-up: every minute it looks whether a pass is due (every everyMinutes, sooner below softFreeGB).
       // w1946: not while a timed run plays here (its disk work would be in the legs' numbers); the pass comes after it.
       // A timed run defers the clean-up (its legs measure the disk), but not below disk_warn_gb + 5 GB (w3700: CleanupRunnerDeps.hold).
       // w11545: nor while the list of sandboxes could not be read: what is in use is not known.
-      this.timers.push(setInterval(this.timerFn('cleaner.tick', () => void (this.pool.listUnread ? Promise.resolve() : this.cleaner.tick()).catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
+      this.timers.push(setInterval(this.timerFn('cleaner.tick', () => void (this.pool.listUnread ? Promise.resolve() : this.lookFfuSlots().then(() => this.cleaner.tick())).catch((e) => log(`clean-up failed: ${(e as Error).message}`))), 60_000));
     }
     // w8091: the disk breakdown, daily (every 3 h while space is short); its first turn 10 min after the start, off the start's rush.
     const diskUsageTick = this.timerFn('diskUsage.tick', () => void this.diskUsage.tick()?.catch((e) => log(`disk usage failed: ${(e as Error).message}`)));
@@ -6989,7 +7129,10 @@ export class Daemon {
       // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
       this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
-      this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`))), 15_000));
+      this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => {
+        this.growthOrders.expire();
+        void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`));
+      }), 15_000));
       this.timers.push(setInterval(this.timerFn('steadySlotTrim.tick', () => void this.steadySlotTrim?.maybeTick().catch((e) => log(`ffu slot trim failed (w11648): ${(e as Error).message}`))), 60_000));
     } else log(`clean-up: the disk of ${this.cfg.root ?? 'this root'} is the parent daemon's to free; this project's daemon runs no pass of its own (w11545)`);
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
@@ -7604,12 +7747,15 @@ export class Daemon {
    * Offer updates over the link when this link's hello could not (w4672). LothLaptop's daemon connected at 04:31Z on
    * 2026-11-18 while its V: was not yet attached: root.json could not be read or put back (keepRootJson), the hello offered
    * nothing, the drive came back the same minute, and the portal refused every update over the link until the next
-   * reconnect. offered() runs keepRootJson again, so the record is put back first; the portal merges the offer into what
+   * reconnect. offeredAsync() runs keepRootJson again, so the record is put back first; the portal merges the offer into what
    * the hello said (server/machines.ts, self_update_offer). Called every REOFFER_MS while connected; tests call it.
    */
-  offerSelfUpdate(): boolean {
+  async offerSelfUpdate(): Promise<boolean> {
     if (this.selfUpdateOffered || !this.connected || !this.cfg.root) return false;
-    if (!this.selfUpdate.offered()) return false;
+    const link = this.ws;
+    if (!(await this.selfUpdate.offeredAsync())) return false;
+    // Read off the event loop: this link may be gone, or its hello may have offered it, meanwhile.
+    if (this.selfUpdateOffered || !this.connected || this.ws !== link) return false;
     this.selfUpdateOffered = true;
     log('worker install record readable again: offering updates over the link (w4672)');
     this.send({ type: 'self_update_offer', selfUpdate: SELF_UPDATE_VERSION });
@@ -7719,6 +7865,7 @@ export class Daemon {
   private writePortalConfig(values: Record<string, unknown>, seq: number | undefined, retried = false) {
     const why = this.mcIo.write({ configFile: this.cfg.configFile, home: HOME, trust: this.mcTrust, values });
     this.mcWriteError = why;
+    this.mcWrites++;
     // A file changed since its check (an update's own write lands after the daemon's hello check): written once more when
     // the check this starts trusts it, not ten minutes later at the portal's resend (w7002 re-review 3).
     this.mcPendingWrite = why && !retried && /changed since its check/.test(why) ? { values, seq, at: Date.now() } : undefined;
@@ -7749,12 +7896,18 @@ export class Daemon {
   /** The one pending re-check (review 2): while it waits, a hello starts no other. */
   private mcTrustTimer?: NodeJS.Timeout;
 
-  /** Whether the file changed since the last check (its verdict is of another stamp). */
-  private mcTrustStale(): boolean {
+  /** The writes writePortalConfig tried: one made while the file was being looked at leaves that look's stamp behind. */
+  private mcWrites = 0;
+
+  /** The report as the file is now, read off the event loop, and whether it changed since the last check (its verdict is of another stamp). */
+  private async mcLookNow(): Promise<{ report?: ReturnType<Daemon['machineConfigRead']>; stale: boolean }> {
+    const writes = this.mcWrites;
     try {
-      return !!readMachineConfigReport({ configFile: this.cfg.configFile, root: this.cfg.root, home: HOME, trust: this.mcTrust }).unchecked;
-    } catch {
-      return false;
+      const look = await this.mcIo.look(this.mcAsk());
+      return { report: this.machineConfigRead(look, false), stale: !!look.unchecked || writes !== this.mcWrites };
+    } catch (e) {
+      log(`machine config (w6949): ${(e as Error).message}`);
+      return { stale: writes !== this.mcWrites };
     }
   }
 
@@ -7763,12 +7916,12 @@ export class Daemon {
     this.mcTrustRunning = true;
     let again: number | undefined;
     void this.mcIo.trust({ configFile: this.cfg.configFile, id: this.cfg.id, home: HOME })
-      .then((t) => {
+      .then(async (t) => {
         this.mcTrust = t;
-        const r = this.machineConfigReport(false);
+        const { report: r, stale } = await this.mcLookNow();
         if (r) this.send({ type: 'machine_config', machineConfig: this.machineConfigSent(r) });
         // A slow or failing owner check is not a verdict to keep; a file changed during the check is checked again.
-        const why = t.retry ? 'retry' : this.mcTrustStale() ? 'changed' : undefined;
+        const why = t.retry ? 'retry' : stale ? 'changed' : undefined;
         this.mcTrustFailures = why ? this.mcTrustFailures + 1 : 0;
         again = machineConfigRecheckDelay(this.mcTrustFailures, why);
       })
@@ -7780,8 +7933,7 @@ export class Daemon {
           this.mcPendingWrite = undefined;
           if (pending.seq !== undefined) this.mcPortalSeq = pending.seq;
           this.mcWriteError = 'the file changed since its check and was not trusted again within 2 minutes';
-          const r = this.machineConfigReport(false);
-          if (r) this.send({ type: 'machine_config', machineConfig: r });
+          void this.mcLookNow().then(({ report: r }) => r && this.send({ type: 'machine_config', machineConfig: r }));
         } else if (pending && again === undefined && this.mcTrust && !this.mcTrust.held && !this.stopped) {
           this.mcPendingWrite = undefined;
           this.writePortalConfig(pending.values, pending.seq, true);
@@ -8095,7 +8247,7 @@ export class Daemon {
     try {
       const stats = await this.probes.stats(() => this.diskPath());
       this.lastStats = { stats, at: Date.now() };
-      this.voice?.onStats();
+      void this.voice?.onStats().catch((e: Error) => log(`voice: ${e.message}`));
       if (this.ws?.readyState !== WebSocket.OPEN) return;
       const unity = this.slots.report();
       // Each game player with its owner and age (w1196): list_sandboxes and the dashboard flag the orphans.
@@ -8541,13 +8693,13 @@ export class Daemon {
     const out = new Map(this.lingering);
     for (const [id, s] of this.hostSessions) {
       if (out.has(id) || !s.followed || (this.entries.get(id)?.s === s && !this.strangers.has(id))) continue;
-      const sandbox = hostPlace(s.dir)?.sandbox;
+      const sandbox = (this.seen ? placeIn(this.hostList.list().find((h) => h.sessionId === id) ?? { sessionId: id, dir: s.dir }) : hostPlace(s.dir))?.sandbox;
       out.set(id, { sessionId: id, pid: s.hostPid ?? 0, ...(sandbox ? { sandbox } : {}), since: new Date().toISOString() });
     }
     // w11545: a host this daemon could not take over, of a worker its portal does not know: left running, so its sandbox is not free.
     for (const h of this.hostList.list()) {
       if (out.has(h.sessionId) || this.hostSessions.get(h.sessionId)?.followed || this.entries.has(h.sessionId) || !h.record || !pidAlive(h.record.pid) || !this.hostStranger(h.sessionId) || this.hostPidReused(h.record)) continue;
-      const sandbox = hostPlace(h.dir)?.sandbox;
+      const sandbox = placeIn(h)?.sandbox;
       if (sandbox) out.set(h.sessionId, { sessionId: h.sessionId, pid: h.record.pid, sandbox, since: h.record.startedAt });
     }
     return [...out.values()];
@@ -8557,6 +8709,11 @@ export class Daemon {
     if (on) this.lingering.set(l.sessionId, l);
     else this.lingering.delete(l.sessionId);
     this.reportSandboxes();
+  }
+
+  /** sandboxActivity for the pool's timer. */
+  private activitySoon(id: string): Promise<{ busy: boolean; lastActivityMs: number }> {
+    return this.judged(() => [id], () => this.sandboxActivity(id));
   }
 
   /** The agents of a sandbox, as the idle-editor stop sees them: one mid-turn, and the last activity there. */
@@ -10445,7 +10602,8 @@ export class Daemon {
               // night (switchHoldIn, as switch_branch refuses; review w6212 L4). One holds() read per tick; one that fails or
               // does not answer counts every sandbox busy (review w6281).
               // w6393: the light agent folders too (agent1, ...): under "on" their workers get a slot folder as well.
-              sandboxes: () => {
+              sandboxes: async () => {
+                await Promise.all([this.light.refresh(), this.hostList.refresh()]);
                 const peers = this.peerSandboxesWithoutClones();
                 const peerIds = new Set(peers.map((s) => s.id));
                 // w11580: read after the holds, which can take a minute, and not from the memo: a refresh swaps a folder on
@@ -10455,14 +10613,16 @@ export class Daemon {
                   if (peerIds.has(id) && (!peer?.ready || peer.editorRunning)) return false;
                   return !this.peerHoldsFolder(id) && (this.startingIn.get(id.toLowerCase()) ?? 0) <= Date.now();
                 };
+                const all = [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id)), ...peers];
                 return idleForRefresh(
-                  [...this.pool.list(), ...this.light.list().filter((s) => s.status !== 'deleting' && !this.peerHoldsFolder(s.id)), ...peers],
+                  all,
                   async () => {
                     const holds = await this.slots.holds();
-                    this.rootPeers.reread();
-                    return holds;
+                    await this.rootPeers.readAgain();
+                    const quiet = (sb: (typeof all)[number]) => free(sb.id) && this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds);
+                    return this.judged(() => all.map((s) => s.id), () => new Set(all.filter(quiet).map((s) => s.id)), true);
                   },
-                  (sb, holds) => free(sb.id) && this.liveIn(sb.id) === 0 && !this.unknownWork(sb.id) && !this.pool.editorUp(sb.id) && !this.switchHoldIn(sb, holds),
+                  (sb, quiet) => quiet.has(sb.id),
                 );
               },
               copy: this.workerCopy(),
@@ -11508,7 +11668,8 @@ export class Daemon {
       if (this.readBackLooking) return;
       this.readBackLooking = true;
       // w11807: the mode, the stats and the drive test in one step off the loop. Every login file counts as closed there.
-      void startCheck('fence', 'readBackLook', this.readLabelInput(appDirOfConfig(this.cfg), [...this.secretFolders, ...this.loginLook.files]), this.cleansRoot() ? undefined : this.lowRoot, Object.fromEntries(this.readBackSeen))
+      void (this.cfg.parentAdmission ? this.childFence.fresh() : Promise.resolve())
+        .then(() => startCheck('fence', 'readBackLook', this.readLabelInput(appDirOfConfig(this.cfg), [...this.secretFolders, ...this.loginLook.files]), this.cleansRoot() ? undefined : this.lowRoot, Object.fromEntries(this.readBackSeen)))
         .then((fresh) => labelFresh(fresh, this.readBackSeen, exec, say))
         .catch((e) => say(`worker integrity: read-back labels: ${(e as Error).message}`))
         .finally(() => void (this.readBackLooking = false));
@@ -12181,15 +12342,11 @@ export class Daemon {
   private sessionLiveOwn(id: string): boolean {
     if (this.entries.get(id)?.s.live) return true;
     if (!this.hosted || !/^[\w-]+$/.test(id)) return false;
-    const dir = path.join(this.hostsRoot, id);
-    if (!fs.existsSync(dir)) return false;
-    const look = hostLook(dir);
-    if (look === 'alive') return true;
-    if (look === 'stale') {
-      const rec = readJsonFile<{ pid: number; startedAt: string }>(path.join(dir, 'host.json'));
-      return !rec?.startedAt || !this.hostPidReused(rec);
-    }
-    return look === 'starting' && Date.now() - (folderLastWrite(dir) ?? 0) < LEFT_HOSTS.STARTING_MS;
+    const h = this.seen?.hosts ? this.seen.hosts.get(id) : hostLooked(path.join(this.hostsRoot, id));
+    if (!h) return false;
+    if (h.look === 'alive') return true;
+    if (h.look === 'stale') return !h.rec?.startedAt || !this.hostPidReused(h.rec);
+    return h.look === 'starting' && Date.now() - (h.lastWrite ?? 0) < LEFT_HOSTS.STARTING_MS;
   }
 
   /** Where agent hosts keep their files (machine/agentHost.ts). */
@@ -12207,7 +12364,12 @@ export class Daemon {
       events: this.events,
       handlers: () => this.handlers(info.id),
       spec: (look) => this.runSpec(info, holder.e!.spec!, look),
-      prepare: () => this.prepareRun(info.id, holder.e!.spec!),
+      prepare: async () => {
+        // The watch may be removing what its old host left, in the folder the new one writes to.
+        const gone = this.hostWatch?.removing(info.id);
+        if (gone) await gone;
+        return this.prepareRun(info.id, holder.e!.spec!);
+      },
       // w6287: an adopted host's agent keeps the sharedLock environment it started on; restaged between turns when on.
       lockEnv: () => this.lockEnvFor(holder.e?.spec?.sandbox),
       scope: scopeOf(this.cfg),
@@ -12489,6 +12651,7 @@ export class Daemon {
   }
 
   private nightsNow() {
+    if (this.seen?.nights) return this.seen.nights();
     this.nightsRead++;
     return runningNights(this.nightReads());
   }
@@ -12820,6 +12983,7 @@ export class Daemon {
     const idleForGrow = this.cfg.sharedRoot ? liveEditors === 0 && liveSandboxWorkers === 0 : undefined;
     void reportToParentFull(file, {
       counted,
+      ...(this.welcomed ? { knowsWorkers: true } : {}),
       ...(linked ? { linked: true, version: (this.versionSaid ??= readVersion()) } : {}),
       ...(idleForGrow !== undefined ? { idleForGrow } : {}),
       ...(liveEditors !== undefined ? { unityEditors: liveEditors } : {}),
@@ -12836,6 +13000,7 @@ export class Daemon {
         this.leaveRoot(reply.leaving === true, reply.leavingSince);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
+      if (reply.growth) void this.growthTaker?.take(reply.growth).catch((e) => log(`slot growth order failed (w11819): ${(e as Error).message}`));
       this.mainRunners?.take(reply, Date.now());
       this.sendRunnerHold();
       void this.sendCiRunners();

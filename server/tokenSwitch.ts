@@ -254,8 +254,8 @@ export function dispatcherMove(c: DispatcherAccount, pools: Iterable<readonly [s
   }
   if (!on.room) return undefined;
   const out = orchestratorOut(pools, account, c.pool);
-  if (out) return { why: `its process runs on ${out}, so it restarts on a token with room in ${poolSaid(c)} (w5921; never another pool)`, out: true };
-  if (on.atStop) return { why: `its process runs on vault token ${label}, at the dispatcher's stop line, so it restarts on a token with room in ${poolSaid(c)} (w5921; never another pool)`, out: true };
+  if (out) return { why: `its process runs on ${out}, so it restarts on a token with room in ${poolSaid(c)} (w5921; never another Claude pool)`, out: true };
+  if (on.atStop) return { why: `its process runs on vault token ${label}, at the dispatcher's stop line, so it restarts on a token with room in ${poolSaid(c)} (w5921; never another Claude pool)`, out: true };
   return undefined;
 }
 
@@ -274,7 +274,7 @@ export function dispatcherWait(c: DispatcherAccount, tokens: readonly { label: s
   let first: { at: number; label: string } | undefined;
   for (const t of tokens) if (t.until !== undefined && Number.isFinite(t.until) && t.until > now && (!first || t.until < first.at)) first = { at: t.until, label: t.label };
   const when = first ? `; the first to reset is ${first.label}, at ${hhmm(first.at)}` : '';
-  return `every token of ${poolSaid(c)} (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"}) is out, so it waits and never runs on another pool${when}${unused}`;
+  return `every token of ${poolSaid(c)} (${c.named ? 'claudeAccounts.dispatcher' : "the system payer's"}) is out, so it waits and never runs on another Claude pool${when}${unused}`;
 }
 
 const hhmm = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + 'Z';

@@ -158,7 +158,7 @@ test('w11700: Gemini is out too: it waits, never on the lent token, and the reas
   const fb = w.agents.dispatcherFallback();
   assert.match('why' in fb ? fb.why : '', /^gemini-4-neon: .*weekly 100%/);
   const line = dispatcherWait(w.agents.dispatcherAccount(), [], Date.now(), fb);
-  assert.match(line, /every token of ben's pool \(the system payer's\) is out, so it waits and never runs on another pool; no fallback was used: gemini-4-neon: .*weekly 100%/);
+  assert.match(line, /every token of ben's pool \(the system payer's\) is out, so it waits and never runs on another Claude pool; no fallback was used: gemini-4-neon: .*weekly 100%/);
   assert.match(dispatcherWait(w.agents.dispatcherAccount(), [], Date.now(), { model: NEON }), /its next message runs on gemini-4-neon until Claude has room there/);
 });
 

@@ -116,7 +116,7 @@ export async function deriveWindowSnapshot(
   const days = Math.max(0.01, (Date.parse(untilIso) - Date.parse(sinceIso)) / DAY_MS);
 
   // 1. Main breaks & red intervals
-  const { breaks, redIntervals, redMainRunnerHours } = await deriveMainBreaks(h, repo, sinceIso, untilIso, read);
+  const { breaks, redIntervals, redMainRunnerHours, cancelledRedMainRunnerS } = await deriveMainBreaks(h, repo, sinceIso, untilIso, read);
 
   // 2. Merged PRs in window
   const prRows = await read(
@@ -477,7 +477,7 @@ export async function deriveWindowSnapshot(
   // w10758: gates per merged PR (pr-gate or recheck runs > 60 runner-s divided by merged PRs).
   const gateRunCount = runRows.filter((r) => (r.reason === 'pr-gate' || r.reason === 'recheck') && Number(r.runner_s ?? 0) > 60).length;
   const gatesPerMergedPr = mergedPrs > 0 ? round2(gateRunCount / mergedPrs) : null;
-  const wasteCancelled = round2(cancelledS / 3600);
+  const wasteCancelled = round2(Math.max(0, cancelledS - cancelledRedMainRunnerS) / 3600);
   const wasteRepeats = round2(repeatsS / 3600);
   const rerunAfterFailOrCancel = round2(rerunAfterFailOrCancelS / 3600);
   const rerunAfterNeverStarted = round2(rerunAfterNeverStartedS / 3600);

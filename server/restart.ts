@@ -360,6 +360,14 @@ export function drainMessage(req: RestartRequest, deadline: Date): string {
 }
 
 /**
+ * Whether a portal's restart leaves the agents its machines' daemons run alone (config machines.keepAgentsOnRestart). w11567: a project's
+ * portal does so unless its config says false: fff-cell writes no such key, so each deploy stopped that project's workers mid-turn.
+ */
+export function keepsDaemonAgents(cfg: { machines?: { keepAgentsOnRestart?: boolean }; cellMode?: unknown }): boolean {
+  return cfg.machines?.keepAgentsOnRestart ?? !!cfg.cellMode;
+}
+
+/**
  * Whether a session is left alone by a portal restart (w974, lothsahn: "Please make sure the restart is a soft restart just
  * like the deploy so it doesn't restart the workers"): with config machines.keepAgentsOnRestart on (the VM's default) an agent
  * a machine's daemon runs is neither asked to wrap up by the drain nor stopped by the server's exit; its daemon keeps the

@@ -51,3 +51,24 @@ serveChecks({ env: (n) => process.env[n] ?? 'none' });
   laneFence(undefined);
   assert.equal(await lane.ask('env', 'FF_NONE'), 'none');
 });
+
+test('w11820: an ask with no answer is told once, by the next asks that wait behind it', async (t) => {
+  const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ff-lane-')));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  const file = path.join(d, 'thread.mjs');
+  fs.writeFileSync(file, `
+const { serveChecks } = await import(${JSON.stringify(pathToFileURL(path.join(import.meta.dirname, 'checkLane.ts')).href)});
+serveChecks({ slow: (dir, ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); return dir; }, env: () => 'x' });
+`);
+  const told: string[] = [];
+  onSlowCheck((l) => told.push(l));
+  t.after(() => onSlowCheck(() => {}));
+  const lane = checkLane<Fixture>(pathToFileURL(file), 'the test thread', 'wtest', undefined, 100);
+  t.after(() => lane.stopForTests());
+  const slow = lane.ask('slow', d, 600);
+  await new Promise((r) => setTimeout(r, 150));
+  const behind = [lane.ask('env', 'a'), lane.ask('env', 'b')];
+  assert.equal(told.length, 1);
+  assert.match(told[0]!, /^file checks: slow has given no answer for \d+ s on the test thread; 0 more wait behind it$/);
+  await Promise.all([slow, ...behind]);
+});

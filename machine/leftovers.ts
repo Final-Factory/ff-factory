@@ -211,16 +211,18 @@ export interface LeftoverDeps {
   envOf(pids: number[]): Promise<Map<number, ProcEnv>>;
   inspect(pids: number[]): Promise<ProcFacts[]>;
   /** w5401: macOS worker shells' records (machine/shellGroups.ts), for processes whose environment shows no session. */
-  shellGroups?(): ShellGroup[];
+  shellGroups?(): ShellGroup[] | Promise<ShellGroup[]>;
   /**
    * w9136: live known agent hosts on this daemon, for verifying that a shell-group record's leader descends
    * from its session's own agent host before it is trusted.
    */
-  shellHosts?(): KnownSessionHost[];
+  shellHosts?(): KnownSessionHost[] | Promise<KnownSessionHost[]>;
   /** w9136: shared tracker of verified shell-group leaders (defaults to a per-reaper tracker when `shellHosts` is set). */
   shellGroupTracker?: ShellGroupTracker;
   /** The session's agent process runs here (the daemon's entry, or its agent host still up). */
   sessionLive(id: string): boolean;
+  /** w11820: runs `f`, one synchronous step, after what `sessionLive` and `strangerAt` (of `sandboxes`) ask the disk was read off the event loop. */
+  judged?<T>(sandboxes: string[], f: () => T): Promise<T>;
   /** A session this machine runs or ran (the daemon's entries, the portal's list in its welcome). */
   sessionKnown(id: string): boolean;
   /**
@@ -256,12 +258,12 @@ export interface LeftoverDeps {
   /** The portal's welcome came since the daemon started. */
   ready(): boolean;
   /** The player slot roots (server/ownLeftovers.ts playerSlotRoots). */
-  slotRoots(): string[];
+  slotRoots(): string[] | Promise<string[]>;
   /** The workers' temp root, <install>/tmp. */
   tempRoot(): string | undefined;
   /** Medium agents' own temp root (w5862, machine/mediumFolders.ts), once daemon.json `mediumAgentFolders` is "on". */
   mediumTempRoot?(): string | undefined;
-  leases(): PlayerLease[];
+  leases(): PlayerLease[] | Promise<PlayerLease[]>;
   /** A process that names one of these is never touched: the main clone, the daemon's own folder. */
   protectedPaths(): string[];
   /** The sandboxes, for a killed batch Unity's stale Temp/UnityLockfile. */
@@ -799,7 +801,7 @@ export class LeftoverReaper {
     const self = new Set(d.self());
     const protKeys = d.protectedPaths().filter(Boolean).map((p) => key(p, d.platform));
     const prot = protKeys.map(names);
-    const roots = d.slotRoots();
+    const roots = await d.slotRoots();
     const top = unityProcesses(procs, d.platform);
     const topBatch = new Set(top.filter((u) => u.kind === 'batch').map((u) => u.pid));
     const topPids = new Set(top.map((u) => u.pid));
@@ -847,9 +849,9 @@ export class LeftoverReaper {
     const env = await withShellGroups(
       procs.filter((p) => p.pid > 0 && !spared.has(p.pid)),
       await d.envOf(procs.map((p) => p.pid).filter((pid) => pid > 0 && !spared.has(pid))),
-      d.shellGroups?.() ?? [],
+      (await d.shellGroups?.()) ?? [],
       (pids) => d.inspect(pids),
-      d.shellHosts ? { verify: { tracker: this.groupTracker, hosts: d.shellHosts(), allProcs: procs, now: d.now() } } : undefined,
+      d.shellHosts ? { verify: { tracker: this.groupTracker, hosts: await d.shellHosts(), allProcs: procs, now: d.now() } } : undefined,
     );
     // w4047: a program a worker started for a person (`ff-leftovers launch`) is the person's, and so is what it runs, whatever
     // its path or arguments name (an installer in the worker's temp folder): said once in the log, never ended.
@@ -873,7 +875,7 @@ export class LeftoverReaper {
       if (!this.forPersonSeen.has(id)) d.log(`leftovers: spared pid ${p.pid}, serving the live timed run ${e.run}${e.session ? ` (asked for by worker ${e.session})` : ''}: ${p.cmd.slice(0, 160)}`);
       this.forPersonSeen.add(id);
     }
-    const leases = d.leases();
+    const leases = await d.leases();
     const now = d.now();
     const { jobs, atWork } = await this.jobsOf(procs, env, self, topBatch, now);
     this.busyJobs = jobs;
@@ -917,11 +919,14 @@ export class LeftoverReaper {
     }
     // The session clocks: a session not live starts (or keeps) its clock; a live one clears it.
     const sessions = new Set(cands.map((c) => c.session).filter((s): s is string => !!s));
-    for (const s of sessions) {
-      if (d.sessionLive(s)) this.stopped.delete(s);
-      else if (!this.stopped.has(s)) this.stopped.set(s, now);
-    }
-    for (const s of [...this.stopped.keys()]) if (!sessions.has(s) && d.sessionLive(s)) this.stopped.delete(s);
+    const judged = <T>(f: () => T, sandboxes: string[] = []): T | Promise<T> => (d.judged ? d.judged(sandboxes, f) : f());
+    await judged(() => {
+      for (const s of sessions) {
+        if (d.sessionLive(s)) this.stopped.delete(s);
+        else if (!this.stopped.has(s)) this.stopped.set(s, now);
+      }
+      for (const s of [...this.stopped.keys()]) if (!sessions.has(s) && d.sessionLive(s)) this.stopped.delete(s);
+    });
     const facts = new Map((await d.inspect(cands.map((c) => c.p.pid).concat(cands.map((c) => c.p.ppid))).catch(() => [] as ProcFacts[])).map((f) => [f.pid, f]));
     // w4336: a process that only names a worker's temp folder (its program or an argument) is a person's when a person
     // started it: Notepad opened on a worker's log from Explorer. Sparing errs safe, so a parent of unknown age is trusted.
@@ -950,63 +955,66 @@ export class LeftoverReaper {
     const players: PlayerLine[] = [];
     let others = 0;
     const seen = new Set<string>();
-    for (const c of cands) {
-      const born = facts.get(c.p.pid)?.startedAt;
-      // By pid and command line: a start time read from ps's elapsed seconds moves by a second between looks.
-      const id = `${c.p.pid}|${c.p.cmd}`;
-      seen.add(id);
-      const look = this.looks.get(id) ?? { n: 0 };
-      this.looks.set(id, look);
-      const age = born !== undefined ? now - born : undefined;
-      let v: { end: boolean; until?: number; why: string };
-      let owner: PlayerLine['owner'];
-      let stranger: string | undefined;
-      if (c.session) {
-        v = sessionVerdict({ live: d.sessionLive(c.session), resumable: d.resumable(c.session), moved: d.movedRequests?.(c.session), wakeAt: d.wakeAt(c.session), holdsTicket: d.holdsTicket?.(c.session), busy: atWork.get(c.p.pid), stoppedSince: this.stopped.get(c.session) ?? now, now });
-        owner = d.sessionLive(c.session) ? 'live' : 'stopped';
-        stranger = d.stranger?.(c.session);
-        // Named by an argument only: another worker's shell may be reading that folder, so it ends once its starter is gone too.
-        const starter = c.via === 'arg' && v.end ? liveParent(c.p, procs, facts, d.platform) : undefined;
-        if (starter) v = { end: false, why: `it names the temp folder of ${c.session}, but its starter ${starter} still runs` };
-        // A wait loop from before its session's current agent host (w3673): it waited for an agent that is gone (a host
-        // ended or replaced, the session resumed under the same id), so nothing reads it; a build or a run is no wait loop.
-        const since = !v.end && born !== undefined ? d.hostSince?.(c.session) : undefined;
-        if (since !== undefined && born! < since - 5_000 && waitLoop(c.p, procs, d.platform)) v = { end: true, why: `a wait loop started ${clock(born!)}, before its worker's current agent host (${clock(since)}): the agent it waited for is gone (w3673)` };
-      } else {
-        // A remote run's lease (lab.py acquires a peer's slot over ssh, the player has none of its own here). A local lease
-        // of another pid is another player's: runs of one build share a slot, so it says nothing about this one.
-        const held = leases.find((l) => l.slot === c.slot && String(l.host ?? '').toLowerCase() !== d.host.toLowerCase() && leaseHeld(l, { host: d.host, now, alive: () => true }));
-        const sb = c.sandbox && liveSb.has(c.sandbox) ? c.sandbox : undefined;
-        const parent = liveParent(c.p, procs, facts, d.platform);
-        if (parent || held || sb) look.orphanSince = undefined;
-        else look.orphanSince ??= now;
-        v = orphanVerdict({ parent, heldBy: held ? `${held.host === d.host ? '' : `${held.host} `}pid ${held.pid}${held.session ? ` (session ${held.session})` : ''}` : undefined, sandboxLive: sb, firstSeen: look.orphanSince ?? now, now });
-        owner = parent || held || sb ? 'held' : 'orphan';
-        stranger = d.strangerAt?.(c.sandbox);
+    const judge = () => {
+      for (const c of cands) {
+        const born = facts.get(c.p.pid)?.startedAt;
+        // By pid and command line: a start time read from ps's elapsed seconds moves by a second between looks.
+        const id = `${c.p.pid}|${c.p.cmd}`;
+        seen.add(id);
+        const look = this.looks.get(id) ?? { n: 0 };
+        this.looks.set(id, look);
+        const age = born !== undefined ? now - born : undefined;
+        let v: { end: boolean; until?: number; why: string };
+        let owner: PlayerLine['owner'];
+        let stranger: string | undefined;
+        if (c.session) {
+          v = sessionVerdict({ live: d.sessionLive(c.session), resumable: d.resumable(c.session), moved: d.movedRequests?.(c.session), wakeAt: d.wakeAt(c.session), holdsTicket: d.holdsTicket?.(c.session), busy: atWork.get(c.p.pid), stoppedSince: this.stopped.get(c.session) ?? now, now });
+          owner = d.sessionLive(c.session) ? 'live' : 'stopped';
+          stranger = d.stranger?.(c.session);
+          // Named by an argument only: another worker's shell may be reading that folder, so it ends once its starter is gone too.
+          const starter = c.via === 'arg' && v.end ? liveParent(c.p, procs, facts, d.platform) : undefined;
+          if (starter) v = { end: false, why: `it names the temp folder of ${c.session}, but its starter ${starter} still runs` };
+          // A wait loop from before its session's current agent host (w3673): it waited for an agent that is gone (a host
+          // ended or replaced, the session resumed under the same id), so nothing reads it; a build or a run is no wait loop.
+          const since = !v.end && born !== undefined ? d.hostSince?.(c.session) : undefined;
+          if (since !== undefined && born! < since - 5_000 && waitLoop(c.p, procs, d.platform)) v = { end: true, why: `a wait loop started ${clock(born!)}, before its worker's current agent host (${clock(since)}): the agent it waited for is gone (w3673)` };
+        } else {
+          // A remote run's lease (lab.py acquires a peer's slot over ssh, the player has none of its own here). A local lease
+          // of another pid is another player's: runs of one build share a slot, so it says nothing about this one.
+          const held = leases.find((l) => l.slot === c.slot && String(l.host ?? '').toLowerCase() !== d.host.toLowerCase() && leaseHeld(l, { host: d.host, now, alive: () => true }));
+          const sb = c.sandbox && liveSb.has(c.sandbox) ? c.sandbox : undefined;
+          const parent = liveParent(c.p, procs, facts, d.platform);
+          if (parent || held || sb) look.orphanSince = undefined;
+          else look.orphanSince ??= now;
+          v = orphanVerdict({ parent, heldBy: held ? `${held.host === d.host ? '' : `${held.host} `}pid ${held.pid}${held.session ? ` (session ${held.session})` : ''}` : undefined, sandboxLive: sb, firstSeen: look.orphanSince ?? now, now });
+          owner = parent || held || sb ? 'held' : 'orphan';
+          stranger = d.strangerAt?.(c.sandbox);
+        }
+        // A shared build server ends only once it is idle: another worker's build may be compiling through it.
+        const cpu = facts.get(c.p.pid)?.cpuMs;
+        if (v.end && c.kind === 'server' && (look.cpuMs === undefined || cpu === undefined || cpu - look.cpuMs >= LEFTOVER.SERVER_IDLE_CPU_MS)) v = { end: false, why: `${v.why}; a shared build server still at work, ended once idle` };
+        look.cpuMs = cpu;
+        const paused = d.pauseEnds?.();
+        if (paused) v = { end: true, why: `${paused} (w2443): ${v.why}` };
+        // Last, so nothing above ends it: not its grace, a bench ticket, a wait loop or a pause (each daemon ends its own workers' then).
+        if (stranger && v.end) {
+          v = { end: false, why: stranger };
+          if (!this.strangersSaid.has(id)) d.log(`leftovers: pid ${c.p.pid} is left running: ${stranger}: ${c.p.cmd.slice(0, 160)} (w11545)`);
+          this.strangersSaid.add(id);
+        }
+        if (!paused && !ready && v.end) v = { end: false, why: `${v.why}; waiting for the portal's welcome before ending anything` };
+        look.n++;
+        if (c.kind === 'player') players.push({ pid: c.p.pid, ...(c.slot ? { slot: c.slot } : {}), ...(c.session ? { session: c.session } : {}), ...(c.sandbox ? { sandbox: c.sandbox } : {}), ...(age !== undefined ? { ageMin: Math.round(age / MIN) } : {}), owner, ...(v.until !== undefined ? { endsInMin: Math.max(0, Math.ceil((v.until - now) / MIN)) } : {}) });
+        else if (owner === 'stopped') others++;
+        if (!v.end || look.n < LEFTOVER.LOOKS || born === undefined) continue;
+        const stuckAt = this.stuck.get(id);
+        if (stuckAt !== undefined && now - stuckAt < LEFTOVER.STUCK_RETRY_MS) continue;
+        const group = c.session ?? `orphan:${c.p.pid}`;
+        if (!toEnd.has(group)) toEnd.set(group, []);
+        toEnd.get(group)!.push({ c, why: v.why });
       }
-      // A shared build server ends only once it is idle: another worker's build may be compiling through it.
-      const cpu = facts.get(c.p.pid)?.cpuMs;
-      if (v.end && c.kind === 'server' && (look.cpuMs === undefined || cpu === undefined || cpu - look.cpuMs >= LEFTOVER.SERVER_IDLE_CPU_MS)) v = { end: false, why: `${v.why}; a shared build server still at work, ended once idle` };
-      look.cpuMs = cpu;
-      const paused = d.pauseEnds?.();
-      if (paused) v = { end: true, why: `${paused} (w2443): ${v.why}` };
-      // Last, so nothing above ends it: not its grace, a bench ticket, a wait loop or a pause (each daemon ends its own workers' then).
-      if (stranger && v.end) {
-        v = { end: false, why: stranger };
-        if (!this.strangersSaid.has(id)) d.log(`leftovers: pid ${c.p.pid} is left running: ${stranger}: ${c.p.cmd.slice(0, 160)} (w11545)`);
-        this.strangersSaid.add(id);
-      }
-      if (!paused && !ready && v.end) v = { end: false, why: `${v.why}; waiting for the portal's welcome before ending anything` };
-      look.n++;
-      if (c.kind === 'player') players.push({ pid: c.p.pid, ...(c.slot ? { slot: c.slot } : {}), ...(c.session ? { session: c.session } : {}), ...(c.sandbox ? { sandbox: c.sandbox } : {}), ...(age !== undefined ? { ageMin: Math.round(age / MIN) } : {}), owner, ...(v.until !== undefined ? { endsInMin: Math.max(0, Math.ceil((v.until - now) / MIN)) } : {}) });
-      else if (owner === 'stopped') others++;
-      if (!v.end || look.n < LEFTOVER.LOOKS || born === undefined) continue;
-      const stuckAt = this.stuck.get(id);
-      if (stuckAt !== undefined && now - stuckAt < LEFTOVER.STUCK_RETRY_MS) continue;
-      const group = c.session ?? `orphan:${c.p.pid}`;
-      if (!toEnd.has(group)) toEnd.set(group, []);
-      toEnd.get(group)!.push({ c, why: v.why });
-    }
+    };
+    await judged(judge, cands.flatMap((c) => (!c.session && c.sandbox ? [c.sandbox] : [])));
     for (const id of [...this.looks.keys()]) if (!seen.has(id)) this.looks.delete(id);
     for (const id of [...this.stuck.keys()]) if (!seen.has(id)) this.stuck.delete(id);
     for (const id of [...this.strangersSaid]) if (!seen.has(id)) this.strangersSaid.delete(id);
@@ -1756,6 +1764,11 @@ export async function readRunnerTemps(pids: number[]): Promise<Map<number, strin
   return parseRunnerTemps(r.stdout);
 }
 
+/** A session's shell records, and the live hosts they are verified against; the daemon reads both off its event loop. */
+type ShellGroupsOf = (session: string) => ShellGroup[] | Promise<ShellGroup[]>;
+type ShellHosts = { tracker: ShellGroupTracker; hosts: KnownSessionHost[] };
+type ShellHostsOf = () => ShellHosts | Promise<ShellHosts>;
+
 /** Every lease file under the slot roots. */
 export function readLeases(roots: string[]): PlayerLease[] {
   const out: PlayerLease[] = [];
@@ -1849,8 +1862,8 @@ export interface ProcsScope {
 export async function sessionScope(
   who: ProcsWho,
   readers: ProcReaders,
-  groups: (session: string) => ShellGroup[] = () => [],
-  verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] },
+  groups: ShellGroupsOf = () => [],
+  verify?: ShellHostsOf,
 ): Promise<ProcsScope> {
   const all = await readers.procs();
   const byPid = new Map(all.map((p) => [p.pid, p]));
@@ -1858,9 +1871,9 @@ export async function sessionScope(
   const env = await withShellGroups(
     all,
     await readers.envs(all.map((p) => p.pid)),
-    groups(who.session),
+    await groups(who.session),
     (pids) => readers.inspect(pids),
-    verify ? { verify: { ...verify(), allProcs: all } } : undefined,
+    verify ? { verify: { ...(await verify()), allProcs: all } } : undefined,
   );
   let claimed: string | undefined;
   const seen = new Set<number>();
@@ -1920,7 +1933,7 @@ export function censusLine(cmd: string, root: string | undefined, commits: reado
 export function answerProcsAsk(
   platform: UnityPlatform,
   readers: ProcReaders = localReaders(platform),
-  o: { root?: string; groups?: (session: string) => ShellGroup[]; verify?: () => { tracker: ShellGroupTracker; hosts: KnownSessionHost[] } } = {},
+  o: { root?: string; groups?: ShellGroupsOf; verify?: ShellHostsOf } = {},
 ) {
   return async (a: ProcsAsk): Promise<unknown> => {
     if (!a.who) throw new Error('the ask names no session: the daemon answers a worker only about its own processes');

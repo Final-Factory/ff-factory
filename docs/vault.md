@@ -306,6 +306,11 @@ They replace the two selects of w8628 below (whose settings migrate, and whose A
   (`providerFallbackPlan`), except one whose model a person named; one already on a shared account stays there. A person who
   chose a pool (own-first, a pin, another person's) has their own orchestrator on that pool too: config
   `orchestrator.agySignIn` is the sign-in of the dispatcher and of people on the portal pool.
+  **The dispatcher follows it too (w11823)**, on the system payer's accounts: under their `own-first` its whole list is tried
+  on their own accounts first (`Agents.dispatcherOwnFirst`), and only then on a Google account shared with or lent to them. It
+  goes back between turns once an own account has room. An account or pool in `claudeAccounts.dispatcher` still wins, and then
+  its list is resolved as before. `orchestrator.agySignIn` still names its one Google account; one the payer does not own
+  comes after their own Claude accounts.
   "Has room" is the pool's own rule: a worker's Claude account below its 5-hour hold, weekly retirement and caps; an
   orchestrator's Claude account until it is used up, refused or capped; a Google account below the portal's weekly cap,
   healthy and not used up.
@@ -526,7 +531,8 @@ my default pool for another operator (ben) and then all my billing goes there, o
   not in the vault), and what has no room.
 - **Under `own-first`, back to an own account (w11685).** A worker or a person's orchestrator that went to a shared account while
   its person's own had no room goes back at its next message once one has (`Vault.ownFirstPick`, the pick a start would
-  make). Before, it stayed on the shared one until its process ended.
+  make). Before, it stayed on the shared one until its process ended. The dispatcher goes back from a lent Google account the
+  same way (w11823, `Agents.dispatcherGoogleBack`).
 - **No setting, no account of their own (w10805).** A member invited to a project works from every account lent
   to that project, `owner` ones included, and every one shared with anyone, with no `set_pool` step (`servesPerson`). The checks that restart a session on another pool
   ask whether its account may serve the person (`Vault.claudeServes`, the rule that picks a run's account), not whether they
@@ -648,7 +654,7 @@ code and covered by `server/tokenSwitch.test.ts`:
   on `"pool:<login>"` or unpinned (the system payer's pool, by their pool setting) it is resumed on a token of that pool with
   room, and never on another pool's (lothsahn, 2026-11-26: "If it's out of quota it should pick another sub within that pool. It
   shouldn't use a different pool"); with none, it waits, and its log and alert say "every token of ben's pool ... is out, so it
-  waits and never runs on another pool; the first to reset is <token>, at <time>" (`dispatcherWait`). Pinned to one token
+  waits and never runs on another Claude pool; the first to reset is <token>, at <time>" (`dispatcherWait`). Pinned to one token
   (`"vault:<name>"`) it waits for that token's reset. Before it waits it goes on to its list's Gemini model (w11700, below). The ops worker starts a fresh process for every job.
 - **A config change applies at once, between turns** (w5921, lothsahn: "Changing that config should take effect immediately.
   If it requires a restart the dispatcher should be restarted."). `Agents.applyAccountConfig` runs right after
@@ -827,7 +833,7 @@ used up):
 | The **ops worker** (w1112) | **Never held by the caps** (lothsahn, 2026-10-12: "The ops worker should not hold based on tokens, just like the dispatcher"): like the orchestrator below, it runs on the person's token with the most room while any is only past its caps, one at a time not binding it, but it takes the dispatcher's reserved token **last**, after every other token not used up. Once every token is used up (100%: Claude refuses them) it does not start: "<person>'s Claude token pool is used up, so the orchestration worker cannot start until a token resets (...)" with the reset (`poolRunEnv`). Its job is short and rare (a deploy, a restart, a machine update) and a person asked for it in their own words, so a cap that keeps workers from eating the person's own use has nothing to keep here |
 | A person's own **orchestrator** | **Uses the pool up**: while some token is only past its caps (held, one-at-a-time, retired) but not used up, it runs on the one with the most room (the soonest reset on a tie), and the one-at-a-time rule does not bind it. A token inside the dispatcher's reserve (next section) is used before any of those, and only when no other token passes its caps. Once every token is used up it **stops** with the reason and the next reset on the dashboard; there is no override and no fallback |
 | A token **inside the dispatcher's reserve**, when no other token of the person has room (w971) | A worker or a standing agent is **held** like at any limit (the reason names the buffer and when it lifts); the person's orchestrator runs on it, as it did before; the ops worker runs on the person's other tokens past their caps first and on it only when it is the last one not used up (w1112) |
-| The **dispatcher** | The token `claudeAccounts.dispatcher` pins (w996, "The dispatcher on a vault token" below) and is never held; unpinned, the system payer's pool setting: their own tokens, the one it pins, or the person's it names, never a shared or lent one unless the payer has no enabled Claude token of their own (w1078, w11700). A pinned token the vault cannot give stops it with the reason |
+| The **dispatcher** | The token `claudeAccounts.dispatcher` pins (w996, "The dispatcher on a vault token" below) and is never held; unpinned, the system payer's pool setting: their own tokens, the one it pins, or the person's it names, never a shared or lent Claude token unless the payer has no enabled one of their own (w1078, w11700). Under the payer's `own-first`, their own Google account comes before a shared or lent one, and every own account before those (w11823). A pinned token the vault cannot give stops it with the reason |
 
 **What a token at the one-at-a-time limit is (w747, relabelled w979).** A token at 95% weekly is not over its cap: it still
 works, one process at a time, until 99%. Under each pooled token the portal's accounts list, `system_status` ("Claude token

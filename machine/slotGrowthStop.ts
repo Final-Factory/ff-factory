@@ -11,8 +11,9 @@
  * Nothing is deleted here: in "on" the slot is also handed to the busy-slot re-check (machine/ffuBusyRetry.ts), which sweeps its
  * stale units by its own checks once nothing runs in it. The worker reads the [disk critical] notice (shared/blockers.ts) at its
  * next tool round. daemon.json `slotGrowthStopMode`: "on" (the default) ends and
- * sweeps; "warn" only logs what it would end, once per build; "off": not looked at. A child daemon looks at nothing
- * (machine/childDaemons.ts).
+ * sweeps; "warn" only logs what it would end, once per build; "off": not looked at. A child daemon measures nothing
+ * (machine/childDaemons.ts): the main daemon looks at every project's slots, and hands the build of another portal's worker to
+ * that project's daemon (machine/slotGrowthHand.ts).
  */
 import path from 'node:path';
 
@@ -119,11 +120,65 @@ export interface SlotGrowthStopDeps {
   holdFloorBytes: () => number | undefined;
   /** A pass, the floor step or a re-check runs or is due: the sweep leaves it the turn. */
   sweepWaits: () => boolean;
+  /** w11819: the slots folders of projects with an install folder of their own. */
+  otherSlots?: () => { project: string; dir: string }[];
+  /** w11819: what is done with another portal's worker's build ("off" or absent: nothing). */
+  handMode?: () => SlotGrowthStopMode;
+  /** w11819: of these, the processes that some worker started, with its session, in the install folder these slots are in. */
+  sessions?: (pids: number[], slots: string) => Promise<Map<number, string>>;
+  /** w11819: gives the build to the daemons that may own it. Answers whose it is (words for the log), and why nobody could be asked. */
+  hand?: (h: Handed) => { whose: string; projects: string[]; not?: string };
   /** Hands slots to the busy-slot re-check and tries it once. Asked in "on" only. */
   sweep: (slots: string[]) => Promise<unknown>;
   log: (line: string) => void;
   record: (entry: Record<string, unknown>) => void;
   now?: () => number;
+}
+
+/** A slot whose build is over the cap. */
+interface Over {
+  /** Its name in this daemon's maps: the slot's id, with the project's before it in a folder of the project's own. */
+  key: string;
+  id: string;
+  slots: string;
+  /** The project whose install folder it is in; absent: the main daemon's own. */
+  project?: string;
+  bytes: number;
+}
+
+/** What the main daemon found of builds that are not its own workers'. */
+export interface Handed {
+  mode: 'warn' | 'on';
+  slot: string;
+  project?: string;
+  builds: { pid: number; born: number; session: string }[];
+  targetBytes: number;
+  capBytes: number;
+  criticalBytes: number;
+  at: number;
+}
+
+/** A slot handed over goes after the others this long: its daemon may be away, and another build may be one that can be ended. */
+export const HANDED_LAST_MS = 5 * 60_000;
+
+export const gb = (n: number) => (n / 1024 ** 3).toFixed(1);
+
+/** The cargo processes compiling into this slot, read now, each with its start time. A parent younger than its child is another program under a used pid. */
+export async function buildsNow(d: Pick<SlotGrowthStopDeps, 'procs' | 'born'>, slots: string, id: string): Promise<{ pid: number; born: number }[]> {
+  const builds = compilingCargos((await d.procs()) ?? [], slots).get(id) ?? [];
+  if (!builds.length) return [];
+  const born = await d.born(builds.flatMap((b) => [b.pid, ...b.compilers]));
+  return builds.filter((b) => born.has(b.pid) && b.compilers.some((k) => born.has(k) && born.get(k)! + BORN_SLACK_MS >= born.get(b.pid)!)).map((b) => ({ pid: b.pid, born: born.get(b.pid)! }));
+}
+
+/** Ends these builds. Before each signal: the same process, and still compiling (a `cargo test` may have gone on to its tests). */
+export async function endBuilds(d: Pick<SlotGrowthStopDeps, 'procs' | 'born' | 'end'>, slots: string, id: string, builds: { pid: number; born: number }[]): Promise<number[]> {
+  const ended: number[] = [];
+  for (const b of builds) {
+    const same = async () => !!compilingCargos((await d.procs()) ?? [], slots).get(id)?.some((c) => c.pid === b.pid) && Math.abs(((await d.born([b.pid])).get(b.pid) ?? NaN) - b.born) <= BORN_SLACK_MS;
+    if (await d.end(b.pid, same)) ended.push(b.pid);
+  }
+  return ended;
 }
 
 export class SlotGrowthStop {
@@ -135,6 +190,15 @@ export class SlotGrowthStop {
   private watch = new Map<string, number>();
   /** The builds already named in the log, `slot:pids`: each once while the drive is short. */
   private said = new Set<string>();
+  /** When a build really ended, and when one was handed over to be ended: a hand-over keeps none of this portal's builds waiting. */
+  private lastFreed = -Infinity;
+  private lastHand = -Infinity;
+  /** Since when own ends keep the hand-overs waiting. */
+  private handWaits?: number;
+  /** The hand-over going on now, and the slot it handed. */
+  handing?: Promise<string | undefined>;
+  /** When each slot's build was last handed to another daemon. */
+  private handedAt = new Map<string, number>();
   private d: SlotGrowthStopDeps;
   constructor(d: SlotGrowthStopDeps) {
     this.d = d;
@@ -155,6 +219,8 @@ export class SlotGrowthStop {
       if (free >= Math.max(this.d.floorBytes(), this.d.criticalBytes())) {
         this.watch.clear();
         this.said.clear();
+        this.handedAt.clear();
+        this.handWaits = undefined;
         return undefined;
       }
       const hold = this.d.holdFloorBytes();
@@ -167,11 +233,23 @@ export class SlotGrowthStop {
         if (!sizes.has(id)) sizes.set(id, await this.d.targetBytes(path.join(slots, id, 'target')));
         return sizes.get(id)!;
       };
-      const over: { id: string; bytes: number }[] = [];
-      for (const id of compilingCargos((await this.d.procs()) ?? [], slots).keys()) if ((await size(id)) > cap) over.push({ id, bytes: await size(id) });
+      const over: Over[] = [];
+      const procs = (await this.d.procs()) ?? [];
+      for (const id of compilingCargos(procs, slots).keys()) if ((await size(id)) > cap) over.push({ key: id, id, slots, bytes: await size(id) });
       over.sort((a, b) => b.bytes - a.bytes);
       let acted: string | undefined;
-      if (critical && now - this.lastEnd >= GROWTH_STOP_EVERY_MS) for (const o of over) if ((acted = await this.stop(o, { mode, slots, cap, now }))) break;
+      if (critical && now - this.lastEnd >= GROWTH_STOP_EVERY_MS) for (const o of over) if ((acted = await this.stop(o, { mode, cap, now }))) break;
+      // Its own come first, and wait for nobody: the walk of other folders and the hand-over go on beside the next looks. After an own
+      // end they wait a minute for the space to show, but not for ever: a worker may start its build again after each end.
+      if (critical && this.handMode() !== 'off' && !this.handing) {
+        if (now - this.lastFreed < GROWTH_STOP_EVERY_MS) this.handWaits ??= now;
+        if (now - this.lastHand >= GROWTH_STOP_EVERY_MS && (now - this.lastFreed >= GROWTH_STOP_EVERY_MS || now - this.handWaits! >= HANDED_LAST_MS)) {
+          this.handWaits = undefined;
+          this.handing = this.handAll([...over], procs, { cap, now })
+            .catch((e) => void this.d.log(`slot growth: the hand-over failed (w11819): ${(e as Error).message}`))
+            .then((key) => ((this.handing = undefined), key ?? undefined));
+        }
+      }
       if (mode === 'on') {
         for (const o of over) this.watch.set(o.id, now);
         await this.sweepGap(now, cap, size, clock);
@@ -184,34 +262,80 @@ export class SlotGrowthStop {
     }
   }
 
-  /** Ends (or names) the worker's builds in this slot. Answers its id when there was one. */
-  private async stop(o: { id: string; bytes: number }, c: { mode: SlotGrowthStopMode; slots: string; cap: number; now: number }): Promise<string | undefined> {
+  private handMode(): SlotGrowthStopMode {
+    return this.d.hand && this.d.sessions ? (this.d.handMode?.() ?? 'off') : 'off';
+  }
+
+  /** w11819: hands over the builds of other portals' workers, the largest first; in "on" one a minute. */
+  private async handAll(over: Over[], procs: Proc[], c: { cap: number; now: number }): Promise<string | undefined> {
+    for (const { project, dir } of this.d.otherSlots?.() ?? [])
+      for (const id of compilingCargos(procs, dir).keys()) {
+        const bytes = await this.d.targetBytes(path.join(dir, id, 'target'));
+        if (bytes > c.cap) over.push({ key: `${project}/${id}`, id, slots: dir, project, bytes });
+      }
+    const late = (o: Over) => Number(c.now - (this.handedAt.get(o.key) ?? -Infinity) < HANDED_LAST_MS);
+    over.sort((a, b) => late(a) - late(b) || b.bytes - a.bytes);
+    for (const o of over) {
+      const handed = await this.handOver(o, c);
+      if (handed) return handed;
+    }
+    return undefined;
+  }
+
+  /** Ends (or names) this portal's workers' builds in this slot. Answers its key when there was one. */
+  private async stop(o: Over, c: { mode: SlotGrowthStopMode; cap: number; now: number }): Promise<string | undefined> {
     // A list read again: the walk before this takes seconds, and a pid may be another program's by now.
-    const builds = compilingCargos((await this.d.procs()) ?? [], c.slots).get(o.id) ?? [];
-    if (!builds.length) return undefined;
-    const born = await this.d.born(builds.flatMap((b) => [b.pid, ...b.compilers]));
-    const workers = await this.d.workers(builds.map((b) => b.pid));
-    // A parent younger than its child is another program under a used pid.
-    const pids = builds.filter((b) => workers.has(b.pid) && born.has(b.pid) && b.compilers.some((k) => born.has(k) && born.get(k)! + BORN_SLACK_MS >= born.get(b.pid)!)).map((b) => b.pid);
-    if (!pids.length) return undefined;
+    const found = await buildsNow(this.d, o.slots, o.id);
+    if (!found.length) return undefined;
+    const workers = await this.d.workers(found.map((b) => b.pid));
+    const builds = found.filter((b) => workers.has(b.pid));
     // The lists and the walk took seconds: a pass may have made room meanwhile.
     const free = await this.d.free();
     if (free === undefined || free >= this.d.criticalBytes()) return undefined;
+    if (!builds.length) return undefined;
+    const pids = builds.map((b) => b.pid);
     this.lastEnd = c.now;
-    const ended: number[] = [];
-    // The same process, and still compiling: a `cargo test` may have gone on to its tests.
-    const same = (pid: number) => async () =>
-      !!compilingCargos((await this.d.procs()) ?? [], c.slots).get(o.id)?.some((b) => b.pid === pid) && Math.abs(((await this.d.born([pid])).get(pid) ?? NaN) - born.get(pid)!) <= BORN_SLACK_MS;
-    if (c.mode === 'on') for (const pid of pids) if (await this.d.end(pid, same(pid))) ended.push(pid);
+    const ended = c.mode === 'on' ? await endBuilds(this.d, o.slots, o.id, builds) : [];
+    if (ended.length) this.lastFreed = c.now;
     // An end is always said; what was named, or could not be ended, once.
-    const key = `${c.mode}:${o.id}:${pids.join()}`;
-    if (!ended.length && this.said.has(key)) return o.id;
+    const key = `${c.mode}:${o.key}:${builds.map((b) => `${b.pid}@${b.born}`).join()}`;
+    if (!ended.length && this.said.has(key)) return o.key;
     this.said.add(key);
-    const gb = (n: number) => (n / 1024 ** 3).toFixed(1);
     const what = c.mode === 'on' ? `ended ${ended.length} of ${pids.length}` : `would end ${pids.length}`;
     this.d.log(`slot growth (w10337${c.mode === 'on' ? '' : ', warn-only'}): ${what} cargo build(s) (pid ${pids.join(', ')}): the disk is critically low (${gb(free)} GB free) and ffu ${o.id}'s cargo target holds ${gb(o.bytes)} GB, over the ${gb(c.cap)} GB cap`);
     this.d.record({ at: new Date(c.now).toISOString(), trigger: 'slot-growth-stop', slotGrowthStop: c.mode, slot: o.id, targetBytes: o.bytes, freeBytes: free, pids, ended, removed: 0, freedBytes: 0 });
-    return o.id;
+    return o.key;
+  }
+
+  /**
+   * w11819: no worker of this portal started these, so this daemon never ends them. Answers the key only when a daemon was asked to
+   * end them: the next one then waits a minute for the space. Else the next slot's turn is now.
+   */
+  private async handOver(o: Over, c: { cap: number; now: number }): Promise<string | undefined> {
+    const mode = this.handMode();
+    if (mode === 'off') return undefined;
+    const found = await buildsNow(this.d, o.slots, o.id);
+    if (!found.length) return undefined;
+    const own = o.project ? new Set<number>() : await this.d.workers(found.map((b) => b.pid));
+    // A person's cargo and a CI runner's carry no worker's session: nobody is asked about those.
+    const sessions = await this.d.sessions!(found.map((b) => b.pid), o.slots);
+    const builds = found.flatMap((b) => (sessions.has(b.pid) && !own.has(b.pid) ? [{ ...b, session: sessions.get(b.pid)! }] : []));
+    const free = await this.d.free();
+    if (!builds.length || free === undefined || free >= this.d.criticalBytes()) return undefined;
+    // In "warn" too it is given at every look: the first one may have been lost, and the other daemon says it once.
+    const to = this.d.hand!({ mode, slot: o.id, ...(o.project ? { project: o.project } : {}), builds, targetBytes: o.bytes, capBytes: c.cap, criticalBytes: this.d.criticalBytes(), at: this.d.now?.() ?? Date.now() });
+    const pids = builds.map((b) => b.pid);
+    const key = `hand:${mode}:${o.key}:${builds.map((b) => `${b.pid}@${b.born}`).join()}`;
+    if (!this.said.has(key)) {
+      this.said.add(key);
+      const what = to.not ? `left running, ${to.not}` : mode === 'on' ? 'handed to its own daemon to end' : 'its own daemon would be asked to end it';
+      this.d.log(`slot growth (w11819${mode === 'on' ? '' : ', warn-only'}): cargo build(s) of ${to.whose} (pid ${pids.join(', ')}): ${what}: the disk is critically low (${gb(free)} GB free) and ffu ${o.id}'s cargo target holds ${gb(o.bytes)} GB, over the ${gb(c.cap)} GB cap`);
+      this.d.record({ at: new Date(c.now).toISOString(), trigger: 'slot-growth-stop', slotGrowthStop: mode, handedTo: to.projects, whose: to.whose, ...(to.not ? { notHanded: to.not } : {}), slot: o.id, targetBytes: o.bytes, freeBytes: free, pids, ended: [], removed: 0, freedBytes: 0 });
+    }
+    if (to.not || mode !== 'on') return undefined;
+    this.handedAt.set(o.key, c.now);
+    this.lastHand = c.now;
+    return o.key;
   }
 
   private async sweepGap(now: number, cap: number, size: (id: string) => Promise<number>, clock: () => number): Promise<void> {

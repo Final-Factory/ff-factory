@@ -422,3 +422,59 @@ test('w11430 checkDeathSpiral: cancelled runs are excluded from both 6h and 24h 
     }
   }
 });
+
+test('w11824 recountStoredDays recounts stored ci_metric_history days once so old and new windows compare alike', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-recount-'));
+  const history = new TestHistory({ dataDir: dir, now: () => Date.parse('2026-12-29T06:00:00Z') });
+  try {
+    const sha = 'a'.repeat(40);
+    history.addCiPrs([
+      {
+        repo: FFU_REPO, pr: 3899, title: 'PR 3899', branch: 'b3899', base: 'main', headSha: null, mergeSha: sha, request: null, author: 'x', state: 'merged',
+        createdAt: '2026-12-28T09:00:00Z', mergedAt: '2026-12-28T09:52:00Z', closedAt: '2026-12-28T09:52:00Z', updatedAt: '2026-12-28T09:52:00Z',
+      },
+    ]);
+    history.addCiRuns([
+      {
+        repo: FFU_REPO, runId: 52287049204, attempt: 1, workflow: 'ci.yml', name: 'ci', event: 'workflow_dispatch', reason: 'main-batch', branch: 'main',
+        sha, pr: null, request: null, status: 'completed', conclusion: 'cancelled',
+        createdAt: '2026-12-28T11:38:00Z', startedAt: '2026-12-28T11:39:00Z', completedAt: '2026-12-28T14:57:00Z',
+        queueS: 60, runS: 11880, runnerS: 7200, greenKey: null, url: null,
+        jobs: [
+          { jobId: 1, name: 'test (Windows)', status: 'completed', conclusion: 'failure', runner: null, computer: null, createdAt: '2026-12-28T11:39:00Z', startedAt: '2026-12-28T11:39:00Z', completedAt: '2026-12-28T12:22:00Z', queueS: 0, runS: 2580, cacheHit: null, steps: [] },
+          { jobId: 2, name: 'check (Linux)', status: 'completed', conclusion: 'cancelled', runner: null, computer: null, createdAt: '2026-12-28T11:39:00Z', startedAt: '2026-12-28T11:39:00Z', completedAt: '2026-12-28T14:57:00Z', queueS: 0, runS: 0, cacheHit: null, steps: [] },
+        ],
+      },
+    ]);
+    // Seed a stored day snapshot as recorded before w11824 (0 breaks, 0 red hours).
+    const recordedAt = '2026-12-28T20:00:00.000Z';
+    history.recordCiMetricHistory('2026-12-28', FFU_REPO, [
+      { metricId: 'breaks_per_merged_pr_pct', value: 0, sampleN: 1 },
+      { metricId: 'main_red_hours_per_day', value: 0, sampleN: 1 },
+      { metricId: 'agent_ci_turns_per_pr', value: 5.5, sampleN: 1 },
+    ], recordedAt);
+
+    const job = new CiMetricsDailyJob({
+      cfg: { dataDir: dir, testHistory: { enabled: true, ffuRepo: FFU_REPO } },
+      history,
+      now: () => Date.parse('2026-12-29T06:00:00Z'),
+    });
+    assert.equal(await job.recountStoredDays(), 1);
+    const rows = Object.fromEntries(
+      history.all("SELECT metric_id, value, recorded FROM ci_metric_history WHERE day = '2026-12-28' AND repo = ?", FFU_REPO)
+        .map((r) => [String(r.metric_id), { value: Number(r.value), recorded: String(r.recorded) }]),
+    );
+    assert.equal(rows.breaks_per_merged_pr_pct?.value, 100);
+    assert.equal(rows.breaks_per_merged_pr_pct?.recorded, recordedAt);
+    assert.ok((rows.main_red_hours_per_day?.value ?? 0) > 0);
+    assert.equal(rows.agent_ci_turns_per_pr?.value, 5.5, 'unrelated stored metrics are untouched');
+    assert.equal(await job.recountStoredDays(), 0, 'recount runs only once');
+  } finally {
+    history.close();
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      /* Windows WAL handle */
+    }
+  }
+});

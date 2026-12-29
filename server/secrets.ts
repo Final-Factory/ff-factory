@@ -685,7 +685,7 @@ export function poolRunEnv(run: { role: 'orchestrator' | 'ops'; personId: string
   if (s.claude) return { env: { ...hostBaseEnv(), CLAUDE_CODE_OAUTH_TOKEN: s.claude.token }, account: run.ownPool ? `vault token ${s.claude.entry.name} …${s.claude.entry.last4} (the dispatcher's, from ${pool}'s pool: ${run.dispatcher ? "the system payer's" : `claudeAccounts.dispatcher "pool:${pool}"`}, docs/vault.md)` : poolAccount(s.claude, pool, run.personId, other ? run.personId : undefined) };
   // Only a pool whose every token is used up gets here (pickPool's use-it-up for both roles): Claude would refuse them all.
   if (s.claudeHold) {
-    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, ${named}, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another pool): ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
+    if (run.ownPool) throw new PoolHeldError(`${pool}'s Claude token pool, ${named}, is ${s.claudeHold.refused ? 'held' : 'used up'}, so the dispatcher waits ${s.claudeHold.refused ? 'until one is renewed or rotated' : 'for its first token to reset'} (w5921: never another Claude pool): ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
     const stop = run.role === 'ops' ? ", so the orchestration worker cannot start until a token resets (Claude refuses a used-up token; the pool's limits never hold it, w1112)" : '';
     const forWhom = other ? ` (${run.personId}'s work runs on ${pool}'s pool: their pool setting, w1717)` : '';
     throw new PoolHeldError(`${heldWords(pool, run.personId, s.claudeHold.refused ? 'held' : 'used up')}${forWhom}${stop}: ${s.claudeHold.why}`, s.claudeHold.next, true, holdOf(s.claudeHold, run.personId));
@@ -773,7 +773,7 @@ export const MACHINE_ACCOUNT = "a vault token from the pool of the person the wo
  * system_status's line on which account each kind of agent runs on (docs/accounts.md), safe to show: every one a vault
  * token (w1078). The dispatcher's pinned token by its last four characters, or why the vault cannot give it.
  */
-export function accountSetupLines(cfg: Pick<Config, 'claudeAccounts'>, payer: string | undefined, ctx: Pick<VaultContext, 'vault'> | undefined = vaultContext()): string[] {
+export function accountSetupLines(cfg: Pick<Config, 'claudeAccounts'>, payer: string | undefined, ctx: Pick<VaultContext, 'vault'> | undefined = vaultContext(), /** Agents.dispatcherAccountWords: where an unpinned dispatcher runs (w11823). */ unpinned?: string): string[] {
   const pinned = pinnedDispatcherEntry(cfg);
   const got = pinned !== undefined ? ctx?.vault.claudeByName(pinned) : undefined;
   const pool = dispatcherPoolPerson(cfg);
@@ -783,12 +783,12 @@ export function accountSetupLines(cfg: Pick<Config, 'claudeAccounts'>, payer: st
       : pinned === undefined
       ? configuredDispatcherPin(cfg) !== undefined
         ? `the system payer's pool (${payer ?? 'nobody'}) for now: claudeAccounts.dispatcher pins vault token ${configuredDispatcherPin(cfg)}, which this project reached its own limit on, and it goes back there when the limit clears (w11810)`
-        : `the system payer's pool (${payer ?? 'nobody'}; claudeAccounts.dispatcher pins none)`
+        : (unpinned ?? `the system payer's pool (${payer ?? 'nobody'}; claudeAccounts.dispatcher pins none)`)
       : got
         ? `vault token ${got.entry.name} …${got.entry.last4} (pinned; its dispatcher reserve is kept there)`
         : `vault token ${pinned} (pinned, but the vault has no usable Claude entry of that name: the dispatcher does not start until it is fixed)`;
   return [
-    `Claude account per agent (every one a vault token, docs/vault.md; w1078: no host token, token file or login): the orchestrators and the orchestration worker on their person's own pool; the dispatcher on ${dispatcher}; workers and standing agents on every machine on the pool of the person their work is for. A person with no usable token waits or is told why; nothing falls back to another credential.`,
+    `Claude account per agent (every one a vault token, docs/vault.md; w1078: no host token, token file or login): the orchestrators and the orchestration worker on their person's own pool; the dispatcher on ${dispatcher}; workers and standing agents on every machine on the pool of the person their work is for. A person with no usable token waits or is told why; nothing runs on a credential outside the vault.`,
   ];
 }
 

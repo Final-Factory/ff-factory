@@ -1,6 +1,6 @@
 // The thread of startChecks.ts (w11127): the daemon's start-up steps that ask where a path really is, as they are.
 import { bridgeInfo, bridgeUpSince } from './unityHang.ts';
-import { workerNotes } from '../machine/sandboxWorkers.ts';
+import { notesLook, workerNotes } from '../machine/sandboxWorkers.ts';
 import fs from 'node:fs';
 import { hostLookNow } from '../machine/hostLook.ts';
 import { installLook, probeTools } from '../machine/baseline.ts';
@@ -9,6 +9,13 @@ import { quietOrphansOf } from '../machine/benchQuiet.ts';
 import { readActiveHook } from '../machine/benchRunners.ts';
 import { runnerAgentName, runnerFolders } from '../machine/ciRunnerScale.ts';
 import { readStartIn, startupEntryOf } from '../machine/runnerStart.ts';
+import { writeClosedFile } from '../machine/benchTurn.ts';
+import { folderLastWrite, hostsLooked, unsentBytes } from '../machine/hostWatch.ts';
+import { keptCapsLines } from '../machine/workerCaps.ts';
+import { readLeases } from '../machine/leftovers.ts';
+import { shellGroupsLook } from '../machine/shellGroups.ts';
+import { playerSlotRoots } from './ownLeftovers.ts';
+import { voiceSetupLook } from './voiceSetup.ts';
 import { benchTickets, readPassedMarks, writeBenchPriorities } from '../machine/benchLock.ts';
 import { toolDirsLook } from '../machine/projectTools.ts';
 import { unixHelpersNow, winHelperFlags, winHelperPrograms } from '../machine/helperBaseline.ts';
@@ -21,7 +28,7 @@ import { nightsLook, statsReads } from '../machine/statsReads.ts';
 import { runnerLogs, suppressedUsageSample } from '../machine/usageHistory.ts';
 import { listRealFolder, renameInRealFolder } from '../machine/lfsUnlink.ts';
 import { linkBetween, lowFileWork } from '../machine/lowIntegrity.ts';
-import { holdsLeases, playerSlots } from '../machine/playersBroker.ts';
+import { dropLease, holdsLeases, leaseFiles, playerSlots } from '../machine/playersBroker.ts';
 import { pinnedAgy, pinnedGh, pinnedGitleaks, pinnedRust, pinnedShellcheck, pinnedUv, type PinnedToolParents } from '../machine/sharedCaches.ts';
 import { runLinks } from '../machine/runLinks.ts';
 import { writeRescueRefusals } from '../machine/rescueRefusal.ts';
@@ -113,10 +120,27 @@ const CHECKS = {
   bridgeInfo: (project: string, dirs: string[]) => bridgeInfo(project, dirs),
   bridgeUpSince: (project: string, since: number | undefined, dirs: string[]) => bridgeUpSince(project, since, dirs),
   workerNotes: (dir: string) => workerNotes(dir),
+  notesLook: (dir: string) => notesLook(dir),
+  hostsLooked,
   statsReads,
   nightsLook,
   runnerLogs: (root: string) => runnerLogs(root),
   suppressedUsageSample: (root: string | undefined, busy: boolean) => suppressedUsageSample(root, busy),
+  /** What it could not write, or undefined. */
+  writeClosedFile: (root: string, own: Record<string, string>, keep: string[]) => {
+    let said: string | undefined;
+    writeClosedFile(root, own, (l) => (said = l), new Set(keep));
+    return said;
+  },
+  voiceSetupLook,
+  shellGroupsLook,
+  playerSlotRoots: (o: { platform: string; home: string; workerRoot?: string; env: Record<string, string | undefined> }) => playerSlotRoots(o),
+  readLeases,
+  leaseFiles,
+  dropLease,
+  folderLastWrite,
+  unsentBytes,
+  keptCapsLines,
   readFenceMode: (appDir: string) => readFenceMode(appDir),
   readStartIn,
   startupEntryOf,

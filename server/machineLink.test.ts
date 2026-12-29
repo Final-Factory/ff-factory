@@ -480,7 +480,7 @@ test('w4672: a daemon that connected with its Dev Drive detached offers updates 
   assert.match(s.mm.linkProblem('mx') ?? '', /did not offer updates over its link/);
   const link = (s.d as unknown as { ws: unknown }).ws;
   // Still detached: the daemon's look finds nothing to offer, and sends nothing.
-  assert.equal(s.d.offerSelfUpdate(), false);
+  assert.equal(await s.d.offerSelfUpdate(), false);
   // The host guard reattaches the drive: its root is a folder again, empty (root.json is put back from the spare copy).
   fs.rmSync(s.root);
   fs.mkdirSync(s.root);
@@ -489,7 +489,7 @@ test('w4672: a daemon that connected with its Dev Drive detached offers updates 
   assert.equal(s.mm.linkProblem('mx'), undefined);
   assert.equal((s.d as unknown as { ws: unknown }).ws, link, 'the same link: no reconnect was needed');
   // Offered once: a later look sends nothing more.
-  assert.equal(s.d.offerSelfUpdate(), false);
+  assert.equal(await s.d.offerSelfUpdate(), false);
 });
 
 test("w4674: a daemon whose install joined with -NoSsh says so in its hello: the record keeps it, and no ssh is planned once it is offline", async (t) => {
