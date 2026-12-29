@@ -89,11 +89,14 @@ test('vault (w785): a Claude token takes the account email at add time; it can b
   await expect(row).toHaveCount(0);
 });
 
+/** No run is on this machine: a turn another test starts meanwhile would use the token, and its use then reads "use not known" (w11813). */
+const NO_RUNS = ['e2e-no-runs'];
+
 test("vault (w11810): an account's owner limits what a project may use of it, and clears the limit", async ({ authed: page }, info) => {
   const name = `vault-e2e-${uniq('p').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const me = (await (await page.request.get('/api/me')).json()) as { username: string; userId?: string };
   const owner = me.userId ?? me.username;
-  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner } });
+  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner, machines: NO_RUNS } });
   expect(add.ok(), await add.text()).toBeTruthy();
   try {
     let vault = (await openPortalSettings(page)).getByTestId('vault');
@@ -120,7 +123,7 @@ test("vault (w11813): the admin limits another owner's account; the owner sees w
   const name = `vault-e2e-${uniq('q').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)}`;
   const me = (await (await page.request.get('/api/me')).json()) as { username: string; userId?: string };
   const owner = me.userId ?? me.username;
-  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner } });
+  const add = await page.request.post('/api/vault', { data: { name, kind: 'claude', value: `sk-ant-oat01-${randomBytes(40).toString('base64url')}`, share: 'owner', owner, machines: NO_RUNS } });
   expect(add.ok(), await add.text()).toBeTruthy();
   const boss = await browser.newContext({ baseURL: info.project.use.baseURL, viewport: page.viewportSize() });
   try {
