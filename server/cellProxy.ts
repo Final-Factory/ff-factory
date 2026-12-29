@@ -930,7 +930,7 @@ export class CellProxy {
       // w11813: a project's limit goes before the account it is on, so the account never serves there without it.
       const at = st && [...st.claude, ...st.agy].some((a) => a.limit) ? bodies.findIndex(([p]) => p === '/internal/claude') : -1;
       if (at >= 0) limited = new Set([...st!.claude.filter((a) => a.limit).map((a) => a.key), ...st!.agy.filter((a) => a.limit).map((a) => `agy:${a.name}`)]);
-      if (st) bodies.splice(at < 0 ? bodies.length : at, 0, ['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+      if (st) bodies.splice(at < 0 ? bodies.length : at, 0, ['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy, weeklyCaps: st.weeklyCaps }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
     }
     // w10805: per-user model lists & pool preferences for this cell's people.
     if (this.d.userPrefs) {
@@ -1052,7 +1052,7 @@ export class CellProxy {
           const st = limited && this.d.accountState?.(cell);
           if (st) {
             this.sent.delete(`${cell.id} /internal/account-state`);
-            bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+            bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy, weeklyCaps: st.weeklyCaps }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
           }
           const s = (() => {
             try {

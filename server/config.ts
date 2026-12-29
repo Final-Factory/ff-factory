@@ -675,7 +675,8 @@ export interface Config {
       staleOutput?: Partial<StaleOutputSettings>;
       /**
        * w11648 (machine/steadySlotTrim.ts): on a computer with steady_ffu, the old build output inside a released ffu slot's
-       * target goes when the disk is low or refused a take, also with staleOutput in dry-run. "off" stops it. Absent: on.
+       * target goes when the disk is low or refused a take, also with staleOutput in dry-run, and all of one such target
+       * while FFU work waits and only that makes room for a build. "off" stops both. Absent: on.
        */
       steadySlotTrim?: 'on' | 'off' | Record<string, 'on' | 'off'>;
       /**

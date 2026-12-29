@@ -137,7 +137,7 @@ import { logMemory } from './memoryLog.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
 import { CliScrubber } from './cliScrub.ts';
 import { cliProjectsDir } from './cliTranscript.ts';
-import { clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolLimits, type PoolView } from './tokenPool.ts';
+import { capOf, capSource, clock, firstFree, NO_NUMBERS_YET, VAULT_NO_NUMBERS_YET, mainCapLines, outOfPool, poolBanner, poolLabel, poolKind, poolLimits, warningsForUser, type PoolLimits, type PoolView, withMainCaps } from './tokenPool.ts';
 import { gatePool, gateServes, usagePoolOf, type GateFacts, type GatePoolToken, type GateWho } from './usageGate.ts';
 import { githubAuthority, ownerOnlyRepoOf, portalRoleOf, ownerOnlyWhy, requestPeople } from './githubAuthority.ts';
 import { LENT_KINDS, SUBSCRIPTION_KINDS, VAULT_FILE, VAULT_KINDS, VAULT_ROLES, Vault, githubPersonForWork, keySource, normalizeShare, poolPeopleFrom, servesPerson, setVaultContext, sharingChanges, takeOpenedKey, tokenPersonForWork, vaultStatusLine, type UpdateInput, type VaultKind, type VaultRole, type VaultShare } from './vault.ts';
@@ -209,6 +209,8 @@ import {
   CellAccountEvents,
   HubOccupancyTracker,
   checkHubAccountState,
+  lentWeeklyCaps,
+  mainCapsByName,
   checkUserPrefsBody,
   type HubAccountStatePayload,
   type HubUserPrefsPayload,
@@ -1068,7 +1070,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
         const now = Date.now();
         const proj = projects.list().find((p) => p.id === cell.id);
         if (proj?.pool?.mode === 'off') {
-          return { version: 1, asOf: now, leaseExpiresAt: now + ACCOUNT_LEASE_TTL_MS, claude: [], agy: [] };
+          return { version: 1, asOf: now, leaseExpiresAt: now + ACCOUNT_LEASE_TTL_MS, claude: [], agy: [], weeklyCaps: {} };
         }
         const cellMachines = checkCellMachines(proj, []).allowed;
         const allowedEntries = lentFor(
@@ -1143,7 +1145,7 @@ const cellProxy: CellProxy | undefined = cfg.cellMode
             otherLive: hubOccupancy!.otherAgyLive(cell.id, h.name, liveAgy[h.name] ?? 0, now),
           };
         });
-        return { version: 1, asOf: now, leaseExpiresAt: now + ACCOUNT_LEASE_TTL_MS, claude, agy };
+        return { version: 1, asOf: now, leaseExpiresAt: now + ACCOUNT_LEASE_TTL_MS, claude, agy, weeklyCaps: lentWeeklyCaps(allowedEntries, poolLimits(cfg).weeklyCaps) };
       },
       // w10805: per-user model lists & pool preferences for this cell's people.
       userPrefs: (_cell, people): HubUserPrefsPayload => {
@@ -5228,6 +5230,7 @@ async function cellRequest(req: http.IncomingMessage, res: http.ServerResponse, 
         accountState: (body) => {
           const payload = checkHubAccountState(body);
           if (typeof payload === 'string') return { status: 400, body: { error: payload } };
+          if (!payload.weeklyCaps && (body as { weeklyCaps?: unknown }).weeklyCaps !== undefined) console.log("w11814: the main portal's weekly caps could not be read: this project keeps the ones it last had");
           cellAccountBroker!.apply(payload);
           const entries = vault.list();
           const hubClaudeKeys = new Set(entries.filter((e) => e.kind === 'claude' && !!e.fromHub).map((e) => `token:${e.fingerprint}`));
@@ -6355,7 +6358,7 @@ function entryHold(e: ReturnType<typeof vault.list>[number]): { why: string; unt
 }
 /** The pool limits with this project's own holds (w11810): what every pick and every move is judged by. */
 function limitsNow(): PoolLimits {
-  const base = poolLimits(cfg);
+  const base = cappedLimits();
   if (projectLimits ? !projectLimits.any() : !cellAccountBroker?.hasLimits()) return base;
   const holds: Record<string, { why: string; until?: string }> = {};
   for (const e of vault.list()) {
@@ -6363,6 +6366,11 @@ function limitsNow(): PoolLimits {
     if (h) holds[e.name] = h;
   }
   return Object.keys(holds).length ? { ...base, holds } : base;
+}
+/** The pool's limits with each token's weekly cap in effect: in a project, the lower of its own and the main portal's (w11814). */
+function cappedLimits(): PoolLimits {
+  const own = poolLimits(cfg);
+  return cellAccountBroker ? withMainCaps(own, mainCapsByName(cellAccountBroker.state(), vault.list())) : own;
 }
 /** w10805: authoritative agyCap hold check — uses hub-pushed cap state on a cell while lease is active, else local agyCap. */
 const effectiveAgyHeld = (name: string): { why: string; until?: string } | undefined => {
@@ -6607,6 +6615,7 @@ agents.usageLines = () => {
   return [
     ...accountSetupLines(cfg, identity.systemPayer().userId),
     ...(projectLimits?.lines() ?? cellAccountBroker?.limitLines() ?? []),
+    ...mainCapLines(cappedLimits()),
     ...accountLines(accountsNow(), store.sessions, new Date()),
     ...agyPlanLines(agyAccounts.plans(sessionSources()), store.sessions, new Date()),
     ...(cellAccountBroker?.isLeaseActive()
@@ -6899,8 +6908,11 @@ function tokenReport(now = Date.now(), opts?: { warningsOnly?: boolean }): { lin
 }
 /** "; own weekly cap vault-ben-3 90%" for the tokens of one pool that have a cap (w2785), else empty. */
 function ownCaps(names: readonly string[]): string {
-  const caps = poolLimits(cfg).weeklyCaps ?? {};
-  const mine = names.filter((n) => caps[n] !== undefined).map((n) => `${n} ${caps[n]}%`);
+  const limits = cappedLimits();
+  const mine = names.filter((n) => capOf(n, limits) !== undefined).map((n) => {
+    const source = capSource(n, limits);
+    return `${n} ${capOf(n, limits)}%${source ? ` (${source})` : ''}`;
+  });
   return mine.length ? `; own weekly cap${mine.length === 1 ? '' : 's'} ${mine.join(', ')}` : '';
 }
 let tokenWarningsShown = '';

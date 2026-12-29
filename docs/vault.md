@@ -804,7 +804,7 @@ logged in the portal journal with who made it; they apply at the next process st
 | `vault.pool.nearResetHours` | 12 | (hours, 0 to 168; 0 turns it off) inside these last hours before its **weekly reset**: its one-at-a-time and retire caps are lifted ("Near a weekly reset" above, w1539) |
 | `vault.pool.nearResetFloorTokens` | 1 | (whole tokens, 0 to 10) the near-reset rule applies only while at least this many **other** tokens of the pool can take a new process |
 | `vault.pool.resetOffsetHours` | (retired) | retired with the score by w2722: still accepted in config.json, does nothing, and `set_app_config` no longer takes it |
-| `vault.pool.weeklyCapPercent` | none | (a map of vault entry name to percent, e.g. `{"vault-ben-3": 90}`) that token's **own** weekly cap (w2785, Ben: "stopping using ryding.ben@gmail.com account at 90% so I have 10% for personal use"): at or above it the token is **retired** for all work, kept for its person: the near-reset rule never lifts it, and neither the orchestrator's use-it-up nor the ops worker takes it; its agents move at their next turn as off any retired token (w1375, w1745); it comes back once its weekly window resets below the cap. `set_app_config` merges what it is given into the map (`"vault-ben-3=90"`, or `{"vault-ben-3": 90}`); a name set to `null` (or `"vault-ben-3=off"`) drops that cap, `null` drops them all. The token's line in system_status reads `weekly 91% (cap 90%): retired until Mon 05:00Z`; a cap naming no Claude token gets a WARNING line. The dispatcher's pinned token stays the dispatcher's (`claudeAccounts.dispatcher`): a cap keeps workers and other agents off it, not the dispatcher |
+| `vault.pool.weeklyCapPercent` | none | (a map of vault entry name to percent, e.g. `{"vault-ben-3": 90}`) that token's **own** weekly cap (w2785, Ben: "stopping using ryding.ben@gmail.com account at 90% so I have 10% for personal use"): at or above it the token is **retired** for all work, kept for its person: the near-reset rule never lifts it, and neither the orchestrator's use-it-up nor the ops worker takes it; its agents move at their next turn as off any retired token (w1375, w1745); it comes back once its weekly window resets below the cap. `set_app_config` merges what it is given into the map (`"vault-ben-3=90"`, or `{"vault-ben-3": 90}`); a name set to `null` (or `"vault-ben-3=off"`) drops that cap, `null` drops them all. The token's line in system_status reads `weekly 91% (cap 90%): retired until Mon 05:00Z`; a cap naming no Claude token gets a WARNING line. The dispatcher's pinned token stays the dispatcher's (`claudeAccounts.dispatcher`): a cap keeps workers and other agents off it, not the dispatcher. Set on the **main portal**, it holds in every project the account is lent to (section 17, w11814); set in a project, only there, and the lower of the two holds |
 | `vault.pool.dispatcherStopPercent` | 95 | the **dispatcher's pinned token** only, either meter: its workers are asked to save and stop, and no new worker starts on it until that window resets ("The stop line" below, w1109) |
 | (at 100) | | either meter: **used up**, handed to nobody until it resets (a rejection by the API counts as 100) |
 
@@ -2564,6 +2564,29 @@ lent, as it held the pasted copies before: switching the project off, or rotatin
 - **No re-sealing (`--copy-vault-key`):** Vault AES-256-GCM AAD binds only to `ffvault1|id|kind` (`server/vault.ts`), not to file path or portal. `fff-cell create final-factory --copy-vault-key` copies `/etc/fff/vault.key` to `/etc/fff/cells/final-factory/vault.key` (`0600 root:root`), so `server/h4FinalFactoryCell.ts` splits `vault.json` entries byte-for-byte without unsealing any secret.
 - **Plain Claude copies:** Migrated Claude tokens stay plain entries (no `fromHub`, `claude-lending.json` untouched). `Vault.syncFromHub` only manages `fromHub` entries; lending is on by default (w10805), so the hub's first push takes over a copy with the same fingerprint.
 - **`agy-ben` single owner:** `server/agyAccounts.ts` runs `agy usage` and rotates Google's refresh token when `!entry.fromHub`, so two plain copies would race each other. `h4FinalFactoryCell.ts` places `agy-ben` in one vault only (`--agy-owner hub|final-factory`, default `hub`; lending shares it to cells with `fromHub`).
+
+### An account's weekly cap in the projects it is lent to (w11814)
+
+lothsahn, 2026-12-29: "Set my Claude account to max out at 95%". A Claude account's weekly cap (section 4,
+`vault.pool.weeklyCapPercent`) set on the main portal holds in every project the account is lent to, with nothing to set there.
+
+- **How it gets there.** `PUT /internal/account-state` carries `weeklyCaps`: percent by the main portal's entry id, for the Claude
+  accounts lent to that project and no other. A cap set, changed or cleared goes with the next push, within about 15 s, and the
+  project uses it at its next pick, with no restart. The project finds its entry by that id, whatever its name there.
+- **With the project's own.** A project's own `weeklyCapPercent` still works there. The lower of the two holds. A limit on what
+  one project may use (section 18) is a different thing and holds beside it: whichever is reached first.
+- **When the main portal says nothing.** An empty map means no caps. With no `weeklyCaps` in a push (a main portal on an older
+  release), with an unreadable one (the project's log says so), with no push at all, and after a restart, the project keeps the
+  caps it last had (`data/hub-account-state.json`), with no time limit: a cap is its owner's wish, and only they end it.
+- **A project on an older release** takes the push and leaves the caps out, so there the account stops at the general limit (99%)
+  until that project is updated, and up to 2 minutes after.
+- **What it does not reach.** A dispatcher pinned to the account (`claudeAccounts.dispatcher`), as on the main portal; and an entry
+  a project added for the same account by itself with another token, which is not the lent one: cap that one in the project.
+- **Where it shows.** system_status in the project: `Claude weekly cap: vault-lothsahn-1 95%, set on the main portal` in part
+  accounts, and `(cap 95%, set on the main portal)` in the token's own line; with a lower one there, `(cap 90%, set in this
+  project; the main portal's is 95%)`. `vault list` on the project's host shows the same.
+- **Who may set it.** `set_app_config` on the main portal: lothsahn's or ben's own orchestrator, in a turn that person started or
+  with their own words, and the dispatcher when a person asked. It does not compare the account's owner with the person asking.
 
 ## 18. What one project may use of an account (w11810)
 

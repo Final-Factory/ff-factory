@@ -1205,7 +1205,7 @@ this table whole (`server/rebuildableCaches.test.ts`, `machine/rebuildableCaches
 |---|---|---|
 | `sandbox-lib-scene-archives` | a | a packed scene archive a newer player build replaced; Unity packs it again |
 | `ffu-runner-target` | a | an idle CI runner's build output; its next job builds it again |
-| `ffu-slot-target` | a | old build output inside a released slot's target; the whole target, and anything in a held slot, is class b |
+| `ffu-slot-target` | a | old build output inside a released slot's target; anything in a held slot, and the whole target, is class b (with steady_ffu machine/steadySlotTrim.ts clears one while FFU work waits for room) |
 | `ffu-slot-nested-target` | a | a build target nested inside a released slot's target; one anywhere else is class b |
 | `ffu-slot-gone-target` | a | a slot target already renamed for its delete |
 | `cargo-home-cap` | a | downloaded crates over the cap; cargo downloads them again (a held slot's own are class b) |
