@@ -9,6 +9,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { AttachmentStore } from './attachments.ts';
 import { LabFixtures } from './labFixtures.ts';
 import { FFU_REPO, TestHistory, type CiRunRecord } from './testHistory.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 
 const tmp = (t: { after(fn: () => void): void }, tag: string) => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), tag));
@@ -17,11 +18,11 @@ const tmp = (t: { after(fn: () => void): void }, tag: string) => {
 };
 
 test('w10983: an earlier green run is looked for among the pull request\'s own runs', (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'w10983-ci-'));
+  const dataDir = tmpDir('w10983-ci-');
   const history = new TestHistory({ dataDir });
-  t.after(() => {
-    history.close();
-    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  t.after(async () => {
+    await history.close();
+    removeTmp(dataDir);
   });
   const run = (runId: number, pr: number, greenKey: string, conclusion: string): CiRunRecord => {
     const at = `2026-12-21T0${runId}:00:00Z`;

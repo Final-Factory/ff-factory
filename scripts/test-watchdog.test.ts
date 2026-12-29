@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { descendants, GRACE_MS, inflightLines, runsFile } from './test-watchdog.ts';
+import { cleanPsPolicyProbes, descendants, GRACE_MS, inflightLines, runsFile } from './test-watchdog.ts';
 import { failAnnotation, track, type InflightTest } from './test-inflight-reporter.ts';
 
 const WATCHDOG = path.join(import.meta.dirname, 'test-watchdog.ts');
@@ -294,4 +294,18 @@ test('watchdog: a run inside its deadline keeps its own exit code', () => {
   assert.equal(ok.status, 3);
   const usage = spawnSync(process.execPath, [WATCHDOG, '--', process.execPath], { encoding: 'utf8' });
   assert.equal(usage.status, 2);
+});
+
+test('w11832: cleanPsPolicyProbes removes PowerShell AppLocker probe files and leaves everything else', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ps-probe-'));
+  try {
+    fs.writeFileSync(path.join(dir, '__PSScriptPolicyTest_kbwbqfvv.kpv.ps1'), '');
+    fs.writeFileSync(path.join(dir, '__PSScriptPolicyTest_mwbuloio.nln.psm1'), '');
+    fs.writeFileSync(path.join(dir, 'keep.ps1'), 'x');
+    fs.mkdirSync(path.join(dir, '__PSScriptPolicyTest_12345678.abc.ps1'));
+    assert.equal(cleanPsPolicyProbes(dir), 2);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['__PSScriptPolicyTest_12345678.abc.ps1', 'keep.ps1']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

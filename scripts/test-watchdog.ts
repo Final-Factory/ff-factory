@@ -183,6 +183,34 @@ function endTree(pid: number) {
   }
 }
 
+/**
+ * Windows PowerShell 5.1's AppLocker/WDAC probe (`SystemPolicy.GetSystemLockdownPolicy`) writes
+ * `__PSScriptPolicyTest_<8>.<3>.ps1`/`.psm1` in `%TEMP%` on startup and silently ignores `IOException` on delete when
+ * Defender scans the file or a child `powershell.exe` is killed mid-startup (w11832: run 52513388465 shard 1/10).
+ * Called only after the test command exits, so no child PowerShell is probing them.
+ */
+const PS_POLICY_PROBE = /^__PSScriptPolicyTest_[a-z0-9]{8}\.[a-z0-9]{3}\.psm?1$/i;
+
+export function cleanPsPolicyProbes(dir: string): number {
+  let removed = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const e of entries) {
+    if (!e.isFile() || !PS_POLICY_PROBE.test(e.name)) continue;
+    try {
+      fs.rmSync(path.join(dir, e.name), { force: true, maxRetries: 5, retryDelay: 50 });
+      removed++;
+    } catch {
+      // If still held, the caller's leftover check will report it.
+    }
+  }
+  return removed;
+}
+
 async function main(argv: string[]) {
   const sep = argv.indexOf('--');
   const mi = argv.indexOf('--minutes');
@@ -289,6 +317,7 @@ async function main(argv: string[]) {
   } catch (e) {
     console.error(`test-watchdog: could not remove ${own}: ${(e as Error).message}`);
   }
+  if (process.platform === 'win32') cleanPsPolicyProbes(os.tmpdir());
   return hung ? 124 : code;
 }
 
