@@ -20,6 +20,9 @@ import { sessionIdOf } from '../server/workerFence.ts';
 import { TRANSCRIPTS, finishNewTranscripts, linkTranscripts, ownTranscriptArgs } from './transcriptLock.ts';
 import type { SlotScope } from './slotFence.ts';
 import { markFencedSpawner } from '../server/agyQuery.ts';
+import { DOTNET_DIR, makeDotnetShm } from './dotnetShm.ts';
+
+export { DOTNET_DIR, makeDotnetShm };
 
 /** The launcher beside this file. */
 export const FF_LANDLOCK = path.join(import.meta.dirname, 'ff-landlock.py');
@@ -29,9 +32,6 @@ export const FF_LANDLOCK = path.join(import.meta.dirname, 'ff-landlock.py');
  * on (w11548), which would run before the lock does. A computer without that one keeps the PATH's.
  */
 export const LOCK_PYTHON = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
-
-/** The .NET runtime's IPC folder in /tmp (`.dotnet/shm`): made before a worker starts, since /tmp is create-only. */
-export const DOTNET_DIR = '.dotnet';
 
 /**
  * Folders of the install root a worker never writes: the daemon's own (its code, config, hosts), the secrets, and the Medium
@@ -312,41 +312,4 @@ export function makeOpenRootChildren(root: string, args: string[], appDir?: stri
     }
   }
   return made;
-}
-
-/**
- * /tmp/.dotnet and its shm, world-writable and sticky like the .NET runtime makes them (pal/src/sharedmemory). Workers
- * write both, and the daemon makes them unfenced, as the person, so nothing here follows a link (w6358's review of
- * w5631: a worker that swapped the new folder for a link to ~/.ssh between the mkdir and a path chmod got that folder
- * chmod 1777, 1 in 70,000 starts on m5). Each folder is opened O_NOFOLLOW|O_DIRECTORY and chmodded through that handle;
- * shm is made through the handle of the folder above it (/proc/self/fd), so a swap of /tmp/.dotnet cannot move it.
- */
-export function makeDotnetShm(dir: string): void {
-  const top = stickyDir(dir);
-  if (top === undefined) return;
-  try {
-    const shm = stickyDir(`/proc/self/fd/${top}/shm`);
-    if (shm !== undefined) fs.closeSync(shm);
-  } finally {
-    fs.closeSync(top);
-  }
-}
-
-/** Makes `p` (one level), opens it without following a link, and makes it 1777 through the handle if this call made it; undefined when `p` is a link or not a folder. */
-function stickyDir(p: string): number | undefined {
-  let made = false;
-  try {
-    fs.mkdirSync(p);
-    made = true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-  }
-  let fd: number;
-  try {
-    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
-  } catch {
-    return undefined; // a link (ELOOP) or a file (ENOTDIR) a worker put there: left alone
-  }
-  if (made) fs.fchmodSync(fd, 0o1777);
-  return fd;
 }

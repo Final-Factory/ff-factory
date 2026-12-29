@@ -24,6 +24,7 @@ import { sharedLockParents, sharedLockRel } from '../machine/sharedLockPaths.ts'
 import { fencedDenyTcpPorts, SLOT_SOCKET_DIR, slotServerTag } from '../machine/compileCachePorts.ts';
 import type { SlotScope } from '../machine/slotFence.ts';
 import { markFencedSpawner } from './agyQuery.ts';
+import { MAC_DOTNET_DIR, makeDotnetShm } from '../machine/dotnetShm.ts';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
@@ -469,6 +470,15 @@ export function slotForHome(s: NonNullable<WorkerFence['slot']>, home: string | 
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
   return markFencedSpawner((o: SpawnOptions): SpawnedProcess => {
     fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
+    // w11505 (m3, w11812): CoreCLR's named mutexes create /tmp/.dotnet and /tmp/.dotnet/shm via mkdtemp + rename when
+    // missing, which Seatbelt refuses. Pre-create both safely (O_NOFOLLOW/dir_fd) outside the fence, as Linux does.
+    if (process.platform === 'darwin') {
+      try {
+        makeDotnetShm(MAC_DOTNET_DIR);
+      } catch (e) {
+        log(`worker fence: could not prepare ${MAC_DOTNET_DIR}: ${(e as Error).message}`);
+      }
+    }
     const holder = o.env.FF_SESSION_ID;
     const g = { ...f, ...(holder ? { sccacheHolder: holder } : {}), ...(f.slot ? { slot: slotForHome(f.slot, o.env.CLAUDE_CONFIG_DIR, log) } : {}) };
     const [cmd, ...args] = fencedArgv(g, o.command, o.args, ownTranscriptOf(f, o));

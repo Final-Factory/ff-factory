@@ -127,6 +127,7 @@ const NOT_GIT: Record<string, string> = {
   'machine/unity.ts|bin': 'the Unity editor',
   'machine/unity.ts|SANDBOX_EXEC': 'sandbox-exec running the Unity editor under the workers\' Seatbelt profile (w5630)',
   'machine/unity.ts|lc': 'Unity\'s licensing client (Unity.Licensing.Client), started outside the fence before a fenced Mac editor (w5630)',
+  'machine/dotnetShm.ts|python': 'python (/usr/bin/python3 -I) creating /private/tmp/.dotnet and shm via dir_fd on macOS, never git (w11505)',
   'machine/unity.ts|b': 'the Low launcher script (FENCED_LAUNCH_SCRIPT, a string the launcher node runs): the Unity editor',
   'machine/benchProxy.ts|python': 'python (bench_queue.py, detached)',
   'machine/benchQueue.ts|trustedGh(root': 'gh (resolved from a trusted PATH, w5542)',
