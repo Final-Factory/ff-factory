@@ -41,6 +41,7 @@ interface Side {
   lastSlotTick: number;
   writeSharedRootFacts(): void;
   writePriorities(): Promise<void>;
+  written(): Promise<void>;
   onMessage(m: ToDaemon): unknown;
   peerDaemons(): { pids: number[]; main?: number };
   pool: { list(): unknown[] };
@@ -64,7 +65,10 @@ function computer(t: TestContext) {
   const procs: Proc[] = [];
   const start = (cfg: DaemonConfig): Side => {
     const d = new Daemon(cfg, () => assert.fail('no agent starts here'), PROBES) as unknown as Side;
-    t.after(() => d.loadGate.stop());
+    t.after(async () => {
+      d.loadGate.stop();
+      await d.written();
+    });
     Object.assign(d.slots.d, { procs: async () => procs, limit: () => 2, memSnapshot: () => mem, ciJobs: () => 0, ciParked: () => 0, ramPct: () => 30, editorMinFreeGB: () => undefined, settleMs: 0, onGrant: undefined, onNewerTwin: undefined });
     return d;
   };
@@ -140,6 +144,7 @@ test("the two daemons' priorities stand in the one file both write, and a comput
   const mark = (priority: string, id: string) => ({ priority, requests: [id] });
   const portal = async (d: Side, sessions: Record<string, unknown>, workBars?: Record<string, string>) => {
     d.onMessage({ type: 'bench_priorities', sessions, singleWorker: true, ...(workBars ? { workBars } : {}) } as unknown as ToDaemon);
+    await d.written();
     for (const x of [pc.main, pc.project]) await x.writePriorities();
   };
   await portal(pc.main, { m1: mark('high', 'w1') }, { noGpuWork: 'the main one says so' });
@@ -160,6 +165,7 @@ for (const who of ['main', 'project'] as const)
     const pc = computer(t);
     const send = async (workBars?: ShellBars) => {
       for (const side of ['main', 'project'] as const) pc[side].onMessage({ type: 'bench_priorities', sessions: {}, singleWorker: true, ...(side === who && workBars ? { workBars } : {}) } as unknown as ToDaemon);
+      for (const d of [pc.main, pc.project]) await d.written();
       for (const d of [pc.main, pc.project, pc.main]) await d.writePriorities();
     };
     // Each daemon hands its workers' guard its own root (server/launch.ts workerRoot).
