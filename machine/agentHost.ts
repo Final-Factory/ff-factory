@@ -1881,7 +1881,9 @@ function countLines(file: string) {
 }
 
 /** The host folders a daemon finds at its start: each a session whose agent may still run. */
-export type HostFolderEntry = { sessionId: string; dir: string; record?: HostRecord; /** Its place file where the list read it (null: none). */ place?: HostPlace | null };
+export type HostFolderEntry = { sessionId: string; dir: string; record?: HostRecord };
+/** Places read beside a HostFolderList.refresh(), kept off the entry so it matches hostFolders() (null: no file). */
+const entryPlace = new WeakMap<HostFolderEntry, HostPlace | null>();
 
 export function hostFolders(root: string): HostFolderEntry[] {
   let names: string[] = [];
@@ -1894,7 +1896,7 @@ export function hostFolders(root: string): HostFolderEntry[] {
 }
 
 /** The place file of a host in a list: as the list read it, else read here. */
-export const placeIn = (h: HostFolderEntry): HostPlace | undefined => (h.place === undefined ? hostPlace(h.dir) : (h.place ?? undefined));
+export const placeIn = (h: HostFolderEntry): HostPlace | undefined => (entryPlace.has(h) ? (entryPlace.get(h) ?? undefined) : hostPlace(h.dir));
 
 /** How old a kept list may be before a call reads the folders itself. */
 const HOST_LIST_KEEP_MS = 60_000;
@@ -1936,9 +1938,10 @@ export class HostFolderList {
       names.map(async (n) => {
         const dir = path.join(root, n);
         const record = await fs.promises.readFile(hostFiles(dir).host, 'utf8').then((t) => JSON.parse(t) as HostRecord).catch(() => undefined);
+        const entry: HostFolderEntry = { sessionId: n, dir, record };
         // w11820: its place too, where it may run. The daemon writes that file before it starts the host, so one missing now is none.
-        const place = record && pidAlive(record.pid) ? ((await hostPlaceAsync(dir)) ?? null) : undefined;
-        return { sessionId: n, dir, record, ...(place !== undefined ? { place } : {}) };
+        if (record && pidAlive(record.pid)) entryPlace.set(entry, (await hostPlaceAsync(dir)) ?? null);
+        return entry;
       }),
     );
     this.had = { at, list };
