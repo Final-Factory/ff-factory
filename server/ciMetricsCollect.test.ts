@@ -18,20 +18,17 @@ import {
   type RawGhRun,
 } from './ciMetricsCollect.ts';
 import { FFU_REPO, GAME_REPO, TestHistory, type CiPrRecord, type CiRunRecord } from './testHistory.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 
 function tmpHistory(now = () => Date.parse('2026-12-22T20:00:00Z')) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-metrics-'));
+  const dir = tmpDir('ff-ci-metrics-');
   const history = new TestHistory({ dataDir: dir, now });
   return {
     dir,
     history,
-    cleanup: () => {
-      history.close();
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-      } catch {
-        // Windows can keep the WAL handle open briefly while the writer thread exits.
-      }
+    cleanup: async () => {
+      await history.close();
+      removeTmp(dir);
     },
   };
 }
@@ -274,7 +271,7 @@ test('CiMetricsCollector collects live runs, detects recheck via prior green_key
     assert.equal(history.all('SELECT count(*) AS n FROM ci_runs')[0]!.n, 0);
     assert.equal(history.all('SELECT count(*) AS n FROM ci_prs')[0]!.n, 0);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -319,7 +316,7 @@ test('a main batch that completes after the newest 100 runs moved past it is sti
     );
     assert.equal((await collector.look())?.runs, 0);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -414,7 +411,7 @@ test('backfillBudgetFor scales with GitHub REST remaining and fetchPr upserts me
     assert.equal(row?.state, 'merged');
     assert.equal(row?.merged_at, '2026-12-23T01:35:50Z');
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -486,7 +483,7 @@ test('a run that completes, or is run again, after 100 newer ones is recorded wi
     assert.deepEqual(recorded(), ['1#1', '2#1', '2#2', '3#1', '3#2']);
     assert.equal(history.all('SELECT count(*) AS n FROM ci_runs')[0]!.n, 105);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -515,7 +512,7 @@ test('a look that ends before its runs are written does not move the backfill pa
     assert.deepEqual(history.all('SELECT run_id FROM ci_runs').map((r) => r.run_id), [7]);
     assert.ok(history.meta(`ci_metrics_backfill_done:${FFU_REPO}`));
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -539,7 +536,7 @@ test('a run the finished backfill lost is found again by the sweep of older slic
     }
     assert.deepEqual(history.all('SELECT run_id FROM ci_runs ORDER BY 1').map((r) => r.run_id), [1, 2, 3, 4]);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -611,7 +608,7 @@ test('rechecks stored without a mark or an earlier green become pr-gates once, a
     assert.deepEqual(reasons(), after);
     assert.equal(kept().length, wrong.length);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -646,12 +643,12 @@ test('w11690: the look counts each limited repository, every page of it, and a f
     assert.ok(logged.some((l) => /open pull request limit: could not count Final-Factory\/ffu's: GitHub said 502/.test(l)));
     assert.deepEqual(make().openPrs(FFU_REPO), counted, 'a restarted portal reads it back');
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
 test('w11769: the open pull request count, readings and adjusting state are written once the writer thread is done, never against its lock', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-metrics-'));
+  const dir = tmpDir('ff-ci-metrics-');
   const history = new TestHistory({ dataDir: dir, busyMs: 0 });
   const other = new DatabaseSync(history.file);
   let locked = false;
@@ -695,7 +692,7 @@ test('w11769: the open pull request count, readings and adjusting state are writ
   } finally {
     if (locked) other.exec('ROLLBACK');
     other.close();
-    history.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    await history.close();
+    removeTmp(dir);
   }
 });

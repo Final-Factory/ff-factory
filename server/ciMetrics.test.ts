@@ -14,19 +14,16 @@ import {
 } from './ciMetrics.ts';
 import { activeCiMetrics, CI_METRICS, formatMetricValue, metricChangeState } from '../shared/ciMetrics.ts';
 import { FFU_REPO, queryTestHistory, TestHistory, type CiPrRecord, type CiRunRecord } from './testHistory.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 
 function tmpHistory(now = () => Date.parse('2026-12-22T20:00:00Z')) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-sb-'));
+  const dir = tmpDir('ff-ci-sb-');
   const history = new TestHistory({ dataDir: dir, now });
   return {
     history,
-    cleanup: () => {
-      history.close();
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch {
-        /* Windows WAL handle may still be releasing from worker thread */
-      }
+    cleanup: async () => {
+      await history.close();
+      removeTmp(dir);
     },
   };
 }
@@ -75,7 +72,7 @@ test('green marks: a restored one is a hit whatever cache-hit said, a missed one
     });
     assert.deepEqual(snapshot.cost.greenCache, { hits: 2, misses: 1, hitPct: 66.7 });
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -413,7 +410,7 @@ test('deriveWindowSnapshot, buildScoreboard, markers, and test_history queries w
     const mkOut = await queryTestHistory(history, { query: 'ci_markers', repo: 'ffu' }, nowMs);
     assert.match(mkOut, /fast recheck rollout/);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -477,7 +474,7 @@ test('deriveWindowSnapshot keys repeats by (PR, SHA, workflow) and counts only p
     assert.equal(snapAll.cost.waste.rerunAfterNeverStarted, 0.5);
     assert.equal(snapAll.cost.waste.totalRunnerHours, 1.0);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -536,7 +533,7 @@ test('comparePr cuts only at merge time, refreshes stale PRs, and never falls ba
     assert.equal(refreshed.comparison.before.until, '2026-12-23T01:35:50Z');
     assert.equal(refreshed.comparison.after.since, '2026-12-23T01:35:50Z');
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -555,6 +552,6 @@ test('w11699: agent turns per PR: a request shared by its merged PRs, a later PR
     near(snap.metrics.agent_other_turns_per_pr, 30 / 3);
     near(snap.agent.turnsPerPr, 110 / 3);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });

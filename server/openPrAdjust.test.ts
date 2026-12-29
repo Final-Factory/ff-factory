@@ -13,6 +13,7 @@ import {
 } from './openPrAdjust.ts';
 import { putRequests, setup } from './orchestratorsTestKit.ts';
 import { TestHistory } from './testHistory.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 
 const FFU = 'Final-Factory/ffu';
 const KEY = 'final-factory/ffu';
@@ -275,7 +276,7 @@ test('w11769: every exemption stands while the limit is at its floor', (t) => {
 });
 
 test('w11769: the readings come from the test history alone, at most every 15 minutes, and a failed look leaves the old ones', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-adjust-'));
+  const dir = tmpDir('ff-adjust-');
   let now = NOW;
   const history = new TestHistory({ dataDir: dir, now: () => now });
   try {
@@ -338,7 +339,7 @@ test('w11769: the readings come from the test history alone, at most every 15 mi
     assert.equal(c.openPrReadings(FFU), undefined);
   } finally {
     await history.idle();
-    history.close();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await history.close();
+    removeTmp(dir);
   }
 });

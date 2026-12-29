@@ -13,6 +13,7 @@ import {
 } from './ciMetricsDaily.ts';
 import type { CiWindowSnapshot } from '../shared/ciMetrics.ts';
 import { FFU_REPO, TestHistory, type CiPrRecord, type CiRunRecord } from './testHistory.ts';
+import { removeTmp, tmpDir } from './testTmp.ts';
 
 function snap(overrides: Partial<CiWindowSnapshot> = {}): CiWindowSnapshot {
   return {
@@ -259,18 +260,14 @@ function seedDeathSpiralDb(
 }
 
 function mkTmpHistory(nowMs: number) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-ci-ds-'));
+  const dir = tmpDir('ff-ci-ds-');
   const history = new TestHistory({ dataDir: dir, now: () => nowMs });
   return {
     dir,
     history,
-    cleanup: () => {
-      history.close();
-      try {
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch {
-        /* ignore WAL handle lag */
-      }
+    cleanup: async () => {
+      await history.close();
+      removeTmp(dir);
     },
   };
 }
@@ -357,7 +354,7 @@ test('w11430 checkDeathSpiral: overlapping hold skips with log; same figures wit
     assert.equal(await offJob.checkDeathSpiral(nowMs), undefined);
     assert.equal(sent.length, 2);
   } finally {
-    cleanup();
+    await cleanup();
   }
 });
 
@@ -387,7 +384,7 @@ test('w11430 checkDeathSpiral: cancelled runs are excluded from both 6h and 24h 
       assert.equal(await job.checkDeathSpiral(nowMs), undefined);
       assert.equal(sent.length, 0);
     } finally {
-      cleanup();
+      await cleanup();
     }
   }
 
@@ -418,13 +415,13 @@ test('w11430 checkDeathSpiral: cancelled runs are excluded from both 6h and 24h 
       assert.match(msg!, /rose to 3 \(vs 2 prior 24h/);
       assert.equal(sent.length, 1);
     } finally {
-      cleanup();
+      await cleanup();
     }
   }
 });
 
 test('w11824 recountStoredDays recounts stored ci_metric_history days once so old and new windows compare alike', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-recount-'));
+  const dir = tmpDir('ff-recount-');
   const history = new TestHistory({ dataDir: dir, now: () => Date.parse('2026-12-29T06:00:00Z') });
   try {
     const sha = 'a'.repeat(40);
@@ -470,11 +467,7 @@ test('w11824 recountStoredDays recounts stored ci_metric_history days once so ol
     assert.equal(rows.agent_ci_turns_per_pr?.value, 5.5, 'unrelated stored metrics are untouched');
     assert.equal(await job.recountStoredDays(), 0, 'recount runs only once');
   } finally {
-    history.close();
-    try {
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    } catch {
-      /* Windows WAL handle */
-    }
+    await history.close();
+    removeTmp(dir);
   }
 });
