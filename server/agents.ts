@@ -11240,6 +11240,21 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     return {
       steamDown,
       player: (id) => this.pairPlayer(id),
+      publishedPlayer: (workId, sha) => {
+        const w = this.store.work.get(workId);
+        if (!w || !this.attachments) return undefined;
+        const prefix = sha.toLowerCase();
+        const recs = this.attachments.publishedBy(w.sessionIds);
+        for (let i = recs.length - 1; i >= 0; i--) {
+          const r = recs[i];
+          if (!r.publishedPlayer) continue;
+          const parsed = playerAttachmentOf(r.name);
+          if (parsed && parsed.os === 'win' && parsed.key.toLowerCase().startsWith(prefix)) {
+            return { id: r.id, key: parsed.key, os: parsed.os, size: r.size };
+          }
+        }
+        return undefined;
+      },
       room: (player) => {
         for (const id of machines) {
           const m = this.store.machines.get(id);

@@ -174,6 +174,8 @@ export interface SteamPairHost {
   room(player: PairPlayer): SteamPairRoom;
   /** The packed player `id` names; throws when it is none. */
   player(id: string): PairPlayer;
+  /** Fallback: the newest published Windows player for `sha` from `workId`'s own workers, when the report omitted `steamPair.player`. */
+  publishedPlayer?(workId: string, sha: string): PairPlayer | undefined;
   /** Files the test's request; it is started at once and only by FF Factory. */
   file(x: { night: string; player: PairPlayer; relatedTo?: string }): string;
   /** Starts both workers together or neither (throws why); answers their sessions, host first. */
@@ -228,9 +230,14 @@ export class SteamPairs {
     const p: NightSteamPair = (n.steamPair = { mode, state: 'waiting', since: iso(this.d.now()) });
     if (mode === 'off') return this.end(n, 'skipped', 'switched off', { quiet: true });
     const noBuild = 'the night has no finished build';
-    if (n.status === 'broken' || !n.sha || !playerId) return this.end(n, 'skipped', noBuild);
+    if (n.status === 'broken' || !n.sha) return this.end(n, 'skipped', noBuild);
     try {
-      const player = this.d.host()?.player(playerId);
+      const host = this.d.host();
+      const player = playerId
+        ? host?.player(playerId)
+        : n.workId
+          ? host?.publishedPlayer?.(n.workId, n.sha)
+          : undefined;
       if (!player || player.os !== 'win' || !player.key.toLowerCase().startsWith(n.sha.toLowerCase())) return this.end(n, 'skipped', noBuild);
       p.player = player.id;
     } catch {

@@ -441,3 +441,61 @@ test('w11661: the intake hands a night\'s report to the test, off by default, an
   assert.match(filed[0].brief, /first difference at heartbeat 7/);
   assert.equal(JSON.stringify(intake.summary().nightly!.last), last);
 });
+
+test('w11661: onReport falls back to the night request worker\'s published Windows player when steamPair.player is omitted', async (t) => {
+  const { store, agents } = await twoComputers(t);
+  const files = new AttachmentStore(path.join(tmpDir('ffsb-steampair-fb-', t), 'data'));
+  agents.attachments = files;
+  const put = async (name: string, text: string, o: Record<string, unknown>) => {
+    const u = files.begin({ name, size: Buffer.byteLength(text), ...o });
+    return (await files.append(u.uploadId, 0, Readable.from([Buffer.from(text)]))).attachment!;
+  };
+  const nightWorkId = 'w9901';
+  const workerSession = 'sess_nightly_1';
+  const otherSession = 'sess_other_2';
+  const nowIso = new Date().toISOString();
+  store.putWork({
+    id: nightWorkId,
+    title: 'Nightly 2026-12-29',
+    brief: '',
+    priority: 'normal',
+    relatedIds: [],
+    keys: [],
+    requestedBy: agents.identity.systemPayer(),
+    requesters: [],
+    humanAsked: false,
+    status: 'active',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    sessionIds: [workerSession],
+    overlaps: [],
+    asks: 0,
+    log: [],
+  });
+
+  const otherSha = 'b'.repeat(40);
+  // Attachments that must NOT be picked by the fallback:
+  await put(`player-${SHA}-win.tar.gz`, 'other-session', { machineId: 'pc', session: otherSession, publishedPlayer: `${SHA}-win` });
+  await put(`player-${SHA}-win.tar.gz`, 'not-published-player', { session: workerSession });
+  await put(`player-${SHA}-mac.tar.gz`, 'wrong-os', { machineId: 'pc', session: workerSession, publishedPlayer: `${SHA}-mac` });
+  await put(`player-${otherSha}-win.tar.gz`, 'wrong-sha', { machineId: 'pc', session: workerSession, publishedPlayer: `${otherSha}-win` });
+
+  const host = agents.steamPairHost({ host: 'pc', client: 'beast' });
+  const n1 = night(undefined, { workId: nightWorkId });
+  const p1 = new SteamPairs({ now: () => Date.now(), mode: () => 'on', nights: () => [n1], changed: () => {}, host: () => host, note: () => {}, tell: () => {}, failed: () => {} });
+  p1.onReport(n1, undefined);
+  assert.equal(n1.steamPair?.state, 'skipped');
+  assert.equal(n1.steamPair?.reason, 'the night has no finished build');
+
+  // Now the night's own worker publishes a matching Windows player (e.g. finished after MCP client timed out).
+  const first = await put(`player-${SHA}-win.tar.gz`, 'first-win-player', { machineId: 'pc', session: workerSession, publishedPlayer: `${SHA}-win` });
+  await new Promise((r) => setTimeout(r, 10));
+  const latest = await put(`player-${SHA}-win.tar.gz`, 'latest-win-player', { machineId: 'pc', session: workerSession, publishedPlayer: `${SHA}-win` });
+  assert.notEqual(first.id, latest.id);
+
+  const n2 = night(undefined, { workId: nightWorkId });
+  const p2 = new SteamPairs({ now: () => Date.now(), mode: () => 'on', nights: () => [n2], changed: () => {}, host: () => host, note: () => {}, tell: () => {}, failed: () => {} });
+  p2.onReport(n2, undefined);
+  assert.equal(n2.steamPair?.state, 'waiting');
+  assert.equal(n2.steamPair?.player, latest.id);
+});

@@ -1072,7 +1072,10 @@ So FF Factory runs it itself, after the night's report (`server/steamPair.ts`): 
 BEAST, both names fixed in the code. No worker reaches another worker or another computer.
 
 1. The night's report names the Windows player it built: `steamPair: { "player": "att_..." }`, a `publish_attachment`
-   player of the night's own commit. Without it the test is skipped ("the night has no finished build"). The night's
+   player of the night's own commit. If the report omits `steamPair.player` (for example, when `publish_attachment` timed
+   out on the worker's MCP client after the daemon finished uploading), FF Factory falls back to the newest published
+   Windows player of the night's commit from that night's own worker sessions. Without either, the test is skipped ("the
+   night has no finished build"). The night's
    worker publishes it while the battery plays: `nightly_worker.sh check <date>` prints a `next: publish tonight's
    player` line, the worker calls `publish_attachment` with the night's full commit as `player`, and
    `nightly_worker.sh player <date> <att id>` records the id for the report (FinalFactory #4991). A refused publish
