@@ -12,10 +12,7 @@ import { CellProxy, matchCellPath } from './cellProxy.ts';
 import { H4Forward, hubMedia, LEGACY_FF_API } from './h4Forward.ts';
 import { REVIEW_DEFAULTS, ReviewStore } from './review.ts';
 import { Projects, cellSecret } from './projects.ts';
-
-function tmpDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+import { tmpDir } from './testTmp.ts';
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -259,6 +256,8 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       // Scott never reached the cell at all
       assert.equal(cellHits.some((h) => h.includes('scott')), false);
     } finally {
+      hubServer.closeAllConnections();
+      cellServer.closeAllConnections();
       hubServer.close();
       cellServer.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -416,6 +415,8 @@ describe('w8946 PR 4: Old-URL forwarding & /p/final-factory provider/intake prox
       assert.equal(r401.status, 503);
       assert.deepEqual(await r401.json(), { error: 'project getting ready' });
     } finally {
+      hubServer.closeAllConnections();
+      cellServer.closeAllConnections();
       hubServer.close();
       cellServer.close();
       fs.rmSync(dir, { recursive: true, force: true });

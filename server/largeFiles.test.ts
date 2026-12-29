@@ -1207,7 +1207,7 @@ test('w11647: copies: main removes only what the list names, with its own switch
         const url = new URL(req.url!, 'http://x');
         if (await first?.(req, res, url)) return;
         const [, , kind, x, y] = url.pathname.split('/');
-        const f = kind === 'uploads' ? path.join(p.data, 'uploads', x, `${y}.png`) : kind === 'image' ? path.join(p.root, 'review', url.searchParams.get('path')!.split('/review/')[1]) : p.attachments.get(x) && p.attachments.pathOf(p.attachments.get(x)!);
+        const f = kind === 'uploads' ? path.join(p.data, 'uploads', x, `${y}.png`) : kind === 'image' ? path.join(p.root, 'review', url.searchParams.get('path')!.split(/[\\/]review[\\/]/)[1]) : p.attachments.get(x) && p.attachments.pathOf(p.attachments.get(x)!);
         res.writeHead(f && fs.existsSync(f) ? 200 : 404, { 'x-from': p === hub ? 'main' : 'cell' });
         res.end(f && fs.existsSync(f) ? fs.readFileSync(f) : '{}');
       })();
@@ -1309,7 +1309,7 @@ test('w11647: copies: a use, a switch or a silence that comes up during the batc
   hook.after = () => void (leads = false);
   await kept(/setting changed/, () => hub.files.batchCopies(ask, () => leads));
   await kept(/did not answer: down/, () => hub.files.batchCopies(async () => { throw new Error('down'); }, () => true));
-  await kept(/one and the same file/, () => hub.files.batchCopies(async () => ({ ok: true, inode: `9:${fs.statSync(at('a.png')).ino}` }), () => true));
+  await kept(/one and the same file/, () => hub.files.batchCopies(async () => ({ ok: true, inode: `9:${fs.statSync(at('a.png'), { bigint: true }).ino}` }), () => true));
   // The other cannot read what it uses, or its clean-up is at work: it does not vouch.
   const timers = path.join(cell.data, 'timers.json');
   hook.before = () => fs.writeFileSync(timers, '{');

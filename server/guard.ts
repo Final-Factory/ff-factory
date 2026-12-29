@@ -1694,6 +1694,7 @@ function resolveDir(base: string | undefined, p: string | undefined, env?: Shell
   if (e === undefined) return undefined;
   const q = /^\/[a-zA-Z]\//.test(e) ? `${e[1]}:${e.slice(2)}` : e; // Git Bash /c/x -> c:/x
   if (/^[a-zA-Z]:[\\/]/.test(q) || q.startsWith('/')) return q;
+  if (q === '.') return base;
   return base ? path.join(base, q) : undefined;
 }
 
