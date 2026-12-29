@@ -115,16 +115,15 @@ function cacheLog(root: string, event: string, key: string, note: string) {
 }
 
 /**
- * publish_attachment with player (w4613): pack this machine's ready cache entry of `commit` (7 to 40 hex) for its own OS
- * into `<outDir>/player-<sha>-<os>.tar.gz` (player/ and build-manifest.json), and answer that file. Refused when the cache
- * has no such entry, more than one matches a short commit, or the entry's manifest is not ok for that commit and OS.
+ * Resolve and validate a ready cache entry for `commit` (7 to 40 hex) on this machine's OS (w4613, w11838).
+ * Returns the cache entry's full key (`<40 hex sha>-<os>`), folder path, and a manifest stamp that changes if
+ * the entry is rebuilt in place.
  */
-export async function packPlayer(
+export function resolvePlayerEntry(
   root: string | undefined,
   commit: unknown,
-  outDir: string,
-  o: { platform?: NodeJS.Platform; tar?: TarRunner } = {},
-): Promise<{ file: string; key: string }> {
+  o: { platform?: NodeJS.Platform } = {},
+): { key: string; entry: string; stamp: string } {
   const c = String(commit ?? '').trim().toLowerCase();
   if (!/^[0-9a-f]{7,40}$/.test(c)) throw new Error('player: the commit whose player to hand on, 7 to 40 hex digits');
   const target = cacheTarget(o.platform);
@@ -143,6 +142,28 @@ export async function packPlayer(
   const entry = path.join(root, key);
   const why = playerEntryProblem(entry, key.slice(0, 40), target);
   if (why) throw new Error(`the cached player ${key} cannot be handed on: ${why}`);
+  let stamp = '';
+  try {
+    const st = fs.statSync(path.join(entry, 'build-manifest.json'));
+    stamp = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    // Already validated readable above; fallback empty stamp.
+  }
+  return { key, entry, stamp };
+}
+
+/**
+ * publish_attachment with player (w4613): pack this machine's ready cache entry of `commit` (7 to 40 hex) for its own OS
+ * into `<outDir>/player-<sha>-<os>.tar.gz` (player/ and build-manifest.json), and answer that file. Refused when the cache
+ * has no such entry, more than one matches a short commit, or the entry's manifest is not ok for that commit and OS.
+ */
+export async function packPlayer(
+  root: string | undefined,
+  commit: unknown,
+  outDir: string,
+  o: { platform?: NodeJS.Platform; tar?: TarRunner } = {},
+): Promise<{ file: string; key: string }> {
+  const { key, entry } = resolvePlayerEntry(root, commit, o);
   fs.mkdirSync(outDir, { recursive: true });
   const file = path.join(outDir, `player-${key}.tar.gz`);
   fs.rmSync(file, { force: true });

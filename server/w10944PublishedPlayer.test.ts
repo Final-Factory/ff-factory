@@ -176,3 +176,24 @@ test('w10944: only uploadForMachine sets the mark, and only for the entry its fi
   assert.equal(ref.name, NAME);
   assert.equal(ref.publishedPlayer, true);
 });
+
+test('w11838: uploadForMachine checkPlayer returns only live publishedPlayer records (never unmarked uploads) and daemon reuses them', async (t) => {
+  const p = await portalAndDaemon(t);
+  // An unmarked person upload with the same player filename must NOT be returned by checkPlayer.
+  const file = await archive(p.root);
+  const up = p.files.begin({ name: NAME, size: fs.statSync(file).size, uploadedBy: 'member' });
+  await p.files.append(up.uploadId, 0, fs.createReadStream(file));
+  assert.deepEqual(JSON.parse(uploadForMachine(p.files, 'pc', { checkPlayer: `${SHA}-${here}` }, {})), { existing: null });
+
+  // Publish from the player cache -> creates a publishedPlayer record.
+  entry(p.cache);
+  const first = await p.handlers.publish_attachment({ player: SHA.slice(0, 10) });
+  const id = /att_[a-z0-9]{12}/.exec(first)![0];
+  const checked = JSON.parse(uploadForMachine(p.files, 'pc', { checkPlayer: `${SHA}-${here}` }, {})) as { existing?: { id?: string; publishedPlayer?: boolean } };
+  assert.equal(checked.existing?.id, id);
+  assert.equal(checked.existing?.publishedPlayer, true);
+
+  // Calling publish_attachment(player) again returns the same attachment id without re-uploading.
+  const second = await p.handlers.publish_attachment({ player: SHA });
+  assert.equal(/att_[a-z0-9]{12}/.exec(second)![0], id);
+});

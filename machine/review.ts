@@ -11,6 +11,8 @@ export interface PublishOptions {
   tries?: number;
   backoffMs?: number;
   fetch?: typeof fetch;
+  /** Called with bytes acknowledged by the portal and total size as chunks complete (w11838). */
+  onProgress?: (received: number, size: number) => void;
 }
 
 interface Plan {
@@ -86,8 +88,12 @@ export async function sendChunks(url: string, token: string, file: string, size:
         body = { error: (e as Error).message };
       }
       if (status === 200) {
-        if (finished(body)) return body;
+        if (finished(body)) {
+          o.onProgress?.(size, size);
+          return body;
+        }
         offset = body.received ?? offset + n;
+        o.onProgress?.(offset, size);
         failures = 0;
         continue;
       }

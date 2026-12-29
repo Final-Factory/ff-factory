@@ -421,6 +421,27 @@ export class AttachmentStore {
   }
 
   /**
+   * w11838: the newest publishedPlayer record for cache entry `key` (`<40 hex sha>-<win|mac|linux>`) whose stored blob
+   * exists on disk with that exact size, or undefined.
+   */
+  publishedPlayerByKey(key: string): AttachmentRecord | undefined {
+    const name = `player-${key}.tar.gz`;
+    if (!playerAttachmentOf(name)) return undefined;
+    let best: AttachmentRecord | undefined;
+    for (const r of this.records.values()) {
+      if (!r.publishedPlayer || r.name !== name) continue;
+      if (!best || r.createdAt >= best.createdAt) best = r;
+    }
+    if (!best) return undefined;
+    try {
+      const st = fs.statSync(this.blobPath(best.sha256), { throwIfNoEntry: false });
+      return st?.isFile() && st.size === best.size ? best : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * w11377: the newest non-player record whose content has this SHA-256 and size, AND whose stored blob exists on disk
    * with that exact size, or undefined. Packed game players expire sooner (PLAYER_RETENTION_DAYS), so they never count.
    */
@@ -801,6 +822,13 @@ export function publishedFilesBlock(records: readonly Pick<AttachmentRecord, 'id
  * a player it packed itself, never for a file its agent named), bound to that machine, and answer what the daemon sends it by, as JSON.
  */
 export function uploadForMachine(store: AttachmentStore, machineId: string, a: Record<string, unknown>, origin: Pick<UploadOrigin, 'uploadedBy' | 'source' | 'session'>): string {
+  // w11838: before packing a ~2 GB player, the daemon may ask if the portal already holds a live publishedPlayer for this cache key.
+  if (a.checkPlayer !== undefined) {
+    const key = String(a.checkPlayer ?? '').trim();
+    const existing = store.publishedPlayerByKey(key);
+    if (existing) store.touch([existing.id]);
+    return JSON.stringify({ existing: existing ? publicRef(existing) : null });
+  }
   if (typeof a.sha256 !== 'string') throw new AttachmentError(400, "sha256: the daemon sends the file's SHA-256");
   const u = store.begin({ name: a.name, size: a.size, sha256: a.sha256, machineId, ...origin, ...(a.player !== undefined ? { publishedPlayer: a.player } : {}) });
   return JSON.stringify({ uploadId: u.uploadId, name: u.name, size: u.size, chunkBytes: u.chunkBytes });

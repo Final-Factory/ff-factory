@@ -317,6 +317,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w10944 (no bump): `player?` in publish_attachment's rpc args (daemon to portal) and `publishedPlayer?` on fetch_attachment's answer.
 // An older daemon sends no `player`, so its players are not marked and go to an Inbox; it is sent a changed name for an unmarked
 // player file, so it does not install it. An older portal ignores the first and never sends the second: the file goes to the Inbox.
+// w11838 (no bump): `checkPlayer?` in publish_attachment's rpc args (daemon to portal) to reuse an already-published player before
+// packing. An older portal answers 400 ("sha256: ...") and the daemon falls through to pack and upload; an older daemon never sends it.
 // w10896 (no bump): `over?` and `saved?` on the `sandbox` delete op (portal to daemon), both optional. An older daemon ignores
 // both: it deletes or refuses by its check as before, and its refusal carries no mark, so the portal files nothing for it. An older
 // portal sends neither.

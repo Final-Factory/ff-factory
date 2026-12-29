@@ -2626,7 +2626,7 @@ export class Agents {
 
   /** What a publish_attachment tool says about itself (the cap from config attachments). */
   private publishAttachmentText(): string {
-    return `Hand a file to another worker, on any computer: it goes up to FF Factory's attachment store on ${reviewHost()} over FF Factory's own link and comes back as an attachment id (att_…). Put the id in your report; your orchestrator or the dispatcher passes it on with attachments: [id], and that worker gets its own copy in ${INBOX_DIR}/. file: one file in your working folder or your own temp folder (TMP), up to ${fmtBytes(this.attachments?.settings.maxBytes ?? 0)} (config attachments.maxMB); any type. SHA-256 checked on arrival. Never copy files between machines yourself (ssh, scp, shares). player (instead of file, w4613): a commit whose game player this computer's shared player cache holds ready for its own OS; it is packed (about 750 MB for Windows, up to 3 GiB, kept 2 days) and a computer of the same OS installs it into its own player cache with fetch_attachment, so it skips the build; give the id to request_pair's player. For stills and clips people should look at, use publish_review instead.`;
+    return `Hand a file to another worker, on any computer: it goes up to FF Factory's attachment store on ${reviewHost()} over FF Factory's own link and comes back as an attachment id (att_…). Put the id in your report; your orchestrator or the dispatcher passes it on with attachments: [id], and that worker gets its own copy in ${INBOX_DIR}/. file: one file in your working folder or your own temp folder (TMP), up to ${fmtBytes(this.attachments?.settings.maxBytes ?? 0)} (config attachments.maxMB); any type. SHA-256 checked on arrival. Never copy files between machines yourself (ssh, scp, shares). player (instead of file, w4613): a commit whose game player this computer's shared player cache holds ready for its own OS; it is packed (about 750 MB for Windows, up to 3 GiB, kept 2 days) and a computer of the same OS installs it into its own player cache with fetch_attachment, so it skips the build; give the id to request_pair's player. Packing and uploading a large player runs in the background and may return progress after ~45 s — call publish_attachment again with the same player to wait for the att_ id without repeating work (w11838). For stills and clips people should look at, use publish_review instead.`;
   }
 
   /** Who published an attachment (docs/attachments.md, "Agents' files"): the person the agent works for, and the agent. */
@@ -2649,7 +2649,7 @@ export class Agents {
   private attachmentUploadPlan(machineId: string, info: SessionInfo, a: Record<string, unknown>): string {
     if (!this.attachments) throw new Error('attachments are not wired into this server');
     const plan = uploadForMachine(this.attachments, machineId, a, Agents.publisher(info, info.id));
-    console.log(`attachments: ${reviewBy(info)} publishes ${String(a.name ?? '')} (${fmtBytes(Number(a.size) || 0)}) from ${machineId}`);
+    if (a.checkPlayer === undefined) console.log(`attachments: ${reviewBy(info)} publishes ${String(a.name ?? '')} (${fmtBytes(Number(a.size) || 0)}) from ${machineId}`);
     return plan;
   }
 
