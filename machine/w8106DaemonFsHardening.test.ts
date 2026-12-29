@@ -333,14 +333,35 @@ test('pinnedSccacheReady (review 16): 10,000 empty folders, 100 links or folders
   const crowd = path.join(c.l.dir, 'crowd');
   fs.mkdirSync(crowd);
   for (let i = 0; i < 10_000; i++) fs.mkdirSync(path.join(crowd, `d${i}`));
+  // Prove the walk stays bounded on every look by counting directory reads and lstats (no readdirSync of all 10,000 entries);
+  // a 200 ms wall-clock check flaked at 333 ms on a busy Linux CI runner right after creating the 10,000 folders (w11567).
+  let dirReads = 0;
+  const origOpendir = fs.opendirSync.bind(fs);
+  const opendir = t.mock.method(fs, 'opendirSync', (...args: Parameters<typeof fs.opendirSync>) => {
+    const d = origOpendir(...args);
+    const origRead = d.readSync.bind(d);
+    d.readSync = () => {
+      dirReads++;
+      return origRead();
+    };
+    return d;
+  });
+  const readdirs = t.mock.method(fs, 'readdirSync');
+  const lstats = t.mock.method(fs, 'lstatSync');
   for (let look = 0; look < 3; look++) {
-    const t0 = Date.now();
-    const r = pinnedSccacheReady(c.root);
-    const ms = Date.now() - t0;
+    dirReads = 0;
+    const readdirBefore = readdirs.mock.callCount();
+    const lstatBefore = lstats.mock.callCount();
+    const r = quick(() => pinnedSccacheReady(c.root), 2000);
     assert.equal(r.ok, false);
     assert.match(r.why, /more than 64 entries/);
-    assert.ok(ms < 200, `look ${look} took ${ms} ms`);
+    assert.equal(readdirs.mock.callCount() - readdirBefore, 0, `look ${look} used readdirSync`);
+    assert.ok(lstats.mock.callCount() - lstatBefore <= SCCACHE_LIMITS.maxEntries, `look ${look} made ${lstats.mock.callCount() - lstatBefore} lstatSync calls`);
+    assert.ok(dirReads <= 2 * (SCCACHE_LIMITS.maxEntries + 10), `look ${look} read ${dirReads} directory entries`);
   }
+  opendir.mock.restore();
+  readdirs.mock.restore();
+  lstats.mock.restore();
   const inv = inventory(c.l.dir, SCCACHE_LIMITS);
   assert.equal(inv.over, true);
   assert.ok(Object.keys(inv.sizes).length <= SCCACHE_LIMITS.maxEntries);
