@@ -115,7 +115,7 @@ Dollars are the SDK's `costUSD` (which, on the recent sessions checked, equals t
 Every turn is also added to the Claude account its process ran on: `SessionInfo.ranAs`, set when a process starts (a worker's launch
 spec names it: "vault token vault-lothsahn-1 …EAAA (lothsahn's pool, docs/vault.md)"; before w1078 also "host token …9AAA"; only the last four
 characters of a token ever appear). `spend.json` keeps it per request and per session (`accounts`), `spend_report` prints "By Claude
-account the turns ran on" and, for one request, "Per Claude account", so a request taken over by another person (docs/vault.md
+account the turns ran on" and, for one request, "Per account", so a request taken over by another person (docs/vault.md
 section 10) shows the turns before the switch on one account and after it on the other. A host session (an orchestrator, the
 dispatcher) shows its account key; a turn from before w1031, or a backfilled one, is "not recorded (before w1031)".
 
@@ -359,6 +359,31 @@ verify that format when this was written (a worker's agy home is a temporary fol
 Every `agy` turn records its sign-in (`Antigravity sign-in <name>` or `account agy:<fingerprint>`, resolved by `AgyAccounts.signInOf`). `QuotaCalibrationStore` (`server/quotaCalibration.ts`, persisted to `data/quota-history.json` for 14 days) records every `agy usage` check and Claude `UsageTracker` poll, fits usage units per 1% of weekly and 5-hour quota across busy stretches (`Δpct >= 1%` in the same reset window), and computes MAE/MAPE calibration error (falling back to current-window calibration when `< 1` stretch exists). Standalone Claude SDK calls (`MasterRouter` and `BugThreadWatch`'s `sdkJudge`) are recorded via `SpendStore.recordSystem`.
 
 `spend_report` and the Spend dashboard (`web/src/components/Spend.tsx`) present one unified view across all models and plans: by model, by plan/account (live quota `measured`, window `% of plan` `calibrated` with error), by role (`worker`, `dispatcher`, `personal`, `ops`, `standing`), by person, by project (`Final Factory`, `FFU`, `FF Factory`), and by request, with every figure labelled `measured`, `calibrated`, or `estimated`. `backfillGemini` v2 (`gemV = 2`) re-reads transcripts to count multi-call worker steps, estimate per-call context & output tokens, and resolve previously unrecorded sign-ins.
+
+### Gemini (agy) API list-price USD reporting (w11826)
+
+Because `agy` runs on a Google subscription plan, it reports `$0.00` per turn even though `gen_metadata` / ACP usage records exact input, output (including thinking), and cache-read tokens. Equivalent to how Claude Code reports API list-price dollars on Claude subscriptions, Gemini turns are now priced from their measured (or ACP-fallback estimated) tokens using official Google Gemini API Standard Paid Tier list rates (`shared/spend.ts` `priceOf` / `listUsd`), while keeping `agy usage` quota `%` calibration intact alongside it.
+
+**Official Gemini API list rates** (USD per 1M tokens, sourced from `https://ai.google.dev/gemini-api/docs/pricing`, read 2026-12-29):
+
+| Model | Input | Output (incl. thinking) | Cache read | Notes |
+|---|---|---|---|---|
+| `gemini-4-carbon` (and retired `gemini-4-argon`, rerouted to Carbon) | $4.00 | $20.00 | $0.20 | Unified 1M context window (no 200k tier); implicit caching 0.05x input (`cw = 0`; cache writes become 1.25x input on 2027-01-12) |
+| `gemini-4-neon` (incl. `-xhigh`, effort variants) | $3.00 | $15.00 | $0.15 | Unified 1M context window; implicit caching 0.05x input |
+| `gemini-helium` / `gemini-4-helium` (incl. `-xhigh`) | $1.50 | $7.50 | $0.075 | Unified 1M context window; implicit caching 0.05x input |
+| `gemini-4-hydrogen` | $1.50 | $7.50 | $0.075 | Unified 1M context window; implicit caching 0.05x input |
+| `gemini-3.8-flash` / `gemini-3.6-flash` | $0.75 | $3.75 | $0.075 | Promotional through 2026-12-31 ($1.50 / $7.50 / $0.15 starting 2027-01-01) |
+| `gemini-3.5-flash-lite` | $0.30 | $2.50 | $0.03 | Standard paid tier |
+| `gemini-3.1-pro-preview` / `gemini-3.1-pro` | $2.00 | $12.00 | $0.20 | Prompts <= 200k (>200k is $4 / $18 / $0.40, which summed turn tokens cannot separate) |
+| `gemini-3.1-flash-lite` | $0.25 | $1.50 | $0.025 | Standard paid tier |
+| `gemini-3-flash-preview` / `gemini-3-flash` | $0.50 | $3.00 | $0.05 | Standard paid tier |
+| `gemini-2.5-flash-lite` | $0.10 | $0.40 | $0.01 | Standard paid tier |
+
+**Live & historical coverage:**
+- **New live turns:** `agyQuery` (`server/agyQuery.ts` `collectTurnUsage`) computes per-model `costUSD` and `total_cost_usd` via `listUsd` when `agy` reports `$0`; `SpendStore.delta` (`priceGeminiModels`) also fills in `listUsd` for any zero-USD Gemini model delta so older remote daemons are priced immediately on arrival.
+- **Existing `spend.json` records:** `SpendStore.repriceGemini()` runs once at portal startup (guarded by `geminiPriced` in `spend.json`, and re-run once if `rebuildPerDay` populates zero-USD Gemini `modelDays`), pricing existing zero-USD Gemini token records across sessions, requests, days, models, accounts, and coordination while preserving all spend conservation invariants (`requests == sessions`, `workers + coordination + buckets == total`).
+- **Turn-log export (`spend_export view=turns`):** Historical non-`fix` turn-log lines with zero-USD Gemini tokens are priced on read via `priceGeminiModels`.
+- **Account attribution & quota calibration:** Gemini turns stay attributed to their Antigravity sign-in (e.g. `Antigravity sign-in vault-ben-gemini-1`, filtered out of Claude accounts via `isAgyAccountLabel`), and `QuotaCalibrationStore` continues calibrating Gemini `% of weekly plan` from effective tokens (`gemEffectiveTokens`) and Claude `% of weekly plan` from Claude-only USD.
 
 ### Audit findings (w1209, 2026-10-13; measured = from the portal's `spend_report` on 3c98743 or its journal, estimated = said so)
 

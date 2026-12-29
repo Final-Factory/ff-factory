@@ -30,7 +30,7 @@ import { guardStdin } from './childStdin.ts';
 import { execFileOffThread } from './spawnThread.ts';
 import { shimNode } from './agentNode.ts';
 import { allowedServers, pluginsOffByMarketplace } from './sessionTools.ts';
-import { OUTPUT_TOKENS_PER_CHAR } from '../shared/spend.ts';
+import { listUsd, OUTPUT_TOKENS_PER_CHAR } from '../shared/spend.ts';
 
 /** The env variable that carries the vault's sign-in into a session (and marks it as an agy session). */
 export const AGY_BUNDLE_ENV = 'FF_AGY_BUNDLE';
@@ -957,7 +957,15 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number };
       calls: number;
       source: 'measured' | 'estimated';
+      totalCostUsd: number;
     } => {
+      // w11826: agy on a Google subscription reports $0; calculate API-equivalent USD from measured/estimated tokens at
+      // official Gemini API list rates (shared/spend.ts listUsd), equivalent to Claude Code's list-price reporting.
+      const priceAccum = (m: string, acc: ModelAccum) => {
+        if (costUSD > 0) return;
+        acc.costUSD = listUsd(m, { in: acc.inputTokens, out: acc.outputTokens, cr: acc.cacheReadInputTokens, cw: acc.cacheCreationInputTokens });
+      };
+      const sumCost = () => (costUSD > 0 ? costUSD : Object.values(cumByModel).reduce((a, x) => a + x.costUSD, 0));
       const db = convDbPath();
       const got = db ? readAgyGenMetadata(db, lastGenIdx) : undefined;
       if (got && got.calls.length > 0) {
@@ -972,6 +980,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           acc.outputTokens += c.outputTokens;
           acc.cacheReadInputTokens += c.cacheReadInputTokens;
           acc.contextWindow = context.size;
+          priceAccum(m, acc);
           turnIn += c.inputTokens;
           turnOut += c.outputTokens;
           turnCr += c.cacheReadInputTokens;
@@ -985,6 +994,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           usage: { input_tokens: turnIn, output_tokens: turnOut, cache_read_input_tokens: turnCr, cache_creation_input_tokens: 0 },
           calls: got.calls.length,
           source: 'measured',
+          totalCostUsd: sumCost(),
         };
       }
       // w11734: agy's own count for the turn, where its db is out of reach (the operations worker's sandbox).
@@ -997,9 +1007,10 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         acc.inputTokens += input;
         acc.outputTokens += output;
         acc.cacheReadInputTokens += cached;
-        acc.costUSD = costUSD;
+        if (costUSD > 0) acc.costUSD = costUSD;
+        else priceAccum(model, acc);
         acc.contextWindow = context.size;
-        return { modelUsage: structuredClone(cumByModel), usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 }, calls: Math.max(1, turnSteps), source: 'measured' };
+        return { modelUsage: structuredClone(cumByModel), usage: { input_tokens: input, output_tokens: output, cache_read_input_tokens: cached, cache_creation_input_tokens: 0 }, calls: Math.max(1, turnSteps), source: 'measured', totalCostUsd: sumCost() };
       }
       // Fallback when gen_metadata DB is absent/unreadable: sum per-step context and estimate output from written characters.
       recordStepFallback();
@@ -1009,13 +1020,15 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const acc = (cumByModel[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0, contextWindow: context.size });
       acc.cacheReadInputTokens += estCr;
       acc.outputTokens += estOut;
-      acc.costUSD = costUSD;
+      if (costUSD > 0) acc.costUSD = costUSD;
+      else priceAccum(model, acc);
       acc.contextWindow = context.size;
       return {
         modelUsage: structuredClone(cumByModel),
         usage: { input_tokens: 0, output_tokens: estOut, cache_read_input_tokens: estCr, cache_creation_input_tokens: 0 },
         calls,
         source: 'estimated',
+        totalCostUsd: sumCost(),
       };
     };
     // w8996: the coordinator's conversations stay for its next process; the sign-in's own files do not (each start restores them)
@@ -1485,7 +1498,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
               is_error: !ok,
               result: ok ? lastSaid : emptyFailure || `${lastSaid}${lastSaid ? '\n\n' : ''}(agy stopped: ${stop})`,
               ...(emptyFailure ? { _agyStop: emptyFailure } : {}),
-              total_cost_usd: costUSD,
+              total_cost_usd: tu.totalCostUsd,
               modelUsage: tu.modelUsage,
               usage: tu.usage,
               _agyUsageSource: tu.source,
@@ -1568,7 +1581,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
         subtype: failed ? 'error_during_execution' : 'success',
         is_error: !!failed,
         result: failed ? `(agy compaction failed: ${failed})` : '',
-        total_cost_usd: costUSD,
+        total_cost_usd: ctu.totalCostUsd,
         modelUsage: ctu.modelUsage,
         usage: ctu.usage,
         _agyUsageSource: ctu.source,

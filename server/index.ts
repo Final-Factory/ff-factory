@@ -422,6 +422,9 @@ const spend = new SpendStore(cfg.dataDir, {
   defaultProject: projectOf(cfg).name,
   defaultAgySignIn: (role, person) => defaultAgySignIn?.(role, person),
 });
+// w11826: price existing recorded zero-USD Gemini token records in spend.json at official Gemini API list rates (once, fast in-memory).
+const pricedGem = spend.repriceGemini();
+if (pricedGem.sessions || pricedGem.requests) console.log(`spend: priced ${pricedGem.sessions} Gemini session(s) and ${pricedGem.requests} request(s) ($${pricedGem.usd.toFixed(2)} at API list rates, w11826)`);
 // And each person's open ask_person questions, the cards of their Waiting on input tab (w1868), once the orchestrators exist.
 let observeAsk: ((sid: string, e: TranscriptEvent) => void) | undefined;
 store.onEvent = (sid, e) => {
@@ -1976,7 +1979,12 @@ setTimeout(async () => {
     if (n) console.log(`spend: model and effort filled in for ${n} past sessions (w2653)`);
     // w11792: the days before spend was kept by model and account per day, once, from the turn log; after the repairs, which move turns.
     const d = await spend.rebuildPerDay().catch((e) => (console.warn(`spend: the per-day models were not read back: ${(e as Error).message}`), 0));
-    if (d) console.log(`spend: models per day read back from the turn log for ${d} request-days (w11792)`);
+    if (d) {
+      console.log(`spend: models per day read back from the turn log for ${d} request-days (w11792)`);
+      // w11826: re-run Gemini repricing if rebuildPerDay filled zero-USD Gemini modelDays from older turn-log lines.
+      const r2 = spend.repriceGemini(true);
+      if (r2.requests) console.log(`spend: priced ${r2.requests} request(s) after per-day rebuild ($${r2.usd.toFixed(2)} at API list rates, w11826)`);
+    }
   }
 }, 150_000).unref();
 

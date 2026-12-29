@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { zeroTok, type ModelTok, type TurnUsage } from '../shared/spend.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { listUsd, zeroTok, type ModelTok, type TurnUsage } from '../shared/spend.ts';
 import { SpendStore, buildReport, gemIn, isGeminiTurn, renderReport, renderRequest, renderSession, type SpendContext } from './spend.ts';
+import { spendExport } from './spendExport.ts';
 import { agySignInLine } from './agyAccounts.ts';
 import type { Requester, SessionInfo, TranscriptEvent, WorkItem } from '../shared/types.ts';
 import { tmpDir } from './testTmp.ts';
@@ -105,4 +108,196 @@ test('agySignInLine (w9202): the sign-in and its last quota, no email', () => {
   const line = agySignInLine({ name: 'agy-ben', checkedAt: Date.parse('2026-12-14T18:00:00Z'), quota: [{ group: 'Gemini', weekly: { label: 'weekly', percent: 100, resetsAt: '2026-12-17T05:36:00Z' } }] });
   assert.equal(line, 'agy-ben: Gemini weekly 100% used (resets 2026-12-17 05:36 UTC), checked 2026-12-14 18:00 UTC');
   assert.equal(agySignInLine({ name: 'agy-x', checkedAt: 0 }), 'agy-x: not checked yet');
+});
+
+test('w11826: live Gemini turns compute API list-price USD, conserve totals, keep Antigravity sign-in separate from Claude accounts, and preserve quota calibration', () => {
+  const dir = tmpDir('spend-gem-usd-');
+  const w1 = { ...item('w1'), sessionIds: ['wkr1'], links: { wkr1: { at: iso(T0), how: 'sent' as const } } } as unknown as WorkItem;
+  const w2 = { ...item('w2'), sessionIds: ['wkr2'], links: { wkr2: { at: iso(T0), how: 'sent' as const } } } as unknown as WorkItem;
+  const wkr1 = { id: 'wkr1', kind: 'worker', title: 'w1: Neon work', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, requestedBy: LOTH, ranAs: 'Antigravity sign-in vault-ben-gemini-1' } as unknown as SessionInfo;
+  const wkr2 = { id: 'wkr2', kind: 'worker', title: 'w2: Claude work', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: OPUS, requestedBy: LOTH, ranAs: 'vault token vault-loth-1 …1234' } as unknown as SessionInfo;
+  const disp = { ...dispatcher('d'), ranAs: 'Antigravity sign-in vault-ben-gemini-1' } as unknown as SessionInfo;
+  const ctx: SpendContext = { work: () => [w1, w2], session: (id) => [wkr1, wkr2, disp].find((s) => s.id === id), priorResults: () => 1, now: () => T0 + 3_600_000 };
+  const spend = new SpendStore(dir, ctx);
+
+  // Worker 1: two measured Gemini turns (simulating usd: 0 from an older daemon)
+  const turn1Tok = { in: 1_000_000, out: 100_000, cr: 10_000_000, cw: 0 };
+  const turn1Usd = listUsd(NEON, turn1Tok); // $3 + $1.50 + $1.50 = $6.00
+  spend.observe('wkr1', user(T0 + 1000, '[about w1 "First"]'));
+  spend.observe('wkr1', result(T0 + 60_000, { cum: { [NEON]: tok({ ...turn1Tok, usd: 0 }) }, main: turn1Tok, agySource: 'measured', agyCalls: 5, account: wkr1.ranAs }, 0, 59_000));
+
+  const turn2Tok = { in: 500_000, out: 50_000, cr: 4_000_000, cw: 0 };
+  const turn2Usd = listUsd(NEON, turn2Tok); // $1.50 + $0.75 + $0.60 = $2.85
+  spend.observe('wkr1', user(T0 + 70_000, '[about w1 "First"]'));
+  spend.observe('wkr1', result(T0 + 120_000, {
+    cum: { [NEON]: tok({ in: turn1Tok.in + turn2Tok.in, out: turn1Tok.out + turn2Tok.out, cr: turn1Tok.cr + turn2Tok.cr, usd: 0 }) },
+    main: turn2Tok,
+    agySource: 'measured',
+    agyCalls: 3,
+    account: wkr1.ranAs,
+  }, 0, 50_000));
+
+  // Dispatcher: measured Gemini Helium turn on w1 (coordination) + bucket turn
+  const helTok = { in: 200_000, out: 40_000, cr: 2_000_000, cw: 0 };
+  const helUsd = listUsd('gemini-helium', helTok); // $0.30 + $0.30 + $0.15 = $0.75
+  spend.observe('d', user(T0 + 130_000, '[work request] w1 "First"'));
+  spend.observe('d', result(T0 + 150_000, { cum: { 'gemini-helium': tok({ ...helTok, usd: 0 }) }, main: helTok, agySource: 'measured', agyCalls: 2, account: disp.ranAs }, 0, 20_000));
+  spend.observe('d', user(T0 + 160_000, '[heartbeat] quiet'));
+  spend.observe('d', result(T0 + 170_000, { cum: { 'gemini-helium': tok({ in: helTok.in * 2, out: helTok.out * 2, cr: helTok.cr * 2, usd: 0 }) }, main: helTok, agySource: 'measured', agyCalls: 1, account: disp.ranAs }, 0, 10_000));
+
+  // Worker 2: Claude turn ($10)
+  spend.observe('wkr2', user(T0 + 1000, '[about w2 "Second"]'));
+  spend.observe('wkr2', result(T0 + 60_000, { cum: { [OPUS]: tok({ in: 100_000, out: 20_000, cr: 1_000_000, usd: 10 }) }, account: wkr2.ranAs }, 10, 59_000));
+
+  const expectedGemUsd = turn1Usd + turn2Usd + helUsd * 2; // $6.00 + $2.85 + $1.50 = $10.35
+  const expectedTotalUsd = expectedGemUsd + 10; // $20.35
+  const fromSessions = [...spend.sessions.values()].reduce((a, s) => a + s.total.usd, 0);
+  const fromRequests = [...spend.requests.values()].reduce((a, r) => a + r.total.usd, 0);
+  assert.ok(Math.abs(fromSessions - expectedTotalUsd) < 1e-6, `sessions ${fromSessions} === ${expectedTotalUsd}`);
+  assert.ok(Math.abs(fromRequests - expectedTotalUsd) < 1e-6, `requests ${fromRequests} === ${expectedTotalUsd}`);
+
+  const rep = buildReport(spend, T0 + 3_600_000, {
+    planQuota: (_acct, provider) =>
+      provider === 'gemini'
+        ? { label: 'vault-ben-gemini-1', weeklyPct: 35, calibration: { unitsPerWeeklyPct: 1_000_000, weeklyStretches: 3, fiveHourStretches: 0, method: 'stretches' } }
+        : { label: 'vault-loth-1', weeklyPct: 20, calibration: { unitsPerWeeklyPct: 5, weeklyStretches: 3, fiveHourStretches: 0, method: 'stretches' } },
+  });
+
+  // Conservation in report
+  const loose = rep.buckets.reduce((a, b) => a + b.usd, 0);
+  assert.ok(Math.abs(rep.workers.usd + rep.coordination.usd + loose - rep.total.usd) < 1e-6);
+  assert.ok(Math.abs(rep.total.usd - expectedTotalUsd) < 1e-6);
+  assert.ok(Math.abs(rep.models[NEON].usd - (turn1Usd + turn2Usd)) < 1e-6);
+  assert.ok(Math.abs(rep.models['gemini-helium'].usd - helUsd * 2) < 1e-6);
+
+  // Antigravity sign-in is NOT in Claude accounts, IS in plans with calculated USD and preserved weekly % calibration
+  assert.equal(rep.accounts.some((a) => /gemini|agy|antigravity/i.test(a.account)), false, 'Gemini never attributed to Claude accounts');
+  const gemPlan = rep.plans!.find((p) => p.provider === 'gemini')!;
+  assert.equal(gemPlan.label, 'vault-ben-gemini-1');
+  assert.ok(Math.abs(gemPlan.usd - expectedGemUsd) < 1e-6, `gemini plan usd ${gemPlan.usd} === ${expectedGemUsd}`);
+  assert.ok(gemPlan.windowWeeklyPct! > 0, 'Gemini weekly % calibration intact');
+
+  // Role breakdown keeps Claude weekly % calibrated on Claude USD only (not inflated by Gemini USD)
+  const wRole = rep.byRole!.find((r) => r.role === 'worker')!;
+  assert.ok(Math.abs((wRole.claudeUsd ?? 0) - 10) < 1e-6);
+  assert.ok(Math.abs((wRole.geminiUsd ?? 0) - (turn1Usd + turn2Usd)) < 1e-6);
+  assert.equal(wRole.claudeWeeklyPct, 2, 'Claude $10 / ($5 per 1%) = 2% weekly, unaffected by Gemini $8.85');
+  assert.ok(wRole.geminiWeeklyPct! > 0, 'Gemini weekly % intact on role');
+
+  const txt = renderReport(rep);
+  assert.match(txt, /gemini-4-neon \$8\.85/);
+  assert.match(txt, /gemini-helium \$1\.50/);
+  assert.match(txt, /official Gemini API list rates/);
+  assert.match(txt, /vault-ben-gemini-1 \(gemini\): \$10\.35/);
+});
+
+test('w11826: repriceGemini prices existing zero-USD Gemini records in spend.json idempotently and spend_export prices historical turn-log lines', () => {
+  const dir = tmpDir('spend-gem-reprice-');
+  const dayStr = '2026-12-14';
+  const w1 = { ...item('w1'), sessionIds: ['wkr1'], links: { wkr1: { at: iso(T0), how: 'sent' as const } } } as unknown as WorkItem;
+  const wkr1 = { id: 'wkr1', kind: 'worker', title: 'w1: Neon', status: 'idle', permissionMode: 'bypassPermissions', createdAt: iso(T0), lastActivityAt: iso(T0), turns: 0, costUsd: 0, pendingPermissions: [], model: NEON, requestedBy: LOTH, ranAs: 'Antigravity sign-in vault-ben-gemini-1' } as unknown as SessionInfo;
+  const ctx: SpendContext = { work: () => [w1], session: (id) => (id === 'wkr1' ? wkr1 : undefined), priorResults: () => 1, now: () => T0 + 3_600_000 };
+
+  const gemTok = { in: 1_000_000, out: 100_000, cr: 10_000_000, cw: 0, usd: 0 }; // listUsd = $6.00
+  const claudeTok = { in: 50_000, out: 10_000, cr: 500_000, cw: 0, usd: 4 };
+  const acctGem = 'Antigravity sign-in vault-ben-gemini-1';
+  const acctClaude = 'vault token vault-loth-1 …1234';
+  const preSpend = {
+    version: 1,
+    requests: {
+      w1: {
+        id: 'w1',
+        title: 'Request w1',
+        kind: 'other',
+        firstAt: iso(T0),
+        lastAt: iso(T0 + 60_000),
+        turns: 2,
+        total: { in: gemTok.in + claudeTok.in, out: gemTok.out + claudeTok.out, cr: gemTok.cr + claudeTok.cr, cw: 0, usd: 4 },
+        models: { [NEON]: gemTok, [OPUS]: claudeTok },
+        estimated: zeroTok(),
+        sessions: {
+          wkr1: { role: 'worker', total: { ...gemTok }, models: { [NEON]: { ...gemTok } }, turns: 1, how: { link: 1 } },
+          wkr2: { role: 'worker', total: { ...claudeTok }, models: { [OPUS]: { ...claudeTok } }, turns: 1, how: { link: 1 } },
+        },
+        accounts: { [acctGem]: { ...gemTok }, [acctClaude]: { ...claudeTok } },
+        cats: {},
+        calls: 0,
+        compactions: 0,
+        days: { [dayStr]: { in: gemTok.in + claudeTok.in, out: gemTok.out + claudeTok.out, cr: gemTok.cr + claudeTok.cr, cw: 0, usd: 4 } },
+        modelDays: { [dayStr]: { [NEON]: { ...gemTok }, [OPUS]: { ...claudeTok } } },
+        accountDays: { [dayStr]: { [acctGem]: { ...gemTok }, [acctClaude]: { ...claudeTok } } },
+      },
+    },
+    sessions: {
+      wkr1: {
+        id: 'wkr1',
+        role: 'worker',
+        title: 'w1: Neon',
+        firstAt: iso(T0),
+        lastAt: iso(T0 + 60_000),
+        turns: 1,
+        total: { ...gemTok },
+        models: { [NEON]: { ...gemTok } },
+        estimated: zeroTok(),
+        accounts: { [acctGem]: { ...gemTok } },
+        requests: { w1: 0 },
+        cats: {},
+        calls: 0,
+        ctxMax: 0,
+        compactions: 0,
+      },
+      wkr2: {
+        id: 'wkr2',
+        role: 'worker',
+        title: 'w1: Claude',
+        firstAt: iso(T0),
+        lastAt: iso(T0 + 60_000),
+        turns: 1,
+        total: { ...claudeTok },
+        models: { [OPUS]: { ...claudeTok } },
+        estimated: zeroTok(),
+        accounts: { [acctClaude]: { ...claudeTok } },
+        requests: { w1: 4 },
+        cats: {},
+        calls: 0,
+        ctxMax: 0,
+        compactions: 0,
+      },
+    },
+  };
+  fs.writeFileSync(path.join(dir, 'spend.json'), JSON.stringify(preSpend));
+  fs.mkdirSync(path.join(dir, 'spend-turns'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'spend-turns', '2026-12.jsonl'),
+    `${JSON.stringify({ at: iso(T0 + 30_000), s: 'wkr1', role: 'worker', model: NEON, src: 'recorded', req: [['w1', 1]], models: { [NEON]: gemTok }, acct: acctGem })}\n`,
+  );
+
+  const spend = new SpendStore(dir, ctx);
+  const res = spend.repriceGemini();
+  assert.equal(res.sessions, 1);
+  assert.equal(res.requests, 1);
+  assert.ok(Math.abs(res.usd - 6) < 1e-6);
+
+  // Conservation after repricing
+  const s1 = spend.session('wkr1')!;
+  const r1 = spend.request('w1')!;
+  assert.ok(Math.abs(s1.total.usd - 6) < 1e-6);
+  assert.ok(Math.abs(s1.requests.w1 - 6) < 1e-6);
+  assert.ok(Math.abs(s1.accounts![acctGem].usd - 6) < 1e-6);
+  assert.ok(Math.abs(r1.total.usd - 10) < 1e-6);
+  assert.ok(Math.abs(r1.models[NEON].usd - 6) < 1e-6);
+  assert.ok(Math.abs(r1.days[dayStr].usd - 10) < 1e-6);
+  assert.ok(Math.abs(r1.modelDays![dayStr][NEON].usd - 6) < 1e-6);
+  assert.ok(Math.abs(r1.accountDays![dayStr][acctGem].usd - 6) < 1e-6);
+
+  // Idempotent on second call and after reload
+  assert.deepEqual(spend.repriceGemini(), { sessions: 0, requests: 0, usd: 0 });
+  spend.flush();
+  const reloaded = new SpendStore(dir, ctx);
+  assert.deepEqual(reloaded.repriceGemini(), { sessions: 0, requests: 0, usd: 0 });
+  assert.ok(Math.abs(reloaded.request('w1')!.total.usd - 10) < 1e-6);
+
+  // spend_export view=turns prices historical zero-USD Gemini turn-log lines
+  const csv = spendExport(reloaded, { view: 'turns', group_by: 'model', since: '2026-12-14', until: '2026-12-15' }, T0 + 3_600_000);
+  assert.match(csv, /gemini-4-neon,1,1,1000000,100000,10000000,0,6,0/);
 });

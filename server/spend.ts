@@ -38,6 +38,8 @@ interface SpendFile {
   backfillNone?: string[];
   /** w11792: when the days before the per-day record of models and accounts were read back from the turn log (once). */
   perDay?: { at: string; days: number };
+  /** w11826: when existing zero-USD Gemini token records in spend.json were priced at official Gemini API list rates (once). */
+  geminiPriced?: { at: string; sessions: number; requests: number; usd: number };
 }
 
 /** What the store needs from the portal. */
@@ -164,6 +166,18 @@ export function backfillTurnUsd(cost: number, prev: number | undefined): number 
 }
 /** The engine a model of the cumulative totals runs on, by its family ("claude", "gemini", ...): each engine's process keeps totals of its own (w9202). */
 export const engineOfModel = (model: string): string => model.toLowerCase().split(/[-_.:\/ ]/)[0] || 'unknown';
+/**
+ * w11826: fill in API list-price USD for Gemini models whose recorded `usd` is 0 (agy on a Google subscription reports $0).
+ * Leaves non-zero `usd` and zero-token entries untouched.
+ */
+export function priceGeminiModels(models: ModelTok): ModelTok {
+  const out: ModelTok = {};
+  for (const [m, t] of Object.entries(models)) {
+    const usd = engineOfModel(m) === 'gemini' && t.usd === 0 && allTokens(t) > 0 ? listUsd(m, t) : t.usd;
+    out[m] = usd === t.usd ? t : { ...t, usd };
+  }
+  return out;
+}
 /** The totals after a result: its own, and the last ones of every engine it holds no model of (w9202). */
 export function keepOtherEngines(prev: ModelTok | undefined, cum: ModelTok): ModelTok {
   const engines = new Set(Object.keys(cum).map(engineOfModel));
@@ -233,7 +247,7 @@ export function gemLine(g: GemUse): string {
   return `${Math.round(g.turns * 10) / 10} agy turn(s)${calls}, ${dur}, ${fmtTokens(g.ctx)} end-context [${basis}]`;
 }
 export const GEMINI_NOTE =
-  'Gemini (agy) tokens are measured per model call from agy\'s conversation DB (gen_metadata) when readable, else estimated from per-step ACP context sums and written characters (or backfilled from transcripts); plan % is calibrated against `agy usage` quota readings.';
+  'Gemini (agy) tokens are measured per model call from agy\'s conversation DB (gen_metadata) when readable, else estimated from per-step ACP context sums and written characters (or backfilled from transcripts); USD is calculated from those tokens at official Gemini API list rates (equivalent to Claude\'s list-price reporting on subscriptions), and plan % is calibrated against `agy usage` quota readings.';
 
 /** w9226: normalize a repository slug or work item into a human project name. */
 export function projectOfWork(w: Pick<WorkItem, 'title' | 'brief' | 'repo' | 'prs'> | undefined, defaultProject = 'Final Factory'): string {
@@ -534,6 +548,7 @@ export class SpendStore {
   /** Sessions the backfill read that had no turn before the live record (w2026): before it they were read again on every start. */
   readonly backfillNone = new Set<string>();
   perDay?: SpendFile['perDay'];
+  geminiPriced?: SpendFile['geminiPriced'];
   private readonly file: SnapshotFile;
   private readonly path: string;
   private readonly ctx: SpendContext;
@@ -561,6 +576,7 @@ export class SpendStore {
     for (const s of Object.values(f?.sessions ?? {})) this.sessions.set(s.id, s);
     this.backfill = f?.backfill;
     this.perDay = f?.perDay;
+    this.geminiPriced = f?.geminiPriced;
     for (const id of f?.backfillNone ?? []) this.backfillNone.add(id);
     // w1160: coordination days are keyed by the coordinator's session; the first version keyed them by "dispatcher" and the like,
     // on days that were wrong. Those go, and every coordinator without coordV 2 is rebuilt from its transcript (rebuildCoordination).
@@ -578,8 +594,13 @@ export class SpendStore {
     return { version: 1, requests, sessions, ...this.persistedTail() };
   }
 
-  private persistedTail(): Pick<SpendFile, 'backfill' | 'backfillNone' | 'perDay'> {
-    return { ...(this.backfill ? { backfill: this.backfill } : {}), ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}), ...(this.perDay ? { perDay: this.perDay } : {}) };
+  private persistedTail(): Pick<SpendFile, 'backfill' | 'backfillNone' | 'perDay' | 'geminiPriced'> {
+    return {
+      ...(this.backfill ? { backfill: this.backfill } : {}),
+      ...(this.backfillNone.size ? { backfillNone: [...this.backfillNone] } : {}),
+      ...(this.perDay ? { perDay: this.perDay } : {}),
+      ...(this.geminiPriced ? { geminiPriced: this.geminiPriced } : {}),
+    };
   }
 
   /** JSON.stringify(this.persisted()), byte for byte, a request or session at a time (w3855). */
@@ -756,7 +777,7 @@ export class SpendStore {
       if (cost !== undefined) s.lastCost = cost;
       if (!prev) {
         // The first result this store saw for the session. A session that had no result before it started from zero: exact.
-        if (fromStart || this.ctx.priorResults(id) <= 1) return { models: structuredClone(cum), estimated: false };
+        if (fromStart || this.ctx.priorResults(id) <= 1) return { models: priceGeminiModels(structuredClone(cum)), estimated: false };
         // One that ran before: its earlier turns are in the totals. This turn alone is the main loop's own usage, priced at list.
         const m = u?.main;
         if (!m) return { models: {}, estimated: true };
@@ -784,7 +805,7 @@ export class SpendStore {
         const d = reset ? c : { in: Math.max(0, c.in - p.in), out: Math.max(0, c.out - p.out), cr: Math.max(0, c.cr - p.cr), cw: Math.max(0, c.cw - p.cw), usd: Math.max(0, c.usd - p.usd) };
         if (d.in || d.out || d.cr || d.cw || d.usd) out[model] = d;
       }
-      return { models: out, estimated: false };
+      return { models: priceGeminiModels(out), estimated: false };
     }
     // Usage missing (a daemon older than w859): dollars from total_cost_usd, no tokens.
     if (cost === undefined) return { models: {}, estimated: true };
@@ -1139,6 +1160,133 @@ export class SpendStore {
     this.perDay = { at: new Date(this.now()).toISOString(), days: n };
     this.changed();
     return n;
+  }
+
+  /**
+   * w11826: price existing recorded Gemini token counts in spend.json (recorded before w11826 with usd = 0) at official
+   * Gemini API list rates (`listUsd`), preserving conservation across sessions, requests, days, models, accounts, and
+   * coordination. Idempotent: only touches Gemini model entries with `usd === 0` and non-zero tokens.
+   */
+  repriceGemini(force = false): { sessions: number; requests: number; usd: number } {
+    if (this.geminiPriced && !force) return { sessions: 0, requests: 0, usd: 0 };
+    const addByWeight = (map: Record<string, Tok> | undefined, addUsd: number, filter: (k: string, t: Tok) => boolean): boolean => {
+      if (!map || addUsd <= 0) return false;
+      const entries = Object.entries(map).filter(([k, t]) => filter(k, t) && allTokens(t) > 0);
+      if (!entries.length) return false;
+      const weight = entries.reduce((a, [, t]) => a + allTokens(t), 0);
+      if (weight <= 0) return false;
+      for (const [, t] of entries) t.usd += addUsd * (allTokens(t) / weight);
+      return true;
+    };
+    let sessionsFixed = 0;
+    let requestsFixed = 0;
+    let totalUsd = 0;
+    for (const s of this.sessions.values()) {
+      let sessAdd = 0;
+      let gemTok = 0;
+      for (const [m, t] of Object.entries(s.models)) {
+        if (engineOfModel(m) !== 'gemini') continue;
+        gemTok += allTokens(t);
+        if (t.usd === 0 && allTokens(t) > 0) {
+          const add = listUsd(m, t);
+          t.usd = add;
+          sessAdd += add;
+        }
+      }
+      if (sessAdd <= 0) continue;
+      s.total.usd += sessAdd;
+      if (s.estimated.usd === 0 && allTokens(s.estimated) > 0 && gemTok > 0) {
+        s.estimated.usd = sessAdd * Math.min(1, allTokens(s.estimated) / gemTok);
+      }
+      if (!addByWeight(s.accounts, sessAdd, (k, t) => isAgyAccountLabel(k) && t.usd === 0)) {
+        addByWeight(s.accounts, sessAdd, (_k, t) => t.usd === 0);
+      }
+      sessionsFixed++;
+    }
+    for (const r of this.requests.values()) {
+      const coordAdd = new Map<string, number>();
+      for (const [sid, rs] of Object.entries(r.sessions)) {
+        let rsAdd = 0;
+        for (const [m, t] of Object.entries(rs.models)) {
+          if (engineOfModel(m) === 'gemini' && t.usd === 0 && allTokens(t) > 0) {
+            const add = listUsd(m, t);
+            t.usd = add;
+            rsAdd += add;
+          }
+        }
+        if (rsAdd <= 0) continue;
+        rs.total.usd += rsAdd;
+        const sess = this.sessions.get(sid);
+        if (sess) sess.requests[r.id] = (sess.requests[r.id] ?? 0) + rsAdd;
+        if (isCoordinatorRole(rs.role)) coordAdd.set(sid, (coordAdd.get(sid) ?? 0) + rsAdd);
+      }
+      let reqAdd = 0;
+      let gemTok = 0;
+      for (const [m, t] of Object.entries(r.models)) {
+        if (engineOfModel(m) !== 'gemini') continue;
+        gemTok += allTokens(t);
+        if (t.usd === 0 && allTokens(t) > 0) {
+          const add = listUsd(m, t);
+          t.usd = add;
+          reqAdd += add;
+        }
+      }
+      if (reqAdd <= 0) continue;
+      r.total.usd += reqAdd;
+      if (r.estimated.usd === 0 && allTokens(r.estimated) > 0 && gemTok > 0) {
+        r.estimated.usd = reqAdd * Math.min(1, allTokens(r.estimated) / gemTok);
+      }
+      if (!addByWeight(r.accounts, reqAdd, (k, t) => isAgyAccountLabel(k) && t.usd === 0)) {
+        addByWeight(r.accounts, reqAdd, (_k, t) => t.usd === 0);
+      }
+      let placedInDays = 0;
+      const pricedDays = new Set<string>();
+      for (const [d, md] of Object.entries(r.modelDays ?? {})) {
+        let dayAdd = 0;
+        for (const [m, t] of Object.entries(md)) {
+          if (engineOfModel(m) === 'gemini' && t.usd === 0 && allTokens(t) > 0) {
+            const add = listUsd(m, t);
+            t.usd = add;
+            dayAdd += add;
+          }
+        }
+        if (dayAdd <= 0) continue;
+        pricedDays.add(d);
+        placedInDays += dayAdd;
+        if (r.days[d]) r.days[d].usd += dayAdd;
+        if (r.accountDays?.[d]) {
+          if (!addByWeight(r.accountDays[d], dayAdd, (k, t) => isAgyAccountLabel(k) && t.usd === 0)) {
+            addByWeight(r.accountDays[d], dayAdd, (_k, t) => t.usd === 0);
+          }
+        }
+      }
+      const rem = reqAdd - placedInDays;
+      if (rem > 1e-6) {
+        if (
+          !addByWeight(r.days, rem, (d, t) => !pricedDays.has(d) && t.usd === 0) &&
+          !addByWeight(r.days, rem, (d) => !pricedDays.has(d))
+        ) {
+          addByWeight(r.days, rem, () => true);
+        }
+      }
+      for (const [sid, cAdd] of coordAdd) {
+        const cDays = r.coordDays?.[sid];
+        if (!cDays) continue;
+        if (!addByWeight(cDays, cAdd, (_d, t) => t.usd === 0)) {
+          addByWeight(cDays, cAdd, () => true);
+        }
+      }
+      requestsFixed++;
+      totalUsd += reqAdd;
+    }
+    this.geminiPriced = {
+      at: new Date(this.now()).toISOString(),
+      sessions: (this.geminiPriced?.sessions ?? 0) + sessionsFixed,
+      requests: (this.geminiPriced?.requests ?? 0) + requestsFixed,
+      usd: Math.round(((this.geminiPriced?.usd ?? 0) + totalUsd) * 100) / 100,
+    };
+    if (sessionsFixed || requestsFixed || !force) this.changed();
+    return { sessions: sessionsFixed, requests: requestsFixed, usd: totalUsd };
   }
 
   private requestRec(id: string, items: readonly WorkItem[] | undefined, at: string): RequestSpend {
@@ -2099,17 +2247,17 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     ops: 'Ops worker',
     standing: 'Standing agents',
   };
-  const roleMap = new Map<SpendRole, { tok: Tok; estUsd: number; gem: GemUse; claudeWeeklyPct: number; geminiWeeklyPct: number; hasClaudeCal: boolean; hasGemCal: boolean }>();
+  const roleMap = new Map<SpendRole, { tok: Tok; claudeUsd: number; geminiUsd: number; estUsd: number; gem: GemUse; claudeWeeklyPct: number; geminiWeeklyPct: number; hasClaudeCal: boolean; hasGemCal: boolean }>();
   const ensureRole = (role: SpendRole) => {
     let e = roleMap.get(role);
     if (!e) {
-      e = { tok: zeroTok(), estUsd: 0, gem: zeroGem(), claudeWeeklyPct: 0, geminiWeeklyPct: 0, hasClaudeCal: false, hasGemCal: false };
+      e = { tok: zeroTok(), claudeUsd: 0, geminiUsd: 0, estUsd: 0, gem: zeroGem(), claudeWeeklyPct: 0, geminiWeeklyPct: 0, hasClaudeCal: false, hasGemCal: false };
       roleMap.set(role, e);
     }
     return e;
   };
   for (const x of rows) {
-    // Attribute window Claude spend to roles using the request's session mix
+    // Attribute window spend to roles using the request's session mix, keeping Claude vs Gemini USD separate for calibration.
     const totUsd = x.r.total.usd;
     const totTok = allTokens(x.r.total);
     if (x.window.usd > 0 || allTokens(x.window) > 0) {
@@ -2117,7 +2265,21 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
         const shareF = totUsd > 0 ? rs.total.usd / totUsd : totTok > 0 ? allTokens(rs.total) / totTok : 0;
         if (shareF <= 0) continue;
         const e = ensureRole(rs.role);
-        e.tok = addTok(e.tok, scaleTok(x.window, shareF));
+        const shareTok = scaleTok(x.window, shareF);
+        e.tok = addTok(e.tok, shareTok);
+        let rsClaudeUsd = 0;
+        let rsGemUsd = 0;
+        for (const [m, t] of Object.entries(rs.models)) {
+          if (engineOfModel(m) === 'gemini') rsGemUsd += t.usd;
+          else rsClaudeUsd += t.usd;
+        }
+        const rsModelUsd = rsClaudeUsd + rsGemUsd;
+        if (rsModelUsd > 0) {
+          e.claudeUsd += shareTok.usd * (rsClaudeUsd / rsModelUsd);
+          e.geminiUsd += shareTok.usd * (rsGemUsd / rsModelUsd);
+        } else {
+          e.claudeUsd += shareTok.usd;
+        }
         if (totUsd > 0 && x.r.estimated.usd > 0) e.estUsd += x.r.estimated.usd * (x.window.usd / totUsd) * shareF;
       }
     }
@@ -2186,18 +2348,27 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
       basis: wPct !== undefined ? 'calibrated' : 'measured',
     });
   }
+  const gemUsdByPlan = new Map<string, number>();
+  for (const a of rawAccounts) {
+    if (!isAgyAccountLabel(a.account)) continue;
+    const q = planQuota?.(a.account, 'gemini');
+    const canon = q?.label ?? a.account;
+    gemUsdByPlan.set(canon, (gemUsdByPlan.get(canon) ?? 0) + a.usd);
+  }
   for (const a of gemini?.bySignIn ?? []) {
     const q = planQuota?.(a.account, 'gemini');
     const cal = q?.calibration;
     const eff = gemEffectiveTokens(a);
     const wPct = cal?.unitsPerWeeklyPct && cal.unitsPerWeeklyPct > 0 ? eff / cal.unitsPerWeeklyPct : undefined;
     const fPct = days <= 1 && cal?.unitsPerFiveHourPct && cal.unitsPerFiveHourPct > 0 ? eff / cal.unitsPerFiveHourPct : undefined;
+    const label = q?.label ?? a.signIn ?? a.account;
+    const gemUsd = gemUsdByPlan.get(q?.label ?? a.account) ?? gemUsdByPlan.get(a.account) ?? 0;
     plans.push({
       account: a.account,
-      label: q?.label ?? a.signIn ?? a.account,
+      label,
       provider: 'gemini',
-      usd: 0,
-      tokens: { in: a.in ?? 0, out: a.out ?? 0, cr: a.cr ?? 0, cw: 0, usd: 0 },
+      usd: gemUsd,
+      tokens: { in: a.in ?? 0, out: a.out ?? 0, cr: a.cr ?? 0, cw: 0, usd: gemUsd },
       gemini: a,
       ...(q?.weeklyPct !== undefined ? { weeklyPct: q.weeklyPct } : {}),
       ...(q?.fiveHourPct !== undefined ? { fiveHourPct: q.fiveHourPct } : {}),
@@ -2216,13 +2387,15 @@ export function buildReport(spend: SpendStore, now: number, o: ReportOptions = {
     .map((role) => {
       const e = roleMap.get(role)!;
       const hasGem = e.gem.turns > 0;
-      const cPct = avgClaudePctPerUsd && e.tok.usd > 0 ? Math.round(e.tok.usd * avgClaudePctPerUsd * 10) / 10 : undefined;
+      const cPct = avgClaudePctPerUsd && e.claudeUsd > 0 ? Math.round(e.claudeUsd * avgClaudePctPerUsd * 10) / 10 : undefined;
       const gPct = e.hasGemCal ? Math.round(e.geminiWeeklyPct * 10) / 10 : undefined;
       const basis: SpendBasis = cPct !== undefined || gPct !== undefined ? 'calibrated' : e.estUsd > 0.005 || (hasGem && gemBasis(e.gem) === 'estimated') ? 'estimated' : 'measured';
       return {
         role,
         label: ROLE_LABELS[role],
         usd: e.tok.usd,
+        claudeUsd: e.claudeUsd,
+        geminiUsd: e.geminiUsd,
         tokens: e.tok,
         ...(hasGem ? { gemini: e.gem } : {}),
         ...(cPct !== undefined ? { claudeWeeklyPct: cPct } : {}),
@@ -2407,7 +2580,11 @@ export function phaseLine(r: PhaseRow): string {
 export function renderReport(r: SpendReport): string {
   const lines: string[] = [];
   const note = (by: 'model' | 'account', e: PerDayEstimate | undefined) => (e ? ` ${perDayEstimateNote(e, by)}` : '');
-  lines.push(`Spend ${r.sinceDay} to ${r.untilDay} (UTC days): ${tokLine(r.total)}.${r.estimated.usd > 0.005 ? ` Of that ${fmtUsd(r.estimated.usd)} is estimated (sessions that ran before the tracking, daemons that did not send usage, backfilled transcripts); the rest is Claude Code's own per-turn usage.` : ' All of it is Claude Code\'s own per-turn usage.'}`);
+  const hasPricedGemini = Object.entries(r.models).some(([k, v]) => engineOfModel(k) === 'gemini' && v.usd > 0);
+  const sourceNote = hasPricedGemini
+    ? "Claude turns use Claude Code's own per-turn usage; Gemini (agy) turns are calculated from measured tokens at official Gemini API list rates."
+    : "Claude Code's own per-turn usage.";
+  lines.push(`Spend ${r.sinceDay} to ${r.untilDay} (UTC days): ${tokLine(r.total)}.${r.estimated.usd > 0.005 ? ` Of that ${fmtUsd(r.estimated.usd)} is estimated (sessions that ran before the tracking, daemons that did not send usage, backfilled transcripts, or ACP-fallback Gemini turns); the rest is ${sourceNote}` : ` All of it is ${sourceNote}`}`);
   const m = Object.entries(r.models).sort((a, b) => b[1].usd - a[1].usd);
   if (m.length) lines.push(`By model: ${m.map(([k, v]) => `${k} ${fmtUsd(v.usd)} (${pct(r.total.usd ? v.usd / r.total.usd : 0)}; in ${fmtTokens(v.in)}, out ${fmtTokens(v.out)}, read ${fmtTokens(v.cr)}, write ${fmtTokens(v.cw)})`).join('; ')}.${note('model', r.modelsEstimated)}`);
   if (r.accounts.length) lines.push(`By Claude account the turns ran on (the account of the process that ran each turn, last four characters only): ${r.accounts.map((a) => `${a.account} ${fmtUsd(a.usd)} (${pct(r.total.usd ? a.usd / r.total.usd : 0)})`).join('; ')}.${note('account', r.accountsEstimated)}`);
@@ -2448,9 +2625,12 @@ export function renderReport(r: SpendReport): string {
               : `, ~${row.claudeWeeklyPct}% of 1 weekly plan [calibrated]`
             : `, ~${row.claudeWeeklyPct}% weekly plan [calibrated]`
           : '';
-      const claudePart = row.usd > 0.005 ? `Claude ${fmtUsd(row.usd)} (${pct(r.total.usd ? row.usd / r.total.usd : 0)}${claudePlanPart})` : '';
+      const cUsd = row.claudeUsd ?? row.usd;
+      const gUsd = row.geminiUsd ?? 0;
+      const claudePart = cUsd > 0.005 ? `Claude ${fmtUsd(cUsd)} (${pct(r.total.usd ? cUsd / r.total.usd : 0)}${claudePlanPart})` : '';
       const gemEff = gemEffectiveTokens(row.gemini ?? zeroGem());
-      const gemPart = row.gemini?.turns ? `Gemini ${gemLine(row.gemini)} (${pct(totalGemEff > 0 ? gemEff / totalGemEff : 0)} share${row.geminiWeeklyPct !== undefined ? `, ~${row.geminiWeeklyPct}% weekly plan [calibrated]` : ''})` : '';
+      const gemUsdPart = gUsd > 0.005 ? `${fmtUsd(gUsd)} (${pct(r.total.usd ? gUsd / r.total.usd : 0)}, API list), ` : '';
+      const gemPart = row.gemini?.turns ? `Gemini ${gemUsdPart}${gemLine(row.gemini)} (${pct(totalGemEff > 0 ? gemEff / totalGemEff : 0)} share${row.geminiWeeklyPct !== undefined ? `, ~${row.geminiWeeklyPct}% weekly plan [calibrated]` : ''})` : '';
       lines.push(`- ${row.label}: ${[claudePart, gemPart].filter(Boolean).join(' | ')} [${row.basis}]`);
     }
   }
@@ -2469,26 +2649,29 @@ export function renderReport(r: SpendReport): string {
         p.windowFiveHourPct !== undefined ? `~${p.windowFiveHourPct}% of 5h [calibrated]` : '',
       ].filter(Boolean).join(', ');
       const cal = p.calibration ? `; ${formatCalibration(p.calibration, p.provider)}` : '';
-      const usage = p.provider === 'claude' ? `${fmtUsd(p.usd)} (${pct(r.total.usd ? p.usd / r.total.usd : 0)})` : gemLine(p.gemini ?? zeroGem());
+      const usage =
+        p.provider === 'claude'
+          ? `${fmtUsd(p.usd)} (${pct(r.total.usd ? p.usd / r.total.usd : 0)})`
+          : `${p.usd > 0.005 ? `${fmtUsd(p.usd)} (${pct(r.total.usd ? p.usd / r.total.usd : 0)}, API list) · ` : ''}${gemLine(p.gemini ?? zeroGem())}`;
       lines.push(`- ${p.label} (${p.provider}): ${usage}${win ? ` · ${win}` : ''}${live ? ` · live: ${live}` : ''}${cal}`);
     }
   }
   if (r.byPerson?.length) {
     lines.push('', 'By person (requests in window, Claude + Gemini):');
     for (const p of r.byPerson.slice(0, 12)) {
-      const parts = [p.usd > 0.005 ? `Claude ${fmtUsd(p.usd)}` : '', p.gemini?.turns ? `Gemini ${gemLine(p.gemini)}` : ''].filter(Boolean);
+      const parts = [p.usd > 0.005 ? `${fmtUsd(p.usd)}` : '', p.gemini?.turns ? `Gemini ${gemLine(p.gemini)}` : ''].filter(Boolean);
       lines.push(`- ${p.person}: ${parts.join(' | ')} over ${p.requests} request(s) [${p.basis}]`);
     }
   }
   if (r.byProject?.length) {
     lines.push('', 'By project (requests in window, Claude + Gemini):');
     for (const p of r.byProject) {
-      const parts = [p.usd > 0.005 ? `Claude ${fmtUsd(p.usd)}` : '', p.gemini?.turns ? `Gemini ${gemLine(p.gemini)}` : ''].filter(Boolean);
+      const parts = [p.usd > 0.005 ? `${fmtUsd(p.usd)}` : '', p.gemini?.turns ? `Gemini ${gemLine(p.gemini)}` : ''].filter(Boolean);
       lines.push(`- ${p.project}: ${parts.join(' | ')} over ${p.requests} request(s) [${p.basis}]`);
     }
   }
   if (r.gemini) {
-    lines.push('', `Gemini (agy), not in the dollars above: ${gemLine(r.gemini.total)}. ${GEMINI_NOTE}`);
+    lines.push('', `${hasPricedGemini ? 'Gemini (agy) (priced at official Gemini API list rates, included in the dollars above)' : 'Gemini (agy), not in the dollars above'}: ${gemLine(r.gemini.total)}. ${GEMINI_NOTE}`);
     lines.push('By sign-in:');
     for (const a of r.gemini.bySignIn) {
       const cal = a.calibration ? ` (${formatCalibration(a.calibration, 'gemini')})` : '';
@@ -2549,12 +2732,13 @@ export function renderRequest(spend: SpendStore, id: string, link: (sessionId: s
   }
   const accounts = Object.entries(r.accounts ?? {}).sort((a, b) => b[1].usd - a[1].usd);
   if (accounts.length) {
-    lines.push('Per Claude account (the account of the process that ran each turn):');
+    lines.push('Per account (the account or Antigravity sign-in each turn ran on):');
     for (const [k, v] of accounts) lines.push(`- ${k}: ${tokLine(v)}`);
   }
   const gem = gemIn(r.gem);
   if (gem.total.turns) {
-    lines.push(`Gemini (agy), not in the dollars above: ${gemLine(gem.total)}. ${GEMINI_NOTE}`);
+    const reqPricedGem = Object.entries(r.models).some(([k, v]) => engineOfModel(k) === 'gemini' && v.usd > 0);
+    lines.push(`${reqPricedGem ? 'Gemini (agy) (priced at official Gemini API list rates, included in the dollars above)' : 'Gemini (agy), not in the dollars above'}: ${gemLine(gem.total)}. ${GEMINI_NOTE}`);
     for (const [k, g] of Object.entries(gem.byAccount).sort((a, b) => b[1].ms - a[1].ms)) lines.push(`- on ${signIn?.(k) ?? k}: ${gemLine(g)}`);
   }
   lines.push('Sessions, the workers first, then the coordinators (a session that served several requests shows only this request\'s share):');
@@ -2601,7 +2785,10 @@ export function renderSession(spend: SpendStore, id: string, link: (sessionId: s
   for (const [k, v] of Object.entries(s.models).sort((a, b) => b[1].usd - a[1].usd)) lines.push(`- ${k}: ${tokLine(v)}`);
   for (const [k, v] of Object.entries(s.accounts ?? {}).sort((a, b) => b[1].usd - a[1].usd)) lines.push(`- on ${k}: ${tokLine(v)}`);
   const gem = gemIn(s.gem);
-  if (gem.total.turns) lines.push(`Gemini (agy), not in the dollars above: ${gemLine(gem.total)}; ${Object.entries(gem.byAccount).map(([k, g]) => `on ${signIn?.(k) ?? k} ${Math.round(g.turns)} turn(s)`).join(', ')}. ${GEMINI_NOTE}`);
+  if (gem.total.turns) {
+    const sessPricedGem = Object.entries(s.models).some(([k, v]) => engineOfModel(k) === 'gemini' && v.usd > 0);
+    lines.push(`${sessPricedGem ? 'Gemini (agy) (priced at official Gemini API list rates, included in the dollars above)' : 'Gemini (agy), not in the dollars above'}: ${gemLine(gem.total)}; ${Object.entries(gem.byAccount).map(([k, g]) => `on ${signIn?.(k) ?? k} ${Math.round(g.turns)} turn(s)`).join(', ')}. ${GEMINI_NOTE}`);
+  }
   const reqs = Object.entries(s.requests).sort((a, b) => b[1] - a[1]);
   /** The first `requestsTop` of the requests a session served, most costly first, and what the rest came to (w1159). */
   const top = (entries: [string, number][]) => {

@@ -415,10 +415,15 @@ export const OUTPUT_TOKENS_PER_CHAR = 0.75;
 export const IMAGE_CHARS = 3200;
 
 // ---------------------------------------------------------------------------------------------------------------------
-// List prices, USD per million tokens (https://platform.claude.com/docs/en/about-claude/pricing, read 2026-12-24, w11230).
-// Cache writes are 1.25x input for 5 minutes and 2x for 1 hour on every model (`listUsd`); cache reads differ by version.
-// Used ONLY to weigh the shares of a session's context among categories and to price estimates: every dollar the portal shows
-// as measured is the SDK's own costUSD. Changing a price changes no turn already recorded.
+// List prices, USD per million tokens:
+// - Claude: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-12-24, w11230). Cache writes are 1.25x
+//   input for 5 minutes and 2x for 1 hour on every Claude model (`listUsd`); cache reads differ by version.
+// - Gemini: https://ai.google.dev/gemini-api/docs/pricing (Standard Paid Tier, read 2026-12-29, w11826). Output rates
+//   include thinking tokens; Gemini 4 models have a unified 1M-token context window (no 200k tier) and implicit caching
+//   only at 0.05x input (`cw` is 0; starting 2027-01-12 Gemini 4 cache writes become 1.25x input).
+// For Claude, dollars come from the SDK's own costUSD and list prices are used to weigh context categories and price
+// estimates. For Gemini (`agy` on a Google subscription reports $0), list prices are used to compute API-equivalent USD
+// from measured (gen_metadata / ACP usage) or estimated tokens, equivalent to Claude Code's list-price reporting.
 // ---------------------------------------------------------------------------------------------------------------------
 export interface Price {
   in: number;
@@ -426,9 +431,9 @@ export interface Price {
   cr: number;
 }
 /**
- * Each family's prices, newest first, each from the version it began with. A version takes the newest row not newer than itself,
- * so a release after the last row costs what the newest known one does until its own price is added; one older than every row
- * takes the oldest. scripts/compact-compare.py holds a copy.
+ * Each Claude family's prices, newest first, each from the version it began with. A version takes the newest row not newer
+ * than itself, so a release after the last row costs what the newest known one does until its own price is added; one older
+ * than every row takes the oldest. scripts/compact-compare.py holds a copy.
  */
 const PRICES: Readonly<Record<string, readonly (readonly [major: number, minor: number, p: Price])[]>> = {
   fable: [
@@ -456,11 +461,32 @@ const PRICES: Readonly<Record<string, readonly (readonly [major: number, minor: 
     [4, 5, { in: 1, out: 5, cr: 0.1 }],
   ],
 };
+/**
+ * Official Google Gemini API Standard Paid Tier list prices (USD per 1M tokens; https://ai.google.dev/gemini-api/docs/pricing,
+ * read 2026-12-29, w11826). Matched in order against lowercased model IDs (with optional `models/` or `google/` prefix and
+ * effort suffixes such as `-xhigh`).
+ */
+const GEMINI_PRICES: readonly (readonly [re: RegExp, p: Price])[] = [
+  // Gemini 4 series: flat unified 1M-token context window, implicit caching at 0.05x input, output includes thinking tokens.
+  [/(?:^|\/)gemini-(?:4-)?(carbon|argon)(?:$|[-_])/, { in: 4, out: 20, cr: 0.2 }], // argon retired and rerouted to carbon
+  [/(?:^|\/)gemini-(?:4-)?neon(?:$|[-_])/, { in: 3, out: 15, cr: 0.15 }],
+  [/(?:^|\/)gemini-(?:4-)?helium(?:$|[-_])/, { in: 1.5, out: 7.5, cr: 0.075 }],
+  [/(?:^|\/)gemini-(?:4-)?hydrogen(?:$|[-_])/, { in: 1.5, out: 7.5, cr: 0.075 }],
+  // Standard Gemini 3 / 2.5 API models (text / image / video paid tier rates).
+  [/(?:^|\/)gemini-3[.-][68]-flash(?:$|[-_])/, { in: 0.75, out: 3.75, cr: 0.075 }], // promo through 2026-12-31 ($1.50/$7.50/$0.15 from 2027-01-01)
+  [/(?:^|\/)gemini-3[.-]5-flash-lite(?:$|[-_])/, { in: 0.3, out: 2.5, cr: 0.03 }],
+  [/(?:^|\/)gemini-3[.-]1-pro(?:$|[-_])/, { in: 2, out: 12, cr: 0.2 }], // prompts <= 200k (>200k is $4/$18/$0.40, which summed turn tokens cannot separate)
+  [/(?:^|\/)gemini-3[.-]1-flash-lite(?:$|[-_])/, { in: 0.25, out: 1.5, cr: 0.025 }],
+  [/(?:^|\/)gemini-3-flash(?:$|[-_])/, { in: 0.5, out: 3, cr: 0.05 }],
+  [/(?:^|\/)gemini-2[.-]5-flash-lite(?:$|[-_])/, { in: 0.1, out: 0.4, cr: 0.01 }],
+];
 const DEFAULT_PRICE: Price = { in: 2, out: 10, cr: 0.2 };
 /** "claude-opus-5-6", "anthropic/claude-opus-5-6[1m]", "claude-opus-4-20250514" (4.0: a date is no minor version), or an alias ("opus", "sonnet[1m]"). */
 const MODEL_ID = /(?:^|\/)(?:claude-)?(fable|mythos|opus|sonnet|haiku)(?:-(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?)?/;
 export function priceOf(model: string | undefined): Price {
-  const m = MODEL_ID.exec((model ?? '').toLowerCase());
+  const low = (model ?? '').toLowerCase();
+  for (const [re, p] of GEMINI_PRICES) if (re.test(low)) return p;
+  const m = MODEL_ID.exec(low);
   const rows = m && PRICES[m[1]!];
   if (!m || !rows) return DEFAULT_PRICE;
   if (!m[2]) return rows[0]![2]; // an alias runs the newest of its family
@@ -1234,7 +1260,12 @@ export interface SpendPlanRow {
 export interface SpendRoleRow {
   role: SpendRole;
   label: string;
+  /** Total USD across all models (Claude + Gemini API-equivalent). */
   usd: number;
+  /** w11826: Claude-only USD for this role (used for Claude weekly % calibration and Claude column). */
+  claudeUsd?: number;
+  /** w11826: Gemini API-equivalent USD for this role (calculated from tokens at official Gemini API list rates). */
+  geminiUsd?: number;
   tokens: Tok;
   gemini?: GemUse;
   /** Calibrated % of weekly plan consumed in this window (summed across accounts with calibration). */
