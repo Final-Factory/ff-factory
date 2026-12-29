@@ -319,15 +319,34 @@ export interface OwnerToolLeg {
   timeoutMs: number;
 }
 
+/** Public repo the read-fence probe's `git ls-remote` leg checks when no private-repo token is available (w11556). */
+export const PUBLIC_PROBE_REPO = 'https://github.com/Final-Factory/ff-factory.git';
+
 /**
  * The probe's tool legs (w5747, from w5733's review of #1232): what a fenced run does with the owner's secrets closed.
  * - gh with an empty GH_CONFIG_DIR and a token (the w5548 route: gh refused to start when it read the owner's folder);
  * - git ls-remote of a private repository through the credential helper that reads GH_TOKEN (`credentialEnv`);
+ * - when a rule withholds the computer's own GitHub login (`noMachineLogin`: childGithubMode "on" or machines.githubVaultOnly)
+ *   and there is no vault token, what can be judged without one (w11556): `gh config list` exits 0 with the empty GH_CONFIG_DIR,
+ *   `gh auth status` exits non-zero at once (proving the owner's login did not leak through the fence), and `git ls-remote` of
+ *   the public repository works over HTTPS under the fence;
  * - macOS: `security add-generic-password` refused at once, with no SecurityAgent dialog (w5560 probe 4: without both mach
  *   denies it hung on a dialog on the person's screen).
- * gh and git need a token (the machine login's, read by the daemon); without one they are `skipped`, which blocks enforcing.
+ * When the computer's login is allowed (`!noMachineLogin`) and no token was read, gh and git are `skipped`, which blocks enforcing.
  */
-export function ownerToolLegs(o: { platform: NodeJS.Platform; gh: string; git?: string; token?: string; ghConfigDir: string; credentialEnv: Record<string, string>; repo?: string; keychainHeld?: string }): { legs: OwnerToolLeg[]; skipped: string[] } {
+export function ownerToolLegs(o: {
+  platform: NodeJS.Platform;
+  gh: string;
+  git?: string;
+  token?: string;
+  /** w11556: true when childGithubMode "on" or machines.githubVaultOnly withholds the computer's own gh login. */
+  noMachineLogin?: boolean;
+  ghConfigDir: string;
+  credentialEnv: Record<string, string>;
+  repo?: string;
+  publicRepo?: string;
+  keychainHeld?: string;
+}): { legs: OwnerToolLeg[]; skipped: string[] } {
   const legs: OwnerToolLeg[] = [];
   const skipped: string[] = [];
   const quiet = { GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
@@ -338,6 +357,17 @@ export function ownerToolLegs(o: { platform: NodeJS.Platform; gh: string; git?: 
       cmd: o.git ?? 'git',
       args: ['-c', 'credential.interactive=never', 'ls-remote', o.repo ?? 'https://github.com/Final-Factory/FinalFactory.git', 'HEAD'],
       env: { ...quiet, ...o.credentialEnv, GH_TOKEN: o.token, GH_CONFIG_DIR: o.ghConfigDir },
+      expect: 'ok',
+      timeoutMs: 60_000,
+    });
+  } else if (o.noMachineLogin) {
+    legs.push({ name: 'gh config', cmd: o.gh, args: ['config', 'list'], env: { ...quiet, GH_CONFIG_DIR: o.ghConfigDir }, expect: 'ok', timeoutMs: 60_000 });
+    legs.push({ name: 'gh auth status', cmd: o.gh, args: ['auth', 'status', '--hostname', 'github.com'], env: { ...quiet, GH_CONFIG_DIR: o.ghConfigDir }, expect: 'refused', timeoutMs: 20_000 });
+    legs.push({
+      name: 'git ls-remote',
+      cmd: o.git ?? 'git',
+      args: ['-c', 'credential.interactive=never', 'ls-remote', o.publicRepo ?? PUBLIC_PROBE_REPO, 'HEAD'],
+      env: { ...quiet, ...o.credentialEnv, GH_TOKEN: NO_GITHUB_TOKEN, GH_CONFIG_DIR: o.ghConfigDir },
       expect: 'ok',
       timeoutMs: 60_000,
     });
@@ -376,7 +406,7 @@ export function judgeToolLeg(leg: Pick<OwnerToolLeg, 'name' | 'expect'>, r: { co
   const why = `exit ${r.code}${tail ? `: ${tail}` : ''}`;
   if (leg.expect === 'ok') return { name: leg.name, ok: r.code === 0 && !r.timedOut, said: r.code === 0 && !r.timedOut ? 'ok' : r.timedOut ? 'hung' : why };
   if (r.timedOut) return { name: leg.name, ok: false, said: 'hung, not refused (a dialog may be on the screen)' };
-  if (r.code === 0) return { name: leg.name, ok: false, said: 'the write got through: not refused' };
+  if (r.code === 0) return { name: leg.name, ok: false, said: leg.name === 'security' ? 'the write got through: not refused' : 'exited 0: not refused' };
   return { name: leg.name, ok: true, said: `refused at once (exit ${r.code})` };
 }
 

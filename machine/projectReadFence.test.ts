@@ -122,6 +122,7 @@ test("a project daemon's read fence stays on at its first start in a fresh folde
     const [, refused, closed, open, back] = /probe: (\d+)\/(\d+) closed paths refused, (\d+)\/(\d+) given-back paths open/.exec(probe)!;
     assert.ok(refused === closed && Number(closed) > 0 && open === back, probe);
     assert.ok(!said.includes('labels are off again'), said);
+    assert.equal(d.readProbeBlocks, false, `w11556: read fence stays enforced when childGithubMode is on and there is no vault token\n${said}`);
     return Number(back);
   };
 

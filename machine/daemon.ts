@@ -229,7 +229,7 @@ import type { MoveRescueReport } from '../server/moveRescue.ts';
 import { FfuSlotAutoSweep, slotGivenBack } from './ffuSlotAutoSweep.ts';
 import { FfuRepoUpkeep, UPKEEP_GIT, UPKEEP_LIMIT_MS } from './ffuRepoUpkeep.ts';
 import { agentNodePathDir, pinnedPosixNode, shimNode } from '../server/agentNode.ts';
-import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
+import { hasOwnGithub, holdKeychainLeg, judgeToolLeg, KEYCHAIN_MACH_SERVICES, keychainHeld, keychainHoldFile, machineGhEnv, machineGhToken, ownerReadDenied, ownerRunWiring, ownerSocketDenyArgs, ownerSocketPaths, ownerSocketProbeTargets, ownerToolLegs, PROBE_KEYCHAIN_ITEM, PUBLIC_PROBE_REPO, sayOwnerRules, sayOwnerLabels, ownerLabelTargets, ownerLabelMode, ghLoginStorage, machineGhStatusEnv, ghLoginToFile, ghLoginToKeyring, realGhRun, OWNER_GH_MOVED_NOTE, workerGhConfigDir, type ToolLegVerdict } from './ownerSecrets.ts';
 import { EVIDENCE_REFRESH_OP, evidenceRefreshRpcHandler, installPythonShim, repointPythonShims, trustedGh, useDaemonGh } from './evidenceGate.ts';
 import { ghAppPaths, ghAppRunEnv, ghAppSessionSetup, installGhAppShims, sessionTokensDir, type GhAppSetup } from './ghApp.ts';
 import type { GhAppToken } from '../shared/githubAppRoute.ts';
@@ -6933,7 +6933,8 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('outsideWatch.tick', () => void this.outsideWatch?.tick()), 60_000));
     this.timers.push(setInterval(this.timerFn('heartbeat', () => this.heartbeat()), LINK_BEAT_MS));
     // w5973: the machine gh login's token is read off the loop; read it now, so the first runs after a start get it.
-    if (this.cfg.root) void this.readMachineGh();
+    // w11556: never read for a project whose rule withholds the computer's GitHub login (avoids both reading the token and the misleading start line).
+    if (this.cfg.root && !lendsNoLogin(this.cfg)) void this.readMachineGh();
     // w5973: the Linux scope probes answer from what this keeps, so an editor's or agent's launch runs no systemd-run on the loop.
     if (!this.pause.paused) void warmScopeProbes();
     // w5973 (w5998's review): the trusted bench copy is fetched at start, so the first tickets find it.
@@ -9683,6 +9684,7 @@ export class Daemon {
   private ghReading?: Promise<void>;
   /** w5973: machineGh's read, one at a time; awaited by the async callers that need a fresh token. */
   private readMachineGh(): Promise<void> {
+    if (lendsNoLogin(this.cfg)) return Promise.resolve(); // w11556: never read for a project whose rule withholds it
     if (this.ghReading) return this.ghReading;
     const had = this.ghMemo ? Boolean(this.ghMemo.token) : undefined;
     this.ghReading = machineGhToken()
@@ -11638,7 +11640,9 @@ export class Daemon {
     const appDir = appDirOfConfig(this.cfg);
     const holdFile = keychainHoldFile(appDir);
     const version = readVersion();
-    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token: (await this.machineGhRead('the read fence\'s probe')).GH_TOKEN, ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
+    const token = (await this.machineGhRead('the read fence\'s probe')).GH_TOKEN;
+    const noMachineLogin = lendsNoLogin(this.cfg) || ownGithub().vaultOnly;
+    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token, noMachineLogin, ...(isLightChild(this.cfg) ? { repo: PUBLIC_PROBE_REPO } : {}), ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
     const said: ToolLegVerdict[] = [];
     for (const leg of legs) {
       const argv = fenced(leg.cmd, leg.args);
