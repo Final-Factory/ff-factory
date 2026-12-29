@@ -6613,7 +6613,7 @@ agents.usageLines = () => {
   // Numbers under one interval old are used as they are; older, a poll starts (docs/accounts.md, "How often").
   usage.ensureFresh();
   return [
-    ...accountSetupLines(cfg, identity.systemPayer().userId),
+    ...accountSetupLines(cfg, identity.systemPayer().userId, undefined, agents.dispatcherAccountWords()),
     ...(projectLimits?.lines() ?? cellAccountBroker?.limitLines() ?? []),
     ...mainCapLines(cappedLimits()),
     ...accountLines(accountsNow(), store.sessions, new Date()),
