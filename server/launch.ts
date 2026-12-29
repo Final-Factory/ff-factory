@@ -465,7 +465,7 @@ export const CATALOG = {
    */
   publish_attachment: {
     file: z.string().optional().describe('The file to hand on (a save, a log, a zip, any file): its path on this computer, absolute or relative to your working folder. It must be in your working folder or your own temp folder (TMP).'),
-    player: z.string().max(40).optional().describe("Instead of file (w4613): a commit (7 to 40 hex digits) whose game player this computer's shared player cache holds ready for its own OS. It is packed (player/ and build-manifest.json, about 750 MB for Windows) and comes back as an attachment that a computer of the same OS installs into its own player cache with fetch_attachment; give its id to request_pair's player. Large players pack and upload in the background and may return progress after ~45 s: call again with the same player to wait for the att_ id without repeating work (w11838)."),
+    player: z.string().max(40).optional().describe("Instead of file (w4613): a commit (7 to 40 hex digits) whose game player this computer's shared player cache holds ready for its own OS. It is packed (player/ and build-manifest.json, about 750 MB for Windows) and comes back as an attachment that a computer of the same OS installs into its own player cache with fetch_attachment; give its id to request_pair's player. May return progress; call again to wait."),
   },
   /** docs/ffbox.md, "Players' reports". On a machine the portal fetches the report from FFBox and the daemon the files. */
   fetch_ffbox_report: {

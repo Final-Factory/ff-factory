@@ -51,7 +51,7 @@ export interface PlayerPublishOptions {
   pack?: typeof packPlayer;
   publish?: typeof publishAttachmentFromMachine;
   platform?: NodeJS.Platform;
-  statSize?: (file: string) => number;
+  statSize?: (file: string) => Promise<number> | number;
 }
 
 /** Human-readable progress message while a player publish continues in the background (w11838). */
@@ -99,7 +99,7 @@ export class PlayerPublishJobs {
   private readonly pack: typeof packPlayer;
   private readonly publishFile: typeof publishAttachmentFromMachine;
   private readonly platform?: NodeJS.Platform;
-  private readonly statSize: (file: string) => number;
+  private readonly statSize: (file: string) => Promise<number> | number;
 
   constructor(o: PlayerPublishOptions = {}) {
     this.waitMs = o.waitMs ?? PLAYER_PUBLISH_WAIT_MS;
@@ -109,7 +109,7 @@ export class PlayerPublishJobs {
     this.pack = o.pack ?? packPlayer;
     this.publishFile = o.publish ?? publishAttachmentFromMachine;
     this.platform = o.platform;
-    this.statSize = o.statSize ?? ((f) => fs.statSync(f).size);
+    this.statSize = o.statSize ?? (async (f) => (await fs.promises.stat(f)).size);
   }
 
   /** Inspect a job by cache key (for tests). */
@@ -118,7 +118,7 @@ export class PlayerPublishJobs {
   }
 
   async publish(req: PlayerPublishRequest): Promise<string> {
-    const { key, stamp } = resolvePlayerEntry(req.root, req.commit, { platform: this.platform });
+    const { key, stamp } = await resolvePlayerEntry(req.root, req.commit, { platform: this.platform });
     const commitArg = String(req.commit ?? '').trim();
 
     const existing = this.jobs.get(key);
@@ -165,11 +165,13 @@ export class PlayerPublishJobs {
     };
     job.done = (async () => {
       let packed: { file: string; key: string } | undefined;
+      let result: string | undefined;
+      let error: Error | undefined;
       try {
         packed = await this.pack(req.root, key.slice(0, 40), req.tempDir, { platform: this.platform });
         job.packSecs = Math.round((this.now() - job.startedAt) / 1000);
         try {
-          job.totalBytes = this.statSize(packed.file);
+          job.totalBytes = await this.statSize(packed.file);
         } catch {
           // publishAttachmentFromMachine will report total via onProgress.
         }
@@ -191,17 +193,21 @@ export class PlayerPublishJobs {
         );
         const totalSecs = Math.round((this.now() - job.startedAt) / 1000);
         this.log(`player cache: published ${packed.key} (packed in ${job.packSecs} s, ${totalSecs} s in all)`);
-        job.result = `${out}\nPacked from this computer's player cache entry ${packed.key} in ${job.packSecs} s (w4613). Hand it to a pair run with request_pair's player, or to a worker on a ${packed.key.slice(41)} computer, whose fetch_attachment unpacks it into its own player cache.`;
-        job.phase = 'done';
-        job.finishedAt = this.now();
+        result = `${out}\nPacked from this computer's player cache entry ${packed.key} in ${job.packSecs} s (w4613). Hand it to a pair run with request_pair's player, or to a worker on a ${packed.key.slice(41)} computer, whose fetch_attachment unpacks it into its own player cache.`;
       } catch (e) {
-        job.error = e instanceof Error ? e : new Error(String(e));
-        job.phase = 'failed';
-        job.finishedAt = this.now();
-        this.log(`player cache: publish of ${key} failed after ${Math.round((this.now() - job.startedAt) / 1000)} s: ${job.error.message}`);
+        error = e instanceof Error ? e : new Error(String(e));
+        this.log(`player cache: publish of ${key} failed after ${Math.round((this.now() - job.startedAt) / 1000)} s: ${error.message}`);
       } finally {
-        if (packed) fs.rmSync(packed.file, { force: true });
+        if (packed) await fs.promises.rm(packed.file, { force: true }).catch(() => undefined);
       }
+      if (error) {
+        job.error = error;
+        job.phase = 'failed';
+      } else {
+        job.result = result;
+        job.phase = 'done';
+      }
+      job.finishedAt = this.now();
     })();
     return job;
   }

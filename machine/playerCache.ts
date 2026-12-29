@@ -119,11 +119,11 @@ function cacheLog(root: string, event: string, key: string, note: string) {
  * Returns the cache entry's full key (`<40 hex sha>-<os>`), folder path, and a manifest stamp that changes if
  * the entry is rebuilt in place.
  */
-export function resolvePlayerEntry(
+export async function resolvePlayerEntry(
   root: string | undefined,
   commit: unknown,
   o: { platform?: NodeJS.Platform } = {},
-): { key: string; entry: string; stamp: string } {
+): Promise<{ key: string; entry: string; stamp: string }> {
   const c = String(commit ?? '').trim().toLowerCase();
   if (!/^[0-9a-f]{7,40}$/.test(c)) throw new Error('player: the commit whose player to hand on, 7 to 40 hex digits');
   const target = cacheTarget(o.platform);
@@ -144,7 +144,7 @@ export function resolvePlayerEntry(
   if (why) throw new Error(`the cached player ${key} cannot be handed on: ${why}`);
   let stamp = '';
   try {
-    const st = fs.statSync(path.join(entry, 'build-manifest.json'));
+    const st = await fs.promises.stat(path.join(entry, 'build-manifest.json'));
     stamp = `${st.mtimeMs}:${st.size}`;
   } catch {
     // Already validated readable above; fallback empty stamp.
@@ -163,7 +163,7 @@ export async function packPlayer(
   outDir: string,
   o: { platform?: NodeJS.Platform; tar?: TarRunner } = {},
 ): Promise<{ file: string; key: string }> {
-  const { key, entry } = resolvePlayerEntry(root, commit, o);
+  const { key, entry } = await resolvePlayerEntry(root, commit, o);
   fs.mkdirSync(outDir, { recursive: true });
   const file = path.join(outDir, `player-${key}.tar.gz`);
   fs.rmSync(file, { force: true });

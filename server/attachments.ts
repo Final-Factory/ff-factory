@@ -424,7 +424,7 @@ export class AttachmentStore {
    * w11838: the newest publishedPlayer record for cache entry `key` (`<40 hex sha>-<win|mac|linux>`) whose stored blob
    * exists on disk with that exact size, or undefined.
    */
-  publishedPlayerByKey(key: string): AttachmentRecord | undefined {
+  async publishedPlayerByKey(key: string): Promise<AttachmentRecord | undefined> {
     const name = `player-${key}.tar.gz`;
     if (!playerAttachmentOf(name)) return undefined;
     let best: AttachmentRecord | undefined;
@@ -434,8 +434,8 @@ export class AttachmentStore {
     }
     if (!best) return undefined;
     try {
-      const st = fs.statSync(this.blobPath(best.sha256), { throwIfNoEntry: false });
-      return st?.isFile() && st.size === best.size ? best : undefined;
+      const st = await fs.promises.stat(this.blobPath(best.sha256));
+      return st.isFile() && st.size === best.size ? best : undefined;
     } catch {
       return undefined;
     }
@@ -817,18 +817,21 @@ export function publishedFilesBlock(records: readonly Pick<AttachmentRecord, 'id
 }
 
 /**
+ * w11838: before packing a ~2 GB player, the daemon may ask if the portal already holds a live publishedPlayer for
+ * cache entry `key` (`<40 hex sha>-<win|mac|linux>`). Touches `lastUsedAt` when found.
+ */
+export async function checkPlayerForMachine(store: AttachmentStore, key: unknown): Promise<string> {
+  const existing = await store.publishedPlayerByKey(String(key ?? '').trim());
+  if (existing) store.touch([existing.id]);
+  return JSON.stringify({ existing: existing ? publicRef(existing) : null });
+}
+
+/**
  * publish_attachment from an agent on a machine (docs/attachments.md, "Agents' files"): open an upload of the file its
  * daemon announced (name, size, SHA-256, and w10944 `player`: the cache entry it packed, which the daemon sends only for
  * a player it packed itself, never for a file its agent named), bound to that machine, and answer what the daemon sends it by, as JSON.
  */
 export function uploadForMachine(store: AttachmentStore, machineId: string, a: Record<string, unknown>, origin: Pick<UploadOrigin, 'uploadedBy' | 'source' | 'session'>): string {
-  // w11838: before packing a ~2 GB player, the daemon may ask if the portal already holds a live publishedPlayer for this cache key.
-  if (a.checkPlayer !== undefined) {
-    const key = String(a.checkPlayer ?? '').trim();
-    const existing = store.publishedPlayerByKey(key);
-    if (existing) store.touch([existing.id]);
-    return JSON.stringify({ existing: existing ? publicRef(existing) : null });
-  }
   if (typeof a.sha256 !== 'string') throw new AttachmentError(400, "sha256: the daemon sends the file's SHA-256");
   const u = store.begin({ name: a.name, size: a.size, sha256: a.sha256, machineId, ...origin, ...(a.player !== undefined ? { publishedPlayer: a.player } : {}) });
   return JSON.stringify({ uploadId: u.uploadId, name: u.name, size: u.size, chunkBytes: u.chunkBytes });

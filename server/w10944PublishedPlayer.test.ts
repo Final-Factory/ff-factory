@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { Store } from './store.ts';
 import { SessionManager } from './sessions.ts';
 import { MachineManager } from './machines.ts';
-import { AttachmentError, AttachmentStore, attachmentForMachine, machineAttachment, machineUploadHttp, publicRef, uploadForMachine } from './attachments.ts';
+import { AttachmentError, AttachmentStore, attachmentForMachine, checkPlayerForMachine, machineAttachment, machineUploadHttp, publicRef, uploadForMachine } from './attachments.ts';
 import { Daemon, type Probes } from '../machine/daemon.ts';
 import { cacheTarget, packPlayer } from '../machine/playerCache.ts';
 import type { Config } from './config.ts';
@@ -65,7 +65,7 @@ async function portalAndDaemon(t: { after: (fn: () => unknown) => void }) {
     specFor: () => ({ cwd: clone, settingSources: [], append: '', strictMcp: true, guard: { id: 'x', ownPath: clone, protectedPaths: [], gameRepos: [] } }),
     handlersFor: (info, m) => ({
       fetch_attachment: async (a) => attachmentForMachine(files, m.id, a.id),
-      publish_attachment: async (a) => uploadForMachine(files, m.id, a, { source: 'worker "w" (s on pc)', session: info.id }),
+      publish_attachment: async (a) => (a.checkPlayer !== undefined ? checkPlayerForMachine(files, a.checkPlayer) : uploadForMachine(files, m.id, a, { source: 'worker "w" (s on pc)', session: info.id })),
     }),
   };
   const server = http.createServer((req, res) => {
@@ -177,19 +177,19 @@ test('w10944: only uploadForMachine sets the mark, and only for the entry its fi
   assert.equal(ref.publishedPlayer, true);
 });
 
-test('w11838: uploadForMachine checkPlayer returns only live publishedPlayer records (never unmarked uploads) and daemon reuses them', async (t) => {
+test('w11838: checkPlayerForMachine returns only live publishedPlayer records (never unmarked uploads) and daemon reuses them', async (t) => {
   const p = await portalAndDaemon(t);
   // An unmarked person upload with the same player filename must NOT be returned by checkPlayer.
   const file = await archive(p.root);
   const up = p.files.begin({ name: NAME, size: fs.statSync(file).size, uploadedBy: 'member' });
   await p.files.append(up.uploadId, 0, fs.createReadStream(file));
-  assert.deepEqual(JSON.parse(uploadForMachine(p.files, 'pc', { checkPlayer: `${SHA}-${here}` }, {})), { existing: null });
+  assert.deepEqual(JSON.parse(await checkPlayerForMachine(p.files, `${SHA}-${here}`)), { existing: null });
 
   // Publish from the player cache -> creates a publishedPlayer record.
   entry(p.cache);
   const first = await p.handlers.publish_attachment({ player: SHA.slice(0, 10) });
   const id = /att_[a-z0-9]{12}/.exec(first)![0];
-  const checked = JSON.parse(uploadForMachine(p.files, 'pc', { checkPlayer: `${SHA}-${here}` }, {})) as { existing?: { id?: string; publishedPlayer?: boolean } };
+  const checked = JSON.parse(await checkPlayerForMachine(p.files, `${SHA}-${here}`)) as { existing?: { id?: string; publishedPlayer?: boolean } };
   assert.equal(checked.existing?.id, id);
   assert.equal(checked.existing?.publishedPlayer, true);
 
