@@ -2582,10 +2582,9 @@ the cap of an entry whose owner is neither the person asking nor asked for by th
 rule is the one for an entry's sharing (w10948, section 2).
 
 - **`null`** drops every cap, so it takes the admin while another owner has one: `"<entry>=off"` drops one.
-- **The person asking** is the orchestrator's own person. For the dispatcher it is the person whose request
-  (`work_id`) it is, when they were the last to ask for or change it in their own words; else whoever wrote to the dispatcher.
-  Another person's note, a reopen, a hand-over or a request merged into it ends that until its person writes on it again. With nobody known, an owned
-  entry's cap stays; a request from before w11815 needs one more word of its person's.
+- **The person asking** is the orchestrator's own person. For the dispatcher it is the one person who wrote to it in that turn.
+  A request (`work_id`) does not count, even its own person's: others write on it too (a note, a merge, an approval), so it does
+  not prove who asked. Nor does a turn two people wrote in. An owner tells their own orchestrator, or writes to the dispatcher.
 - **The earlier checks stay**: an owner's own orchestrator still needs that owner's turn or words, the dispatcher a person who
   asked. A name with no owner in the vault (the portal's own entry, a deleted one) has only those.
 - **In a project's portal**, a cap on an account the main portal lent there needs only the earlier checks. The lower of the two

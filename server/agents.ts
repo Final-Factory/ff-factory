@@ -13341,7 +13341,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
               if (problem) throw new Error(problem);
             }
             if (key === 'vault.pool.weeklyCapPercent') {
-              const problem = this.weeklyCapProblem(ctx, value, (a as { work_id?: unknown }).work_id);
+              const problem = this.weeklyCapProblem(ctx, value);
               if (problem) throw new Error(problem);
             }
             // placement.minPriority names computers that exist (w1643): a misspelt id would reserve nothing and say so nowhere.
@@ -13490,7 +13490,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * project (w11814). An account the main portal lent to this project is left to the other checks: the lower of the two caps
    * holds, so an entry here only tightens its owner's or gives it back. A name with no owner in the vault is nobody's.
    */
-  private weeklyCapProblem(ctx: BeltCtx, value: unknown, workId: unknown): string | undefined {
+  private weeklyCapProblem(ctx: BeltCtx, value: unknown): string | undefined {
     const changed = weeklyCapChanges(this.cfg, value, configPath());
     if (!changed.length) return undefined;
     const entryOf = this.vaultEntry;
@@ -13500,25 +13500,21 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       return e?.owner && !e.fromHub ? [{ name, owner: e.owner }] : [];
     });
     if (!owned.length) return undefined;
-    const who = this.settingAsker(ctx, workId);
+    const who = this.settingAsker(ctx);
     if (who && this.isAdmin?.(who.userId)) return undefined;
     const others = owned.filter((e) => !who || !isSamePerson(e.owner, who.userId));
     if (!others.length) return undefined;
     const list = others.map((e) => `${e.name} is ${e.owner}'s: only ${e.owner} or the admin sets, changes or drops its weekly cap`).join('; ');
-    const asker = who ? `${who.displayName} asked for this` : "who asked for this is not known (pass the work_id of an open request that its own person last filed or changed in their own words)";
+    const asker = who ? `${who.displayName} asked for this` : 'no one person wrote to you in this turn, and a request does not count (its person asks their own orchestrator, or writes to you)';
     return `${list}. ${asker}, so nothing was changed${value === null ? '. null drops every cap: "<entry>=off" drops one' : ''}`;
   }
 
   /**
-   * w11815: the person a set_app_config call acts for: a request's own person, when it was they who last asked for it in their
-   * own words (askedBy: humanAsked alone may be another owner's note, or whoever handed it over), or whoever wrote to the
-   * dispatcher; elsewhere the belt's own person.
+   * w11815: the person a set_app_config call acts for: the belt's own, and for the dispatcher whoever wrote to it in this turn.
+   * Never a request's person: others write on a request too (notes, merges, approvals), so it does not prove who asked for a cap.
    */
-  private settingAsker(ctx: BeltCtx, workId: unknown): Requester | undefined {
-    if (ctx.role !== 'dispatcher') return ctx.owner;
-    const w = typeof workId === 'string' ? this.store.work.get(workId.trim().toLowerCase()) : undefined;
-    if (w?.humanAsked && WORK_OPEN.includes(w.status) && isSamePerson(w.askedBy?.userId, w.requestedBy.userId)) return w.requestedBy;
-    return this.orchestrators.dispatcherPerson();
+  private settingAsker(ctx: BeltCtx): Requester | undefined {
+    return ctx.role === 'dispatcher' ? this.orchestrators.dispatcherPerson() : ctx.owner;
   }
 
   /** Whether the pid in data/<pidFile> is alive and still runs `marker` (pids are reused). */

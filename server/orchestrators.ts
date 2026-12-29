@@ -3734,9 +3734,18 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return !!h && this.turnOwnWords(h).own;
   }
 
-  /** Who started the dispatcher's current turn by writing to it (dispatcherHeardPerson), or undefined. */
+  /**
+   * w11815: the one person who wrote the dispatcher's current turn (dispatcherHeardPerson), or undefined: nobody when a second
+   * person wrote into it too, or when its messages are not found, since what is asked there may be either's.
+   */
   dispatcherPerson(): Requester | undefined {
-    return this.dispatcherId && this.dispatcherHeardPerson() ? this.sessions.sessions.get(this.dispatcherId)?.info.lastRequestedBy : undefined;
+    const h = this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined;
+    if (!h || !this.dispatcherHeardPerson()) return undefined;
+    const { events, start } = this.turnEvents(h);
+    if (start < 0) return undefined;
+    const by = events.slice(start).flatMap((e) => (e.kind === 'user' && e.from === 'human' ? [e.requestedBy] : []));
+    const first = by[0];
+    return first && by.every((r) => r && same(r.userId, first.userId)) ? first : undefined;
   }
 
   // ---------------------------------------------------------------- the ledger
@@ -4405,8 +4414,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.stamp(repeat, `filed again by ${owner.displayName}'s orchestrator${human ? ' in their own turn' : ''}: ${firstLine(brief)}`);
       // Filed again in the person's own turn: they asked for it themselves now, which the destructive tools need.
       const confirmed = human && !repeat.humanAsked;
-      if (confirmed) this.markAsked(repeat, mine, owner);
-      else if (human) repeat.askedBy = asRequester(owner);
+      if (confirmed) this.markAsked(repeat, mine);
       const wordsLine = human || repeat.humanAsked ? '' : this.markPortalAsk(chat, owner, repeat, input.words, mine.hint);
       if (human) this.takeOver(repeat, owner, `${owner.displayName} filed it again`);
       const freed = this.askedLater(chat, owner, repeat, input.words);
@@ -4469,7 +4477,6 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       requestedBy: asRequester(owner),
       requesters: [asRequester(owner)],
       humanAsked: human,
-      ...(human ? { askedBy: asRequester(owner) } : {}),
       ...(mine.earlier ? { askedFromRecord: true } : {}),
       status: 'new',
       createdAt: now.toISOString(),
@@ -4795,7 +4802,6 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const target = asRequester(to);
     const already = isFor(w, target.userId);
     delete w.portalAsk;
-    delete w.askedBy;
     // They take the place of the one handing it over, so the order of the requesters is kept.
     w.requesters = already ? w.requesters.filter((r) => !same(r.userId, from.userId)) : w.requesters.map((r) => (same(r.userId, from.userId) ? target : r));
     // The filer's place goes with it: its workers run for the person who filed it.
@@ -4838,7 +4844,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const asks = w.question?.asks ?? open?.asks;
     const at = this.now().toISOString();
     if (note) w.notes = [...(w.notes ?? []), { at, by: from.displayName, text: note.slice(0, 2000) }].slice(-20);
-    this.markAsked(w, this.turnOwnWords(chat, words), from);
+    this.markAsked(w, this.turnOwnWords(chat, words));
     // w9032: a derived wait on a running request keeps its status (its worker goes on with it); the question is what waits.
     if (!keepStatus) {
       w.status = 'question';
@@ -4869,7 +4875,6 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const h = w.handedUp!;
     const at = this.now().toISOString();
     delete w.portalAsk;
-    delete w.askedBy;
     if (note) w.notes = [...(w.notes ?? []), { at, by: from.displayName, text: note.slice(0, 2000) }].slice(-20);
     const was = handUpPerson(w);
     h.for = to;
@@ -5107,7 +5112,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (mine.own) to.spent?.();
       if (mine.own && to.click) this.useClick(chat, w, to.click);
     }
-    this.markAsked(w, mine, owner);
+    this.markAsked(w, mine);
     // w11674: a hold's words are its own ask (holdAsked).
     const wordsLine = theirs || input.hold ? '' : this.markPortalAsk(chat, owner, w, input.words, mine.hint);
     if (needsLine) what.push(needsLine);
@@ -5202,7 +5207,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (forOwner && answering) for (const p of asked.filter((r) => !same(r.userId, owner.userId))) this.closeAsksAnsweredBy(p, w, note, record);
     }
     // It answered nothing, but the turn is theirs all the same.
-    if (unseen) this.markAsked(w, { own: true }, owner);
+    if (unseen) this.markAsked(w, { own: true });
     if (input.close) {
       // A PERSON'S CLOSE IS FINAL (w370): no automatic-close mark or loose PR link survives it for the cleanup's
       // re-check to act on (w50 on 2026-10-04: closed by hand at 06:33, reopened by the re-check at 06:34).
@@ -6124,10 +6129,8 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Whether a request counts as its person's ask (humanAsked), and whether that rests only on an earlier message of theirs
    * quoted (askedFromRecord, w5896): the dispatcher's destructive tools still need their words in a turn of theirs.
    */
-  private markAsked(w: WorkItem, mine: { own: boolean; earlier?: boolean }, by: Requester) {
+  private markAsked(w: WorkItem, mine: { own: boolean; earlier?: boolean }) {
     w.humanAsked = mine.own;
-    if (mine.own) w.askedBy = asRequester(by);
-    else delete w.askedBy;
     if (mine.own && mine.earlier) w.askedFromRecord = true;
     else delete w.askedFromRecord;
     delete w.portalAsk;
@@ -7215,7 +7218,6 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     if (input.priority) throw new Error(`${refused}: its priority stays its people's to change`);
     if (input.question_for) throw new Error(`${refused}: its question stays with whoever it waits on (between owners, an owner moves it in their own turn: w3606)`);
     delete w.portalAsk;
-    delete w.askedBy;
     if (!input.close && !input.reopen) return this.noteForOther(chat, by, w, input.note, input.words);
     if (input.close && input.reopen) throw new Error('close or reopen, not both');
     // Between owners (w677, Lothsahn: "I don't want that guard between me and ben"): another owner's request closes or
@@ -7623,8 +7625,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.action === 'merge') {
       const t = into!;
       for (const r of w.requesters) if (!isFor(t, r.userId)) t.requesters.push(r);
-      // w11815: what someone else asked for came in with it.
-      if (!w.askedBy || !same(w.askedBy.userId, t.requestedBy.userId)) delete t.askedBy;
       // w6288: a worker moved off t that comes back with w is never shifted past t's hand-back below (w2079).
       // w6309 (the w6318 review, F1): and one an earlier merge listed again, still off t since its move (offSince).
       const offT = new Set(Object.keys(t.movedOff ?? {}).filter((sid) => offSince(t, sid)));
@@ -8595,7 +8595,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         if (!m.own) throw new Error(`words: an owner's orchestrator can ${doing} a CI hold only on ${person.displayName}'s own word${m.hint}`);
       } else {
         const f = input.for?.trim().toLowerCase();
-        const asking = this.dispatcherPerson();
+        const h = this.dispatcherId ? this.sessions.sessions.get(this.dispatcherId) : undefined;
+        const asking = h && this.dispatcherHeardPerson() ? h.info.lastRequestedBy : undefined;
         person = f && asking && (asking.userId.toLowerCase() === f || asking.displayName.toLowerCase() === f) ? asking : undefined;
         if (!person) throw new Error(`for: the owner whose decision this is: the dispatcher can ${doing} a CI hold only in a turn that owner started by writing to it, with no relayed message joined${f ? `, and this turn is not "${input.for}"'s` : ''}`);
       }
@@ -15317,7 +15318,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       }
       if (f.attachments.length) target.attachments = [...(target.attachments ?? []), ...f.attachments.filter((a) => !target.attachments?.some((b) => b.id === a.id))];
       if (!isFor(target, person.userId)) target.requesters = [...target.requesters, person];
-      if (!f.theirs || !same(person.userId, target.requestedBy.userId)) delete target.askedBy;
       this.takeOver(target, person, `${person.displayName} joined it from FFBox (dev request ${f.ref})`);
       target.ffboxDev = [...(target.ffboxDev ?? []), link('covered')].slice(-20);
       this.store.putWork(target);
@@ -15394,7 +15394,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // Said on FFBox: their own authenticated words alone count as said by them (w831); anything else FFBox's turn
       // carried (another author, a quote, a note) leaves the dispatcher's destructive tools needing the person here.
       humanAsked: f.theirs === true,
-      ...(f.theirs === true ? { askedBy: asRequester(person) } : {}),
       status: 'new',
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
@@ -15509,7 +15508,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         this.stamp(x, `FFBox conversation ${l.conversation} moved to ${w.id}, the narrower request for its thread`);
         this.stamp(w, `FFBox conversation ${l.conversation} (${l.operator}) moved here from ${x.id}: this request is its thread's own`);
         if (!isFor(w, l.person.userId)) w.requesters = [...w.requesters, l.person];
-        if (!same(l.person.userId, w.requestedBy.userId)) delete w.askedBy;
       }
       this.store.putWork(x);
       moved += going.length;
@@ -15537,7 +15535,6 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         if (to) {
           to.ffboxDev = [...(to.ffboxDev ?? []).filter((m) => m.conversation !== l.conversation), { ...l, outcome: 'covered' as const }].slice(-20);
           if (!isFor(to, l.person.userId)) to.requesters = [...to.requesters, l.person];
-          if (!same(l.person.userId, to.requestedBy.userId)) delete to.askedBy;
           this.stamp(to, `FFBox conversation ${l.conversation} (${l.operator}) moved here from ${x.id} at start-up: this request is its thread's own`);
           this.stamp(x, `FFBox conversation ${l.conversation} moved to ${to.id}, the request for its thread`);
           this.store.putWork(to);
@@ -15689,7 +15686,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.status = 'new';
     w.flag = undefined;
     w.question = undefined;
-    this.markAsked(w, { own: false }, person);
+    this.markAsked(w, { own: false });
     this.stamp(w, `${person.displayName} answered on FFBox: ${what.join('; ')} (not in a turn of theirs)`);
     this.takeOver(w, person, `${person.displayName} answered the question on FFBox`);
     this.store.putWork(w);

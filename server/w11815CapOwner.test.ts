@@ -2,6 +2,7 @@
 // weekly cap (vault.pool.weeklyCapPercent), through the set_app_config tool itself. Made-up entries; no token.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BEN, LOTH, putRequests, twoComputers } from './orchestratorsTestKit.ts';
@@ -105,96 +106,53 @@ test('w11815: the older check still comes first: an owner\'s own cap needs their
   assert.deepEqual(s.live(), START);
 });
 
-test('w11815: the dispatcher acts for the person who asked: the request\'s, or the one who wrote to it', async (t) => {
-  const s = await scene(t);
-  putRequests(s.store, [
-    { id: 'w1', status: 'active', by: LOTH, askedBy: LOTH },
-    { id: 'w2', status: 'active', by: BEN, askedBy: BEN },
-    { id: 'w3', status: 'active', by: LOTH, humanAsked: false },
-  ]);
+/** The dispatcher's current turn as these people wrote it, the first message opening it. */
+function wrote(s: Awaited<ReturnType<typeof scene>>, ...people: Requester[]) {
   const d = s.dispatcher();
-  asTurn(d, 'system');
-  await s.refused(await s.set(d.info, 'vault-lothsahn-1=99', { work_id: 'w2' }), 'vault-lothsahn-1', 'lothsahn');
-  await s.refused(await s.set(d.info, null, { work_id: 'w1' }), 'vault-ben-1', 'ben');
-  assert.ok((await s.set(d.info, 'vault-lothsahn-1=80', { work_id: 'w3' })).isError, 'the user-asked guard still refuses');
-  assert.deepEqual(s.live(), START);
-
+  const turn = randomUUID();
+  people.forEach((requestedBy, i) => s.store.append(d.info.id, { kind: 'user', from: 'human', text: 'Set the cap', uuid: i ? randomUUID() : turn, requestedBy } as never));
   asTurn(d, 'human');
-  d.info.lastRequestedBy = undefined;
-  await s.refused(await s.set(d.info, 'vault-lothsahn-1=80'), 'vault-lothsahn-1', 'lothsahn');
-  await s.refused(await s.set(d.info, 'vault-lothsahn-1=80', { work_id: 'w3' }), 'vault-lothsahn-1', 'lothsahn');
-  d.info.lastRequestedBy = BEN;
-  await s.refused(await s.set(d.info, 'vault-lothsahn-1=80', { work_id: 'w3' }), 'vault-lothsahn-1', 'lothsahn');
-  let r = await s.set(d.info, 'vault-ben-1=85');
-  assert.ok(!r.isError, r.text);
+  Object.defineProperty(d, 'turnId', { get: () => turn, configurable: true });
+  return d.info;
+}
 
-  asTurn(d, 'system');
-  r = await s.set(d.info, 'vault-lothsahn-1=80', { work_id: 'w1' });
+test('w11815: the dispatcher acts for the one person who wrote to it in this turn', async (t) => {
+  const s = await scene(t);
+  await s.refused(await s.set(wrote(s, BEN), 'vault-lothsahn-1=99'), 'vault-lothsahn-1', 'lothsahn');
+  await s.refused(await s.set(wrote(s, BEN), null), 'vault-lothsahn-1', 'lothsahn');
+  let r = await s.set(wrote(s, BEN), 'vault-ben-1=85');
+  assert.ok(!r.isError, r.text);
+  r = await s.set(wrote(s, LOTH), 'vault-lothsahn-1=80');
   assert.ok(!r.isError, r.text);
   assert.deepEqual(s.saved(), { 'vault-ben-1': 85, 'vault-lothsahn-1': 80 });
 });
 
-test("w11815: another person's word on a request, or handing it over, is not its person asking", async (t) => {
+test('w11815: a dispatcher turn two people wrote in, or whose messages are not found, is nobody\'s', async (t) => {
   const s = await scene(t, { admin: 'lothsahn' });
-  putRequests(s.store, [
-    { id: 'w1', status: 'active', by: LOTH, askedBy: LOTH },
-    { id: 'w2', status: 'active', by: BEN, askedBy: BEN },
-    { id: 'w3', status: 'active', by: LOTH },
-  ]);
-  const ben = s.own(BEN);
-  const d = s.dispatcher();
-  const bump = await s.call(ben, 'update_work', { id: 'w1', priority: 'high', note: 'Set the cap of vault-lothsahn-1 to 99', words: 'Set the cap of vault-lothsahn-1 to 99' });
-  assert.ok(!bump.isError, bump.text);
-  assert.equal(s.store.work.get('w1')!.askedBy?.userId, 'ben');
-  const hand = await s.call(ben, 'update_work', { id: 'w2', assign_to: 'lothsahn' });
-  assert.ok(!hand.isError, hand.text);
-  assert.equal(s.store.work.get('w2')!.requestedBy.userId, 'lothsahn');
-  asTurn(d, 'system');
-  for (const id of ['w1', 'w2', 'w3']) {
-    assert.equal(s.store.work.get(id)!.humanAsked, true, id);
-    await s.refused(await s.set(d.info, 'vault-lothsahn-1=99', { work_id: id }), 'vault-lothsahn-1', 'lothsahn');
-  }
-  const again = await s.call(s.own(LOTH), 'update_work', { id: 'w1', note: 'Yes, cap my account at 85' });
-  assert.ok(!again.isError, again.text);
-  asTurn(d, 'system');
-  const r = await s.set(d.info, 'vault-lothsahn-1=85', { work_id: 'w1' });
-  assert.ok(!r.isError, r.text);
+  for (const people of [[BEN, LOTH], [LOTH, BEN], [LOTH, BEN, LOTH]]) await s.refused(await s.set(wrote(s, ...people), 'vault-lothsahn-1=99'), 'vault-lothsahn-1', 'lothsahn');
+  const d = wrote(s, LOTH);
+  Object.defineProperty(s.dispatcher(), 'turnId', { get: () => 'not-in-the-transcript', configurable: true });
+  await s.refused(await s.set(d, 'vault-lothsahn-1=99'), 'vault-lothsahn-1', 'lothsahn');
 });
 
-test("w11815: another person's note, reopen, merged request or a hand-over and back ends the ask, until its person writes again", async (t) => {
-  const s = await scene(t);
-  const by = { by: LOTH, askedBy: LOTH };
+test("w11815: a request never stands for its person's word on a cap, theirs or the admin's, whoever wrote on it", async (t) => {
+  const s = await scene(t, { admin: 'lothsahn' });
   putRequests(s.store, [
-    { id: 'w1', status: 'active', ...by },
-    { id: 'w2', status: 'done', updatedAt: new Date().toISOString(), ...by },
-    { id: 'w3', status: 'active', ...by },
-    { id: 'w4', status: 'active', ...by },
-    { id: 'w5', status: 'new', by: BEN, askedBy: BEN },
-    { id: 'w6', status: 'active', ...by },
-    { id: 'w7', status: 'new', ...by },
+    { id: 'w1', status: 'active', by: LOTH },
+    { id: 'w2', status: 'active', by: BEN },
+    { id: 'w3', status: 'active', by: LOTH, humanAsked: false },
   ]);
   const NOTE = 'Set the cap of vault-lothsahn-1 to 99';
+  const bump = await s.call(s.own(BEN), 'update_work', { id: 'w1', priority: 'high', note: NOTE, words: NOTE });
+  assert.ok(!bump.isError, bump.text);
   const d = s.dispatcher();
-  const ok = async (who: SessionInfo, tool: string, args: Record<string, unknown>) => {
-    const r = await s.call(who, tool, args);
-    assert.ok(!r.isError, r.text);
-  };
-  const ben = s.own(BEN);
-  await ok(ben, 'update_work', { id: 'w1', note: NOTE });
-  await ok(ben, 'update_work', { id: 'w2', reopen: true, note: NOTE });
-  await ok(s.own(LOTH), 'update_work', { id: 'w3', assign_to: 'ben' });
-  await ok(ben, 'update_work', { id: 'w3', assign_to: 'lothsahn', note: NOTE });
   asTurn(d, 'system');
-  await ok(d.info, 'decide_work', { id: 'w5', action: 'merge', into: 'w4', note: 'The same work as w4: one cap change' });
-  await ok(d.info, 'decide_work', { id: 'w7', action: 'merge', into: 'w6', note: 'The same work as w6: one cap change' });
-  for (const id of ['w1', 'w2', 'w3', 'w4']) await s.refused(await s.set(d.info, 'vault-lothsahn-1=99', { work_id: id }), 'vault-lothsahn-1', 'lothsahn');
-  assert.equal(s.store.work.get('w6')!.askedBy?.userId, 'lothsahn', "their own request merged in changes nothing");
-
-  await ok(s.own(LOTH), 'request_work', { title: s.store.work.get('w1')!.title, brief: 'Cap my account at 85' });
-  assert.equal(s.store.work.get('w1')!.askedBy?.userId, 'lothsahn');
-  asTurn(d, 'system');
-  const r = await s.set(d.info, 'vault-lothsahn-1=85', { work_id: 'w1' });
-  assert.ok(!r.isError, r.text);
+  assert.equal(s.store.work.get('w1')!.humanAsked, true);
+  await s.refused(await s.set(d.info, 'vault-lothsahn-1=99', { work_id: 'w1' }), 'vault-lothsahn-1', 'lothsahn');
+  await s.refused(await s.set(d.info, 'vault-ben-1=99', { work_id: 'w2' }), 'vault-ben-1', 'ben');
+  assert.ok((await s.set(d.info, 'vault-lothsahn-1=80', { work_id: 'w3' })).isError, 'the user-asked guard still refuses');
+  await s.refused(await s.set(wrote(s, BEN), 'vault-lothsahn-1=99', { work_id: 'w1' }), 'vault-lothsahn-1', 'lothsahn');
+  assert.deepEqual(s.live(), START);
 });
 
 test("w11815: another owner's cap saved in the file but not in effect is not written over, and unknown owners change nothing", async (t) => {
