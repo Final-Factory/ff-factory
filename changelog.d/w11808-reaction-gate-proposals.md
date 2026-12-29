@@ -1,0 +1,1 @@
+- A thumbs-up on your orchestrator's message approves an action only when the message plainly proposes doing it. On "Should the deploy be called off?", "Should I ditch the deploy?" or any wording FF Factory does not know, it approves nothing and you are asked again. (w11808)

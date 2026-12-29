@@ -771,6 +771,9 @@ const HOLD_ASKED = [
   'I recommend against deploying.', 'Should I ask Ben first?', 'Should I test it first?', 'Should I revoke your approval?', 'Have you changed your mind?', 'Shall I not deploy?', 'It should stay parked.', 'Should I leave w5?', 'I will drop it.',
   "w5 is broken, so let's park it.", "The build is red, so let's do it on Monday.", 'The tests are red, so the deploy should be held.', "The build is red so let's not deploy.", 'w5 is broken, so better to park it.',
   "I won't deploy it or anything else today.", "I won't put it live or do anything else.", "I'll deploy it in 90 minutes.", "I'll deploy it in 600 minutes.", 'w5 is broken, so I will park it.', 'Drop it?', 'Should I back out?', 'Should I ask Ben first and then deploy?',
+  // w11808: the wordings of the reaction gate's review, and two that w11806 left open.
+  'Should the deploy be frozen?', 'Should I ditch the deploy?', 'So no deploy today?', 'The deploy is parked for now. OK?', 'Should I revoke your approval of w5?', 'Should the restart be called off?',
+  'Should the deploy be declined?', 'Should the deploy be scrapped?', 'Should the deploy be killed?', 'So no more deploys today?', 'Should we axe the deploy?', 'The deploy is off. OK?', 'The deploy was cancelled. OK?', 'The map is broken, so nobody can use it and the deploy should be held.', 'Should I ask Ben first about the deploy?',
   'I will deploy it in 3 hours.', `Should I deploy ${'x '.repeat(6000)}?`,
 ];
 const NOT_HOLD_ASKED = [
@@ -780,6 +783,8 @@ const NOT_HOLD_ASKED = [
   'I will deploy it now. If it fails, I can roll it back.', 'I will leave a note on w9.', 'I will keep you posted.', 'w5 is waiting for your approval.', 'I will tell you once it is live.', 'The portal went live on Monday.',
   'I will show you the new map on Monday.', 'I will look at the crash that Ben reported on Friday.', 'I will wait until the ops worker is free, then deploy.', 'I found the freeze in the map and fixed it.',
   'The ops worker is busy with another job. I will deploy it in 10 minutes.', "Sent to the ops worker. I'll check the deploy in 10 minutes.", "Deploying now. I won't restart anything else.", "I'll deploy it now, so Ben can test it on Monday.",
+  'It needs no restart: OK to deploy?', 'Can I deploy w5 (no restart)?', 'The deploy is pending; shall I start it now?',
+  'Is there no deploy today?', 'No restart needed, right?',
   'Should I keep it in the changelog?', 'Should I say it is waiting for your approval?', 'I will check the first build.', "I'll look at the first map, then deploy it.", 'I will test it first thing after the deploy.', 'I am waiting for the clip from Ben.', 'It is waiting for your approval, is that ok?', 'The playtest is on Monday and it is long.',
 ];
 

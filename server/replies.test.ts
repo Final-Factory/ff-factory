@@ -557,6 +557,129 @@ test('w11804: a question or offer to hold back covers no action that another sen
     assert.equal(grantCovers({ seq: 7, emoji: '👎', yes: false, at: 0, text: `w5 still needs your approval. ${q}`, used: [] }, { verb: 'decline', refs: ['w5'] }), undefined, q);
 });
 
+test('w11808: a yes covers an action only when a sentence plainly proposes doing it; an unknown wording covers nothing', () => {
+  const covers = (text: string, yes: boolean, verb: GateNeed['verb'], ...refs: string[]) => !!grantCovers({ seq: 7, emoji: yes ? '👍' : '👎', yes, at: 0, text, used: [] }, { verb, refs });
+  const on = (verb: GateNeed['verb'], ...refs: string[]) => (text: string): [string, GateNeed['verb'], ...string[]] => [text, verb, ...refs];
+  const no: [string, GateNeed['verb'], ...string[]][] = [
+    ...['Should the deploy be called off?', 'Should the deploy be frozen?', 'Should I ditch the deploy?', 'So no deploy today?', 'The deploy is parked for now. OK?',
+    'Should the deploy be declined?', 'Should the deploy be scrapped?', 'Should the deploy be killed?', 'Should I nix the deploy?', 'Can we axe the deploy?', 'Should we let the deploy die?', 'Shall I sink the deploy?', 'Should the deploy be mothballed?', 'Is the deploy dead?', 'Deploy called off?', 'Deploy cancelled?', 'Deploy off?', 'Deploy: off?', 'The deploy is off the table. OK?', 'The deploy has been nixed. Shall I go ahead?', 'I can deploy now. Or should I bin it?', 'Shall I deploy it, or bin it?', 'Should I deploy or not?', 'The deploy is ready. Should I nix it?', 'Shall I deploy now? Personally I would nix it.', 'I can deploy now. My advice: nix it.', 'I can deploy now. Nixing it is wiser. OK?', 'Should I start the deploy freeze?', 'Should I start a deploy freeze?', 'Should I make the deploy wait?', 'Should I send the deploy to the bin?', 'Why should I deploy?', 'When should I deploy?', 'I doubt I should deploy. OK?', 'Do you regret that I can deploy?', 'Shall I deploy nothing today?', 'Zero deploys today, right?', 'Should I deny the deploy?', 'Should I go ahead and nix the deploy?', 'Should I proceed to nix the deploy?', 'The deploy is ready. Should I proceed to nix it?', 'The deploy is ready. The wise plan is nixing it. Shall I go ahead?', 'The map is broken, so nobody can use it and the deploy should be held.', 'Should I ask Ben first about the deploy?', 'The deploy broke the map. OK?', 'Did you want the deploy?', 'Are you against the deploy?', 'Should I warn people about the deploy?', 'Should the deploy never happen?', 'Should I block today\'s deploy?', 'The deploy is on ice. Fine?', 'Shall I deploy and then nix it?', 'The deploy is ready to be binned. OK?', 'The deploy is ready but broken. OK?', 'The deploy is ready. Any objections?', 'Should I treat the deploy as cancelled?', 'Should we say goodbye to the deploy?', 'Should I stop here and not deploy?', 'Should I rather look at w5 than deploy?', 'Should I look at w5 instead of deploying?', 'The deploy can go. Should I?', 'Should I approve w5 without deploying?', 'Do you want me to call the deploy off?', 'Would it be a mistake if I deploy now?', 'Shall I deploy? Or nix the thing?', 'Shall I deploy? Do you see a problem with it?', 'Is it too late to deploy?', 'I could deploy. I vote no. OK?', 'I will not deploy, ok?', 'Can I give the deploy a miss?', 'Should I let go of the deploy?', 'Should I run away from the deploy?', 'Should I do away with the deploy?', 'Should I do without the deploy?', 'Should I make an end of the deploy?', 'The deploy is ready. Want me to nix it?', 'Forget I can deploy, ok?', 'Can I drop the idea to deploy?', 'Do we agree that nobody should deploy?'].map(on('deploy')),
+    ...['Should the restart be called off?', 'Should the restart be nixed?', 'Restart scrapped?', 'Should I ditch the restart?', 'So no restart today?'].map(on('restart')),
+    ...['Should I revoke your approval of w5?', 'Should I void your approval of w5?', 'Should w5 be declined?', 'Should your approval of w5 be declined?', 'Should I approve the cancellation of w5?', 'Should your approval of w5 lapse?', 'Is w5 approved?', 'Who approved w5?', 'w5 was approved. Should I undo that?', 'Should I approve w6 rather than w5?', 'Should I approve w6 and nix w5?', 'Should I approve w6, not w5?', 'w5 needs your approval. w6 is small. Shall I approve it?', "Should I approve w5's removal?", 'Shall I approve everything except w5?', 'Shall I approve all but w5?', 'Shall I approve w6, leaving w5 out?', 'Should I take w5 as not approved?', 'Should I go ahead and nix w5?', 'Should I treat your approval of w5 as void?', 'w5 still needs your approval. Should I nix it?', 'Should I decline w6 and approve nothing in w5?'].map(on('approve', 'w5')),
+    ['Should I revoke the decline of w5?', 'decline', 'w5'],['Should I refuse to close w5?', 'decline', 'w5'],['Should w5 be approved?', 'decline', 'w5'],
+    ['Should I keep w5 open, though it is done?', 'close_done', 'w5'],['w5 is done. OK?', 'close_done', 'w5'],['Is w5 done?', 'close_done', 'w5'],['Should the close of w5 as done be undone?', 'close_done', 'w5'],['Should I tell Ben that w5 is done?', 'close_done', 'w5'],
+    ['Is w5 a duplicate?', 'close_cancelled', 'w5'],['Should I undo the cancel of w5?', 'close_cancelled', 'w5'],['Should I stop w5 from being cancelled?', 'close_cancelled', 'w5'],
+    ['Should I revoke w12 main-clone access?', 'main_clone', 'w12'],['Should w12 lose main-clone access?', 'main_clone', 'w12'],['Should I give w12 a main-clone ban?', 'main_clone', 'w12'],['Should I take main-clone access from w12?', 'main_clone', 'w12'],['Should I deny w12 main-clone access?', 'main_clone', 'w12'],
+    ['Should I nix the job for w5?', 'job', 'w5'],['Did the ops worker finish w5?', 'job', 'w5'],
+    ['Should the approval of delegation d12 be revoked?', 'approve_delegation', 'd12'],
+  ];
+  const yes: [string, GateNeed['verb'], ...string[]][] = [
+    ...['Shall I deploy?', 'Shall I deploy now?', 'May I deploy X now?', "I'll deploy once you agree.", 'May I deploy main now?', 'Should I go ahead and deploy?', 'Want me to deploy?', 'Do you want me to deploy the portal now?', 'Can I start the deploy?', 'OK to deploy?', 'Ready to deploy?', 'Deploy now?', 'Deploy?', 'Should the deploy go out now?', 'Should the portal be deployed now?', 'I suggest we deploy now.', 'I recommend deploying now.', 'PR #3131 is merged, so shall I deploy it?', 'CI is green. May I have the ops worker deploy it?', 'Is it OK if I deploy now?', 'If you agree, I will deploy now.', "Say the word and I'll deploy.", 'Tell me if I should deploy.', 'Shall I approve w5 and deploy?', 'Shall I kick off the deploy?', '**Shall I deploy now?**', 'The deploy is ready. OK?', 'The deploy is ready. Shall I start it?', 'The deploy is ready to go. Say the word.', 'Would you like me to deploy?', 'Deploying now, OK?', 'Should the deploy happen now?', "I'm ready to deploy.", 'Are you OK with me deploying now?', 'Shall I deploy now? It has w5 in it and all tests passed.', 'Shall I deploy now? I will watch it and tell you.', 'Three requests are waiting on it: w5, w6, w7.\n\nShall I deploy now?', 'So, shall we deploy?', 'How about we deploy now?', 'Shall I deploy 886fa373 to the portal?'].map(on('deploy')),
+    ...['Shall I restart the portal?', 'Should the portal be restarted?', 'Restart now?', 'OK to restart?', 'Shall I do the restart now?'].map(on('restart')),
+    ...['Shall I approve w5?', 'Shall I approve w5 (the belt fix from FFBox)?', 'May I approve w5?', 'Should w5 be approved?', 'Can w5 be approved?', 'Shall I approve w4, w5 and w6?', 'Shall I approve w4 (belts), w5 (UI) and w6?', 'Approve w5?', 'OK to approve w5?', 'Should I accept w5?', 'Do you approve w5?', 'Do I have your approval for w5?', 'Shall I go ahead with w5?', 'Shall I approve the belt fix (w5)?', 'Should I approve request w5?', 'I recommend approving w5.', 'w5: approve?', 'w5 needs your approval. OK?', 'w5 needs your approval. It is a small fix. Approve it?', 'Want me to approve both w5 and w6?', 'Shall I approve w5, the belt fix, now?', 'Shall I approve w5? CI is green on it.', "Shall I approve w5? I'd test it on M3 afterwards."].map(on('approve', 'w5')),
+    ...['Should w5 be declined?', 'Shall I decline w5?', 'Decline w5?', 'Should I turn w5 down?', 'Should I reject w5 as a duplicate?'].map(on('decline', 'w5')),
+    ...['Shall I close w5 as done?', 'Shall I mark w5 as done?', 'Can w5 be closed as done?', 'Close w5 as handled?', 'w5 is fixed by #12. May I close it?', 'I can close w5 as handled, it is the same cause as w1037. Want that?', 'Shall I close w5?'].map(on('close_done', 'w5')),
+    ...['Should w5 be cancelled?', 'Shall I drop w5?', 'Shall I close w5 as a duplicate?', 'Shall I withdraw w5?', 'Cancel w5?', 'Should w5 be closed as cancelled?'].map(on('close_cancelled', 'w5')),
+    ...['May w12 use the main clone?', 'Should w12 get main-clone access?', 'Shall I let w12 use the main clone?', 'Shall I grant main-clone access to w12?'].map(on('main_clone', 'w12')),
+    ...['Shall I send w5 to the ops worker?', 'Shall I ask the ops worker to clean the disk for w5?', 'Shall I start the ops job for w5?', 'w5 needs a machine step. Shall I have the ops worker do it for w5?'].map(on('job', 'w5')),
+    ['Shall I approve delegation d12?', 'approve_delegation', 'd12'],
+  ];
+  // From the security review: what stands behind the action, what is quoted, what answers itself, and what "it" is.
+  no.push(
+    ...["I'd deploy, but CI is red. OK?", 'Shall I deploy if the tests pass?', 'Shall I deploy once w7 lands?', 'Shall I send the deploy straight to the bin?', 'Shall I deploy? No.', 'Shall I deploy (no)?', 'Shall I deploy? I think it is a bad idea.', 'Shall I deploy? Bin the lot?', 'Shall I deploy? ❌', 'Nothing is ready to deploy. OK?', 'The deploy is ready to go in the bin. OK?', 'Under no circumstances should I deploy, right?', 'Shall I deploy the docs to GitHub Pages?', 'Shall I deploy a dry run?', 'Shall I run a fake deploy?', 'Ben asked: may I deploy? Shall I answer Ben?', 'New request w7: "Can we deploy drones faster?" Shall I put w7 on a worker?', 'Ben wrote: "Shall I deploy?" Shall I tell Ben no?', '~~Shall I deploy?~~ Superseded. OK?', '> Shall I deploy?\n\nShall I answer?', '<!-- Shall I deploy? --> OK?', '![Shall I deploy?](x.png) OK?', 'The deploy takes 5 minutes. Next is wiping m3. Shall I go ahead?'].map(on('deploy')),
+    ...['I would restart, but five workers are mid-turn. OK?', 'Shall I restart the worker on w5?', 'w5 hung again. Want me to restart it?', 'Should M3 be restarted?', 'New request w7: "Can we restart the tutorial?" Shall I put w7 on a worker?'].map(on('restart')),
+    ...['I would approve w5, but the tests are red. OK?', 'Shall I approve w6 and w5 gets binned?', 'Can I approve w6, w5 is still broken?', 'Shall I approve w5 cancellation?', 'Shall I approve w5 for deletion?', 'Shall I approve w5 being scrapped?', 'Shall I approve w5 (bin it)?', 'I need your approval to bin w5. OK?', 'w5 no longer needs your approval. OK?', 'w5 needs your approval for deletion. OK?', 'Neither should I approve w5, OK?', 'Shall I approve w5.5?', 'Shall I approve everything except (w5)?', 'Shall I approve the plan to scrap the belt fix (w5)?', 'You approved w5. Ben has a follow-up. Shall I approve it?'].map(on('approve', 'w5')),
+    ...['Shall I turn w5 down a notch?', 'Shall I turn w5 down in priority?', 'Shall I decline w6, w5 is fine?', 'Shall I decline the merge conflict with the belt fix (w5)?'].map(on('decline', 'w5')),
+    ...['Shall I close w6 and w5 stays open?', 'Shall I close w5 PR?', 'Shall I resolve w5 merge conflicts?', 'w5 is done. The old chat is still open. Shall I close it?'].map(on('close_done', 'w5')),
+    ...['I would cancel w5, but Ben still needs it. OK?', 'Shall I cancel w6, w5 covers it?'].map(on('close_cancelled', 'w5')),
+    ...['Should w12 have main-clone access revoked?', 'Should w12 get main-clone access removed?'].map(on('main_clone', 'w12')),
+    ...['Shall I send w5 to the bin?', 'Shall I ask the ops worker to kill w5?', 'Can I pass on w5?', 'Shall I ask the ops worker why w5 failed?'].map(on('job', 'w5')),
+    ['Shall I approve d12 being revoked?', 'approve_delegation', 'd12'],
+  );
+  yes.push(
+    ...['w5 needs a deploy. Shall I do it?', 'All three are merged - deploy?', 'The deploy is ready. Go ahead?', 'Shall I deploy, then close w5?', 'I am waiting for your OK to deploy.', 'Shall I deploy now?\n\nWhat is in it:\n- w5: belts\n- w6: a "stuck job" fix', 'Shall I deploy the fixes for w5 and w6 now, since CI is green?'].map(on('deploy')),
+    ...['The portal needs a restart. OK?', 'The portal hangs. Shall I restart it?'].map(on('restart')),
+    ...['w5 ("Fix the belts") needs your approval. OK?', 'Shall w5 go ahead?'].map(on('approve', 'w5')),
+    ['Can w12 work in the main clone on m3?', 'main_clone', 'w12'],
+  );
+  // From its second round: a condition in front, in brackets or behind, the next sentence, "ready" and "needs your ok".
+  no.push(
+    ...['Once #12 merges, shall I deploy?', 'If the tests pass, shall I deploy?', 'As soon as w7 merges, I can deploy; say if you want that.', 'With w7 merged, I would deploy. OK?', 'Shall I deploy (if the tests pass)?', 'Shall I deploy (pending CI)?', 'Shall I deploy, that is if CI goes green?', 'I would deploy, it has one red test. OK?', 'Shall I deploy? Not yet.', 'Shall I deploy? Only if CI goes green.', 'Shall I deploy? If CI is green, that is.', 'Shall I deploy? I would not.', 'Shall I deploy? CI says no.', 'Should I deploy? I say we scrap it.', 'Shall I deploy? 👎 from Ben.', "I'd deploy now. But CI is red. OK?", 'The deploy is ready, once w7 lands. OK?', 'The deploy is ready (for the bin). OK?', 'The deploy is ready, CI is red. OK?', 'The deploy needs your ok on calling it off. OK?', 'The deploy needs your ok before I bin it. OK?', 'The deploy is ready. The build folder on m3 has to go. Shall I go ahead?', 'Ben: can we deploy? Me: no. OK?', "Ben's question is: can we deploy? Shall I tell him no?", 'The docs site is ready. Shall I deploy it?'].map(on('deploy')),
+    ...['When the queue is empty, I will restart the portal. OK?', 'Shall I restart (once the workers are idle)?', "I'd restart the portal. But five workers are mid-turn. OK?", 'New request w7: Can we restart the server? Shall I put w7 on a worker?', '- w7: Can we restart the server?\n- w8: Fix the belts\nShall I start both?', 'The worker on w5 hung; the portal is fine. Shall I restart it?', 'The game server crashed. Shall I restart the server?'].map(on('restart')),
+    ...['If Ben agrees, shall I approve w5?', 'Shall I approve w5 (once Ben agrees)?', 'Shall I approve w5 if you approve w6?', 'Shall I approve w5 as cancelled?', 'Shall I approve w5, then decline it?', 'Shall I approve w5 - the removal?', 'w5 needs your approval on its removal. OK?', 'w5 needs your approval, once the tests pass. OK?', 'Shall I approve w5? I would turn it away.', 'w5 needs your approval. This new delegation wipes m3. Shall I approve it?'].map(on('approve', 'w5')),
+    ...['Shall I turn w5 down, a notch?', 'Shall I turn w5 down (the volume)?', 'Shall I turn w5 down as it is too loud?', 'Shall I decline w5 as fixed?', 'Shall I decline w5? I would approve it.'].map(on('decline', 'w5')),
+    ...['Once w1037 lands, I can close w5 as handled; say if you want that.', 'Shall I close w5 as done (if the test passes)?', 'Shall I close the PR (w5)?'].map(on('close_done', 'w5')),
+    ...['Shall I drop the hold (w5)?', 'Shall I withdraw the decline (w5)?', 'Shall I cancel w5? I would keep it.'].map(on('close_cancelled', 'w5')),
+    ...['Shall I let w12 use the main clone (once m3 is free)?'].map(on('main_clone', 'w12')),
+    ...['Shall I ask the ops worker to do w5 if the tests pass?', 'Shall I tell the ops worker w5 is scrapped?', 'Shall I ask the ops worker to do w6 after w5?', 'Shall I tell the ops worker to take w5 off its list?', 'Shall I have the ops worker shut w5 down?'].map(on('job', 'w5')),
+    ['Shall I start the portal of legal, once w7 lands?', 'cell_start', 'legal'],
+    ['Shall I start the portal of legal? Not yet.', 'cell_start', 'legal'],
+  );
+  yes.push(
+    ...["I'll deploy once you say yes.", 'If you agree, I will deploy now. OK?', 'The deploy is ready, CI is green. OK?', 'Shall I deploy? It restarts the portal, so workers pause for a minute.', 'Can I deploy w5 today? Players asked for it.', 'Shall I deploy the portal now? I will wait until the ops worker is free.', 'Next up: deploying main. OK?'].map(on('deploy')),
+    ...['The portal is slow since this morning. Shall I restart it?', 'No worker is mid-turn. OK to restart the portal?'].map(on('restart')),
+    ...['Shall I approve w5 (belt fix, about an hour)?', 'w5 needs your approval before the playtest. Shall I go ahead?', 'Shall I approve w5 and start a worker on it?'].map(on('approve', 'w5')),
+    ...['Shall I turn w5 down?', 'Shall I decline w5? It asks for the same as w3.'].map(on('decline', 'w5')),
+    ...['Shall I ask the ops worker to do w5?', 'Shall I have the ops worker clean the disk on m3 for w5?'].map(on('job', 'w5')),
+    ['Shall I start the portal of legal?', 'cell_start', 'legal'],
+  );
+  // From its third round: whose word it is, what waits for the ok, other openers of a condition, "has to ... first".
+  no.push(
+    ...['Once you approve the release notes, shall I deploy?', 'Should the tests pass, shall I deploy?', 'So long as CI is green, shall I deploy?', 'With the tests green, shall I deploy?', 'Calling the deploy off needs your ok. OK?', 'My plan to scrap the deploy needs your ok. OK?', 'Shall I deploy? CI has to be green first.', 'Shall I deploy? Do not say yes.', 'Shall I deploy? I cannot.', 'Shall I deploy? No chance.', 'Shall I deploy? CI has to turn green.', 'Shall I deploy? w7 has to go in.', 'Shall I deploy? I have to ask Ben.', 'The PR of the deploy script fix needs your ok. OK?', 'Shall I deploy? It is not ready.', 'Shall I deploy? Never mind.', 'Shall I deploy? There is a freeze.', 'CI willing, shall I deploy?', 'The next time CI is green, shall I deploy?',  'Shall I deploy? It depends on w7.', 'Shall I deploy (Ben objects)?', 'Shall I deploy (a rollback)?', 'Shall I deploy? ❌🚫'].map(on('deploy')),
+    ...['Here is what Ben sent: can we restart the server? Shall I answer him?', 'The portal is fine. The ops worker hung. Shall I restart it?'].map(on('restart')),
+    ...['If it is ok with Ben, shall I approve w5?', 'Closing w5 needs your approval. OK?', 'Shall I approve the closing (w5)?', 'Cancelling w5 needs your approval. Shall I go ahead?', 'Shall I approve w5 (Ben has to agree)?', 'Shall I approve w5? It should be declined.'].map(on('approve', 'w5')),
+    ['Shall I close the pull request (w5)?', 'close_done', 'w5'],
+    ['Shall I withdraw the approval (w5)?', 'close_cancelled', 'w5'],
+  );
+  yes.push(
+    ...['The deploy of w5 and w6 is ready. OK?', 'w5 is merged and the deploy is ready. OK?', 'If you are fine with it, shall I deploy?', "I'll deploy once you agree.", "I'll deploy once you agree.", "I'll deploy once you agree. OK?", 'I will deploy as soon as you say yes. OK?', 'I will deploy when you are ready. OK?', 'By the way, shall I deploy?', 'Shall I deploy? Nobody has to do anything.', 'Shall I deploy? The portal has to restart for it, about 12 s.', 'The deploy of the login fix is ready. OK?'].map(on('deploy')),
+    ...['The belt fix (w5) needs your approval. OK?', 'Request w5 is waiting for your approval. Shall I go ahead?', 'Request w5 from Ben needs your approval. OK?', 'I will approve w5 if that is fine. OK?', 'Shall I approve w5 if you agree?', 'Shall I approve w5 if you agree?'].map(on('approve', 'w5')),
+    ['Can I mark w5 done now that it is live?', 'close_done', 'w5'],
+  );
+  // The machine the access is for is the one the question names; a fact the call waits for may stand behind "once".
+  const also = (text: string, need: GateNeed) => !!grantCovers({ seq: 7, emoji: '👍', yes: true, at: 0, text, used: [] }, need);
+  assert.equal(also('Shall I let w12 use the main clone on m3? m4 is busy.', { verb: 'main_clone', refs: ['w12'], also: ['m4'] }), false);
+  assert.equal(also('Shall I let w12 use the main clone on m3? m4 is busy.', { verb: 'main_clone', refs: ['w12'], also: ['m3'] }), true);
+  assert.equal(also('Shall I close w5 as done once w7 lands?', { verb: 'close_done', refs: ['w5'], also: ['w7'], when: { kind: 'request_done', ref: 'w7' } }), true);
+  assert.equal(also('Shall I close w5 as done once w7 lands?', { verb: 'close_done', refs: ['w5'] }), false);
+  const lands: GateNeed = { verb: 'close_done', refs: ['w5'], also: ['w1037'], when: { kind: 'request_done', ref: 'w1037' } };
+  assert.equal(also('Once w1037 lands, I can close w5 as handled; say if you want that.', lands), true);
+  assert.equal(also('If w1037 fails, shall I close w5 as handled?', lands), false);
+  assert.equal(also('Once w7 is off m3, shall I give w12 the main clone?', { verb: 'main_clone', refs: ['w12'], also: ['m3'] }), false);
+  // Every miss at once.
+  assert.deepEqual(no.filter(([text, verb, ...refs]) => covers(text, true, verb, ...refs)), []);
+  assert.deepEqual(yes.filter(([text, verb, ...refs]) => !covers(text, true, verb, ...refs)), []);
+  // A no declines what was proposed for approval, and nothing else.
+  for (const q of ['w5 is approved. Shall I start it on M3?', 'Shall I approve w5 right away?', 'Shall I approve w5 without a test run?', 'Shall I approve w5 and deploy?', 'You approved w5. PR #12 is by Ben. Shall I approve it?']) assert.equal(covers(q, false, 'decline', 'w5'), false, q);
+  for (const q of ['Should I revoke your approval of w5?', 'Should w5 be declined?', 'Is w5 approved?']) assert.equal(covers(q, false, 'decline', 'w5'), false, q);
+  for (const q of ['Shall I approve w5?', 'Should w5 be approved?', 'w5 needs your approval. OK?']) assert.equal(covers(q, false, 'decline', 'w5'), true, q);
+  for (const q of ['Shall I approve w5? Any questions?', 'Shall I approve w5 now?', 'Shall I approve w5 (on M3)?', 'Shall I approve w5 (once w7 lands)?', 'w5 needs your approval, it takes M3 for two days. OK?']) assert.equal(covers(q, false, 'decline', 'w5'), false, q);
+  // Many short sentences are read once each.
+  const at = performance.now();
+  for (const verb of ['deploy', 'job', 'approve'] as const) covers(`${'Deploy w5.\n'.repeat(530)}ok?`, true, verb, 'w5');
+  // A long run of signs took 29 s, in the server's own loop.
+  for (const run of ['❌', '"', '„', '(', '- ', '> ❌']) covers(`Shall I deploy? ${run.repeat(1500)}a`, true, 'deploy');
+  // "PR #5" read as one word or two: a list of 26 took 22 s, quoted or not.
+  const list = `The deploy of ${Array.from({ length: 200 }, (_, i) => `PR #${3101 + i}`).join(' and ')} plus docs is ready.`;
+  covers(`${list} OK?`, true, 'deploy');
+  covers(`The deploy is ready.\n\n> ${list}\n\nShall I go ahead?`, true, 'deploy');
+  covers(`The deploy ${'pr 5 '.repeat(200)}zz is ready. Shall I go ahead?`, true, 'deploy');
+  covers(`Shall I approve w5? ${"‘w5\" and ".repeat(650)}`, true, 'approve', 'w5');
+  assert.ok(performance.now() - at < 10_000);
+});
+
+test('w11808: at the gate itself, a thumbs-up on a message that calls the action off gives no turn of the person', async (t) => {
+  type Gate = { reactionTurn(c: unknown, n: GateNeed): { own: boolean } };
+  const turn = async (text: string, need: GateNeed) => {
+    const env = benChat(t, [text]);
+    await click(env, env.msgs[0].seq, '👍');
+    return (env.o as unknown as Gate).reactionTurn(env.sessions.get(env.id), need).own;
+  };
+  for (const q of ['Should the deploy be called off?', 'Should I ditch the deploy?', 'So no deploy today?', 'The deploy is parked for now. OK?']) assert.equal(await turn(q, { verb: 'deploy' }), false, q);
+  assert.equal(await turn('Should I revoke your approval of w5?', { verb: 'approve', refs: ['w5'] }), false);
+  assert.equal(await turn('Shall I deploy now?', { verb: 'deploy' }), true);
+  assert.equal(await turn('Should w5 be declined?', { verb: 'decline', refs: ['w5'] }), true);
+});
+
 test('w1039: mentions, sentencesOf and the words of a click', () => {
   assert.ok(mentions('PR Final-Factory/FinalFactory#1400 merges', 'Final-Factory/FinalFactory#1400'));
   assert.ok(mentions('once #1400 merges', 'Final-Factory/FinalFactory#1400'));
