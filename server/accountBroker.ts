@@ -36,6 +36,8 @@ const KEY_RE = /^token:[0-9a-f]{8,64}$/;
 const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const USER_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_ACCOUNTS = 64;
+/** A vault entry's id (server/vault.ts). */
+const HUB_ID = /^[A-Za-z0-9_-]{1,40}$/;
 const MAX_EVENTS = 200;
 const MODEL_LIST_KINDS: readonly ModelListKind[] = ['chat', 'worker', 'small'];
 
@@ -92,6 +94,12 @@ export interface HubAccountStatePayload {
   leaseExpiresAt: number;
   claude: HubClaudeAccountState[];
   agy: HubAgyAccountState[];
+  /**
+   * w11814: the main portal's vault.pool.weeklyCapPercent of the Claude accounts lent to this project, by the main portal's entry
+   * id (a cell may hold an entry under another name). A map, an empty one too, is every cap there is; absent (a main portal of
+   * a release before) or unreadable, the cell keeps the caps it last had.
+   */
+  weeklyCaps?: Record<string, number>;
 }
 
 export type CellAccountEvent =
@@ -169,6 +177,26 @@ function checkRefusal(v: unknown): TokenRefusal | undefined {
   if (!isObj(v)) return undefined;
   if (!isFiniteNum(v.at) || typeof v.why !== 'string' || v.why.length > 500) return undefined;
   return { at: v.at, why: v.why };
+}
+
+/** w11814: the pushed weekly caps, or undefined when there are none to read: an unusable map must not cost the cell the rest of the push. */
+function checkWeeklyCaps(v: unknown): Record<string, number> | undefined {
+  if (!isObj(v)) return undefined;
+  const list = Object.entries(v);
+  if (list.length > MAX_ACCOUNTS || !list.every(([id, n]) => HUB_ID.test(id) && isFiniteNum(n) && n >= 0 && n <= 100)) return undefined;
+  return Object.fromEntries(list) as Record<string, number>;
+}
+
+/** w11814: the main portal's caps for the Claude accounts lent to a project. */
+export function lentWeeklyCaps(lent: readonly { id: string; name: string; kind?: string }[], caps: Readonly<Record<string, number>> | undefined): Record<string, number> {
+  return Object.fromEntries(lent.filter((e) => (e.kind ?? 'claude') === 'claude' && caps?.[e.name] !== undefined).map((e) => [e.id, caps![e.name]]));
+}
+
+/** w11814: the main portal's caps by the names the entries have in this project. */
+export function mainCapsByName(state: Pick<HubAccountStatePayload, 'weeklyCaps'> | undefined, entries: readonly { name: string; kind: string; fromHub?: { id: string } }[]): Record<string, number> {
+  const caps = state?.weeklyCaps;
+  if (!caps) return {};
+  return Object.fromEntries(entries.filter((e) => e.kind === 'claude' && e.fromHub && caps[e.fromHub.id] !== undefined).map((e) => [e.name, caps[e.fromHub!.id]]));
 }
 
 /** Validate PUT /internal/account-state body. Returns the normalized payload or an error string. */
@@ -253,7 +281,8 @@ export function checkHubAccountState(v: unknown): HubAccountStatePayload | strin
     });
   }
 
-  return { version: 1, asOf: v.asOf, leaseExpiresAt: v.leaseExpiresAt, claude, agy };
+  const weeklyCaps = checkWeeklyCaps(v.weeklyCaps);
+  return { version: 1, asOf: v.asOf, leaseExpiresAt: v.leaseExpiresAt, claude, agy, ...(weeklyCaps ? { weeklyCaps } : {}) };
 }
 
 /** Validate POST /internal/account-events response on the hub. */
@@ -448,7 +477,9 @@ export class CellAccountBroker {
   }
 
   /** Apply a newly validated hub account-state payload; persists durably if changed. */
-  apply(p: HubAccountStatePayload): boolean {
+  apply(pushed: HubAccountStatePayload): boolean {
+    const kept = this.current?.weeklyCaps;
+    const p = pushed.weeklyCaps || !kept ? pushed : { ...pushed, weeklyCaps: kept };
     const prev = this.current ? JSON.stringify(this.current) : '';
     this.setInMemory(p);
     const next = JSON.stringify(p);

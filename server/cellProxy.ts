@@ -921,7 +921,7 @@ export class CellProxy {
     // Hash excludes asOf/leaseExpiresAt so unchanged state only re-sends every ACCOUNT_LEASE_REFRESH_MS (2 min) to keep the 10-min lease fresh.
     if (this.d.accountState) {
       const st = this.d.accountState(cell);
-      if (st) bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
+      if (st) bodies.push(['/internal/account-state', st, { hashBody: { claude: st.claude, agy: st.agy, weeklyCaps: st.weeklyCaps }, resendMs: ACCOUNT_LEASE_REFRESH_MS }]);
     }
     // w10805: per-user model lists & pool preferences for this cell's people.
     if (this.d.userPrefs) {
