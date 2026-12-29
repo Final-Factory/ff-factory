@@ -4364,6 +4364,22 @@ export class Daemon {
         const floor = steadyFloorGB(warn, this.ffuReport);
         return free < floor * 1024 ** 3 ? `${(free / 1024 ** 3).toFixed(1)} GB free is under the ${floor} GB a new FFU worker needs here` : undefined;
       },
+      whole: {
+        // The clean-up's own last step, by its mode: ffuFloorMode "warn" or "off" keeps every target whole here too.
+        plan: async () => {
+          const step = this.ffuFloorStep(false);
+          return step?.mode === 'on' ? fenceToRoot(await step.plan(), [root]).inside : [];
+        },
+        size: async (it) => (await sizePlan([it])).reduce((n, x) => n + x.bytes, 0),
+        makesRoom: async (slot, bytes) => {
+          const free = await this.sandboxFree();
+          const warn = this.currentPool()?.diskWarnGB;
+          const r = this.ffuReport;
+          if (free === undefined || warn === undefined || !r?.slots.some((s) => s.id === slot)) return undefined;
+          const floor = steadyFloorGB(warn, { ...r, slots: r.slots.map((s) => (s.id === slot ? { ...s, targetBytes: 0 } : s)) });
+          return free + bytes >= floor * 1024 ** 3 ? `without it ${((free + bytes) / 1024 ** 3).toFixed(1)} GB are free, enough for the ${floor} GB of a cold build` : undefined;
+        },
+      },
       busyNow: (it) => this.cleanupBusyNow()(it),
       low: () => !!this.cleaner.last?.belowSoft || this.pool.diskState().level !== 'ok',
       plan: async (slots) => {

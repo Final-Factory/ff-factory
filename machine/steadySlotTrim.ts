@@ -12,6 +12,11 @@
  * It also runs with nobody in line, once free disk is under what the portal asks for a new FFU start there (`startShort`): a start
  * refused for that never reaches this computer, so nothing here would ask for the trim that lets it in.
  *
+ * A whole target goes in one case only (`whole`): no old output is left to take, free disk is still under what a new start needs, and
+ * clearing that one released slot makes room for a cold build. m3, 2026-12-29: 15.8 GB free, a build in its warm 13.8 GB target needed 17
+ * and was refused, a cold one after clearing it needed 24 of 29.6; staleOutput in dry-run keeps the clean-up's own last step, which takes
+ * such a target, from running. What may go is that step's own plan (server/ffuFloor.ts), under the same lock and checks as the rest.
+ *
  * It runs by the minute in the root's own daemon. A take the disk refused stands in the shared slots.json as a waiter marked `disk`,
  * from every project's workers, so that mark is the whole request: nothing else can be asked for through it.
  */
@@ -45,6 +50,11 @@ export interface SteadySlotTrimDeps {
   startShort: () => Promise<string | undefined>;
   /** The slot rule's plan of a low pass, for these slots only. */
   plan: (slots: string[]) => Promise<CleanupItem[]>;
+  /**
+   * The released slots' whole targets by the clean-up's last step (runFfuFloor), the longest unwritten first, each marked `strict`; and
+   * why clearing one of `bytes` makes room for a start (undefined: it does not). Absent: none is ever taken whole.
+   */
+  whole?: { plan: () => Promise<CleanupItem[]>; size: (it: CleanupItem) => Promise<number>; makesRoom: (slot: string, bytes: number) => Promise<string | undefined> };
   /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a busy slot never takes it. Under the lock they are asked again. */
   busyNow: (it: CleanupItem) => Promise<string | undefined>;
   /** runCleanup with the daemon's guard; `busy` asks this module's checks and then the daemon's own. */
@@ -72,6 +82,10 @@ export function trimItems(items: CleanupItem[], target: string): CleanupItem[] {
     return inside(it.path, target);
   });
 }
+
+/** The plan's item that is `target` itself, whole, and that the delete checks again by the last step's strict rules; any other is refused. */
+export const wholeItem = (items: CleanupItem[], target: string, slot: string): CleanupItem | undefined =>
+  items.find((it) => it.rule === 'ffu-slot-target' && !it.members && path.relative(target, it.path) === '' && it.ffuSlot?.id === slot && !!it.ffuSlot.strict);
 
 const gb = (b: number) => `${(b / 1024 ** 3).toFixed(1)} GB`;
 
@@ -128,7 +142,16 @@ export class SteadySlotTrim {
         for (const r of run.removed) this.d.log(`ffu slot trim (w11648): ${s.id}: ${gb(r.bytes)} removed, because ${why}: ${r.why}`);
         if (run.failed.length) this.once(`ffu slot trim (w11648): ${s.id}: ${run.removed.length ? 'the rest is kept' : 'kept'}: ${run.failed.map((f) => f.why).join('; ')}`);
       }
-      const idle = !out.removed.length && !out.failed.length;
+      const short = out.removed.length || out.failed.length || !this.d.whole ? undefined : await this.d.startShort();
+      if (short) {
+        const run = await this.clearOne(free, short).catch((e): CleanupRun => ({ removed: [], failed: [{ path: this.d.root, why: `the check failed: ${(e as Error).message}` }], bytes: 0 }));
+        out.removed.push(...run.removed);
+        out.failed.push(...run.failed);
+        out.bytes += run.bytes;
+      }
+      // One given back a moment ago is not settled yet: looked at again in 5 minutes, not 15.
+      const settling = !!short && free.some((s) => now() - (Date.parse(s.usedAt ?? '') || 0) < STEADY_TRIM_IDLE_MS);
+      const idle = !out.removed.length && !out.failed.length && !settling;
       if (idle && forStart) this.startNextAt = now() + STEADY_TRIM_IDLE_MS;
       else this.nextAt = now() + (idle ? STEADY_TRIM_IDLE_MS : STEADY_TRIM_EVERY_MS);
       if (out.removed.length) {
@@ -159,6 +182,30 @@ export class SteadySlotTrim {
     return slotTakeUnderWay(this.d.root, { ours });
   }
 
+  /** The first released slot whose whole target, cleared, makes room for a start. At most one: the next build is cold then. */
+  private async clearOne(free: FfuSlotState['slots'], short: string): Promise<CleanupRun> {
+    const none: CleanupRun = { removed: [], failed: [], bytes: 0 };
+    const w = this.d.whole!;
+    const plan = await w.plan();
+    for (const it of plan) {
+      const s = free.find((x) => wholeItem([it], slotTarget(this.d.root, x.id), x.id));
+      if (!s) continue;
+      const target = slotTarget(this.d.root, s.id);
+      const room = await w.makesRoom(s.id, await w.size(it));
+      if (!room) {
+        this.once(`ffu slot trim (w11648): ${s.id}: its whole target is kept though ${short}: clearing it would not make room for a cold build`);
+        continue;
+      }
+      const why = `${short}, no old output is left to take, and ${room}`;
+      const link = await linkOnPath(this.d.root, target, false);
+      const run = link ? { ...none, failed: [{ path: target, why: link }] } : await this.take([{ ...it, why: `${it.why} (w11648: released slot, ${why})` }], s.id, ffuSlotMark(s));
+      for (const r of run.removed) this.d.log(`ffu slot trim (w11648): ${s.id}: its whole target, ${gb(r.bytes)}, removed, because ${why}`);
+      if (run.failed.length) this.once(`ffu slot trim (w11648): ${s.id}: its whole target is kept: ${run.failed.map((f) => f.why).join('; ')}`);
+      return run;
+    }
+    return none;
+  }
+
   private async trim(id: string, mark: string, why: string): Promise<CleanupRun> {
     const none: CleanupRun = { removed: [], failed: [], bytes: 0 };
     const target = slotTarget(this.d.root, id);
@@ -171,6 +218,13 @@ export class SteadySlotTrim {
       if (plan.length) this.once(`ffu slot trim (w11648): ${id}: nothing trimmed though ${why}: the clean-up's rule would take more than old build output there, which this never does (${plan.map((it) => `${path.basename(it.path)}: ${it.why}`).join('; ').slice(0, 300)})`);
       return none;
     }
+    return this.take(items, id, mark);
+  }
+
+  /** Removes `items`, all of slot `id`'s target, with the slots' lock held and every check asked before it and under it. */
+  private async take(items: CleanupItem[], id: string, mark: string): Promise<CleanupRun> {
+    const target = slotTarget(this.d.root, id);
+    const kept = (w: string): CleanupRun => ({ removed: [], failed: [{ path: target, why: w }], bytes: 0 });
     for (const it of items) {
       const busy = await this.d.busyNow(it);
       if (busy) return kept(busy);
