@@ -386,7 +386,7 @@ test("w1918: a wanted Dev Drive maximum waits while an agent or editor is in a s
 
   // No VHDX (a machine without a Dev Drive): never pending.
   const none = new MachineGuard(SETTINGS, 'F:/ffsb', fx2, ports);
-  assert.equal(none.pendingGrow(), undefined);
+  assert.equal(await none.pendingGrow(), undefined);
 });
 
 test('w3721: a Dev Drive grow waits for a CI job on a runner on the drive, then starts again every listener it ended; runners on other drives are not its business', async () => {
