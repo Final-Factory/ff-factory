@@ -170,12 +170,13 @@ export interface HoldSession {
 
 /** Minimal child-process shape `holdLock` needs, so unit tests can drive its timers deterministically without spawning a real process. */
 export interface HoldChild {
-  stdout: { on(event: 'data', cb: (chunk: Buffer | string) => void): unknown };
-  stderr: { on(event: 'data', cb: (chunk: Buffer | string) => void): unknown };
-  stdin: { on(event: 'error', cb: () => void): unknown; write(data: string): unknown; end(data?: string): unknown };
+  stdout: { on(event: 'data', cb: (chunk: Buffer | string) => void): unknown; destroy?(): unknown };
+  stderr: { on(event: 'data', cb: (chunk: Buffer | string) => void): unknown; destroy?(): unknown };
+  stdin: { on(event: 'error', cb: () => void): unknown; write(data: string): unknown; end(data?: string): unknown; destroy?(): unknown };
   on(event: 'close', cb: (code: number | null) => void): unknown;
   on(event: 'error', cb: (err: Error) => void): unknown;
   kill(): unknown;
+  unref?(): unknown;
 }
 
 /**
@@ -198,33 +199,63 @@ export function holdLock(
     // w7189: renew while held, one run at a time; a failed run is said and retried at the next tick (the holder lets go
     // only after several missed ones).
     let renewing: NodeJS.Timeout | undefined;
+    let renewInFlight: Promise<unknown> | undefined;
     let stopped = false;
     const every = o.renewMs ?? RENEW_MS;
     const renewLoop = (inMs = every) => {
       if (stopped || !s.renew) return;
       renewing = setTimeout(async () => {
+        if (stopped) return;
         const began = Date.now();
+        const p = Promise.resolve().then(() => s.renew!());
+        renewInFlight = p;
         try {
-          await s.renew!();
+          await p;
         } catch (e) {
           if (!stopped) say(`Update lock (w7189): could not renew the lock (${(e as Error).message}); trying again at the next renewal, every ${Math.round(every / 60_000)} min.`);
+        } finally {
+          if (renewInFlight === p) renewInFlight = undefined;
         }
         renewLoop(Math.max(0, every - (Date.now() - began)));
       }, inMs);
       renewing.unref();
     };
-    const release = async () => {
+    let releasing: Promise<void> | undefined;
+    const doRelease = async () => {
       stopped = true;
       clearTimeout(renewing);
-      if (closed) return;
-      try {
-        await s.release();
-      } catch (e) {
-        say(`Update lock (w7143): could not ask the holder to let go (${(e as Error).message}); its session is ended instead.`);
+      if (!closed) {
+        try {
+          await s.release();
+        } catch (e) {
+          say(`Update lock (w7143): could not ask the holder to let go (${(e as Error).message}); its session is ended instead.`);
+        }
+        if (s.keepOpen && !closed) {
+          try {
+            child.stdin.end();
+          } catch {
+            // already ended or destroyed
+          }
+        }
+        await Promise.race([closedP, new Promise((r) => setTimeout(r, o.exitWaitMs ?? 30_000).unref())]);
+        if (!closed) {
+          child.kill();
+          // Wait briefly for the killed child to close its stdio; if a Windows grandchild inherited the pipes,
+          // 'close' will not fire until that grandchild exits, so destroy the pipes and unref the child so they
+          // cannot keep this process alive (w11828).
+          if (!closed) await Promise.race([closedP, new Promise((r) => setTimeout(r, 2_000).unref())]);
+          if (!closed) {
+            child.stdin.destroy?.();
+            child.stdout.destroy?.();
+            child.stderr.destroy?.();
+            child.unref?.();
+          }
+        }
       }
-      await Promise.race([closedP, new Promise((r) => setTimeout(r, o.exitWaitMs ?? 30_000).unref())]);
-      if (!closed) child.kill();
+      // Wait for any in-flight renewal so its child process / timer finishes before release() returns (w11828).
+      if (renewInFlight) await renewInFlight.catch(() => undefined);
     };
+    const release = () => (releasing ??= doRelease());
     const answer = (held: boolean, how: string) => {
       if (answered) return;
       answered = true;
