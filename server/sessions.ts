@@ -2026,7 +2026,7 @@ export class AgentSession implements SessionHandle {
   /** The turn ended: 'turnEnd' with its text, and whose compaction it was when it was one (w535). */
   private emitTurnEnd(text: string, again = false) {
     void this.sealNow(this.sealGen, false);
-    if (!again) void this.checkWritten();
+    if (!again && !this.compactTurn) void this.checkWritten();
     const meta: TurnEndMeta = this.compactTurn ? { compaction: this.compactTurn } : again ? { again } : {};
     this.compactTurn = undefined;
     this.events.emit('turnEnd', this, text, meta);
