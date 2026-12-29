@@ -4405,7 +4405,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       this.stamp(repeat, `filed again by ${owner.displayName}'s orchestrator${human ? ' in their own turn' : ''}: ${firstLine(brief)}`);
       // Filed again in the person's own turn: they asked for it themselves now, which the destructive tools need.
       const confirmed = human && !repeat.humanAsked;
-      if (confirmed) this.markAsked(repeat, mine);
+      if (confirmed) this.markAsked(repeat, mine, owner);
       const wordsLine = human || repeat.humanAsked ? '' : this.markPortalAsk(chat, owner, repeat, input.words, mine.hint);
       if (human) this.takeOver(repeat, owner, `${owner.displayName} filed it again`);
       const freed = this.askedLater(chat, owner, repeat, input.words);
@@ -4468,6 +4468,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       requestedBy: asRequester(owner),
       requesters: [asRequester(owner)],
       humanAsked: human,
+      ...(human ? { askedBy: asRequester(owner) } : {}),
       ...(mine.earlier ? { askedFromRecord: true } : {}),
       status: 'new',
       createdAt: now.toISOString(),
@@ -4835,7 +4836,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     const asks = w.question?.asks ?? open?.asks;
     const at = this.now().toISOString();
     if (note) w.notes = [...(w.notes ?? []), { at, by: from.displayName, text: note.slice(0, 2000) }].slice(-20);
-    this.markAsked(w, this.turnOwnWords(chat, words));
+    this.markAsked(w, this.turnOwnWords(chat, words), from);
     // w9032: a derived wait on a running request keeps its status (its worker goes on with it); the question is what waits.
     if (!keepStatus) {
       w.status = 'question';
@@ -5103,7 +5104,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (mine.own) to.spent?.();
       if (mine.own && to.click) this.useClick(chat, w, to.click);
     }
-    this.markAsked(w, mine);
+    this.markAsked(w, mine, owner);
     // w11674: a hold's words are its own ask (holdAsked).
     const wordsLine = theirs || input.hold ? '' : this.markPortalAsk(chat, owner, w, input.words, mine.hint);
     if (needsLine) what.push(needsLine);
@@ -5198,7 +5199,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       if (forOwner && answering) for (const p of asked.filter((r) => !same(r.userId, owner.userId))) this.closeAsksAnsweredBy(p, w, note, record);
     }
     // It answered nothing, but the turn is theirs all the same.
-    if (unseen) this.markAsked(w, { own: true });
+    if (unseen) this.markAsked(w, { own: true }, owner);
     if (input.close) {
       // A PERSON'S CLOSE IS FINAL (w370): no automatic-close mark or loose PR link survives it for the cleanup's
       // re-check to act on (w50 on 2026-10-04: closed by hand at 06:33, reopened by the re-check at 06:34).
@@ -6120,8 +6121,10 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * Whether a request counts as its person's ask (humanAsked), and whether that rests only on an earlier message of theirs
    * quoted (askedFromRecord, w5896): the dispatcher's destructive tools still need their words in a turn of theirs.
    */
-  private markAsked(w: WorkItem, mine: { own: boolean; earlier?: boolean }) {
+  private markAsked(w: WorkItem, mine: { own: boolean; earlier?: boolean }, by: Requester) {
     w.humanAsked = mine.own;
+    if (mine.own) w.askedBy = asRequester(by);
+    else delete w.askedBy;
     if (mine.own && mine.earlier) w.askedFromRecord = true;
     else delete w.askedFromRecord;
     delete w.portalAsk;
@@ -15384,6 +15387,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       // Said on FFBox: their own authenticated words alone count as said by them (w831); anything else FFBox's turn
       // carried (another author, a quote, a note) leaves the dispatcher's destructive tools needing the person here.
       humanAsked: f.theirs === true,
+      ...(f.theirs === true ? { askedBy: asRequester(person) } : {}),
       status: 'new',
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
@@ -15676,7 +15680,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     w.status = 'new';
     w.flag = undefined;
     w.question = undefined;
-    this.markAsked(w, { own: false });
+    this.markAsked(w, { own: false }, person);
     this.stamp(w, `${person.displayName} answered on FFBox: ${what.join('; ')} (not in a turn of theirs)`);
     this.takeOver(w, person, `${person.displayName} answered the question on FFBox`);
     this.store.putWork(w);

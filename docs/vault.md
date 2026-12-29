@@ -2560,13 +2560,16 @@ the cap of an entry whose owner is neither the person asking nor asked for by th
 rule is the one for an entry's sharing (w10948, section 2).
 
 - **`null`** drops every cap, so it takes the admin while another owner has one: `"<entry>=off"` drops one.
-- **The person asking** is the orchestrator's own person. For the dispatcher it is the person of the request (`work_id`) who
-  asked for it in their own words, or else whoever wrote to the dispatcher. With none known, an owned entry's cap stays.
+- **The person asking** is the orchestrator's own person. For the dispatcher it is the person whose request
+  (`work_id`) it is, when they were the last to ask for or change it in their own words; else whoever wrote to the dispatcher.
+  Another owner's note on the request, or handing it over, does not count as its person asking. With nobody known, an owned
+  entry's cap stays; a request from before w11815 needs one more word of its person's.
 - **The earlier checks stay**: an owner's own orchestrator still needs that owner's turn or words, the dispatcher a person who
   asked. A name with no owner in the vault (the portal's own entry, a deleted one) has only those.
 - **In a project's portal**, a cap on an account the main portal lent there needs only the earlier checks. The lower of the two
   caps holds, so an entry there can only tighten the owner's cap or give it back, never raise it. An account added in the
-  project itself has no cap from the main portal, so there the owner-or-admin rule holds too.
+  project itself has no cap from the main portal, so there only its owner sets it
+  (a project's portal is not told who the admin is).
 
 ## 18. What one project may use of an account (w11810)
 

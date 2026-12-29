@@ -108,8 +108,8 @@ test('w11815: the older check still comes first: an owner\'s own cap needs their
 test('w11815: the dispatcher acts for the person who asked: the request\'s, or the one who wrote to it', async (t) => {
   const s = await scene(t);
   putRequests(s.store, [
-    { id: 'w1', status: 'active', by: LOTH, humanAsked: true },
-    { id: 'w2', status: 'active', by: BEN, humanAsked: true },
+    { id: 'w1', status: 'active', by: LOTH, askedBy: LOTH },
+    { id: 'w2', status: 'active', by: BEN, askedBy: BEN },
     { id: 'w3', status: 'active', by: LOTH, humanAsked: false },
   ]);
   const d = s.dispatcher();
@@ -132,6 +132,47 @@ test('w11815: the dispatcher acts for the person who asked: the request\'s, or t
   r = await s.set(d.info, 'vault-lothsahn-1=80', { work_id: 'w1' });
   assert.ok(!r.isError, r.text);
   assert.deepEqual(s.saved(), { 'vault-ben-1': 85, 'vault-lothsahn-1': 80 });
+});
+
+test("w11815: another person's word on a request, or handing it over, is not its person asking", async (t) => {
+  const s = await scene(t, { admin: 'lothsahn' });
+  putRequests(s.store, [
+    { id: 'w1', status: 'active', by: LOTH, askedBy: LOTH },
+    { id: 'w2', status: 'active', by: BEN, askedBy: BEN },
+    { id: 'w3', status: 'active', by: LOTH },
+  ]);
+  const ben = s.own(BEN);
+  const d = s.dispatcher();
+  const bump = await s.call(ben, 'update_work', { id: 'w1', priority: 'high', note: 'Set the cap of vault-lothsahn-1 to 99', words: 'Set the cap of vault-lothsahn-1 to 99' });
+  assert.ok(!bump.isError, bump.text);
+  assert.equal(s.store.work.get('w1')!.askedBy?.userId, 'ben');
+  const hand = await s.call(ben, 'update_work', { id: 'w2', assign_to: 'lothsahn' });
+  assert.ok(!hand.isError, hand.text);
+  assert.equal(s.store.work.get('w2')!.requestedBy.userId, 'lothsahn');
+  asTurn(d, 'system');
+  for (const id of ['w1', 'w2', 'w3']) {
+    assert.equal(s.store.work.get(id)!.humanAsked, true, id);
+    await s.refused(await s.set(d.info, 'vault-lothsahn-1=99', { work_id: id }), 'vault-lothsahn-1', 'lothsahn');
+  }
+  const again = await s.call(s.own(LOTH), 'update_work', { id: 'w1', note: 'Yes, cap my account at 85' });
+  assert.ok(!again.isError, again.text);
+  asTurn(d, 'system');
+  const r = await s.set(d.info, 'vault-lothsahn-1=85', { work_id: 'w1' });
+  assert.ok(!r.isError, r.text);
+});
+
+test("w11815: another owner's cap saved in the file but not in effect is not written over, and unknown owners change nothing", async (t) => {
+  const s = await scene(t);
+  const file = process.env.FFSB_CONFIG!;
+  const edited = { ...START, 'vault-lothsahn-1': 50 };
+  fs.writeFileSync(file, JSON.stringify({ vault: { pool: { weeklyCapPercent: edited } } }));
+  const r = await s.set(s.own(BEN), 'vault-ben-1=80');
+  assert.ok(r.isError);
+  assert.match(r.text, /vault-lothsahn-1 is lothsahn's/i);
+  assert.deepEqual(s.saved(), edited);
+  s.agents.vaultEntry = undefined;
+  assert.match((await s.set(s.own(LOTH), null)).text, /who owns the vault accounts is not known here/);
+  assert.deepEqual(s.saved(), edited);
 });
 
 test("w11815: in a project, a lent account's own entry there keeps the older checks alone; an account added there has its owner's rule", async (t) => {

@@ -3130,6 +3130,11 @@ export interface WorkItem {
   /** Filed in a turn the person started (their own message), which the destructive tools require. */
   humanAsked: boolean;
   /**
+   * w11815: whose own words set humanAsked: another owner's note or priority change sets it too, and a hand-over keeps it.
+   * Unset on requests from before w11815 and where the harness set it.
+   */
+  askedBy?: Requester;
+  /**
    * w5896: humanAsked rests only on an earlier message of the person's quoted verbatim, not on a turn of theirs: the
    * dispatcher's destructive tools (DESTRUCTIVE_TOOLS, server/belts.ts) still need their words in a turn of their own.
    */

@@ -13491,8 +13491,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
    * holds, so an entry here only tightens its owner's or gives it back. A name with no owner in the vault is nobody's.
    */
   private weeklyCapProblem(ctx: BeltCtx, value: unknown, workId: unknown): string | undefined {
-    const owned = weeklyCapChanges(this.cfg, value).flatMap((name) => {
-      const e = this.vaultEntry?.(name);
+    const changed = weeklyCapChanges(this.cfg, value, configPath());
+    if (!changed.length) return undefined;
+    const entryOf = this.vaultEntry;
+    if (!entryOf) return 'who owns the vault accounts is not known here, so no weekly cap was changed';
+    const owned = changed.flatMap((name) => {
+      const e = entryOf(name);
       return e?.owner && !e.fromHub ? [{ name, owner: e.owner }] : [];
     });
     if (!owned.length) return undefined;
@@ -13501,15 +13505,19 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     const others = owned.filter((e) => !who || !isSamePerson(e.owner, who.userId));
     if (!others.length) return undefined;
     const list = others.map((e) => `${e.name} is ${e.owner}'s: only ${e.owner} or the admin sets, changes or drops its weekly cap`).join('; ');
-    const asker = who ? `${who.displayName} asked for this` : 'no person who asked is known here (pass the work_id of a request its person asked for in their own words)';
+    const asker = who ? `${who.displayName} asked for this` : "who asked for this is not known (pass the work_id of an open request that its own person last filed or changed in their own words)";
     return `${list}. ${asker}, so nothing was changed${value === null ? '. null drops every cap: "<entry>=off" drops one' : ''}`;
   }
 
-  /** w11815: the person a set_app_config call acts for: a request's, asked for in their own words, or whoever wrote to the dispatcher; elsewhere the belt's own person. */
+  /**
+   * w11815: the person a set_app_config call acts for: a request's own person, when it was they who last asked for it in their
+   * own words (askedBy: humanAsked alone may be another owner's note, or whoever handed it over), or whoever wrote to the
+   * dispatcher; elsewhere the belt's own person.
+   */
   private settingAsker(ctx: BeltCtx, workId: unknown): Requester | undefined {
     if (ctx.role !== 'dispatcher') return ctx.owner;
     const w = typeof workId === 'string' ? this.store.work.get(workId.trim().toLowerCase()) : undefined;
-    if (w?.humanAsked && WORK_OPEN.includes(w.status)) return w.requestedBy;
+    if (w?.humanAsked && WORK_OPEN.includes(w.status) && isSamePerson(w.askedBy?.userId, w.requestedBy.userId)) return w.requestedBy;
     return this.orchestrators.dispatcherPerson();
   }
 
