@@ -777,11 +777,16 @@ computer. It was made for m3 (18 GB RAM, usually 15 to 40 GB free, one build slo
   refused take stands in `slots.json`), or a slot stands released with less free disk than a new FFU start needs (above; the portal's
   refusals never reach the computer). If so, it removes the stale build output inside the `target` of a slot nobody holds, by the
   low pass's own rule below and at most every 5 minutes, also while `machines.cleanup.staleOutput` is in `dry-run`
-  (`machine/steadySlotTrim.ts`). It never takes a whole target, a checkout or a temp folder. A slot with a holder, one freed from a
+  (`machine/steadySlotTrim.ts`). It never takes a checkout or a temp folder, and a whole target
+  only as said below. A slot with a holder, one freed from a
   worker while others waited, one `slots.json` does not name, or one it cannot read is kept whole. A take that waits ends it at
   its next check. A refused take counts for 20 minutes, longer only while the disk is still short. Each trim is
   in the daemon's log ("ffu slot trim") and the clean-up log (trigger `steady-slot-trim`) with the slot, the GB and why.
   `machines.cleanup.steadySlotTrim: "off"` (`set_app_config`, for one machine or all) stops it, and so does `staleOutput` `off`.
+  While FFU work waits, with no old output that can go by itself and the disk still under what a start needs, it clears the whole
+  `target` of one released slot, if that makes room for a build and memory pressure is normal (m3, 2026-12-29: 15.8 GB free, 17 needed in the warm 13.8 GB target, 24 of 29.6 without it). Which one is the
+  pass's last step's own rule: given back at least 5 minutes ago (15 on Windows, or when a sweep freed it), nothing running from it. A git repo in it, or a file somebody saved in it (`server/savedInBuild.ts`), keeps it, and so does a folder that cannot be read; asked again right before the delete. The next build
+  there is cold. daemon.json `ffuFloorMode` `warn` or `off` stops only this part.
   Without `steady_ffu`, a low pass still takes the same entries under a `dry-run` hold (`machines.cleanup.rebuildableCaches`, docs/self-recovery.md).
 
 It does not change the slot count, the 40 GB a new slot needs, or the clean-up's own lines.

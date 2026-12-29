@@ -18,7 +18,7 @@ export const rebuildableCachesMode = (v: unknown): RebuildableCachesMode => (v =
 export const HELD_RULES: Record<string, { cls: 'a' | 'b'; why: string }> = {
   'sandbox-lib-scene-archives': { cls: 'a', why: 'a packed scene archive a newer player build replaced; Unity packs it again' },
   'ffu-runner-target': { cls: 'a', why: "an idle CI runner's build output; its next job builds it again" },
-  'ffu-slot-target': { cls: 'a', why: "old build output inside a released slot's target; the whole target, and anything in a held slot, is class b" },
+  'ffu-slot-target': { cls: 'a', why: "old build output inside a released slot's target; anything in a held slot, and the whole target, is class b (with steady_ffu machine/steadySlotTrim.ts clears one while FFU work waits for room)" },
   'ffu-slot-nested-target': { cls: 'a', why: "a build target nested inside a released slot's target; one anywhere else is class b" },
   'ffu-slot-gone-target': { cls: 'a', why: 'a slot target already renamed for its delete' },
   'cargo-home-cap': { cls: 'a', why: "downloaded crates over the cap; cargo downloads them again (a held slot's own are class b)" },
