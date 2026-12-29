@@ -81,10 +81,10 @@ export class ChildFenceFile {
     const at = this.now();
     try {
       const fence = fenceOf(await fs.promises.readFile(childFenceFile(this.appDir()), 'utf8'));
-      if (!fence) this.none = at;
-      else if (at >= (this.had?.at ?? -Infinity)) this.had = { at, fence };
-    } catch {
-      this.none = at;
+      if (fence && at >= (this.had?.at ?? -Infinity)) this.had = { at, fence };
+    } catch (e) {
+      // Only a file that is not there says there is no fence: after any other error the next call reads it itself.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') this.none = at;
       // Kept as it was: a call reads it itself once that is FENCE_KEEP_MS old.
     }
   }

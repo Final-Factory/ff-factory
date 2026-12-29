@@ -102,6 +102,23 @@ test('w11820: an editor is watched for a hang unless its sandbox is kept, also w
   assert.equal(looks, 1);
 });
 
+test('w11820: an editor whose agent began a turn while the pool looked at the others is not stopped', async (t) => {
+  const r = repos();
+  t.after(r.cleanup);
+  const asks: Record<string, number> = {};
+  const { p } = pool(r, {
+    idle: 60,
+    // sb1 is idle at the first ask and busy at the one before its stop; sb2 stays idle
+    activity: async (id) => ({ busy: id === 'sb1' && (asks[id] = (asks[id] ?? 0) + 1) > 1, lastActivityMs: 0 }),
+  });
+  const at = p as unknown as { recs: Map<string, { id: string }>; unityState: Map<string, unknown>; unity: (id: string, op: string) => Promise<unknown>; idleStop: () => Promise<boolean> };
+  for (const id of ['sb1', 'sb2']) (at.recs.set(id, { id }), at.unityState.set(id, { state: 'running', startedAt: 1 }));
+  const stopped: string[] = [];
+  at.unity = async (id, op) => stopped.push(`${op} ${id}`);
+  assert.equal(await at.idleStop(), true);
+  assert.deepEqual(stopped, ['stop sb2']);
+});
+
 test('w5614: slot repos "all" on a busy machine: a worktree that is never free converts when a worker is placed in it, and the look says why it waited', async (t) => {
   // BEAST, 2026-11-26: slot3 was free only between a release and the next placement, so convertIdle never saw it free,
   // and the log never said why. The worker placed there was the one waiting for the conversion.

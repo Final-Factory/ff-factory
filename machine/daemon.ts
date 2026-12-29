@@ -6928,7 +6928,8 @@ export class Daemon {
     this.timers.push(setInterval(this.timerFn('writeCleanupFacts', () => this.writeCleanupFacts()), 30_000));
     // w11545: also while paused, or the other daemon on this root could judge nothing
     this.timers.push(setInterval(this.timerFn('writeSharedRootFacts', () => void this.sharedRootPass()), SHARED_ROOT.WRITE_MS));
-    this.timers.push(setInterval(this.timerFn('sharedLook', () => void this.sharedLook().catch((e: Error) => log(`shared root: ${e.message}`))), SHARED_ROOT.LOOK_MS));
+    let looking: Promise<void> | undefined;
+    this.timers.push(setInterval(this.timerFn('sharedLook', () => void (looking ??= this.sharedLook().catch((e: Error) => log(`shared root: ${e.message}`)).finally(() => (looking = undefined)))), SHARED_ROOT.LOOK_MS));
     this.writeSharedRootFacts();
     if (!this.pause.paused) this.writeCleanupFacts();
     // Agent hosts nobody follows (w799): an orphan is stopped, a gone host's folder removed after a while.
@@ -6942,10 +6943,10 @@ export class Daemon {
         sandboxOf: async (dir) => (await hostPlaceAsync(dir))?.sandbox,
         lastWrite: (dir) => startCheck('sweep', 'folderLastWrite', dir),
         // A gone host's caps lines outlast its folder, in daemon.log (w5768).
-        removeDir: async (dir) => {
+        leaving: async (dir) => {
           for (const line of await startCheck('sweep', 'keptCapsLines', dir)) log(line);
-          return removeHostDir(dir, { rm: (d) => fs.promises.rm(d, { recursive: true, force: true }) });
         },
+        removeDir: (dir, stop) => removeHostDir(dir, { stop, rm: (d) => fs.promises.rm(d, { recursive: true, force: true }) }),
         unsent: (dir) => startCheck('sweep', 'unsentBytes', dir),
         lingering: (l, on) => this.setLingering(l, on),
         log: (line) => log(line),

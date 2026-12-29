@@ -331,15 +331,10 @@ export function playersBroker(d: PlayersBrokerDeps): {
    */
   const liveLeases = async (dir: string) => (await judgeLeases(dir)).live;
   /** liveLeases, and how many dead ones it removed. */
-  const judgeLeases = async (dir: string) => {
+  const judgeLeases = async (dir: string, tries = 3): Promise<{ live: Lease[]; removed: number }> => {
     const ld = path.join(dir, "leases");
     const files = await startCheck("soon", "leaseFiles", ld);
-    const out: {
-      file: string;
-      pid: number;
-      session?: string;
-      host?: string;
-    }[] = [];
+    const out: Lease[] = [];
     /** Per local lease: its holder's recorded start (pid_created, exact), or the latest moment it was written (after). */
     const written = new Map<string, { at: number; exact: boolean; eperm: boolean }>();
     /** Local leases found dead, with why: removed below. */
@@ -419,12 +414,14 @@ export function playersBroker(d: PlayersBrokerDeps): {
       });
     }
     let removed = 0;
+    /** One was written again since it was read: its new holder is judged too. */
+    let again = false;
     for (const x of dead) {
       const f = path.join(ld, x.file);
       try {
         // Checked and removed in one step off the event loop: one written again since it was judged is its new holder's.
         if (!(await startCheck("soon", "dropLease", f, files.find((y) => y.name === x.file)!.text))) {
-          live = [...live, ...out.filter((l) => l.file === x.file)];
+          again = true;
           continue;
         }
         removed++;
@@ -435,6 +432,10 @@ export function playersBroker(d: PlayersBrokerDeps): {
           d.log(`players broker: ${path.basename(dir)}'s lease ${x.file} is dead (${x.why}) but could not be removed: ${(e as Error).message} (w9939)`);
         }
       }
+    }
+    if (again && tries > 1) {
+      const next = await judgeLeases(dir, tries - 1);
+      return { live: next.live, removed: removed + next.removed };
     }
     return { live, removed };
   };
@@ -822,6 +823,13 @@ const leaseCount = (dir: string): number => {
     return 0;
   }
 };
+
+interface Lease {
+  file: string;
+  pid: number;
+  session?: string;
+  host?: string;
+}
 
 /** Each lease file of a slot's leases folder with its text and time; one that goes meanwhile is left out. */
 export function leaseFiles(dir: string): { name: string; text: string; mtimeMs: number }[] {

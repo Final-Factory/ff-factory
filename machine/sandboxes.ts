@@ -2512,8 +2512,9 @@ export class SandboxPool {
     }
     if (level === 'critical') {
       if (was !== 'critical') this.o.onEvent({ text: `disk space critical: ${gb} (below disk_critical_gb ${s.diskCriticalGB}); idle sandbox editors are stopped, and agents in sandboxes are asked to commit, push and end their turn`, checkpoint: true });
-      const acts = await this.activities(this.runningEditors());
-      for (const id of this.runningEditors().filter((x) => acts.get(x)?.busy === false)) {
+      for (const id of this.runningEditors()) {
+        // Asked right before its own stop: an agent may begin a turn while the ones before it stop.
+        if ((await this.o.activity(id)).busy) continue;
         await this.unity(id, 'stop').catch(() => undefined);
         this.o.onEvent({ text: `stopped the idle editor of sandbox ${id} (disk critical)`, sandbox: id });
       }
@@ -2530,11 +2531,16 @@ export class SandboxPool {
     const sbs = [...this.recs.values()].map((r) => ({ id: r.id, up: this.unityState.get(r.id)?.state === 'running', startedAt: this.unityState.get(r.id)?.startedAt }));
     const acts = await this.activities(minutes > 0 ? sbs.filter((s) => s.up).map((s) => s.id) : []);
     const idle = idleSandboxEditors(sbs.filter((s) => acts.has(s.id)), (id) => acts.get(id)!, this.d.now(), minutes);
+    let stopped = false;
     for (const id of idle) {
+      // Asked again right before its own stop: an agent may have begun a turn since.
+      const a = await this.o.activity(id);
+      if (!idleSandboxEditors(sbs.filter((s) => s.id === id), () => a, this.d.now(), minutes).length) continue;
+      stopped = true;
       await this.unity(id, 'stop').catch(() => undefined);
       this.o.onEvent({ text: `stopped the editor of sandbox ${id}: no agent activity there for ${minutes} min`, sandbox: id });
     }
-    return idle.length > 0;
+    return stopped;
   }
 }
 

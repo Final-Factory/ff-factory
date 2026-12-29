@@ -289,6 +289,17 @@ test('w11820: the every-OS looks a test machine does not start make no sync file
   assert.equal(hosts!.get('s1')?.rec?.pid, process.pid);
 });
 
+test('w11820: only a fence file that is not there is no fence; one half written is read again by the next call', async (t) => {
+  const { tmpDir } = await import('../server/testTmp.ts');
+  const { ChildFenceFile, childFenceFile } = await import('./childFence.ts');
+  const app = tmpDir('fence-', t);
+  const fence = new ChildFenceFile(() => app, () => 0);
+  fs.writeFileSync(childFenceFile(app), '{ "secr');
+  await fence.fresh();
+  fs.writeFileSync(childFenceFile(app), JSON.stringify({ secrets: [path.join(app, 'secrets')], codeAppDir: app }));
+  assert.deepEqual(fence.get()?.secrets, [path.join(app, 'secrets')]);
+});
+
 test('w11820: a lease written again after it was judged dead stays with its new holder', async (t) => {
   const { tmpDir } = await import('../server/testTmp.ts');
   const { dropLease } = await import('./playersBroker.ts');

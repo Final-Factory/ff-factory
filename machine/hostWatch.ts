@@ -225,7 +225,10 @@ export interface HostWatchDeps {
   sandboxOf(dir: string): string | undefined | Promise<string | undefined>;
   /** Last write in the folder (ms), for the sweep. */
   lastWrite(dir: string): number | undefined | Promise<number | undefined>;
-  removeDir(dir: string): Promise<string | undefined>;
+  /** What to do before a gone host's folder is removed, outside the wait of a session that starts again. */
+  leaving?(dir: string): Promise<unknown>;
+  /** `stop` says why to give up between two tries. */
+  removeDir(dir: string, stop?: () => string | undefined): Promise<string | undefined>;
   /** A host's tree is being stopped (true) or is gone (false): the daemon tells the portal its sandbox is taken. */
   lingering(h: LingeringHost, on: boolean): void;
   log(line: string): void;
@@ -245,6 +248,8 @@ export class HostWatch {
   private busy = false;
   /** Folders being removed off the event loop: a new start of the session waits for it (removing). */
   private readonly going = new Map<string, Promise<unknown>>();
+  /** Those whose session waits: a folder that would not go is not tried again. */
+  private readonly wanted = new Set<string>();
   /** Looks in a row that saw each orphan. */
   private readonly seen = new Map<string, number>();
   /** Folders kept for text the portal does not have, already named in the log. */
@@ -289,6 +294,7 @@ export class HostWatch {
         const at = await this.d.lastWrite(h.dir);
         if (at !== undefined && this.d.now() - at < HOST_WATCH.SWEEP_AFTER_MS) continue;
         if (await this.keepsText(h)) continue;
+        await this.d.leaving?.(h.dir);
         // The looks above are off the event loop: a session started meanwhile uses the folder now.
         if (this.d.followed(h.sessionId) || this.d.stranger?.(h.sessionId)) continue;
         const err = await this.remove(h);
@@ -305,11 +311,15 @@ export class HostWatch {
 
   /** Ends once this session's old folder is gone, where the watch is removing it now (w11820): a new host writes into the same folder. */
   removing(sessionId: string): Promise<unknown> | undefined {
-    return this.going.get(sessionId);
+    const p = this.going.get(sessionId);
+    if (p) this.wanted.add(sessionId);
+    return p;
   }
 
   private remove(h: HostFolder): Promise<string | undefined> {
-    const done = this.d.removeDir(h.dir).finally(() => this.going.delete(h.sessionId));
+    const done = this.d
+      .removeDir(h.dir, () => (this.wanted.has(h.sessionId) ? 'its session starts again' : undefined))
+      .finally(() => (this.going.delete(h.sessionId), this.wanted.delete(h.sessionId)));
     this.going.set(h.sessionId, done.catch(() => undefined));
     return done;
   }
@@ -338,6 +348,7 @@ export class HostWatch {
         return line;
       }
       this.seen.delete(h.sessionId);
+      await this.d.leaving?.(h.dir);
       const err = (await this.keepsText(h)) ? 'the portal did not get all of its output' : this.d.followed(h.sessionId) ? 'its session runs again' : await this.remove(h);
       const line = `Agent host ${h.sessionId} (pid ${pid})${where} still ran after this machine's daemon had dropped its session (nobody read it; its tool calls went unanswered): ${r.what}${err ? `; its folder stays: ${err}` : ', and removed its folder'}.`;
       this.d.log(line);
