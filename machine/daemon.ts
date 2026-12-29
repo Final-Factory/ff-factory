@@ -4373,13 +4373,13 @@ export class Daemon {
           return step?.mode === 'on' ? fenceToRoot(await step.plan(), [root]).inside : [];
         },
         size: (it) => sizeOf(it.path, 1_000_000, new Set()), // hard-linked outputs once: what the delete really frees
-        makesRoom: async (slot, bytes) => {
+        makesRoom: async (slot, bytes, released) => {
           const free = await this.sandboxFree();
           const warn = this.currentPool()?.diskWarnGB;
           const r = this.ffuReport;
           if (free === undefined || warn === undefined || !r?.slots.some((s) => s.id === slot)) return { kept: 'the free disk or the slot list is not known' };
-          // One not measured yet reads as cold, and may be warm with room enough.
-          if (r.slots.some((s) => s.free && s.targetBytes === undefined)) return { kept: 'the size of a released slot is not measured yet' };
+          // One not measured yet reads as cold, and may be warm with room enough. Only slots a take can give: a folder kept over the count is listed too and never measured.
+          if (r.slots.some((s) => released.includes(s.id) && s.targetBytes === undefined)) return { kept: 'the size of a released slot is not measured yet' };
           const after = free + bytes - (r.pendingGB ?? 0) * 1024 ** 3; // other builds still write that much, and a take is judged without it
           const floor = steadyFloorGB(warn, { ...r, slots: r.slots.map((s) => (s.id === slot ? { ...s, targetBytes: 0 } : s)) });
           const text = `without it ${(after / 1024 ** 3).toFixed(1)} GB are free of the ${floor} GB a new build then needs`;

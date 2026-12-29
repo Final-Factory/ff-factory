@@ -456,6 +456,26 @@ test('a held slot beside the released one keeps its target', async (t) => {
   assert.deepEqual([s.whole(), fs.existsSync(path.join(target(s.root, 'slot2'), 'CACHEDIR.TAG'))], [false, true], s.said.join(' | '));
 });
 
+test('a folder listed over the slot count, never measured, does not hold the clear up', async (t) => {
+  const s = stuck(t);
+  const r = (s.d.i as unknown as { ffuReport: { slots: object[] } }).ffuReport;
+  r.slots.push({ id: 'slot2', free: true, stale: false, why: 'lent to a clone' });
+  await s.twice();
+  assert.ok(!s.whole(), s.said.join(' | '));
+});
+
+test('a take the disk refused is demand enough with nothing queued; with neither, the next look is in 5 minutes', async (t) => {
+  const s = stuck(t);
+  Object.assign(s.d.i, { ffuQueued: [] });
+  await s.twice();
+  assert.ok(s.whole());
+  assert.ok(Math.max(s.trim.nextAt, s.trim.startNextAt) <= Date.now() + STEADY_TRIM_EVERY_MS);
+  setSlots(s.root, [{ id: 'slot1', usedAt: new Date(Date.now() - 3_600_000).toISOString() }], [{ ...ASK, since: new Date().toISOString(), seen: new Date().toISOString() }]);
+  s.trim.nextAt = s.trim.startNextAt = 0;
+  await s.trim.maybeTick();
+  assert.ok(!s.whole(), s.said.join(' | '));
+});
+
 test('a slot given back a moment ago is looked at again in 5 minutes, not 15', async (t) => {
   const s = stuck(t, { slot: { usedAt: new Date().toISOString() } });
   await s.twice();

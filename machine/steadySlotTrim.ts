@@ -53,13 +53,13 @@ export interface SteadySlotTrimDeps {
   /**
    * `wanted`: a build waits (`asked`: the disk refused a worker's take) and could start once there is room. `plan`: the released slots'
    * whole targets by the clean-up's last step (runFfuFloor), the longest unwritten first, each marked `strict`. `makesRoom`: whether
-   * clearing one of `bytes` lets a start in, and why. Absent: none is ever taken whole.
+   * clearing one of `bytes` lets a start in, and why; `released`: every slot without a holder. Absent: none is ever taken whole.
    */
   whole?: {
     wanted: (asked: boolean) => boolean;
     plan: () => Promise<CleanupItem[]>;
     size: (it: CleanupItem) => Promise<number>;
-    makesRoom: (slot: string, bytes: number) => Promise<{ room: string } | { kept: string }>;
+    makesRoom: (slot: string, bytes: number, released: string[]) => Promise<{ room: string } | { kept: string }>;
   };
   /** The daemon's own busy checks of one item, asked before the slots' lock is taken, so a busy slot never takes it. Under the lock they are asked again. */
   busyNow: (it: CleanupItem) => Promise<string | undefined>;
@@ -148,15 +148,16 @@ export class SteadySlotTrim {
         for (const r of run.removed) this.d.log(`ffu slot trim (w11648): ${s.id}: ${gb(r.bytes)} removed, because ${why}: ${r.why}`);
         if (run.failed.length) this.once(`ffu slot trim (w11648): ${s.id}: ${run.removed.length ? 'the rest is kept' : 'kept'}: ${run.failed.map((f) => f.why).join('; ')}`);
       }
-      const short = out.removed.length || out.failed.length || !this.d.whole?.wanted(!!waiter) ? undefined : await this.d.startShort();
+      const wanted = !!this.d.whole?.wanted(!!waiter);
+      const short = out.removed.length || out.failed.length || !wanted ? undefined : await this.d.startShort();
       if (short) {
         const run = await this.clearOne(free, short).catch((e): CleanupRun => ({ removed: [], failed: [{ path: this.d.root, why: `the check failed: ${(e as Error).message}` }], bytes: 0 }));
         out.removed.push(...run.removed);
         out.failed.push(...run.failed);
         out.bytes += run.bytes;
       }
-      // One given back a moment ago is not settled yet: looked at again in 5 minutes, not 15.
-      const settling = !!short && free.some((s) => now() - (Date.parse(s.usedAt ?? '') || 0) < STEADY_TRIM_IDLE_MS);
+      // One given back a moment ago is not settled yet, and work may be queued or the pressure pass: looked at again in 5 minutes, not 15.
+      const settling = (!!this.d.whole && !wanted) || (!!short && free.some((s) => now() - (Date.parse(s.usedAt ?? '') || 0) < STEADY_TRIM_IDLE_MS));
       const idle = !out.removed.length && !out.failed.length && !settling;
       if (idle && forStart) this.startNextAt = now() + STEADY_TRIM_IDLE_MS;
       else this.nextAt = now() + (idle ? STEADY_TRIM_IDLE_MS : STEADY_TRIM_EVERY_MS);
@@ -197,7 +198,7 @@ export class SteadySlotTrim {
       const s = free.find((x) => wholeItem([it], slotTarget(this.d.root, x.id), x.id));
       if (!s) continue;
       const target = slotTarget(this.d.root, s.id);
-      const room = await w.makesRoom(s.id, await w.size(it));
+      const room = await w.makesRoom(s.id, await w.size(it), free.map((x) => x.id));
       if ('kept' in room) {
         this.once(`ffu slot trim (w11648): ${s.id}: its whole target is kept though ${short}: ${room.kept}`);
         continue;
