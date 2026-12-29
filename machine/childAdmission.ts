@@ -3,6 +3,7 @@ import { ciRunnersReportOf, type CiRunnersReport } from '../shared/ciRunnerCount
 import { runnerHoldReportOf, type RunnerHoldReport } from '../shared/runnerHold.ts';
 import fs from 'node:fs';
 import http from 'node:http';
+import { growthOrderOf, type GrowthOrder } from './slotGrowthHand.ts';
 
 /**
  * w8913 S3 (docs/multi-project.md §5, review F12 and F13): the machine's admission. A machine assigned to other projects runs
@@ -329,6 +330,8 @@ export interface ChildReportReply {
   ciRunners?: CiRunnersReport;
   /** w11634: what a hold or a pause does to them; null: none. */
   runnerHold?: RunnerHoldReport | null;
+  /** w11819: a build of one of this project's workers that fills the disk (machine/slotGrowthHand.ts): the main daemon never ends it itself. */
+  growth?: GrowthOrder;
 }
 
 export interface AdmissionServerDeps {
@@ -450,10 +453,12 @@ async function call(file: string, what: '/admit' | '/report', body: unknown, tim
   if (r.status !== 200) throw new Error(`the parent answered ${r.status}${typeof j.why === 'string' ? `: ${j.why}` : ''}`);
   const ciRunners = ciRunnersReportOf(j.ciRunners);
   const runnerHold = runnerHoldReportOf(j.runnerHold);
+  const growth = growthOrderOf(j.growth);
   return {
     ok: j.ok === true,
     ...(ciRunners ? { ciRunners } : {}),
     ...(runnerHold !== undefined ? { runnerHold } : {}),
+    ...(growth ? { growth } : {}),
     ...(typeof j.why === 'string' ? { why: j.why } : {}),
     ...(j.paused && typeof j.paused === 'object' ? { paused: j.paused as ChildReportReply['paused'] } : {}),
     ...(typeof j.devDriveHold === 'boolean' ? { devDriveHold: j.devDriveHold } : {}),

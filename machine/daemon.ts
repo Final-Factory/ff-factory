@@ -197,7 +197,8 @@ import { clearFfuSlots } from './ffuSlotClear.ts';
 import { SteadySlotTrim, steadySlotTrimMode } from './steadySlotTrim.ts';
 import type { FfuSlotClearResult } from '../shared/ffuSlotClear.ts';
 import { FfuFloorRetry } from './ffuFloorRetry.ts';
-import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode } from './slotGrowthStop.ts';
+import { SlotGrowthStop, slotGrowthStopLine, slotGrowthStopMode, type Handed, type SlotGrowthStopDeps } from './slotGrowthStop.ts';
+import { GrowthOrders, GrowthOrderTaker, slotGrowthHandLine, slotGrowthHandMode } from './slotGrowthHand.ts';
 import { holdOf as holdOfItem, rebuildableCachesMode } from '../server/rebuildableCaches.ts';
 import { cleanupPass, firstAlonePass, defaultNightlyRoots, planStaleOutput, staleOutputSettings, workerSceneArchives, type StaleContext, type StalePlace } from '../server/staleOutput.ts';
 import { MACHINE_CLEANUP_DEFAULTS } from '../server/config.ts';
@@ -694,6 +695,12 @@ export interface DaemonConfig {
    * "on" (the default when unset): ended; "warn": only logged; "off": not looked at. Read once at the daemon's start.
    */
   slotGrowthStopMode?: 'off' | 'warn' | 'on';
+  /**
+   * w11819: such a build of another project's worker, which only that project's daemon may end (machine/slotGrowthHand.ts). "warn"
+   * (the default when unset): both daemons only log it; "on": the main daemon hands it over and its own daemon ends it; "off": not
+   * looked at. Never more than slotGrowthStopMode. Read once at the main daemon's start.
+   */
+  slotGrowthHandMode?: 'off' | 'warn' | 'on';
   /**
    * w8741: the rule ffu-runner-target (w6291, server/installLeftovers.ts runnerTargetMode): an idle FFU CI runner's cargo
    * target outside a low pass, its stale units at 48 h, the window narrowing over the 24 GB cap, then the whole target.
@@ -1706,6 +1713,10 @@ export class Daemon {
   private ffuFloorRetry?: FfuFloorRetry;
   private steadySlotTrim?: SteadySlotTrim;
   private slotGrowthStop?: SlotGrowthStop;
+  /** w11819: in the main daemon, what it hands to the projects' daemons. */
+  private readonly growthOrders = new GrowthOrders((line) => log(line));
+  /** w11819: in a project's daemon, what follows them. */
+  private growthTaker?: GrowthOrderTaker;
   /** The shared uv cache's daily `uv cache prune` (w5281); only with a worker root. */
   private uvPruner?: UvCachePruner;
   private mediumUvPruner?: UvCachePruner;
@@ -2590,6 +2601,7 @@ export class Daemon {
           // w11545: and from when a grow asked for it, until it has not asked for some looks
           devDriveHold: Date.now() - this.growAskedAt < GROW_ASK_MS || !!this.guard?.blockReason('agent')?.toLowerCase().includes('grow'),
           ...(this.children?.leaving(project) ?? { leaving: false }),
+          ...this.growthOrderFor(project),
           hubSessions: [...new Set([...this.entries.keys(), ...this.hostSessions.keys()])],
           // w11634: only a full-profile project is shown the runners' names and folders
           ...(this.children?.isFull(project) ? { ...(this.ciRunnersLast ? { ciRunners: this.ciRunnersLast } : {}), runnerHold: this.loadGate.holdReport() ?? null } : {}),
@@ -3020,7 +3032,11 @@ export class Daemon {
     log(ffuFirstSweepModeLine(cfg));
     log(ffuSlotLowModeLine(cfg));
     log(ffuFloorModeLine(cfg));
-    log(slotGrowthStopLine(cfg.slotGrowthStopMode)); // w10337
+    if (cfg.parentAdmission) log("a build of this project's worker that takes the disk under its critical line: the main daemon measures, and this one ends it when the main daemon's mode says so (w11819)");
+    else {
+      log(slotGrowthStopLine(cfg.slotGrowthStopMode)); // w10337
+      log(slotGrowthHandLine(slotGrowthStopMode(cfg.slotGrowthStopMode), cfg.slotGrowthHandMode));
+    }
     log(runnerTargetModeLine(cfg));
     log(deadLeftoversModeLine(cfg));
     log(ffuNestedTargetModeLine(cfg)); // w10356
@@ -3980,6 +3996,7 @@ export class Daemon {
     this.ffuFloorRetry = this.makeFfuFloorRetry();
     this.steadySlotTrim = this.makeSteadySlotTrim();
     this.slotGrowthStop = this.makeSlotGrowthStop();
+    if (this.cfg.parentAdmission && this.cfg.root) this.growthTaker = new GrowthOrderTaker(this.growthDeps());
     this.computerFiles = new ComputerFiles({
       root: cfg.root,
       folders: () => [...this.pool.list(), ...this.light.list()].map((s) => ({ id: s.id, path: s.path })),
@@ -4278,7 +4295,7 @@ export class Daemon {
       return e?.session && !e.person && !e.run && sameWorkerRoot(e.root, this.cfg.root, platform) ? [{ pid, stranger: this.hostStranger(e.session) }] : [];
     });
     const left = workers.filter((w) => w.stranger);
-    if (left.length) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} left running: ${left[0].stranger} (w11563)`);
+    if (left.length) log(`slot growth stop: pid ${left.map((w) => w.pid).join(', ')} is not this daemon's to end: ${left[0].stranger} (w11563)`);
     return new Set(workers.filter((w) => !w.stranger).map((w) => w.pid));
   }
 
@@ -4286,14 +4303,55 @@ export class Daemon {
   private makeSlotGrowthStop(): SlotGrowthStop | undefined {
     if (!this.cfg.root) return undefined;
     return new SlotGrowthStop({
+      ...this.growthDeps(),
       mode: () => slotGrowthStopMode(this.cfg.slotGrowthStopMode),
-      free: () => this.sandboxFree(),
       criticalBytes: () => (this.currentPool()?.diskCriticalGB ?? DISK_CRITICAL_GB_DEFAULT) * 1024 ** 3,
       floorBytes: () => cargoFloorGB(this.currentPool()?.diskWarnGB, this.ffuReport?.buildGB) * 1024 ** 3,
-      slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
       capBytes: () => runnerFirstSettings(this.cfg).ffuSlotTargetCapGB * 1024 ** 3,
-      procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
       targetBytes: (target) => sizeOf(target, 1_000_000, new Set()), // cargo hard-links its outputs: each file once
+      sweepWaits: () => this.cleaner.inPass || !!this.ffuRetry?.busy || !!this.ffuFloorRetry?.turn,
+      sweep: async (slots) => this.ffuRetry?.tryNow(slots),
+      ...(this.children
+        ? {
+            handMode: () => slotGrowthHandMode(slotGrowthStopMode(this.cfg.slotGrowthStopMode), this.cfg.slotGrowthHandMode),
+            otherSlots: () => this.children!.growthProjects().flatMap((p) => (p.root ? [{ project: p.project, dir: path.join(p.root, FFU_SLOTS_DIR) }] : [])),
+            sessions: async (pids: number[], slots: string) => {
+              const platform = process.platform as 'win32' | 'darwin' | 'linux';
+              const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
+              return new Map([...env].flatMap(([pid, e]) => (e.session && !e.person && !e.run && sameWorkerRoot(e.root, path.dirname(slots), platform) ? [[pid, e.session] as const] : [])));
+            },
+            hand: (h: Handed) => this.handGrowth(h),
+          }
+        : {}),
+    });
+  }
+
+  /** w11819: gives a build of another portal's worker to the projects' daemons on its install folder. Each ends only its own workers'. */
+  private handGrowth(h: Handed): { whose: string; projects: string[]; not?: string } {
+    const { project, builds, ...order } = h;
+    const on = this.children?.growthProjects().filter((p) => (project ? p.project === project : !p.root)) ?? [];
+    const running = on.filter((p) => p.runs);
+    for (const p of running) this.growthOrders.give(p.project, { ...order, builds: builds.map(({ pid, born }) => ({ pid, born })) });
+    // The take's label says the project, when it is this session's (w11567). Else only that it is one of those.
+    const slots = !project && this.cfg.root ? readSlotState(this.cfg.root).slots : [];
+    const named = builds.map((b) => {
+      const label = slots.find((s) => s.id === h.slot)?.label;
+      const of = project ?? (label?.session === b.session && label.scope !== 'hub' ? label.scope : undefined);
+      return `worker ${b.session} (${of ? `project ${of}` : `project not known${on.length ? `, asked: ${on.map((p) => p.project).join(', ')}` : ''}`})`;
+    });
+    return {
+      whose: named.join(', '),
+      projects: running.map((p) => p.project),
+      ...(running.length ? {} : { not: on.length ? `the daemon of project ${on.map((p) => p.project).join(', ')} does not run` : 'no project of this computer has that install folder' }),
+    };
+  }
+
+  /** w11819: what the main daemon's growth stop and a project's order taker both do: read, tell its own workers' builds, end, say. */
+  private growthDeps(): Pick<SlotGrowthStopDeps, 'free' | 'slotsDir' | 'procs' | 'workers' | 'born' | 'end' | 'holdFloorBytes' | 'log' | 'record'> {
+    return {
+      free: () => this.sandboxFree(),
+      slotsDir: () => (this.cfg.root ? path.join(this.cfg.root, FFU_SLOTS_DIR) : undefined),
+      procs: () => (this.freshProcs ?? this.procs)().catch(() => undefined),
       workers: async (pids) => {
         const platform = process.platform as 'win32' | 'darwin' | 'linux';
         const env = await readEnvs(platform, pids).catch(() => new Map<number, ProcEnv>());
@@ -4302,14 +4360,18 @@ export class Daemon {
       born: async (pids) => new Map((await realInspect(process.platform as 'win32' | 'darwin' | 'linux')(pids).catch(() => [])).flatMap((f) => (f.startedAt === undefined ? [] : [[f.pid, f.startedAt] as const]))),
       end: (pid, same) => endPid(pid, undefined, same),
       holdFloorBytes: () => this.timedHoldBytes(),
-      sweepWaits: () => this.cleaner.inPass || !!this.ffuRetry?.busy || !!this.ffuFloorRetry?.turn,
-      sweep: async (slots) => this.ffuRetry?.tryNow(slots),
       log,
       record: (e) => {
         appendCleanupLogOffLoop(appDirOfConfig(this.cfg), e, log);
         this.out({ type: 'cleanup_log', entry: trimLogEntry(e) });
       },
-    });
+    };
+  }
+
+  /** w11819: a project's order, asked for by its daemon's report. A timed run holds it, as it holds the measuring. */
+  private growthOrderFor(project: string) {
+    const growth = this.timedHoldBytes() === undefined ? this.growthOrders.take(project) : undefined;
+    return growth ? { growth } : {};
   }
 
   /** w10337: the floor step again between passes (machine/ffuFloorRetry.ts), for released slots that settled since the last one. */
@@ -6968,7 +7030,10 @@ export class Daemon {
       // w6290: the busy ffu slots a pass kept over the cap, judged again between passes.
       this.timers.push(setInterval(this.timerFn('ffuRetry.tick', () => void this.ffuRetry?.maybeTick().catch((e) => log(`clean-up: ffu busy re-check failed (w6290): ${(e as Error).message}`))), 60_000));
       this.timers.push(setInterval(this.timerFn('ffuFloorRetry.tick', () => void this.ffuFloorRetry?.maybeTick().catch((e) => log(`clean-up: ffu floor re-check failed (w10337): ${(e as Error).message}`))), 60_000));
-      this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`))), 15_000));
+      this.timers.push(setInterval(this.timerFn('slotGrowthStop.tick', () => {
+        this.growthOrders.expire();
+        void this.slotGrowthStop?.tick().catch((e) => log(`slot growth check failed (w10337): ${(e as Error).message}`));
+      }), 15_000));
       this.timers.push(setInterval(this.timerFn('steadySlotTrim.tick', () => void this.steadySlotTrim?.maybeTick().catch((e) => log(`ffu slot trim failed (w11648): ${(e as Error).message}`))), 60_000));
     } else log(`clean-up: the disk of ${this.cfg.root ?? 'this root'} is the parent daemon's to free; this project's daemon runs no pass of its own (w11545)`);
     // Its own logs (w2038): every run's kept, the old ones gzipped, the folder capped (machine/logRetention.ts).
@@ -12795,6 +12860,7 @@ export class Daemon {
         this.leaveRoot(reply.leaving === true, reply.leavingSince);
         if (reply.hubSessions) this.parentHubSessions = new Set(reply.hubSessions);
       }
+      if (reply.growth) void this.growthTaker?.take(reply.growth).catch((e) => log(`slot growth order failed (w11819): ${(e as Error).message}`));
       this.mainRunners?.take(reply, Date.now());
       this.sendRunnerHold();
       void this.sendCiRunners();

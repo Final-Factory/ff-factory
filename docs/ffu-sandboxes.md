@@ -889,10 +889,25 @@ Otherwise:
     checks; a pass and the floor step go first, and a slow try rests five times what it took.
 
   `on` is the default since 2026-12-25 (a day in `warn` on all six computers named no build). `warn` only logs
-  `slot growth (w10337, warn-only): would end ...`, once per build; `off` looks at nothing, and so does a child daemon. A value
+  `slot growth (w10337, warn-only): would end ...`, once per build; `off` looks at nothing. A child daemon measures nothing (below). A value
   it does not know counts as `warn`. A timed run is left alone as by a pass. Read at the daemon's start; each act is a clean-up log entry with
   the trigger `slot-growth-stop`. Way back: `warn` or `off`. Not covered: several slots that each stay within the cap can still
   fill a small drive between them, and a slot over the cap grows freely above the critical line.
+
+  **A build of another project's worker** (w11819, `machine/slotGrowthHand.ts`, daemon.json `slotGrowthHandMode` of the main
+  daemon). The main daemon ends its own portal's workers' builds alone (w11563), and it alone measures: its own slots, and under
+  the critical line the slots of projects with an install folder of their own. A build of any other worker goes, in the answer to
+  the 15-second report, to the project daemons that share that folder. Each looks for itself: the same process by its start time,
+  still compiling into that slot of its own install folder, a worker of its own portal, the drive still under the line. Then it
+  ends the cargo, and writes its own log line and clean-up entry. It is the same for a daemon in the main program (w11567).
+  - `warn` is the default: both daemons log `slot growth (w11819, warn-only)` once per build and nothing ends. `on` ends; `off`
+    asks nobody. It is never more than `slotGrowthStopMode`: `warn` or `off` there stops it here too.
+  - Why not `on` yet: one cold build stays under the cap (5.5 to 14 GB measured), but a slot in use for hours holds 20 to 24 GB,
+    so on a full drive an ordinary build can be the one named. The log lines of a day say how often.
+  - A project's daemon that does not run, or does not ask within 45 s, has its build left running; the log says so, and the next
+    slot has its turn. No other daemon stands in for it.
+  - The worker sees its cargo end by a signal, with its finished units kept, and the `[disk critical]` notice at its next step.
+  - Way back: `slotGrowthHandMode` `off`, read at the main daemon's start.
 
   A sweep of a target's stale units (any of them) asks again every second or so whether something runs in the slot
   (`MEMBERS_RECHECK_MS`, server/cleanup.ts): a big one takes many seconds, and a build that starts meanwhile keeps the rest.

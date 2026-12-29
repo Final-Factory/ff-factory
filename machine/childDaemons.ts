@@ -171,6 +171,7 @@ export const MACHINE_WIDE_OFF = {
   liveRunGuard: 'off',
   ffuTakeSweepMode: 'off',
   slotGrowthStopMode: 'off',
+  slotGrowthHandMode: 'off', // w11819: it follows what the main daemon hands it, which says the mode
   deadSlotCacheMode: 'off',
   idleSlotCacheFloorMode: 'off',
   playerCacheMode: 'off',
@@ -515,6 +516,11 @@ export class ChildDaemons {
 
   isFull(project: string): boolean {
     return this.children.get(project)?.rec.profile === 'full';
+  }
+
+  /** w11819: the projects whose workers may build on this computer: their install folder when it is their own (light), and whether their daemon runs. */
+  growthProjects(): { project: string; root?: string; runs: boolean }[] {
+    return [...this.children.values()].map((c) => ({ project: c.rec.project, ...(c.rec.profile === 'full' ? {} : { root: c.root }), runs: !!c.proc }));
   }
 
   leaving(project: string): { leaving: boolean; leavingSince?: string } {
