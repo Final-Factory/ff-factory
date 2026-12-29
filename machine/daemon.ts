@@ -1423,6 +1423,7 @@ export class Daemon {
   private handling?: Handling;
   /** w8416: the side beat thread (machine/linkBeat.ts): keeps the portal link while one long file call holds the main loop. */
   private linkBeat?: LinkBeat;
+  private ffuSlotsAudit?: FfuSlotsAudit;
   private stopped = false;
   /** What keeps the machine awake while agents run: caffeinate on a Mac, a PowerShell holding SetThreadExecutionState on Windows. */
   private caffeinate?: PipedChild;
@@ -7308,6 +7309,7 @@ export class Daemon {
     this.freezeWatch?.stop();
     this.handling?.stop();
     this.linkBeat?.stop();
+    this.ffuSlotsAudit?.close();
     this.slots.close();
     // Not on purpose (a redeploy, a restart, logging off): each agent keeps its restart marks (turnOpenSince), so the
     // portal knows which ones were mid-turn and resumes them when the daemon is back (MachineManager.resumeCutOff).
@@ -10194,7 +10196,7 @@ export class Daemon {
   private startFfuSlotsAudit(): void {
     const root = this.cfg.root;
     if (process.platform !== 'win32' || !this.realRun || !root || !this.cleansRoot() || this.cfg.workerIntegrity !== 'low' || this.ffuSlotsLock().mode === 'off') return;
-    const audit = new FfuSlotsAudit({ mode: () => this.ffuSlotsLock().mode, lease: () => ffuLeaseOn(this.cfg.ffuSlotLease), root, log, send: (text) => this.sendAudit('ffu slots audit', text) });
+    const audit = (this.ffuSlotsAudit = new FfuSlotsAudit({ mode: () => this.ffuSlotsLock().mode, lease: () => ffuLeaseOn(this.cfg.ffuSlotLease), root, log, send: (text) => this.sendAudit('ffu slots audit', text) }));
     this.timers.push(setInterval(this.timerFn('ffuSlotsAudit', () => void audit.look().catch((e) => log(`ffu slots audit: ${(e as Error).message}`))), ROOT_AUDIT_MS));
   }
   private sendAudit(trigger: string, text: string): void {

@@ -74,12 +74,22 @@ test('w11767: agy that ends before the reply to its request is written ends the 
 
 test('w11767: agy that runs on but closed its stdin fails the run and says why', { timeout: 30_000 }, async (t) => {
   let child: ChildProcess | undefined;
-  // process.stdin.destroy() leaves the descriptor open: read and close fd 0 itself.
-  const deaf = `const fs = require('fs'); const b = Buffer.alloc(65536); let n = 0;
+  // process.stdin.destroy() leaves the descriptor open: read and close fd 0 itself. On Windows, node.exe keeps the pipe
+  // handle open after fs.closeSync(0), so use python there to close OS fd 0 while staying alive.
+  const deafNode = `const fs = require('fs'); const b = Buffer.alloc(65536); let n = 0;
     while (!n) try { n = fs.readSync(0, b); } catch (e) { if (e.code !== 'EAGAIN') throw e; }
     const { id } = JSON.parse(b.toString('utf8', 0, n)); fs.closeSync(0);
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\\n'); setInterval(() => {}, 1000);`;
-  const q = agyRun((_args, o) => (child = spawn(process.execPath, ['-e', deaf], { ...o, stdio: 'pipe' })));
+  const deafPy = `import json, os, sys, time
+m = json.loads(sys.stdin.readline())
+os.close(0)
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}) + "\\n")
+sys.stdout.flush()
+time.sleep(60)`;
+  const q = agyRun((_args, o) =>
+    (child = process.platform === 'win32'
+      ? spawn('python', ['-c', deafPy], { ...o, stdio: 'pipe' })
+      : spawn(process.execPath, ['-e', deafNode], { ...o, stdio: 'pipe' })));
   t.after(() => child?.kill('SIGKILL'));
   await assert.rejects(async () => {
     for await (const _ of q);
@@ -87,11 +97,16 @@ test('w11767: agy that runs on but closed its stdin fails the run and says why',
 });
 
 /** A sign-in (on pipes, as on Windows) whose agy prints the link and then runs `after`. */
-async function signIn(t: { after(fn: () => void): void }, after: string) {
+async function signIn(t: { after(fn: () => void): void }, after: string, closeStdinWin = false) {
   const dir = tmpDir('w11767-');
   let child: ChildProcess | undefined;
   const link = 'https://accounts.google.com/o/oauth2/auth?access_type=offline&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s_1';
   const say = `process.stdout.write('Open this link:\\n\\n  ${link}\\n\\nThen paste the authorization code and press Enter:\\n')`;
+  const py = `import os, sys, time
+os.close(0)
+sys.stdout.write('Open this link:\\n\\n  ${link}\\n\\nThen paste the authorization code and press Enter:\\n')
+sys.stdout.flush()
+time.sleep(60)`;
   const deps = {
     dataDir: path.join(dir, 'data'),
     vault: () => undefined,
@@ -99,7 +114,9 @@ async function signIn(t: { after(fn: () => void): void }, after: string) {
     platform: 'win32' as const,
     stdinGraceMs: 200,
     spawn: (_c: string, _a: string[], o: { cwd: string; env: Record<string, string> }) =>
-      (child = spawn(process.execPath, ['-e', `const say = () => ${say}; setInterval(() => {}, 1000); ${after}`], { cwd: o.cwd, env: { ...o.env, PATH: process.env.PATH ?? '' }, stdio: 'pipe' })),
+      (child = closeStdinWin && process.platform === 'win32'
+        ? spawn('python', ['-c', py], { cwd: o.cwd, env: { ...o.env, PATH: process.env.PATH ?? '' }, stdio: 'pipe' })
+        : spawn(process.execPath, ['-e', `const say = () => ${say}; setInterval(() => {}, 1000); ${after}`], { cwd: o.cwd, env: { ...o.env, PATH: process.env.PATH ?? '' }, stdio: 'pipe' })),
   };
   fs.mkdirSync(deps.dataDir);
   const s = new AgySignIn(new AgyAccounts(deps), deps);
@@ -122,7 +139,7 @@ test('w11767: a sign-in whose agy ends before the code is written fails, with no
 });
 
 test('w11767: a sign-in whose agy runs on but takes no input fails and says why', { timeout: 30_000 }, async (t) => {
-  const { s, view } = await signIn(t, `require('fs').closeSync(0); say();`);
+  const { s, view } = await signIn(t, `require('fs').closeSync(0); say();`, true);
   const got = await s.code(view.id, '4/0AbCdEfGhIj');
   assert.equal(got.view.state, 'failed');
   assert.match(got.view.error ?? '', /agy still runs but takes no more input/);

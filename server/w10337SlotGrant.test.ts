@@ -11,6 +11,7 @@ import type { CleanupFacts } from './cleanupFolders.ts';
 import { slotLineRank } from './ffuSlotWait.ts';
 import { ffuSlotLine } from './ffuSlotsView.ts';
 import { ownersOf } from './resumable.ts';
+import { tmpDir } from './testTmp.ts';
 
 /**
  * w10337: on m3 (2026-12-25) two ffu slots stayed empty for an hour with five workers in line. The portal woke one worker for a
@@ -166,13 +167,10 @@ test('w10337: the portal tells the daemon which sleeper it resumed for a slot', 
 });
 
 test('w10337: the clean-up facts carry the portal\'s disk lines, never daemon.json\'s from before its welcome', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337w-'));
+  const root = tmpDir('ff-w10337w-', t);
   const pool = { root: path.join(root, 'sandboxes'), max: 0, diskWarnGB: 50, diskCriticalGB: 20 };
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10337-box', token: 't', repoPath: root, appDir: root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, sandboxes: pool } as unknown as ConstructorParameters<typeof Daemon>[0]);
-  t.after(() => {
-    d.shutdown();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  });
+  t.after(() => d.shutdown());
   const dd = d as unknown as { cleanupFacts(): CleanupFacts; writeCleanupFacts(): void; onMessage(m: unknown): unknown };
   assert.deepEqual([dd.cleanupFacts().warnFreeGB, dd.cleanupFacts().criticalFreeGB], [undefined, undefined]);
   let written = 0;
@@ -183,14 +181,11 @@ test('w10337: the clean-up facts carry the portal\'s disk lines, never daemon.js
 });
 
 test('w10337: until the welcome a daemon cleans up to the standard disk lines, not its daemon.json\'s; a computer\'s own line comes from the portal', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10337l-'));
+  const root = tmpDir('ff-w10337l-', t);
   fs.mkdirSync(path.join(root, 'ffu-sandboxes'));
   const pool = { root: path.join(root, 'sandboxes'), maxSandboxes: 0, maxAgentsPerSandbox: 1, maxUnity: 0, diskWarnGB: 50, diskCriticalGB: 25 };
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10337-box', token: 't', root, repoPath: root, appDir: root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, sandboxes: pool } as unknown as ConstructorParameters<typeof Daemon>[0]);
-  t.after(() => {
-    d.shutdown();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-  });
+  t.after(() => d.shutdown());
   const dd = d as unknown as { currentPool(): typeof pool; ffuFloorStep(): { floorBytes: number } | undefined; pool: { settings: typeof pool }; onMessage(m: unknown): unknown };
   const lines = () => [dd.currentPool().diskWarnGB, dd.currentPool().diskCriticalGB, dd.pool.settings.diskWarnGB, dd.pool.settings.diskCriticalGB];
   const floorGB = () => (dd.ffuFloorStep()?.floorBytes ?? 0) / 1024 ** 3;

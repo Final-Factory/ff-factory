@@ -163,7 +163,7 @@ test('w11744: the collector stores the leak, not a machine kill, and the break i
     assert.equal(breaks[0]!.cause, 'gate-missed');
     assert.equal(breaks[0]!.test, SAID);
   } finally {
-    h.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    await h.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

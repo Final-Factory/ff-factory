@@ -663,8 +663,8 @@ export class LargeFiles {
   /** The bytes it gave back; undefined when it is not the file that was read and judged. */
   private async removeCopy(i: Item, may: (i: Item) => boolean): Promise<number | undefined> {
     // sync-ok: nothing may come between this look and the removal
-    const st = fs.lstatSync(i.file, { throwIfNoEntry: false });
-    if (!st?.isFile() || `${st.dev}:${st.ino}` !== i.inode || st.size !== i.bytes || st.mtimeMs !== i.mtimeMs || st.ctimeMs !== i.ctimeMs || st.nlink > 1 || fileWrites.busy(i.file)) return undefined;
+    const st = fs.lstatSync(i.file, { throwIfNoEntry: false, bigint: true });
+    if (!st?.isFile() || `${st.dev}:${st.ino}` !== i.inode || Number(st.size) !== i.bytes || Number(st.mtimeMs) !== i.mtimeMs || Number(st.ctimeMs) !== i.ctimeMs || Number(st.nlink) > 1 || fileWrites.busy(i.file)) return undefined;
     if (i.ids) return (await this.d.attachments.expire(i.ids, (records) => may(attachmentItem(records, i)))) ? i.bytes : undefined;
     if (!fs.lstatSync(path.dirname(i.file), { throwIfNoEntry: false })?.isDirectory() || !may(i)) return undefined;
     let freed = i.bytes;
@@ -858,11 +858,11 @@ export class LargeFiles {
       return ok ? (i.nlink > 1 ? 0 : i.bytes) : undefined;
     }
     const dir = path.dirname(i.file);
-    const [folder, st] = [fs.lstatSync(dir, { throwIfNoEntry: false }), fs.lstatSync(i.file, { throwIfNoEntry: false })];
-    if (!folder?.isDirectory() || !st?.isFile() || st.size !== i.bytes || st.mtimeMs !== i.mtimeMs || fileWrites.busy(i.file)) return undefined;
+    const [folder, st] = [fs.lstatSync(dir, { throwIfNoEntry: false }), fs.lstatSync(i.file, { throwIfNoEntry: false, bigint: true })];
+    if (!folder?.isDirectory() || !st?.isFile() || Number(st.size) !== i.bytes || Number(st.mtimeMs) !== i.mtimeMs || fileWrites.busy(i.file)) return undefined;
     // The words first: a file is never gone without them. A preview left over has none, nothing shows it.
     if (path.basename(dir) !== '.preview') writeTombstone(dir, { [i.name]: { at, days, bytes: i.bytes } });
-    let freed = st.nlink > 1 ? 0 : i.bytes;
+    let freed = Number(st.nlink) > 1 ? 0 : i.bytes;
     fs.unlinkSync(i.file);
     // Its preview after it: one left over is listed by itself.
     if (i.with) {
@@ -1104,7 +1104,7 @@ export class LargeFiles {
   private placeOf(file: string): string {
     for (const [name, root] of [['uploads', this.d.uploadsDir], ['review', this.d.reviewRoot], ['reports', this.d.reportsRoot], ['voice', path.join(this.d.dataDir, 'voice-debug')]]) {
       const rel = path.relative(root, file);
-      if (!rel.startsWith('..') && !path.isAbsolute(rel)) return `${name}/${rel}`;
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) return `${name}/${rel.replace(/\\/g, '/')}`;
     }
     return '';
   }
@@ -1222,9 +1222,9 @@ export class LargeFiles {
     const within = async (place: Place, root: string) => (only && only.place !== place ? [] : (await folders(root)).filter((d) => !only || d === rel));
     const see = async (place: Place, dir: string, name: string, tokens: string[], owner?: string): Promise<Item | undefined> => {
       const file = path.join(dir, name);
-      const st = await fsp.lstat(file).catch(() => undefined);
+      const st = await fsp.lstat(file, { bigint: true }).catch(() => undefined);
       if (!st?.isFile()) return undefined;
-      const i: Item = { place, file, name, bytes: st.size, mtimeMs: st.mtimeMs, ownAt: st.mtimeMs, tokens: [...tokens, `f:${path.basename(dir).toLowerCase()}/${name.toLowerCase()}`], ...(owner ? { owner } : {}), nlink: st.nlink, inode: `${st.dev}:${st.ino}`, ctimeMs: st.ctimeMs };
+      const i: Item = { place, file, name, bytes: Number(st.size), mtimeMs: Number(st.mtimeMs), ownAt: Number(st.mtimeMs), tokens: [...tokens, `f:${path.basename(dir).toLowerCase()}/${name.toLowerCase()}`], ...(owner ? { owner } : {}), nlink: Number(st.nlink), inode: `${st.dev}:${st.ino}`, ctimeMs: Number(st.ctimeMs) };
       out.push(i);
       return i;
     };
@@ -1266,9 +1266,9 @@ export class LargeFiles {
     if (!only || sha) for (const r of this.d.attachments.all()) if (!sha || r.sha256 === sha) bySha.set(r.sha256, [...(bySha.get(r.sha256) ?? []), r]);
     for (const [sha, records] of bySha) {
       const file = this.d.attachments.blobPath(sha);
-      const st = await fsp.lstat(file).catch(() => undefined);
+      const st = await fsp.lstat(file, { bigint: true }).catch(() => undefined);
       if (!st?.isFile()) continue;
-      const base: Item = { place: 'attachments', file, name: '', bytes: st.size, mtimeMs: st.mtimeMs, ownAt: 0, tokens: [], nlink: st.nlink, inode: `${st.dev}:${st.ino}`, ctimeMs: st.ctimeMs };
+      const base: Item = { place: 'attachments', file, name: '', bytes: Number(st.size), mtimeMs: Number(st.mtimeMs), ownAt: 0, tokens: [], nlink: Number(st.nlink), inode: `${st.dev}:${st.ino}`, ctimeMs: Number(st.ctimeMs) };
       const i = attachmentItem(records, base);
       if (records.some((r) => playerAttachmentOf(r.name))) i.held = 'a packed game player';
       else if (records.some((r) => this.d.attachments.isPinned(r.id))) i.held = 'in use now';

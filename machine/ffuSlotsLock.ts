@@ -76,6 +76,7 @@ export class FfuSlotsAudit {
   private had?: Set<string>;
   private readonly fresh = new Set<string>();
   private watcher?: { close(): void };
+  private closed = false;
   private logAt?: number;
   private own = 0;
   private away = 0;
@@ -145,6 +146,7 @@ export class FfuSlotsAudit {
   }
 
   close(): void {
+    this.closed = true;
     this.watcher?.close();
     this.watcher = undefined;
   }
@@ -157,14 +159,15 @@ export class FfuSlotsAudit {
   }
 
   private watchFor(dir: string): void {
-    if (this.watcher) return;
+    if (this.closed || this.watcher) return;
     try {
       this.watcher = (this.d.watch ?? watchNames)(
         dir,
         (n) => this.seen(n),
         () => {
           this.failed++;
-          this.close();
+          this.watcher?.close();
+          this.watcher = undefined;
         },
       );
     } catch {

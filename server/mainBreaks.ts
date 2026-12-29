@@ -264,7 +264,7 @@ export async function deriveMainBreaks(
     try {
       return await deriveMainBreaks(h, repo, sinceIso, untilIso, reader.read);
     } finally {
-      reader.close();
+      await reader.close();
     }
   }
   const sinceMs = Date.parse(sinceIso);

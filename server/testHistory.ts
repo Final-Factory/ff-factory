@@ -671,12 +671,13 @@ export class TestHistory {
     if (!this.meta('recorded_since')) this.setMeta('recorded_since', new Date(this.now()).toISOString());
   }
 
-  close() {
+  close(): Promise<void> {
     const w = this.writer;
     this.writer = undefined;
-    if (w) void w.terminate();
+    const done = w ? w.terminate().then(() => undefined) : Promise.resolve();
     this.failAsked(new Error('test history closed'));
     this.db.close();
+    return done;
   }
 
   // ------------------------------------------------------------ the writer thread (w6415)
@@ -1485,7 +1486,7 @@ export class TestHistory {
   }
 
   /** One thread and connection for many reads, in turn, where a thread for each (allApart) would cost more than the reads. */
-  reader(timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => void } {
+  reader(timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => Promise<void> } {
     return rowReader(this.file, timeoutMs);
   }
 
@@ -2208,18 +2209,20 @@ parentPort.on('message', ({ id, sql, args }) => {
 });`;
 
 /** Like allApart, with one thread and connection for every read until `close`. `timeoutMs` is the limit for all of them together. */
-export function rowReader(file: string, timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => void } {
+export function rowReader(file: string, timeoutMs = APART_TIMEOUT_MS): { read: ReadRows; close: () => Promise<void> } {
   const w = new Worker(READER_WORKER, { eval: true, workerData: { file } });
   const asked = new Map<number, { resolve: (rows: Row[]) => void; reject: (e: Error) => void }>();
   let nextId = 1;
   let ended: Error | undefined;
-  const end = (why: Error) => {
-    if (ended) return;
+  let terminated: Promise<void> | undefined;
+  const end = (why: Error): Promise<void> => {
+    if (ended) return terminated ?? Promise.resolve();
     ended = why;
     clearTimeout(timer);
-    void w.terminate();
+    terminated = w.terminate().then(() => undefined);
     for (const a of asked.values()) a.reject(why);
     asked.clear();
+    return terminated;
   };
   const timer = setTimeout(() => end(new Error(`queries stopped after ${timeoutMs / 1000} s`)), timeoutMs);
   w.on('message', (m: { id: number; rows?: Row[]; error?: string }) => {

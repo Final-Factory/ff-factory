@@ -53,8 +53,8 @@ function fixture() {
       ]);
     },
     breaks: async (since = SINCE) => (await deriveMainBreaks(h, FFU_REPO, since, UNTIL, async (sql, ...args) => h.all(sql, ...args))).breaks,
-    close() {
-      h.close();
+    async close() {
+      await h.close();
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
   };
@@ -66,7 +66,7 @@ async function withFixture(run: (f: Fixture) => Promise<void>) {
   try {
     await run(f);
   } finally {
-    f.close();
+    await f.close();
   }
 }
 
