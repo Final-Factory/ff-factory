@@ -16,25 +16,23 @@ import { SESSION_ID } from './childRuns.ts';
  * owned: acts on a worker, a sandbox or a call: its project's portal's.
  * project: facts and settings of the sender's own project. They are kept once for the whole daemon today, so a second portal in one
  *   daemon waits until each is kept per project (step 3).
+ * settings: how a daemon runs its own clean-up, pause, usage look and slots, kept in its own folder: a light project's, whose folder no
+ *   other shares, may be set by its portal. A full project's folder is the main daemon's too, so there they are the main portal's.
  * harmless: changes nothing and tells of no other project.
  */
-export type DoorClass = 'computer' | 'game' | 'owned' | 'project' | 'harmless';
+export type DoorClass = 'computer' | 'game' | 'owned' | 'project' | 'settings' | 'harmless';
 
 /** Every type is listed: a new one does not compile until it is. */
 export const DOOR: Record<ToDaemon['type'], DoorClass> = {
-  activity_config: 'computer',
   cell_secret: 'computer',
-  ci_memory: 'computer',
   ci_runner_plan: 'computer',
   claude_smoke: 'computer',
-  cleanup_config: 'computer',
   cleanup_now: 'computer',
   cleanup_room: 'computer',
   computer_files_now: 'computer',
   daemon_control: 'computer',
   disk_usage_now: 'computer',
   ffu_runner_adopt: 'computer',
-  ffu_slot_count: 'computer',
   ffu_slots_clear: 'computer',
   machine_config_portal: 'computer',
   outside_watch: 'computer',
@@ -47,7 +45,12 @@ export const DOOR: Record<ToDaemon['type'], DoorClass> = {
   runner_hold: 'computer',
   self_update: 'computer',
   steam_start: 'computer',
-  usage_config: 'computer',
+
+  activity_config: 'settings',
+  ci_memory: 'settings',
+  cleanup_config: 'settings',
+  ffu_slot_count: 'settings',
+  usage_config: 'settings',
 
   lab_fixture: 'game',
   lab_fixture_upload: 'game',
@@ -190,6 +193,7 @@ export function doorRefusal(msg: ToDaemon, link: DoorLink, owners: Owners, gone:
   if (!cls) return link.main ? undefined : no('this computer does not know what it does');
   if (cls === 'computer') return link.main ? undefined : no("it acts on the whole computer, which is the main portal's");
   if (cls === 'game') return link.main || link.game ? undefined : no('it runs or reads the game, and this project has light agent folders only');
+  if (cls === 'settings') return link.main || !link.game ? undefined : no("it sets what is kept in the folder it shares with the main portal's daemon");
   if (cls !== 'owned') return undefined;
   let unknown: string | undefined;
   let known = false;

@@ -156,7 +156,7 @@ import { auditLine } from './portalSshAudit.ts';
 import { readPortalSshAudit, type PortalSshConfig } from './portalSshAuditRead.ts';
 import { agentPythonLookup, pinnedAgentPython } from '../server/agentPython.ts';
 import { machineConfigRecheckDelay, machineConfigTrust, readMachineConfigReport, writeMachineConfigPortal } from './machineConfig.ts';
-import { PINNED_TOOLS, PROJECT_TOOLS_FLAG, PROJECT_TOOLS_READY, TOOL_UNREAD, type MachineBaseline } from '../shared/machineBaseline.ts';
+import { PROJECT_TOOLS_FLAG, PROJECT_TOOLS_READY, TOOL_UNREAD, type MachineBaseline } from '../shared/machineBaseline.ts';
 import { sanitizePortalWrite } from '../shared/machineConfig.ts';
 import { workerCopier, type WorkerCopy } from './workerCopy.ts';
 import { probeReadFenceWin } from './readFenceWin.ts';
@@ -10161,9 +10161,8 @@ export class Daemon {
       const off = this.cfg.pinnedClaude === 'off';
       const found = off ? undefined : pinnedClaude(process.platform, process.arch, { why: (w) => (why = w) });
       this.pinnedClaudeMemo = found ?? null;
-      const pin = PINNED_TOOLS[machinePlatformOf(process.platform)].claude;
       const other = this.cfg.claude ?? "the Agent SDK's own";
-      log(found ? `claude: agents run the pinned claude ${pin} at ${found} (w7004)` : off ? `claude: daemon.json pinnedClaude is off; agents run ${other}` : `claude: the pinned claude ${pin} is not there (${why}); agents run ${other}`);
+      log(found ? `claude: agents run the pinned claude (the Agent SDK's) at ${found} (w7004)` : off ? `claude: daemon.json pinnedClaude is off; agents run ${other}` : `claude: the pinned claude (the Agent SDK's) is not there (${why}); agents run ${other}`);
     }
     return this.pinnedClaudeMemo ?? this.cfg.claude;
   }
