@@ -167,8 +167,12 @@ export const lowUnityDir = (root: string) => path.join(root, 'tools', 'unity-low
  */
 export function isStrayLowServer(s: { rid: number; dll: string }, root?: string): boolean {
   if (!LOW(s) || !s.dll) return false;
-  if (!root) return !/[\\/]tools[\\/]unity-low[\\/]/i.test(s.dll);
-  return !path.resolve(s.dll).toLowerCase().startsWith((lowUnityDir(root) + path.sep).toLowerCase());
+  const resolved = path.resolve(s.dll);
+  // w11567: any worker install's `tools\unity-low\` junction has its own Roslyn pipe hash (w5347) and is not the Unity
+  // install's own path, so another project daemon with a different root never ends the main install's compiler servers.
+  if (/[\\/]tools[\\/]unity-low[\\/]/i.test(resolved)) return false;
+  if (!root) return true;
+  return !resolved.toLowerCase().startsWith((lowUnityDir(root) + path.sep).toLowerCase());
 }
 
 /** The pids of the stray Low servers (isStrayLowServer). */

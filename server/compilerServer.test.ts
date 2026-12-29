@@ -154,3 +154,16 @@ test('w6857 review: a sibling of the junction folder is not the junction, and pa
   const lowEditor = { pid: 5, rid: 0x1000, exe: path.join(INSTALL, '..', 'Editor', 'Unity.exe') };
   assert.deepEqual(strayPlan([strayLow], [lowEditor], ROOT).spare.map((x) => x.by), [5]);
 });
+
+test('w11567: a project daemon with its own root does not treat another install junction server as stray', () => {
+  const projectRoot = path.resolve('/ff-shared-worker-test');
+  const mainJunctionLow = { ...junctionLow, dll: path.join(lowUnityDir(ROOT), '6000.3.19f1', 'Data', 'DotNetSdkRoslyn', 'VBCSCompiler.dll') };
+  assert.equal(isStrayLowServer(mainJunctionLow, projectRoot), false);
+  assert.deepEqual(strayLowServers([mainJunctionLow, strayLow], projectRoot), [46552]);
+  assert.equal(compilerServerAdvice(undefined, [mainJunctionLow], projectRoot), undefined);
+  // light-only project daemons do not start strayLowServers or strayServerWatch
+  const daemon = fs.readFileSync(path.join(import.meta.dirname, '..', 'machine', 'daemon.ts'), 'utf8');
+  const lowSetup = daemon.slice(daemon.indexOf('private async lowSetup('), daemon.indexOf('private async lowEditors('));
+  assert.match(lowSetup, /!fencesAll\(this\.cfg\)\) this\.strayServerWatch\(root\)/);
+  assert.match(lowSetup, /if \(!fencesAll\(this\.cfg\)\)\s*\{\s*let looking = false;\s*this\.timers\.push\(setInterval\(this\.timerFn\('strayLowServers'/);
+});
