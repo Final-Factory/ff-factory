@@ -11,6 +11,7 @@ import { editorStatusDir } from './editorHome.ts';
 import { startHostLoadSampler } from './hostLoad.ts';
 import { scoped } from './linuxScope.ts';
 import { DOTNET_DIR, FF_LANDLOCK, LOCK_PYTHON, makeDotnetShm } from './writeLock.ts';
+import { MAC_DOTNET_DIR } from './dotnetShm.ts';
 import { fencedEditorEnv, fencedEditorEnvLine, fencedEditorFallbackWarning, fencedEditorFullEnvLine, fullEnvFallback, type FencedEditorEnv } from './editorEnv.ts';
 import { editorTempEnv } from './sharedCaches.ts';
 import type { GitPackages } from './gitPackages.ts';
@@ -1217,6 +1218,11 @@ function realDepsMac(): UnityDeps {
     launchFenced: async (fence, bin, args, cwd, env) => {
       if (!isSeatbeltFence(fence)) throw new Error('only a Seatbelt fence applies on macOS');
       for (const k of ['HOME', 'UNITY_MCP_STATUS_DIR']) if (fence.env[k]) fs.mkdirSync(fence.env[k], { recursive: true });
+      try {
+        makeDotnetShm(MAC_DOTNET_DIR);
+      } catch {
+        /* the licensing client's mutex fails if missing and no client is up */
+      }
       const child = spawn(SANDBOX_EXEC, ['-p', fence.profile, bin, ...args], { cwd, detached: true, stdio: 'ignore', env: { ...process.env, ...fence.env, ...env } });
       child.unref();
       if (!child.pid) throw new Error(`could not start ${bin} under sandbox-exec`);
