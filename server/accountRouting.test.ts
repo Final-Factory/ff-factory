@@ -443,7 +443,7 @@ test('spend_report attributes each turn to the account its process ran on, and a
   spend.observe('s1', result(2, T0 + 120_000, 1.2, tok(1.2)));
   const r = spend.request('w1')!;
   assert.deepEqual(Object.fromEntries(Object.entries(r.accounts!).map(([k, v]) => [k, Math.round(v.usd * 100) / 100])), { [info.ranAs]: 0.7, "vault token vault-ben-1 …bbbb (ben's pool, docs/vault.md)": 0.5 });
-  assert.match(renderRequest(spend, 'w1', (id) => `#/session/${id}`, 7), /Per Claude account[^]*vault-lothsahn-1 …EAAA[^]*vault-ben-1 …bbbb/);
+  assert.match(renderRequest(spend, 'w1', (id) => `#/session/${id}`, 7), /Per account[^]*vault-lothsahn-1 …EAAA[^]*vault-ben-1 …bbbb/);
   const report = buildReport(spend, T0 + 600_000, { days: 1 });
   assert.deepEqual(report.accounts.map((a) => a.account), ['vault-lothsahn-1 …EAAA', 'vault-ben-1 …bbbb']);
   assert.match(renderReport(report), /By Claude account the turns ran on[^\n]*vault-lothsahn-1 …EAAA[^\n]*\$0\.70/);
