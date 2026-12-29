@@ -505,6 +505,25 @@ the journal sources say so.
 This gives the server's account (not a worker) read access to the whole system journal. The tool's answers are redacted;
 the journal's own contents are what `fffctl logs` shows to the orchestration worker, through the same redactor.
 
+### A project portal cannot read it, by design (w11811)
+
+A project cell (`fff-cell@<id>.service`) runs as its own account, `fff-<id>`, without the `systemd-journal` group: the
+group opens the whole system journal, the hub's lines and every other project's with it, and one project's log is not
+another's to read. The updater, the unit watchdog and the automatic deploy run at the hub alone and `/run/fff` is closed
+to a cell, so the update files, `unit_watchdog`, `machine_rollout` and `path_health` never work there either (an
+`auto-deploy.json` in a cell is a leftover from before the split).
+
+So in a cell (`PortalLogsDeps.cell`, from config `cellMode`) `portal_logs {}` lists only `cleanup`, `coordinator_context`,
+`bench_hours`, `process_throttle` and `usage_history`, does not try the journal, and ends with `Not readable from here, by
+design: ...` in place of the journal check. Asking for a hub-only source is refused with the same words. What to use
+instead: a person's orchestrator in the project asks the main portal with `message_master` (a worker puts what it needs in
+its report). There the ops worker or a hub owner's own orchestrator reads the project's log with `portal_logs {source:
+"cell", project: "<id>"}`, and any session reads the journal and update sources. Before w11811 Final Factory's portal
+answered `Journal check: FAILING now`, which sent readers after a fault that was not one.
+
+A new source is placed in `readableInCell` (`server/portalLogs.ts`) or is hub-only; `server/portalLogs.test.ts` fails until
+its list says which.
+
 ## The journal is written redacted, and `fffctl logs` redacts as it reads (w5525)
 
 Security audit w5452 (finding 16): the portal's console output reached the journal as printed, and `fffctl logs` masked it
@@ -537,7 +556,7 @@ while the same reads took 1 to 2 s minutes later. Now (`server/portalLogs.ts` `j
   stderr line>`, and `read on try 2; before it, ...` when the second read worked;
 - every failed read also goes in the portal's journal as a `portal_logs: ...` line, so `fffctl logs` and later reads show
   how often and how;
-- `portal_logs {}` (the list of sources) ends with `Journal check: readable now (...)` or `Journal check: FAILING now
+- `portal_logs {}` (the list of sources), at the main portal, ends with `Journal check: readable now (...)` or `Journal check: FAILING now
   (...)`: a read of `fff-health.service`'s last 10 minutes, which always holds lines (its timer runs every 30 s).
 
 ## Where it is wired

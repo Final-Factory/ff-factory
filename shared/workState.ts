@@ -617,8 +617,9 @@ export function noTimedWaitOf(line: string, noTimed: () => Readonly<Record<strin
 // can create a request". A description of the mechanism ("a worker that can't file a follow-up request now hands it up",
 // w2969's own report), a third person ("someone must file") and a quote of an earlier report are not a hand-up: the
 // hand_up_requests tool is the route, and this only catches a worker that wrote the sentence instead of calling it.
+// w11811: a verb never follows an article: "I could not read the open requests", "read the file two requests name".
 const CANNOT_FILE =
-  /\bI\s+(?:couldn'?t|could not|can'?t|cannot|can not|was unable to|am unable to|was not able to|am not able to|have no (?:way|tool) to)\s+(?:[\w-]+\s+){0,3}?(?:file|create|open|submit|raise|make)\s+(?:[\w-]+\s+){0,5}?(?<!pull |merge )(?:requests?|tickets?)\b|\bnone of my tools (?:can|could|lets? me) (?:file|create|open|submit|make)\b|\bI have no tool (?:to|that (?:can|could)) (?:file|create|open|submit) (?:a |any |new )?(?:work )?requests?\b/gi;
+  /\bI\s+(?:couldn'?t|could not|can'?t|cannot|can not|was unable to|am unable to|was not able to|am not able to|have no (?:way|tool) to)\s+(?:[\w-]+\s+){0,3}?(?<!\b(?:the|an?|any|its|their|those|these|this|that)\s+)(?:file|create|open|submit|raise|make(?!\s+(?:out|sense)\b))\s+(?:[\w-]+\s+){0,5}?(?<!pull |merge )(?:requests?|tickets?)\b|\bnone of my tools (?:can|could|lets? me) (?:file|create|open|submit|make)\b|\bI have no tool (?:to|that (?:can|could)) (?:file|create|open|submit) (?:a |any |new )?(?:work )?requests?\b/gi;
 /** w2977: inside a quotation on its line (an odd number of quote marks before it) or a > quote line. */
 function quotedAt(text: string, at: number): boolean {
   const lineStart = text.lastIndexOf('\n', at - 1) + 1;
@@ -634,14 +635,24 @@ const FILE_COUNT = /\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|
  * w11803: "open" also means read: "I couldn't open those three requests" (w100257, 2026-12-28) is about requests that exist
  * and was counted as three to file. So "open" with those/these/that/this, or with "above", "named" or an id right after,
  * hands up nothing, unless the words say they are to be filed ("those three follow-up requests", "the briefs are below").
+ * w11811: so does "open" with "existing", with "themselves" after it ("I could not open those three requests themselves",
+ * w100277), or with words that say it was to read them. A missed hand-up is worse than a false hold, so any sign that they
+ * are still to be filed, in the sentence or the next one, or a list of them after a colon, counts it.
  * The other verbs (file, create, ...) only fit a request that does not exist yet: "I couldn't file those three requests" counts.
  */
 const CREATES = /\b(?:file|create|submit|raise|make|an?|any|new)\b/i;
-const POINTS_BACK = /\bopen\s.*\b(?:those|these|that|this)\b/i;
-const NAMED_AFTER = /^\s+(?:above|(?:(?:you|it|the brief) )?(?:name[sd]?|mention(?:s|ed)?|cite[sd]?)|\(?w\d+)\b/i;
-const TO_FILE = /\b(?:follow-?ups?|briefs|stages?|to file)\b/i;
-const opensExisting = (said: string, after: string, line: string) =>
-  !CREATES.test(said) && (POINTS_BACK.test(said) || NAMED_AFTER.test(after)) && !TO_FILE.test(line);
+const POINTS_BACK = /\bopen\s.*\b(?:those|these|that|this|existing)\b/i;
+const NAMED_AFTER = /^\s+(?:above|themselves|(?:(?:you|it|the brief) )?(?:name[sd]?|mention(?:s|ed)?|cite[sd]?)|\(?w\d+)\b/i;
+// sentenceAt drops underscores, so read_work is "readwork" in it.
+const TO_READ = /\bto (?:read|look at|check|inspect) (?:them|their|it|what)\b|\bto see (?:their|what|how|why|whether)\b|\bread_?work\b.*\b(?:refuse[sd]?|denie[sd])\b/i;
+const TO_FILE = /\b(?:follow-?ups?|briefs|stages?|to file)\b|\b(?:someone|somebody|orchestrator)\b.*\b(?:must|should|needs? to|ha[sv]e? to)\b/i;
+const STILL_TO_FILE =
+  /\b(?:file|create|submit|raise) (?:them|it|these|those|one|each|all)\b|\b(?:must|should|needs? to|ha[sv]e? to|to) (?:still )?(?:file|create|submit|raise|be (?:filed|created|submitted|raised))\b/i;
+const LIST_AFTER = /^\s*:[ \t]*\n/;
+const opensExisting = (said: string, after: string, line: string, next: string) =>
+  !CREATES.test(said) &&
+  (POINTS_BACK.test(said) || NAMED_AFTER.test(after) || TO_READ.test(line)) &&
+  !TO_FILE.test(line) && !STILL_TO_FILE.test(line) && !STILL_TO_FILE.test(next) && !LIST_AFTER.test(after);
 /** The sentence around `at`: from the last sentence end or line break before it to the next one after it. */
 function sentenceAt(text: string, at: number): string {
   const before = text.slice(0, at);
@@ -649,10 +660,16 @@ function sentenceAt(text: string, at: number): string {
   const end = text.slice(at).search(/[.!?](?:\s|$)|\n/);
   return text.slice(start, end < 0 ? undefined : at + end + 1).replace(/[*_`]+/g, '').trim();
 }
+/** The sentence after the one around `at`, blank lines between them skipped. */
+function sentenceAfter(text: string, at: number): string {
+  const end = text.slice(at).search(/[.!?](?:\s|$)|\n/);
+  const rest = end < 0 ? '' : text.slice(at + end + 1).trimStart();
+  return rest && sentenceAt(rest, 0);
+}
 export function unfiledFollowUpsIn(report: string | undefined): { line: string; count: number } | undefined {
   const text = report ?? '';
   const m = [...text.matchAll(CANNOT_FILE)].find(
-    (x) => !quotedAt(text, x.index) && !opensExisting(x[0], text.slice(x.index + x[0].length), sentenceAt(text, x.index)),
+    (x) => !quotedAt(text, x.index) && !opensExisting(x[0], text.slice(x.index + x[0].length), sentenceAt(text, x.index), sentenceAfter(text, x.index)),
   );
   if (!m) return undefined;
   const line = sentenceAt(text, m.index);

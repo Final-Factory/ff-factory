@@ -1306,7 +1306,8 @@ without one means it is off or failing, worth a person's look.
       as a hand-up too. Only the worker's own first-person words count, outside quotation marks (w2977): w2969's own
       report described the mechanism ("a worker that can't file a follow-up request now hands it up") and quoted the
       dragon worker's sentence, and was read as a hand-up. Nor does "open" said of requests that exist
-      ("I couldn't open those three requests", w11803). Either way its requester's orchestrator is sent
+      ("I couldn't open those three requests", w11803; "... the three requests themselves", "... to read them", w11811),
+      unless that sentence or the next says they are still to be filed. Either way its requester's orchestrator is sent
       `[follow-ups to file]` once (`Orchestrators.handUpTo`) with the briefs or the report and its person's newest note,
       and the request records `WorkItem.handedUp`. Its DONE is kept but refused while any is unfiled
       (`ledgerRules.ts` `handUpProblem`); the cleanup neither asks "is it done?" nor stalls it. Each request filed with

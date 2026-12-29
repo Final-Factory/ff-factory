@@ -3426,6 +3426,7 @@ export class Agents {
         },
         machineIds: () => ms.list().map((m) => m.id),
         now: () => Date.now(),
+        cell: this.cfg.cellMode?.project,
         ...(this.projectCells && mayReadCells(caller, { cellMode: !!this.cfg.cellMode, roleOf: (u) => portalRoleOf(this.identity.get(u)) }) ? { cells: this.projectCells } : {}),
         pathHealth: filePathHealth(process.env.FFF_PATH_HEALTH_FILE || PATH_HEALTH_FILE),
         // w1866: the coordinators' own transcripts, found here; the worker's text never names a file

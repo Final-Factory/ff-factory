@@ -127,6 +127,18 @@ export interface PortalLogsInput {
   offset?: number;
 }
 
+/**
+ * w11811: whether a project portal (config cellMode) can read this source. Its account has no systemd-journal group and
+ * the host's status files are closed to it, by design, and the update files are written by the hub's updater, so one there
+ * is a leftover from before the split.
+ */
+const readableInCell = (s: SourceDef) => ['cleanup', 'context', 'bench_hours', 'process_throttle', 'usage_history'].includes(s.kind);
+
+/** w11811: what a project portal answers about the sources only the main portal can read. */
+const hubOnly = (project: string) =>
+  `this is the project portal of ${project}, whose account may not open the main portal's journal, host status or update files, nor another project's logs. Nothing is broken and no deploy changes it. ` +
+  `To get them, a person's own orchestrator here asks the main portal with message_master (a worker says in its report what it needs, with the time window and the text to look for); the main portal's portal_logs reads them, and this project's own log there is source "cell", project "${project}".`;
+
 /** The journal read, as a function so a test (or a host without systemd) swaps it. */
 /** `kernel`: the kernel's lines of every boot, not a unit's. */
 export type JournalReader = (q: { units: string[]; kernel?: true; sinceMs: number; untilMs: number; max: number }) => Promise<{ lines: string[]; note?: string }>;
@@ -140,6 +152,8 @@ export interface PortalLogsDeps {
   machine(id: string): { id: string; local: boolean } | undefined;
   machineIds(): string[];
   now(): number;
+  /** w11811: the project whose portal this is (config cellMode), absent at the main portal. */
+  cell?: string;
   /** coordinator_context: each coordinator's label and its Claude Code transcript, as the server finds it (never a worker's text). */
   coordinators?(): { label: string; file?: string; portal?: () => readonly TranscriptEvent[] }[];
   /** path_health: the FFBox host watch's last status file in the VM as text (server/pathHealth.ts filePathHealth), undefined when there is none. */
@@ -194,7 +208,9 @@ interface Parsed {
 function parse(d: PortalLogsDeps, input: PortalLogsInput): Parsed {
   const name = String(input.source ?? '');
   const def = Object.prototype.hasOwnProperty.call(LOG_SOURCES, name) ? LOG_SOURCES[name] : undefined;
-  if (!def) throw new Error(`source "${name.slice(0, 40)}" is not one portal_logs reads. The sources: ${LOG_SOURCE_NAMES.join(', ')} (portal_logs with no source lists them). Nothing else of the portal can be read.`);
+  if (!def) throw new Error(`source "${name.slice(0, 40)}" is not one portal_logs reads. The sources: ${LOG_SOURCE_NAMES.filter((n) => !d.cell || readableInCell(LOG_SOURCES[n])).join(', ')} (portal_logs with no source lists them). Nothing else of the portal can be read.`);
+  // cell and cell_agents keep their own refusal, the same to every caller who may not read them (w11695).
+  if (d.cell && !readableInCell(def) && def.kind !== 'cell_log' && def.kind !== 'cell_agents') throw new Error(`${name}: not readable from here, by design: ${hubOnly(d.cell)}`);
   const t: Pick<Parsed, 'sinceMs' | 'untilMs'> = {};
   for (const [k, key] of [['since', 'sinceMs'], ['until', 'untilMs']] as const) {
     const v = input[k];
@@ -696,7 +712,7 @@ const tidy = (l: string) => l.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]
  */
 export async function readPortalLogs(d: PortalLogsDeps, input: PortalLogsInput): Promise<string> {
   if (input.source === undefined || input.source === '') return `${describeSources(d)}
-${await journalHealth(d)}`;
+${d.cell ? `Not readable from here, by design: ${hubOnly(d.cell)}` : await journalHealth(d)}`;
   const p = parse(d, input);
   if (p.machine && p.def.kind !== 'cleanup' && p.def.kind !== 'bench_hours' && p.def.kind !== 'process_throttle' && p.def.kind !== 'usage_history') throw new Error(`machine: only the cleanup, bench_hours, process_throttle and usage_history sources take one (${p.name} is the portal's own).`);
   if (p.project && p.def.kind !== 'cell_log' && p.def.kind !== 'cell_agents') throw new Error(`project: only the cell and cell_agents sources take one (${p.name} is the portal's own).`);
@@ -780,7 +796,7 @@ export async function journalHealth(d: PortalLogsDeps): Promise<string> {
 
 /** portal_logs with no source: what can be read, and what is there now. */
 function describeSources(d: PortalLogsDeps): string {
-  const rows = Object.entries(LOG_SOURCES).map(([name, s]) => {
+  const rows = Object.entries(LOG_SOURCES).filter(([, s]) => !d.cell || readableInCell(s)).map(([name, s]) => {
     let extra = '';
     if (s.kind === 'doc') {
       try {
