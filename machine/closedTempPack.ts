@@ -9,7 +9,7 @@ import { type Borrowers, inside, lenders } from '../server/borrowers.ts';
 import { DAEMON_TMP_CHILD } from '../server/claudeHome.ts';
 import { clearDeadMounts } from '../server/deadMounts.ts';
 import { readPlain } from '../server/fenceGuard.ts';
-import { isLink, linkTarget } from '../server/fsLink.ts';
+import { isLinkAsync, linkTargetAsync } from '../server/fsLink.ts';
 import { journaled } from '../server/cleanupJournal.ts';
 import { PACK_MARK, SAVED_MARK, hasCleanSuffix, removeTree, renameAway, type Unlock, withoutCleanSuffix } from '../server/renameAway.ts';
 import { startCheck } from '../server/startChecks.ts';
@@ -133,10 +133,10 @@ export async function listAll(dir: string, max: { bytes: number; entries: number
     if (!st) return add({ rel, kind: 'link', size: 0, mode: 0o777, mtimeMs: 0, link: LOST_TARGET, stamp: LOST_TARGET });
     const e: Entry = { rel, kind: 'file', size: 0, mode: Number(st.mode) & 0o777, mtimeMs: Number(st.mtimeMs), stamp: '' };
     // Windows: lstat calls some junctions a plain folder, and what they lead to is not the worker's.
-    if (st.isSymbolicLink() || (WIN && rel && st.isDirectory() && isLink(p))) {
+    if (st.isSymbolicLink() || (WIN && rel && st.isDirectory() && (await isLinkAsync(p)))) {
       e.kind = 'link';
       try {
-        e.stamp = e.link = linkTarget(p);
+        e.stamp = e.link = await linkTargetAsync(p);
       } catch (x) {
         throw shut(rel, x);
       }
@@ -503,7 +503,7 @@ export async function packClosedTemp(d: PackDeps): Promise<{ dir: string; bytes:
     }
   const dirs = await startCheck('sweep', 'workerFolders', [...new Set([...d.closed, ...back])], d.tempRoots, d.root);
   // A chain that is a link leads to folders that have a path of their own.
-  const strays = new Set(d.strays && !isLink(d.strays.top) ? await startCheck('sweep', 'workerFolders', d.strays.dirs, [d.strays.root], d.strays.top) : []);
+  const strays = new Set(d.strays && !(await isLinkAsync(d.strays.top)) ? await startCheck('sweep', 'workerFolders', d.strays.dirs, [d.strays.root], d.strays.top) : []);
   dirs.push(...strays);
   dirs.sort((a, b) => (seen.get(norm(a))?.at ?? 0) - (seen.get(norm(b))?.at ?? 0));
   let begun = 0;
@@ -607,7 +607,8 @@ async function packOne(d: PackDeps, dir: string, base: string, now: () => number
 
   const top = path.basename(dir);
   const archive = path.join(store, `${top}-${new Date(now()).toISOString().replace(/[-:]|\.\d+/g, '')}.tar.gz`);
-  if (fs.existsSync(archive) || fs.existsSync(`${archive}${PART}`)) return `its archive is there already (${archive})`;
+  const exists = (f: string) => fs.promises.lstat(f).then(() => true, () => false);
+  if ((await exists(archive)) || (await exists(`${archive}${PART}`))) return `its archive is there already (${archive})`;
   const part = `${archive}${PART}`;
   const drop = (p: string) => fs.promises.rm(p, { force: true }).catch(() => {});
   let keep = false;

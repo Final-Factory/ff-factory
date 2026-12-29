@@ -45,7 +45,8 @@ const runCscAsync: CscRun = (csc, args, o) =>
 
 /**
  * csHelper with csc run as a child process the caller awaits, not spawnSync (w7768 item 1: the daemon's event loop is not
- * held for up to csc's 120 s). The same exe, name and checks as csHelper; `run` is csc's runner (tests give a fake).
+ * held for up to csc's 120 s). File checks, source reads and exe renames use fs.promises so disk stalls never block the
+ * event loop either (w11567). The same exe, name and checks as csHelper; `run` is csc's runner (tests give a fake).
  */
 export async function csHelperAsync(
   appDir: string,
@@ -53,16 +54,58 @@ export async function csHelperAsync(
   prefix: string,
   what: string,
   log: (s: string) => void = () => undefined,
-  csc = defaultCsc(),
+  csc?: string,
   env?: NodeJS.ProcessEnv,
   run: CscRun = runCscAsync,
 ): Promise<string | undefined> {
-  const job = buildJob(appDir, source, prefix, what, log);
-  if (typeof job !== 'object') return job;
+  const exists = (f: string) => fs.promises.access(f).then(() => true, () => false);
+  let src: string;
   try {
-    return job.settle(await run(csc, job.args, { cwd: job.bin, timeoutMs: 120_000, env }));
+    src = await fs.promises.readFile(source, 'utf8');
   } catch (e) {
-    return job.fail(e);
+    log(`${what}: no source: ${(e as Error).message}`);
+    return undefined;
+  }
+  const bin = path.join(appDir, 'bin');
+  const exe = path.join(bin, `${prefix}-${createHash('sha256').update(src).digest('hex').slice(0, 12)}.exe`);
+  if (await exists(exe)) return exe;
+  const part = `${exe.slice(0, -4)}.${process.pid}.part.exe`;
+  const cs = `${part}.cs`;
+  const fail = async (e: unknown): Promise<undefined> => {
+    log(`${what}: could not build: ${(e as Error).message}`);
+    for (const f of [cs, part]) {
+      try {
+        await fs.promises.rm(f, { force: true });
+      } catch (x) {
+        log(`${what}: could not remove ${f}: ${(x as Error).message}`);
+      }
+    }
+    return undefined;
+  };
+  try {
+    await fs.promises.mkdir(bin, { recursive: true });
+    await fs.promises.writeFile(cs, src);
+  } catch (e) {
+    return fail(e);
+  }
+  const args = ['/nologo', '/noconfig', '/target:exe', '/optimize+', '/r:System.dll', '/r:System.Core.dll', `/out:${part}`, cs];
+  try {
+    const r = await run(csc ?? (await defaultCscAsync()), args, { cwd: bin, timeoutMs: 120_000, env });
+    await fs.promises.rm(cs, { force: true });
+    if (r.status !== 0 || !(await exists(part))) {
+      log(`${what}: could not build: ${r.out.trim().slice(0, 400)}`);
+      await fs.promises.rm(part, { force: true });
+      return undefined;
+    }
+    try {
+      await fs.promises.rename(part, exe);
+    } catch {
+      // another host renamed its own first
+      await fs.promises.rm(part, { force: true });
+    }
+    return (await exists(exe)) ? exe : undefined;
+  } catch (e) {
+    return fail(e);
   }
 }
 
@@ -136,4 +179,10 @@ function buildJob(
 export function defaultCsc(windows = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows', exists: (f: string) => boolean = fs.existsSync): string {
   const at = (fw: string) => path.win32.join(windows, 'Microsoft.NET', fw, 'v4.0.30319', 'csc.exe');
   return exists(at('Framework64')) ? at('Framework64') : at('Framework');
+}
+
+async function defaultCscAsync(windows = process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows'): Promise<string> {
+  const at = (fw: string) => path.win32.join(windows, 'Microsoft.NET', fw, 'v4.0.30319', 'csc.exe');
+  const fw64 = at('Framework64');
+  return (await fs.promises.access(fw64).then(() => true, () => false)) ? fw64 : at('Framework');
 }
