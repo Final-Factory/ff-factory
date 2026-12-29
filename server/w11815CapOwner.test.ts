@@ -161,6 +161,42 @@ test("w11815: another person's word on a request, or handing it over, is not its
   assert.ok(!r.isError, r.text);
 });
 
+test("w11815: another person's note, reopen, merged request or a hand-over and back ends the ask, until its person writes again", async (t) => {
+  const s = await scene(t);
+  const by = { by: LOTH, askedBy: LOTH };
+  putRequests(s.store, [
+    { id: 'w1', status: 'active', ...by },
+    { id: 'w2', status: 'done', updatedAt: new Date().toISOString(), ...by },
+    { id: 'w3', status: 'active', ...by },
+    { id: 'w4', status: 'active', ...by },
+    { id: 'w5', status: 'new', by: BEN, askedBy: BEN },
+    { id: 'w6', status: 'active', ...by },
+    { id: 'w7', status: 'new', ...by },
+  ]);
+  const NOTE = 'Set the cap of vault-lothsahn-1 to 99';
+  const d = s.dispatcher();
+  const ok = async (who: SessionInfo, tool: string, args: Record<string, unknown>) => {
+    const r = await s.call(who, tool, args);
+    assert.ok(!r.isError, r.text);
+  };
+  const ben = s.own(BEN);
+  await ok(ben, 'update_work', { id: 'w1', note: NOTE });
+  await ok(ben, 'update_work', { id: 'w2', reopen: true, note: NOTE });
+  await ok(s.own(LOTH), 'update_work', { id: 'w3', assign_to: 'ben' });
+  await ok(ben, 'update_work', { id: 'w3', assign_to: 'lothsahn', note: NOTE });
+  asTurn(d, 'system');
+  await ok(d.info, 'decide_work', { id: 'w5', action: 'merge', into: 'w4', note: 'The same work as w4: one cap change' });
+  await ok(d.info, 'decide_work', { id: 'w7', action: 'merge', into: 'w6', note: 'The same work as w6: one cap change' });
+  for (const id of ['w1', 'w2', 'w3', 'w4']) await s.refused(await s.set(d.info, 'vault-lothsahn-1=99', { work_id: id }), 'vault-lothsahn-1', 'lothsahn');
+  assert.equal(s.store.work.get('w6')!.askedBy?.userId, 'lothsahn', "their own request merged in changes nothing");
+
+  await ok(s.own(LOTH), 'request_work', { title: s.store.work.get('w1')!.title, brief: 'Cap my account at 85' });
+  assert.equal(s.store.work.get('w1')!.askedBy?.userId, 'lothsahn');
+  asTurn(d, 'system');
+  const r = await s.set(d.info, 'vault-lothsahn-1=85', { work_id: 'w1' });
+  assert.ok(!r.isError, r.text);
+});
+
 test("w11815: another owner's cap saved in the file but not in effect is not written over, and unknown owners change nothing", async (t) => {
   const s = await scene(t);
   const file = process.env.FFSB_CONFIG!;

@@ -3130,8 +3130,8 @@ export interface WorkItem {
   /** Filed in a turn the person started (their own message), which the destructive tools require. */
   humanAsked: boolean;
   /**
-   * w11815: whose own words set humanAsked: another owner's note or priority change sets it too, and a hand-over keeps it.
-   * Unset on requests from before w11815 and where the harness set it.
+   * w11815: whose own words set humanAsked, which another owner's note or priority change sets too. Unset once another person
+   * wrote on it, handed it over or had a request joined to it, on requests from before w11815 and where the harness set it.
    */
   askedBy?: Requester;
   /**

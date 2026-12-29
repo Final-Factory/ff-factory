@@ -2562,7 +2562,7 @@ rule is the one for an entry's sharing (w10948, section 2).
 - **`null`** drops every cap, so it takes the admin while another owner has one: `"<entry>=off"` drops one.
 - **The person asking** is the orchestrator's own person. For the dispatcher it is the person whose request
   (`work_id`) it is, when they were the last to ask for or change it in their own words; else whoever wrote to the dispatcher.
-  Another owner's note on the request, or handing it over, does not count as its person asking. With nobody known, an owned
+  Another person's note, a reopen, a hand-over or a request merged into it ends that until its person writes on it again. With nobody known, an owned
   entry's cap stays; a request from before w11815 needs one more word of its person's.
 - **The earlier checks stay**: an owner's own orchestrator still needs that owner's turn or words, the dispatcher a person who
   asked. A name with no owner in the vault (the portal's own entry, a deleted one) has only those.
