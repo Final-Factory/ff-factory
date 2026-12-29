@@ -23,6 +23,8 @@ import { sharedLockParents, sharedLockRel } from './sharedLockPaths.ts';
 import { hasTrickName, isLink as isLinkFs, removeLink } from '../server/fsLink.ts';
 import { execFileOffThread } from '../server/spawnThread.ts';
 import { startCheck } from '../server/startChecks.ts';
+import { wayReached } from '../server/fenceWay.ts';
+import { gitLauncherNow } from '../server/safeGit.ts';
 import { lowUnityDir } from './compilerServer.ts';
 import { DAEMON_ONLY_CHILDREN, MEDIUM_ONLY_CHILDREN, STEAM_CHILD, STEAM_SECRET_FILES, TOOLS_MEDIUM_CHILD } from '../server/claudeHome.ts';
 
@@ -928,12 +930,13 @@ type Program = { cmd: string; args: string[] };
  * One piece of file work of a LowCopies step (w11127): on the event loop in make and check, on the fence's thread in makeAsync
  * and checkAsync, the smallest look too (w11807: under the worker fence one mkdir held Wingman's daemon for 82 s). The answer is
  * text: a hash; a stat's key; `<size> <mtime in ms>` for `stat`; '1' or '' for `sweep` (something was there); 'file', 'other' or '' for
- * `kind`; a JSON list for `names`, `exist` (which of these are there) and `old` (the copies unwritten since `before`).
+ * `kind`; a JSON list for `names`, `exist` (which of these are there), `away` (awayFrom) and `old` (the copies unwritten since `before`).
  */
 type FileWork =
   | { file: 'hash' | 'remove' | 'sweep' | 'stat' | 'key' | 'mkdir' | 'names' | 'kind'; path: string }
   | { file: 'copy' | 'rename'; path: string; to: string }
   | { file: 'exist'; paths: string[] }
+  | { file: 'away'; paths: string[]; root: string }
   | { file: 'old'; path: string; before: number };
 type Step = Program | FileWork;
 const powershell = (script: string): Program => ({ cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] });
@@ -1015,6 +1018,26 @@ function settledCopies(dir: string, before: number): string[] {
   }
 }
 
+/**
+ * w11809: which of these are not the daemon's own to delete: the fence does not leave the path to it (wayReached), or its folder is
+ * not really `root`'s own `tools/low` as the disk has it now (one that cannot be looked at counts as not). With no launcher there
+ * is no fence to ask: none.
+ */
+function awayFrom(root: string, paths: readonly string[]): string[] {
+  if (!gitLauncherNow()) return [];
+  const own = (p: string) => {
+    try {
+      // sync-ok: on the fence's thread in makeAsync, checkAsync and retryOld; in make and check a synchronous PowerShell follows it
+      const want = path.join(fs.realpathSync.native(root), path.relative(root, lowToolsDir(root)));
+      // sync-ok: as above
+      return fs.realpathSync.native(path.dirname(p)).toLowerCase() === want.toLowerCase() && !wayReached(p);
+    } catch {
+      return false;
+    }
+  };
+  return paths.filter((p) => !own(p));
+}
+
 /** A LowCopies step's file work (w11127), answered as FileWork says. Under the fence its check and its change are one step here. */
 export function lowFileWork(s: FileWork, hash: (p: string) => string = fileHash, remove: (p: string) => void = removeEntry): string {
   switch (s.file) {
@@ -1047,6 +1070,8 @@ export function lowFileWork(s: FileWork, hash: (p: string) => string = fileHash,
       return '';
     case 'exist':
       return JSON.stringify(s.paths.filter((p) => fs.existsSync(p)));
+    case 'away':
+      return JSON.stringify(awayFrom(s.root, s.paths));
     case 'old':
       return JSON.stringify(settledCopies(s.path, s.before));
   }
@@ -1534,7 +1559,8 @@ export class LowCopies {
    * FILE_WRITE_ATTRIBUTES as well as DELETE, which a read-only copy's access list (OWNER RIGHTS:(RX)) refuses, so it
    * answers EPERM (measured on LothDesktop: Node 22.17.1 EPERM, Node 24.22.1 removes it); .NET's File.Delete
    * (DeleteFileW) asks for DELETE alone, which the folder's delete-child right gives, so those go in one PowerShell call.
-   * A copy a live process runs is refused by Windows either way (measured), so it is never removed.
+   * A copy a live process runs is refused by Windows either way (measured), so it is never removed. Under a worker fence
+   * that call is made only for a copy that is really in `tools/low` (awayFrom, w11809).
    */
   private *removeCopies(paths: readonly string[]): Generator<Step, Map<string, string>, Ran> {
     for (const p of paths) this.busy.add(p);
@@ -1566,7 +1592,15 @@ export class LowCopies {
     const nodeSaid = new Map(retry.map((x) => [x.p, x.why]));
     // w6325: one call a batch, so a long backlog fits the command line; a batch whose call fails (refused, a timeout, a
     // throw) keeps only its own paths, each said with that call's own error, and the next batch still runs.
-    for (const batch of deleteBatches(retry.map((x) => x.p))) {
+    for (const all of deleteBatches(retry.map((x) => x.p))) {
+      // w11809: looked at for each batch, right before its program starts.
+      let away = new Set(all); // a look that fails: none is tried
+      try {
+        away = new Set(JSON.parse((yield { file: 'away', paths: all, root: this.root }).stdout) as string[]);
+      } catch {}
+      for (const p of away) kept.set(p, `Node: ${nodeSaid.get(p)}; File.Delete: not tried: not shown to be in the daemon's own tools/low (w11809)`);
+      const batch = all.filter((p) => !away.has(p));
+      if (!batch.length) continue;
       let r: Ran;
       try {
         r = yield powershell(deleteFilesScript(batch));

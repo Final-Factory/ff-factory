@@ -45,6 +45,7 @@ const tr = (k, f) => { try { f(); did[k] = 'ok'; } catch (e) { did[k] = e.code |
 for (const a of acts) {
   if (a === 'control') tr(a, () => fs.writeFileSync(path.join(root, 'medium', 'x.txt'), 'x'));
   if (a === 'rename-node') tr(a, () => { fs.renameSync(path.join(t, 'node'), path.join(t, 'node-taken')); fs.renameSync(path.join(t, 'node-taken'), path.join(t, 'node')); });
+  for (const [k, d] of [['rename-low', path.join(t, 'low')], ['rename-tools', t]]) if (a === k) tr(a, () => { fs.renameSync(d, d + '-taken'); fs.renameSync(d + '-taken', d); });
   if (a === 'plant-node') tr(a, () => fs.copyFileSync(process.execPath, path.join(t, 'node', 'node.exe')));
   if (a === 'add-to-node') tr(a, () => fs.writeFileSync(path.join(t, 'node', 'planted.dll'), 'x'));
   if (a === 'new-tools-child') tr(a, () => fs.mkdirSync(path.join(t, 'planted')));
@@ -101,6 +102,8 @@ test('w5717: a Low worker can no longer rename or replace tools\\node, still wri
     assert.notEqual(lowTry('control').control, 'ok', 'the probe runs at Low');
     // The hole: inside a Low tools, the Low process renames the Medium node folder away (and back).
     assert.equal(lowTry('rename-node')['rename-node'], 'ok', 'before w5717 a Low worker could take tools\\node away');
+    const old = lowTry('rename-low', 'rename-tools'); // w11809
+    t.diagnostic(`w11809, old layout: rename-low ${old['rename-low']}, rename-tools ${old['rename-tools']}`);
 
     // w5717: labelLow with the tools children.
     said.length = 0;
@@ -110,13 +113,18 @@ test('w5717: a Low worker can no longer rename or replace tools\\node, still wri
     assert.match(await label(path.join(tools, 'cargo', 'registry', 'f.txt')), /^Low \(I\)/, 'what is in cargo inherits Low from it');
     assert.match(await label(path.join(tools, 'git')), /^Low \(OI\)\(CI\)/);
     assert.match(await label(path.join(tools, 'node')), /^Medium/);
-    const after = lowTry('rename-node', 'plant-node', 'add-to-node', 'new-tools-child', 'cargo', 'cargo-new', 'git');
+    const after = lowTry('rename-node', 'rename-low', 'rename-tools', 'plant-node', 'add-to-node', 'new-tools-child', 'cargo', 'cargo-new', 'git');
     // w5717 review: on the runner the rename went through (run 45635881985) though on LothDesktop a Low process is
     // refused DELETE on a Medium folder under a Medium parent (measured). Say what the Low token and each right were.
     const diag = lowTry('whoami').diag ?? '';
     t.diagnostic(diag);
     t.diagnostic(`labels: ${(await run('icacls', [tools])).stdout}\n${(await run('icacls', [path.join(tools, 'node')])).stdout}`);
     assert.notEqual(after['rename-node'], 'ok', `tools\\node cannot be renamed away\n${diag}`);
+    // w11809: nor the daemon's own Low copies' folder, nor the folder above it.
+    assert.match(await label(path.join(tools, 'low')), /^Medium/);
+    assert.match(after['rename-low'], /^E(PERM|ACCES)$/, 'tools\\low cannot be renamed away');
+    assert.match(after['rename-tools'], /^E(PERM|ACCES)$/, 'nor tools');
+    t.diagnostic(`w11809: rename-low ${after['rename-low']}, rename-tools ${after['rename-tools']}`);
     assert.notEqual(after['plant-node'], 'ok', 'node.exe cannot be replaced');
     assert.notEqual(after['add-to-node'], 'ok', 'nothing can be added beside node.exe');
     assert.notEqual(after['new-tools-child'], 'ok', 'no new folder in tools');
