@@ -1047,9 +1047,11 @@ the page used to show a login form for it, a second sign-in that could not work.
     A light project's mark can be `{ "ownDaemon": true }`: inside or not, its work is in its own root and files, so a release that
     cannot run it inside starts its own daemon as before, the project keeps working after a put-back, and no code is refused for it.
     The mark stays through an assign, for the next release that can. On a full project (it shares the root) that form counts as any other.
-  - **What a portal may ask** (w11567, `machine/door.ts`). Every message type is in one of five classes: `computer` (acts on the
+  - **What a portal may ask** (w11567, `machine/door.ts`). Every message type is in one of six classes: `computer` (acts on the
     whole computer: the main portal's), `game` (the main portal's and a full project's), `owned` (names a worker, a sandbox, a file
-    or a call: its project's portal's, by the labels above), `project` (the sender's own facts and settings) and `harmless`. A
+    or a call: its project's portal's, by the labels above), `project` (the sender's own facts and settings),
+    `settings` (the clean-up, pause, usage and slot settings a daemon keeps in its own folder: a light project's portal sets its own, a
+    full project shares that folder, so there they are the main portal's) and `harmless`. A
     new type does not compile until it is classed. `FF_LINK_DOOR` (daemon.json `env`) is `warn` when unset: nothing is refused, and
     a line `door: ...` says once what would be. `computer` refuses all but the owned things, `on` those too, `off` looks at
     nothing. A sender that waits for an answer gets one. While each daemon has one portal, only a thing labelled as another
