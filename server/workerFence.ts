@@ -470,8 +470,8 @@ export function slotForHome(s: NonNullable<WorkerFence['slot']>, home: string | 
 export function fenceSpawner(f: WorkerFence, run: typeof spawn = spawn, log: (line: string) => void = (l) => console.warn(l)) {
   return markFencedSpawner((o: SpawnOptions): SpawnedProcess => {
     fs.mkdirSync(o.env.CLAUDE_CODE_TMPDIR ?? fenceEnv(f).CLAUDE_CODE_TMPDIR, { recursive: true });
-    // w11505 (m3, w11812): CoreCLR's named mutexes create /tmp/.dotnet and /tmp/.dotnet/shm via mkdtemp("/tmp/.coreclr.XXXXXX")
-    // + rename when missing, which Seatbelt refuses. Pre-create both safely (O_NOFOLLOW/dir_fd) outside the fence, as Linux does.
+    // w11505 (m3, w11812): CoreCLR's named mutexes create /tmp/.dotnet and /tmp/.dotnet/shm via mkdtemp + rename when
+    // missing, which Seatbelt refuses. Pre-create both safely (O_NOFOLLOW/dir_fd) outside the fence, as Linux does.
     if (process.platform === 'darwin') {
       try {
         makeDotnetShm(MAC_DOTNET_DIR);

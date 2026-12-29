@@ -164,6 +164,7 @@ const CENSUS: Record<string, [number, string]> = {
   'machine/sharedCaches.ts': [3, 'the fresh uv-warm folder lockUvWarmDir makes with mkdtemp beside the old one on macOS and Linux (w8101 r425); a comment: Unity\'s own fixed /tmp sockets (w5833, measured), which no TMPDIR moves; and the enforced uv warm\'s mkdtemp target (w8023), under <appDir>/uv-warm (else beside the cache), never the system temp'],
   'machine/unitySlots.ts': [1, 'unity-slot run --detach\'s log: the caller\'s TMPDIR or TEMP first (a worker\'s ffa-<session>), os.tmpdir() only as the last fallback'],
   'machine/writeLock.ts': [1, 'Linux write lock: /tmp create-only for Unity\'s fixed sockets (w5561), a fence rule, not a writer'],
+  'machine/dotnetShm.ts': [8, 'w11505 / w5631: pre-creates /private/tmp/.dotnet and shm (1777, symlink-safe) for CoreCLR\'s fixed named-mutex path before a fenced Linux or macOS worker/editor starts, and names /tmp in comments'],
   'server/machineLink.ts': [1, "mkdtemp in the portal's data folder (<dataDir>/update-bundles): the scratch repository a rollback bundle is made in (w11146), removed after it"],
   'server/agentTools.ts': [1, 'mkdtemp in <root>/tools-medium (inside the root)'],
   'machine/sandboxWorkers.ts': [1, 'mkdtemp in the sandbox\'s own notes folder .ff-workers (inside the sandboxes root): a note is written there whole, then moved into place (w11563)'],

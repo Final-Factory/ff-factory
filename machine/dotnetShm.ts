@@ -30,6 +30,7 @@ export const DOTNET_DIR = '.dotnet';
 /** Resolved macOS path (Seatbelt matches `/private/tmp`, not the `/tmp` symlink). */
 export const MAC_DOTNET_DIR = '/private/tmp/.dotnet';
 
+// sync-ok: one-time module load check for SIP-protected system python3
 const SYSTEM_PYTHON = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
 
 const MAC_DOTNET_PY = `import os, sys
@@ -85,8 +86,10 @@ export function makeDotnetShm(dir: string, o: { platform?: NodeJS.Platform; pyth
   if (top === undefined) return;
   try {
     const shm = stickyDir(`/proc/self/fd/${top}/shm`);
+    // sync-ok: closing atomic O_NOFOLLOW dir fds in pre-spawn step
     if (shm !== undefined) fs.closeSync(shm);
   } finally {
+    // sync-ok: closing atomic O_NOFOLLOW dir fd in pre-spawn step
     fs.closeSync(top);
   }
 }
@@ -96,7 +99,9 @@ function macDotnetState(dir: string): 'ready' | 'skip' | 'make' {
   const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0);
   for (const p of [dir, path.posix.join(dir, 'shm')]) {
     try {
+      // sync-ok: fast-path O_NOFOLLOW check before spawning fenced worker/editor
       const fd = fs.openSync(p, flags);
+      // sync-ok: close immediately after O_NOFOLLOW dir check
       fs.closeSync(fd);
     } catch (e) {
       return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'make' : 'skip';
@@ -108,6 +113,7 @@ function macDotnetState(dir: string): 'ready' | 'skip' | 'make' {
 function makeDotnetShmMac(dir: string, python: string): void {
   if (!dir || dir === '/') return;
   if (macDotnetState(dir) !== 'make') return;
+  // sync-ok: runs only when /private/tmp/.dotnet/shm is missing, before spawning fenced worker/editor
   execFileSync(python, ['-I', '-c', MAC_DOTNET_PY, dir], { stdio: 'ignore', timeout: 5_000 });
 }
 
@@ -115,6 +121,7 @@ function makeDotnetShmMac(dir: string, python: string): void {
 function stickyDir(p: string): number | undefined {
   let made = false;
   try {
+    // sync-ok: atomic mkdir + O_NOFOLLOW open + fchmod sequence before fenced spawn
     fs.mkdirSync(p);
     made = true;
   } catch (e) {
@@ -122,14 +129,17 @@ function stickyDir(p: string): number | undefined {
   }
   let fd: number;
   try {
+    // sync-ok: atomic O_NOFOLLOW dir open before fchmod
     fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
   } catch {
     return undefined; // a link (ELOOP) or a file (ENOTDIR) a worker put there: left alone
   }
   if (made) {
     try {
+      // sync-ok: fchmod through O_NOFOLLOW fd so nothing comes between
       fs.fchmodSync(fd, 0o1777);
     } catch (e) {
+      // sync-ok: close fd on fchmod error
       fs.closeSync(fd);
       throw e;
     }
