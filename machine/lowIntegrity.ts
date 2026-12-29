@@ -1027,7 +1027,9 @@ function awayFrom(root: string, paths: readonly string[]): string[] {
   if (!gitLauncherNow()) return [];
   const own = (p: string) => {
     try {
+      // sync-ok: on the fence's thread in makeAsync, checkAsync and retryOld; in make and check a synchronous PowerShell follows it
       const want = path.join(fs.realpathSync.native(root), path.relative(root, lowToolsDir(root)));
+      // sync-ok: as above
       return fs.realpathSync.native(path.dirname(p)).toLowerCase() === want.toLowerCase() && !wayReached(p);
     } catch {
       return false;
