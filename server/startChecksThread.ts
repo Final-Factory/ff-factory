@@ -33,7 +33,6 @@ import { daemonSccacheReady } from './agentSccache.ts';
 import { serveChecks } from './checkLane.ts';
 import { mendShimModes } from '../machine/pathFence.ts';
 import { keptTicketOf } from '../machine/benchProxy.ts';
-import { isSlotRepo } from '../machine/slotRepo.ts';
 import { goneSandboxes } from '../machine/goneSandboxes.ts';
 import { fenceThread } from './fenceGuard.ts';
 import { appendCleanupLog, passMarkerFile, staleAtFile, type PassMarker } from './cleanup.ts';
@@ -112,7 +111,6 @@ const CHECKS = {
   bridgeInfo: (project: string, dirs: string[]) => bridgeInfo(project, dirs),
   bridgeUpSince: (project: string, since: number | undefined, dirs: string[]) => bridgeUpSince(project, since, dirs),
   workerNotes: (dir: string) => workerNotes(dir),
-  isSlotRepo: (dir: string) => isSlotRepo(dir),
   statsReads,
   nightsLook,
   runnerLogs: (root: string) => runnerLogs(root),

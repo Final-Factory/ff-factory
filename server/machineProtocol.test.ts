@@ -416,7 +416,9 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // w11762 (no bump): `rebuildableCaches` on `cleanup_config` (portal to daemon) and `hold`/`keptBy` on `cleanup_log`, all optional. An
 // older daemon ignores the setting and clears nothing under a staleOutput hold, as before; an older portal never sends it (a new
 // daemon then reads `on`) and drops the two fields.
-const DECIDED = { protocol: 9, fingerprint: '32d54c164b059b58' };
+// w11526 (no bump): `placed` on the `sandbox` delete, optional: whether a folder kept only for where its repositories are may go. An older
+// daemon ignores it and only says what it would do, as before; an older portal never sends it, and a new daemon then does the same.
+const DECIDED = { protocol: 9, fingerprint: '1c83ac770fbcf79f' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

@@ -53,6 +53,17 @@ export function isSlotRepo(dir: string): boolean {
   }
 }
 
+/** isSlotRepo off the event loop (w11807: the sandbox pool's tick). */
+export async function isSlotRepoLater(dir: string): Promise<boolean> {
+  try {
+    if (!(await fs.promises.stat(path.join(dir, '.git'))).isDirectory()) return false;
+    await fs.promises.access(path.join(dir, '.git', 'objects', 'info', 'alternates'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Whether `dir` is a worktree: its .git is a file ("gitdir: ..."). */
 export function isWorktree(dir: string): boolean {
   try {

@@ -301,3 +301,66 @@ test('w11705: a look cut short leaves the folder whole under another name: it is
   assert.ok(there(path.join(f.dir, 'mine')));
   assert.deepEqual(f.list(), ['agent1']);
 });
+
+/** A bare clone with a linked worktree in `f`'s folder, all of it on its remote. */
+function bareIn(f: Folder): string {
+  fs.renameSync(repo(f.p, f.dir), path.join(path.dirname(f.p.temp), 'not-in-it'));
+  const bare = path.join(f.dir, 'r.git');
+  g(f.dir, 'clone', '-q', '--bare', `file://${path.join(path.dirname(f.p.temp), 'origin.git')}`, bare);
+  g(bare, 'worktree', 'add', '-q', '--detach', path.join(f.dir, 'w1'), 'main');
+  age(f.dir);
+  return path.join(f.dir, 'w1');
+}
+const outputMode = (f: Folder, mode: 'on' | 'dry-run') => void (f.i.cleanupSettings = { ...f.i.cleanupSettings, staleOutput: { ...f.i.cleanupSettings.staleOutput, mode } });
+const WOULD = /Warn-only \(w11491\): would delete it: /;
+
+test('w11526: list-only says once in 6 h what the look at where its repositories are comes to, and "on" deletes nothing there, not for the folder limit either', async (t) => {
+  const f = light(t);
+  bareIn(f);
+  await f.ask();
+  f.pass(40);
+  outputMode(f, 'dry-run');
+  const l = f.inside.light as LightFolders;
+  const real = l.placedVerdict.bind(l);
+  let looks = 0;
+  l.placedVerdict = (...a) => (looks++, real(...a));
+  for (const placed of ['on', 'warn', undefined, 'on']) {
+    const a = await f.ask({}, { placed });
+    waits(a, /machines\.cleanup\.staleOutput/);
+    assert.match(a.text, WOULD);
+  }
+  assert.equal(looks, 1);
+  const off = await f.ask({}, { placed: 'off' });
+  waits(off, /machines\.cleanup\.staleOutput/);
+  assert.doesNotMatch(off.text, /w11491/);
+  assert.match((await f.ask(null, { over: undefined, retire: true, placed: 'on' })).text, WOULD, 'the folder limit');
+  assert.ok(there(f.dir));
+});
+
+test('w11526: the sweep deletes such a folder with "on" alone, and a person\'s plain delete does not', async (t) => {
+  const f = light(t);
+  bareIn(f);
+  await f.ask();
+  f.pass(40);
+  for (const placed of ['warn', undefined, 'nonsense']) assert.match((await f.ask({}, { placed })).text, WOULD);
+  assert.equal((await f.ask(null, { over: undefined, placed: 'on' })).ok, false, 'a plain delete somebody asks for');
+  assert.ok(there(f.dir));
+  const a = await f.ask({}, { placed: 'on' });
+  assert.ok(a.ok, a.text);
+  assert.match(a.text, /w11526/);
+  assert.ok(!there(f.dir));
+});
+
+test('w11526: with "on", a file git ignores in a worktree keeps the folder', async (t) => {
+  const f = light(t);
+  const w = bareIn(f);
+  fs.mkdirSync(path.join(w, 'secret'));
+  fs.writeFileSync(path.join(w, 'secret', 'key'), 'x');
+  age(f.dir);
+  await f.ask();
+  f.pass(40);
+  const a = await f.ask({}, { placed: 'on' });
+  assert.equal(a.ok, false);
+  assert.match(a.text, /secret/);
+  assert.ok(there(path.join(w, 'secret', 'key')));
+});

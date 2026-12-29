@@ -1,9 +1,10 @@
-/** What the w11491 tests share: a light folder with a bare clone and its linked worktrees. */
+/** What the w11491 and w11526 tests share: a light folder with a bare clone and its linked worktrees. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LIGHT_DIR, LightFolders, type GitRun } from '../machine/lightFolders.ts';
+import { Borrowers } from './borrowers.ts';
 import { splitFolderState } from '../shared/folderState.ts';
 import { run } from './proc.ts';
 import { gitExecFileSync } from './safeGit.ts';
@@ -80,3 +81,23 @@ export function bareAndTrees(t: T) {
   return { root, far, seed, dir, bare, w1, w2, s, git, refused };
 }
 export type C = ReturnType<typeof bareAndTrees>;
+
+// ---------------------------------------------------------------- w11526: `placed` "on"
+
+type Opts = ConstructorParameters<typeof LightFolders>[0];
+type Ask = NonNullable<Parameters<LightFolders['remove']>[1]>;
+export const folders = (c: C, more: Partial<Opts> = {}) => new LightFolders({ root: () => c.root, git: c.git, places: async () => [], checkMs: BUSY_MS, borrowers: new Borrowers({ roots: () => [c.root] }), ...more });
+
+/** Asks with `placed` "on" and expects the folder kept whole; the refusal's words. */
+export async function kept(c: C, o: Ask = { over: true }, more: Partial<Opts> = {}): Promise<string> {
+  const had = fs.readdirSync(c.dir, { recursive: true }).length;
+  const why = await folders(c, more).remove('agent1', { placed: 'on', ...o }).then((text) => assert.fail(`deleted: ${text}`), (e: Error) => splitFolderState(e.message).why);
+  assert.equal(fs.readdirSync(c.dir, { recursive: true }).length, had, 'nothing in it went');
+  return why;
+}
+export const goes = async (c: C, o: Ask = { over: true }, more: Partial<Opts> = {}) => {
+  const said = await folders(c, more).remove('agent1', { placed: 'on', ...o });
+  assert.match(said, /^Deleted light folder agent1 /);
+  assert.ok(!fs.existsSync(c.dir));
+  return said;
+};

@@ -36,6 +36,7 @@
  *   macOS and Linux: outside the write set), when every sandbox has its clones. Otherwise it holds off, says why, and warns.
  * Way back: `shared_lock off` and the daemon's restart the update makes; the next workers get the shared seeds again.
  */
+import { isThere } from './goneSandboxes.ts';
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1188,8 +1189,7 @@ export class SlotCaches {
 
   /** Under off: only the folders of gone sandboxes, from a fresh read of the pool (none when it fails). */
   private async offTick(): Promise<string | undefined> {
-    // No answer (its thread ended): asked again at the next tick.
-    if (!(await startCheck('notes', 'exists', slotCachesRoot(this.d.root)).catch(() => false))) return undefined;
+    if (!(await isThere(slotCachesRoot(this.d.root)))) return undefined;
     return this.goneLane();
   }
 

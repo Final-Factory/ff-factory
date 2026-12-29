@@ -103,6 +103,7 @@ interface Inner {
   unknownWork(sandbox: string | undefined, session?: string): string | undefined;
   sandboxActivity(id: string): { busy: boolean };
   reportSandboxes(): void;
+  workerTempsKept: () => boolean;
 }
 
 /** A real daemon with one sandbox at `dir`, told by its portal of KNOWN; what its pool is asked to do is only written down. */
@@ -464,16 +465,18 @@ test('w11563: a delete of a light folder an unknown worker was in is never force
   fs.mkdirSync(at, { recursive: true });
   const asked: Record<string, unknown>[] = [];
   i.light.list = () => [{ id: 'agent1', path: at }];
-  i.light.remove = async (_: string, { busy, ...o }: Record<string, unknown>) => (asked.push(o), 'gone');
-  const every = { type: 'sandbox', op: 'delete', sandbox: 'agent1', force: true, over: 'warn', saved: 'm', savedLoose: [{}], loose: 'on', looseFor: KNOWN };
+  i.light.remove = async (_: string, { busy, listOnly, ...o }: Record<string, unknown>) => (asked.push(o), 'gone');
+  i.workerTempsKept = () => false;
+  const every = { type: 'sandbox', op: 'delete', sandbox: 'agent1', force: true, over: 'warn', placed: 'on', saved: 'm', savedLoose: [{}], loose: 'on', looseFor: KNOWN };
   writeWorkers(at, [KNOWN]);
   await ask(every);
   assert.equal(asked[0].force, true, 'the control');
+  assert.equal(asked[0].placed, 'on');
   assert.ok(asked[0].saved && asked[0].savedLoose && asked[0].loose);
   writeWorkers(at, [OTHER]);
   await ask(every);
   await ask({ ...every, retire: true });
-  assert.deepEqual(asked.slice(1), [{ over: 'warn' }, { retire: true }]);
+  assert.deepEqual(asked.slice(1), [{ over: 'warn', placed: 'warn' }, { retire: true, placed: 'warn' }]);
   writeWorkers(at, [OTHER], { at: Date.now() });
   assert.match((await ask(every)).text ?? '', /runs there/);
   assert.equal(asked.length, 3);
@@ -483,7 +486,7 @@ test('w11563: a delete of a light folder an unknown worker was in is never force
   i.light.pathOf = () => bare;
   i.cfg.sharedRoot = true;
   await ask({ ...every, sandbox: 'agent2' });
-  assert.deepEqual(asked[3], { over: 'warn' }, 'nobody is noted there, so it may be the other portal\'s');
+  assert.deepEqual(asked[3], { over: 'warn', placed: 'warn' }, 'nobody is noted there, so it may be the other portal\'s');
 });
 
 test('w11563: a pause ends this portal\'s workers here, not one it does not know', (t) => {

@@ -6,13 +6,14 @@ import { fencedFiles, fencedFilesSync } from '../server/fencedFiles.ts';
 import { putBackInto } from '../server/cleanup.ts';
 import { removeTree, run } from '../server/proc.ts';
 import { procPlaces, type ProcPlace } from '../server/procPlaces.ts';
-import { RETIRED_HELD } from '../server/lightCap.ts';
+import { RETIRED_HELD, type LightCapMode } from '../server/lightCap.ts';
 import { copyLoose, dropCopy, LOOSE_FILES_MAX, type LooseCopy } from './looseCopy.ts';
 import { ATTACHMENT_ID, INBOX_DIR } from '../shared/attachments.ts';
-import { SWEEP_WAITS, UNCHECKED, withFolderState } from '../shared/folderState.ts';
+import { splitFolderState, SWEEP_WAITS, UNCHECKED, withFolderState } from '../shared/folderState.ts';
 import { isLink } from '../server/fsLink.ts';
 import { FETCH_DIR, SCAN_DEPTH, SKIP } from './gitLeftFiles.ts';
 import { folderMark, unsavedItems } from './folderState.ts';
+import { oddLogsAndRefs, ownInGit } from './gitOwn.ts';
 import { comparedBefore, comparedEver, inputsIn, rememberCompared, type InputsOf } from './comparedWithTrunk.ts';
 import { cameFromGithub, GITHUB_LATER, githubAsker, githubSlug, MAX_CALLS, MAX_COMMITS, onGithub, type AskGithub } from './onGithub.ts';
 import { DOWNLOAD_LIMITS } from '../server/gitLimits.ts';
@@ -1156,7 +1157,7 @@ async function lackedBy(dir: string, repos: string[], git: GitRun, over: Unsaved
 
 /**
  * w11491: what a check found that says only where a repository is, not that anything in it is unsaved. While it is all that was
- * found, `placedOnly` looks at the rest, and the refusal says what it would come to. Nothing is deleted for it yet.
+ * found, `placedOnly` looks at the rest, and `placed` (LightFolders.remove) says what follows from its answer.
  */
 interface Placed {
   /** Those findings, each with what git listed as files of the repository around: every one must turn out to be a repository inside it. */
@@ -1190,22 +1191,8 @@ async function notPlacing(found: string[], placed: Placed, hidden: string[]): Pr
   return undefined;
 }
 
-/** What git itself keeps at the top of a bare repository. Anything else there is somebody's. */
-const BARE_OWN = new Set(['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'config', 'config.worktree', 'description', 'hooks', 'info', 'logs', 'objects', 'packed-refs', 'refs', 'reftable', 'shallow', 'branches', 'worktrees', 'gc.log']);
-
-/** What git keeps directly in those of its folders where a person may have put a file. */
-const BARE_INNER: Record<string, RegExp> = { hooks: /\.sample$/, info: /^(exclude|refs|attributes|sparse-checkout)$/, logs: /^(HEAD|refs)$/, branches: /^$/, objects: /^([0-9a-f]{2}|info|pack)$/, 'objects/info': /^(packs|commit-graphs?|alternates)$/, 'objects/pack': /^(pack-[0-9a-f]+\.(pack|idx|rev|keep|promisor|bitmap|mtimes)|multi-pack-index(-[0-9a-f]+\.(bitmap|rev)|\.d)?)$/ };
-const LOOSE_OBJECT = /^[0-9a-f]{38,62}$/;
 /** What git keeps in the record of a linked worktree (`worktrees/<id>`). */
 const RECORD_OWN = /^(HEAD|ORIG_HEAD|FETCH_HEAD|REBASE_HEAD|AUTO_MERGE|COMMIT_EDITMSG|commondir|gitdir|index|sharedindex\.[0-9a-f]+|locked|logs|refs|info|config\.worktree)$/;
-
-/** Whether `dir` is a real folder with nothing in it but folders; one that cannot be read is not. */
-async function onlyFolders(dir: string): Promise<boolean> {
-  const names = (await fs.promises.lstat(dir).catch(() => undefined))?.isDirectory() ? await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => undefined) : undefined;
-  if (!names) return false;
-  for (const n of names) if (!n.isDirectory() || !(await onlyFolders(path.join(dir, n.name)))) return false;
-  return true;
-}
 
 /** Why the bare repository `repo` may hold what is nowhere else, or undefined. It has no checkout, so git status cannot be asked. */
 async function bareLacks(repo: string, git: GitRun, over: Unsaved | undefined, stores: Stores): Promise<string | undefined> {
@@ -1214,26 +1201,8 @@ async function bareLacks(repo: string, git: GitRun, over: Unsaved | undefined, s
   const half = UNFINISHED.filter((n) => names.includes(n));
   if (half.length) return `an unfinished git operation (${half.join(', ')})`;
   if (names.includes('modules')) return 'it has submodules';
-  const strange = names.filter((n) => !BARE_OWN.has(n) && n !== 'lfs');
-  // git-lfs's pre-push hook makes an empty `lfs/tmp`; an LFS file in there may be nowhere else.
-  if (names.includes('lfs') && !(await onlyFolders(path.join(repo, 'lfs')))) strange.push('lfs');
-  for (const [d, own] of Object.entries(BARE_INNER)) {
-    if (!names.includes(d.split('/')[0]!)) continue;
-    const inner = await fs.promises.readdir(path.join(repo, d)).catch(() => undefined);
-    if (!inner) {
-      // git makes these two when it needs them.
-      if (d.includes('/') && !fs.existsSync(path.join(repo, d))) continue;
-      return `its ${d} could not be read`;
-    }
-    strange.push(...inner.filter((n) => !own.test(n)).map((n) => `${d}/${n}`));
-    if (d !== 'objects') continue;
-    for (const x of inner.filter((n) => n.length === 2)) {
-      const loose = await fs.promises.readdir(path.join(repo, d, x)).catch(() => undefined);
-      if (!loose) return `its ${d}/${x} could not be read`;
-      strange.push(...loose.filter((n) => !LOOSE_OBJECT.test(n)).map((n) => `${d}/${x}/${n}`));
-    }
-  }
-  if (strange.length) return `file(s) git did not put there: ${strange.slice(0, 5).join(', ')}`;
+  const mine = await ownInGit(repo);
+  if (mine) return mine;
   const bare = await git(repo, ['rev-parse', '--is-bare-repository']);
   const own = await git(repo, ['rev-parse', '--absolute-git-dir']);
   if (bare.code !== 0 || own.code !== 0 || realOf(own.stdout.trim()) !== realOf(repo)) return 'git could not read it';
@@ -1271,6 +1240,8 @@ async function recordOutside(store: string, here: Set<string | undefined>): Prom
     const tree = text.trim() ? realOf(path.dirname(path.resolve(at, text.trim()))) : undefined;
     if (!names || !tree || !here.has(tree)) return `its record of the worktree ${id} names no repository that was checked`;
     const strange = names.filter((n) => !RECORD_OWN.test(n));
+    strange.push(...(await oddLogsAndRefs(at)));
+    if (names.includes('info')) strange.push(...(await fs.promises.readdir(path.join(at, 'info')).catch(() => ['?'])).filter((n) => n !== 'sparse-checkout').map((n) => `info/${n}`));
     if (strange.length) return `its record of the worktree ${id} holds ${strange.slice(0, 5).join(', ')}`;
   }
   return undefined;
@@ -1345,6 +1316,12 @@ async function placedOnly(dir: string, git: GitRun, found: string[], placed: Pla
     const lacks = [...(await unsavedWork(dir, git, more, true, inner, [repo])), ...(await lackedBy(dir, [repo], git, more, placed.stores, inner))];
     const why = await notPlacing(lacks, inner, placed.hidden);
     if (why) return { stays: why };
+    // A linked worktree's `.git` is a file: `worktreeOutside` read its record.
+    const dot = path.join(repo, '.git');
+    const mine = (await fs.promises.lstat(dot)).isFile() ? undefined : await ownInGit(dot, true);
+    if (mine) return { stays: `${rel}: in its .git, ${mine}` };
+    // One git can read was found above.
+    if (['refs', path.join('logs', 'refs')].some((d) => fs.existsSync(path.join(dot, d, 'stash')))) return { stays: `${rel}: its stashes could not be read` };
     checked.push(rel);
   }
   return { checked };
@@ -1354,10 +1331,10 @@ async function placedOnly(dir: string, git: GitRun, found: string[], placed: Pla
 const outside = (files: string[], note = '') => `file(s) outside any repository: ${files.slice(0, 5).join(', ')}${note}`;
 
 /** The repositories in `dir` as a worker needs them to clone again: folder, address, branch and commit. */
-export async function reposHeld(dir: string, git: GitRun = realGit): Promise<string[]> {
+export async function reposHeld(dir: string, git: GitRun = realGit, hidden: string[] = []): Promise<string[]> {
   git = noRewrites(git);
   const held: string[] = [];
-  for (const repo of scanRepos(dir).repos) {
+  for (const repo of [...scanRepos(dir).repos, ...hidden]) {
     const url = await git(repo, ['remote', 'get-url', 'origin']);
     const branch = await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const sha = await git(repo, ['rev-parse', 'HEAD']);
@@ -1373,6 +1350,30 @@ const TRASH = /^\.trash-agent\d{1,3}-\d+$/;
 const LOOKED_AT = /^\.trash-(agent\d{1,3})-\d+\.look$/;
 const PUT_BACK_TRIES = 4;
 const PUT_BACK_MS = 300;
+/** How long after the checks' own time the look for borrowing clones may go on (w11526). */
+const LENT_MS = 3 * 60_000;
+const LISTED_ONLY = 'nothing in it is unsaved; it is only listed (machines.cleanup.staleOutput); nothing was deleted';
+
+/** What came into the git folders of `hidden` since they were checked, or undefined: a folder's mark says nothing of the inside of a `.git`. */
+async function ownSince(dir: string, hidden: string[]): Promise<string | undefined> {
+  for (const repo of hidden) {
+    const dot = path.join(repo, '.git');
+    const st = await fs.promises.lstat(dot).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? null : undefined));
+    if (st?.isFile()) continue;
+    const at = st ? dot : repo;
+    const names = st === undefined ? undefined : await fs.promises.readdir(at).catch(() => undefined);
+    const why = !names ? 'it could not be read' : names.some((n) => UNFINISHED.includes(n)) ? 'an unfinished git operation' : await ownInGit(at, !!st);
+    if (why) return `${path.relative(dir, repo) || '.'}: ${why}`;
+  }
+  return undefined;
+}
+
+/** Whether a repository in `dir` is bare, inside another, or has a linked worktree: a look at names alone. */
+async function holdsPlaced(dir: string): Promise<boolean> {
+  const { repos } = scanRepos(dir);
+  for (const r of repos) if ((await fs.promises.readdir(path.join(r, '.git', 'worktrees')).catch(() => [])).length || (await fs.promises.lstat(path.join(r, '.git')).catch(() => undefined))?.isFile()) return true;
+  return (await looseFiles(dir, repos, Infinity)).hidden.length > 0;
+}
 
 /**
  * w11705: what the sweep of finished workers' folders asks of a folder besides its unsaved work: the closed workers' temp folder
@@ -1403,6 +1404,8 @@ interface LightOptions {
   fenced?: boolean;
   /** Instead of CHECK_MS, for tests. */
   checkMs?: number;
+  /** Instead of LENT_MS, for tests. */
+  lentMs?: number;
 }
 
 /** The processes that run from `dir` or have it, or a folder in it, as their working folder. */
@@ -1616,18 +1619,26 @@ export class LightFolders {
    *
    * `sweep` (w11705): the portal's sweep asks, not a person: files that git ignores keep it too, and it is looked at again right before its rename and
    * under its new name, where it is put back if anything uses it. The copy then has a name `emptyTrash` does not take, so that a daemon that ends in between deletes nothing.
+   *
+   * `placed` (w11526, lightFolderCap.placed): what follows when only where repositories are keeps the folder. `off`: nothing is looked at
+   * further; `warn`, and unset: the refusal says what the further look came to; `on`: when that look finds all of it saved, the folder goes
+   * on to every check any other folder gets, and is deleted. `listed`: nothing is deleted, whatever was found (the clean-up is on dry-run).
+   * `listOnly`: whether the clean-up is on dry-run, asked again right before the rename of a folder that goes by `placed`.
    */
-  async remove(id: string, o: { force?: boolean; retire?: boolean; over?: true | 'warn'; saved?: string; loose?: { to: string; warn: boolean }; savedLoose?: SavedLooseFile[]; busy?: () => number; sweep?: SweepChecks } = {}): Promise<string> {
+  async remove(id: string, o: { force?: boolean; retire?: boolean; over?: true | 'warn'; saved?: string; loose?: { to: string; warn: boolean }; savedLoose?: SavedLooseFile[]; busy?: () => number; sweep?: SweepChecks; placed?: LightCapMode; listed?: true; listOnly?: () => boolean } = {}): Promise<string> {
     const p = this.pathOf(id);
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
     this.o.check?.(p);
     const asIs = this.o.git ?? realGit;
+    const placing: LightCapMode = o.placed ?? 'warn';
+    const began = performance.now();
+    const aside = this.o.lookGithub ?? (asIs === realGit ? lookGithub : asIs.github);
     const relied = new Map<string, Set<string>>();
     const git: GitRun = noRewrites(
       Object.assign((...[cwd, args, env]: Parameters<GitRun>) => asIs(cwd, args, o.sweep ? { GIT_OPTIONAL_LOCKS: '0', ...env } : env), {
-        ...(asIs.github ? { github: asIs.github } : {}),
+        ...(asIs.github ? { github: o.listed ? aside : asIs.github } : {}),
         relied: (repo: string, tip: string) => void relied.set(repo, (relied.get(repo) ?? new Set()).add(tip)),
         ...(o.force ? {} : { until: checkUntil(this.o.checkMs) }),
       }),
@@ -1649,9 +1660,14 @@ export class LightFolders {
       if (!mark && !o.force) throw new Error(`delete refused: light folder ${id} could not be read to the end; ${UNCHECKED}`);
       if (mark && (await folderMark(p, git)) !== mark) throw new Error(`delete refused: light folder ${id} changed while it was checked; nothing was deleted${soon}`);
     };
-    /** w11491: what a refusal adds when only where repositories are keeps the folder. It decides nothing: the folder stays either way. */
-    const verdict = async (found: string[], placed: Placed, rest?: (git: GitRun) => Promise<string[]>): Promise<string> => {
-      const stays = (why: string) => `. Warn-only (w11491): it would stay: ${why.replace(/^delete refused: |; nothing was deleted$/g, '')}.`;
+    /**
+     * w11491: for `found`, all that keeps the folder, whether that says only where repositories are. The answer is what the refusal adds,
+     * or, with `placed` "on" (w11526) and everything in them saved, the repositories that were checked: then `found` keeps it no more.
+     */
+    const verdict = async (found: string[], placed: Placed, rest?: (git: GitRun) => Promise<string[]>, finished = over): Promise<string | string[]> => {
+      if (placing === 'off') return '';
+      const said = placing === 'on' ? 'Checked further (w11526)' : 'Warn-only (w11491)';
+      const stays = (why: string) => `. ${said}: it would stay: ${why.replace(/^delete refused: |; nothing was deleted$/g, '')}.`;
       // Once the refusal has gone out, a look still at work must start nothing more.
       let ended = false;
       const go = () => {
@@ -1663,13 +1679,14 @@ export class LightFolders {
           return git(cwd, args, { GIT_OPTIONAL_LOCKS: '0', ...env });
         },
         git,
-        asIs.github ? { github: this.o.lookGithub ?? (asIs === realGit ? lookGithub : asIs.github) } : {},
+        asIs.github ? { github: aside } : {},
       );
-      const look = async (): Promise<string> => {
-        const v = await placedOnly(p, quiet, [...found, ...(rest ? await rest(quiet) : [])], placed, over);
+      const look = async (): Promise<string | string[]> => {
+        const v = await placedOnly(p, quiet, [...found, ...(rest ? await rest(quiet) : [])], placed, finished);
         if (!v) return '';
         if ('stays' in v) return stays(v.stays);
         if (!mark) return stays('it could not be read to the end');
+        if (placing === 'on') return this.o.borrowers ? v.checked : stays('whether a clone elsewhere borrows from it cannot be asked');
         // What a delete asks after the checks, but for clones that borrow from it: that walks the whole install, too much for a line of text.
         go();
         await stillListed();
@@ -1679,7 +1696,7 @@ export class LightFolders {
         const runs = await (this.o.places ?? procPlaces)().catch(() => undefined);
         if (!runs) return stays('the programs running in it could not be read');
         if (processesIn(p, runs).length || o.busy?.()) return stays('a program or an agent runs in it');
-        return `. Warn-only (w11491): would delete it: its repositories and linked worktrees are all in this folder, and their commits, edits, untracked and ignored files and stashes were checked and are saved: ${v.checked.slice(0, 10).join(', ')}${v.checked.length > 10 ? ` and ${v.checked.length - 10} more` : ''}. Not looked at: whether a clone elsewhere borrows from it, and what only a reflog, FETCH_HEAD or a remote's copy, or a file or hook of somebody's own in a .git folder, holds.`;
+        return `. Warn-only (w11491): would delete it: its repositories and linked worktrees are all in this folder, and their commits, edits, untracked and ignored files and stashes were checked and are saved: ${v.checked.slice(0, 10).join(', ')}${v.checked.length > 10 ? ` and ${v.checked.length - 10} more` : ''}. Not looked at: whether a clone elsewhere borrows from it. Not counted, as in any clone: what only a reflog, FETCH_HEAD, ORIG_HEAD or a remote's copy holds.`;
       };
       if (!found.every((l) => placed.lines.has(l))) return '';
       // The refusal must reach the portal while it waits, whatever this look still does.
@@ -1695,11 +1712,22 @@ export class LightFolders {
       }
     };
     const placed = newPlaced();
-    const matchedLoose = over && !cleared ? await this.refuseUnsaved(id, p, git, mark, verdict, o.savedLoose) : [];
+    /** w11526: the repositories in others, bare ones and linked worktrees the further look found saved. */
+    const saved = new Set<string>();
+    const passes = (v: string | string[]): v is string[] => Array.isArray(v) && (v.forEach((r) => saved.add(r)), true);
+    let first: string[] = [];
+    const matchedLoose = over && !cleared ? await this.refuseUnsaved(id, p, git, mark, placed, async (found) => {
+      first = found;
+      const v = await verdict(found, placed);
+      return passes(v) ? undefined : (v as string);
+    }, o.savedLoose) : [];
     const unsaved = o.force || (over && o.over !== 'warn') || cleared ? [] : await unsavedWork(p, git, undefined, !!o.retire, placed);
-    if (unsaved.length) {
-      const more = o.retire ? await verdict(unsaved, placed, (quiet) => onlyHere(p, quiet, undefined, undefined, undefined, placed)) : '';
-      throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${unsaved.join('; ')}); nothing was deleted${more}`);
+    // `over` "warn": refuseUnsaved let it go by what a finished worker's runs may leave, so all it found is asked again without that. The look
+    // above sees no repository inside another, so it may have found nothing.
+    const again = o.over === 'warn' && saved.size ? [...new Set([...first, ...unsaved])] : [];
+    if (unsaved.length || again.length) {
+      const v = o.retire ? await verdict(unsaved, placed, (quiet) => onlyHere(p, quiet, undefined, undefined, undefined, placed)) : again.length ? await verdict(again, { ...placed, stores: new Map() }, undefined, false) : '';
+      if (!passes(v)) throw new Error(`delete refused: light folder ${id} holds work its remotes lack (${(unsaved.length ? unsaved : again).join('; ')}); nothing was deleted${v as string}`);
     }
     const lack = (what: string[]) => new Error(`delete refused: light folder ${id} holds what a new clone would lack (${what.join('; ')}); nothing was deleted`);
     const loose: string[] = [];
@@ -1707,9 +1735,13 @@ export class LightFolders {
     const only = o.retire ? await onlyHere(p, git, undefined, o.loose ? loose : undefined, undefined, placed) : o.force || over ? [] : await unseenHere(p, git);
     if (only.length) {
       const e = lack(loose.length ? [outside(loose), ...only] : only);
-      if (!loose.length) e.message += await verdict(only, placed);
-      throw e;
+      const v = loose.length ? '' : await verdict(only, placed);
+      if (!passes(v)) {
+        e.message += v as string;
+        throw e;
+      }
     }
+    if (o.listed) throw new Error(`delete refused: light folder ${id}: ${LISTED_ONLY}`);
     const since = o.sweep ? await o.sweep.begins() : 0;
     if (o.sweep?.files && !cleared) {
       const has = new Set(matchedLoose.map((m) => m.path));
@@ -1722,9 +1754,9 @@ export class LightFolders {
     const state = await startCheck('sweep', 'looseState', p, loose);
     if (typeof state === 'string') throw lack([outside(loose, ` (not copied: ${state})`)]);
     if (loose.length && o.loose?.warn) throw lack([outside(loose, ` (would copy ${loose.length} file(s), ${(state.bytes / 1e6).toFixed(1)} MB, to ${o.loose.to}: lightFolderCap loose "warn", w10897)`)]);
-    let held = o.retire ? await reposHeld(p, git) : [];
+    let held = o.retire ? await reposHeld(p, git, placed.hidden) : [];
     // Even one with all its work pushed lends its objects to clones elsewhere (w11049).
-    const lent = o.force ? undefined : await this.o.borrowers?.of(p);
+    const lent = o.force ? undefined : saved.size ? await this.lentInTime(p, began) : await this.o.borrowers?.of(p);
     if (lent) throw new Error(`delete refused: light folder ${id}: ${lent.why}; nothing was deleted`);
     await stillListed();
     await unchanged();
@@ -1776,7 +1808,7 @@ export class LightFolders {
         // w11377: re-hash every skipped loose file off the main loop just before the rename, so a file changed between the
         // two hashes (even keeping its size and mtime) or a newly appeared loose file refuses the delete.
         const last = await looseFiles(p, scanRepos(p).repos, LOOSE_FILES_MAX + 1, isLog);
-        if (last.unread || last.hidden.length || last.loose.length !== matchedLoose.length) {
+        if (last.unread || (saved.size ? last.hidden.length !== placed.hidden.length : last.hidden.length) || last.loose.length !== matchedLoose.length) {
           throw new Error(`delete refused: light folder ${id} loose file(s) changed while it was checked; nothing was deleted`);
         }
         const rehashed = await startCheck('sweep', 'hashLoose', p, last.loose);
@@ -1794,6 +1826,11 @@ export class LightFolders {
         if (runs && processesIn(p, runs).length) throw o.sweep ? waits('a program runs in it now') : new Error(`delete refused: a program runs in light folder ${id} now; nothing was deleted`);
         const now = o.busy?.() ?? 0;
         if (now) throw o.sweep ? waits(`${now} agent(s) run in it now`) : new Error(`delete refused: ${now} agent(s) run in light folder ${id} now; nothing was deleted`);
+      }
+      if (saved.size) {
+        const since = await ownSince(p, placed.hidden);
+        if (since) throw new Error(`delete refused: light folder ${id} changed while it was checked (${since}); nothing was deleted${soon}`);
+        if (o.listOnly?.()) throw new Error(`delete refused: light folder ${id}: ${LISTED_ONLY}`);
       }
       const trash = path.join(path.dirname(p), `.trash-${id}-${Date.now()}`);
       const usedNow = async (at: string, gone?: string) => {
@@ -1825,7 +1862,8 @@ export class LightFolders {
       const r = await removeTree(trash);
       const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
       const savedNote = matchedLoose.length ? ` Loose file(s) already in attachment store: ${matchedLoose.map((m) => `${m.path} (${m.id})`).join(', ')}.` : '';
-      return `Deleted light folder ${id} (${p}).${left}${savedNote}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
+      const placedNote = saved.size ? ` Kept only for where its repositories were, all checked and saved (lightFolderCap placed "on", w11526): ${[...saved].join(', ')}.` : '';
+      return `Deleted light folder ${id} (${p}).${left}${savedNote}${placedNote}${held.length ? `${RETIRED_HELD}${held.join('; ')}` : ''}`;
     } finally {
       // Refused after the copy: the folder still has the files.
       if (copy) await dropCopy(copy);
@@ -1838,13 +1876,12 @@ export class LightFolders {
   }
 
   /** Throws when a finished worker's folder holds what a new clone would lack. What could not be checked now says nothing about it, so that refusal has no mark. Returns the loose files skipped on the strength of `savedLoose`. */
-  private async refuseUnsaved(id: string, p: string, git: GitRun, mark: string | undefined, verdict: (found: string[], placed: Placed) => Promise<string>, savedLoose?: SavedLooseFile[]): Promise<SavedLooseFile[]> {
+  private async refuseUnsaved(id: string, p: string, git: GitRun, mark: string | undefined, placed: Placed, verdict: (found: string[]) => Promise<string | undefined>, savedLoose?: SavedLooseFile[]): Promise<SavedLooseFile[]> {
     const found: Unsaved = { files: [], commits: [], commitCount: 0, made: [] };
     const savedByPath = savedLooseMap(savedLoose);
     let rawLooseCount = 0;
     let rawHashed: LooseFileHash[] = [];
     const matched: SavedLooseFile[] = [];
-    const placed = newPlaced();
     const repoWhy = await unsavedWork(p, git, found, true, placed);
     const onlyWhy = await onlyHere(p, git, found, undefined, async (files, blind) => {
       rawLooseCount = files.length;
@@ -1867,7 +1904,8 @@ export class LightFolders {
     // As many as there are findings: all that is unsaved is commits, and each repository's are dated.
     const made = found.made.length === why.length ? { from: Math.min(...found.made.map((m) => m.from)), to: Math.max(...found.made.map((m) => m.to)) } : undefined;
     // With no mark the portal reads the words for whether to ask a person, so they stay as they were.
-    const more = found.unchecked || !mark ? '' : await verdict(why, placed);
+    const more = found.unchecked || !mark ? '' : await verdict(why);
+    if (more === undefined) return matched;
     const msg = found.unchecked || !mark ? `${text}${UNCHECKED}${more}` : withFolderState(`${text}nothing was deleted${more}`, { mark, items: unsavedItems(p, found, why), ...(made ? { made } : {}) });
     const onlyLoose =
       !savedByPath.size &&
@@ -1878,6 +1916,28 @@ export class LightFolders {
       rawHashed.length === rawLooseCount &&
       onlyWhy[0]!.startsWith('file(s) outside any repository:');
     throw new LightDeleteRefused(msg, !savedByPath.size && rawHashed.length ? { looseFiles: rawHashed, onlyLoose } : undefined);
+  }
+
+  /** What `borrowers` says of `p`, or that it took too long: with the checks before it, the answer must reach the portal within its 10 min. The walk goes on, and the next ask finds it done. */
+  private async lentInTime(p: string, began: number): Promise<{ why: string } | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<{ why: string }>((done) => (timer = setTimeout(() => done({ why: 'the look for clones elsewhere that borrow from it took too long; it is asked again later' }), Math.max(0, began + (this.o.checkMs ?? CHECK_MS) + (this.o.lentMs ?? LENT_MS) - performance.now()))));
+    try {
+      return await Promise.race([this.o.borrowers!.of(p), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * w11526: what a delete of folder `id` would say of where its repositories are, for a computer whose clean-up is on dry-run and so
+   * never asks: `. Warn-only (w11491): ...`, or '' when that is not all that keeps it. Deletes nothing.
+   */
+  async placedVerdict(id: string, busy: () => number): Promise<string> {
+    const p = this.pathOf(id);
+    if (!p || !(await holdsPlaced(p))) return '';
+    const said = await this.remove(id, { over: true, placed: 'warn', listed: true, busy }).catch((e: Error) => splitFolderState(e.message).why);
+    return /\. Warn-only \(w11491\): .*$/s.exec(said)?.[0] ?? '';
   }
 
   private async move(from: string, to: string): Promise<void> {

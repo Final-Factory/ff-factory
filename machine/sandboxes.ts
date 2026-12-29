@@ -4,7 +4,7 @@
 // change as a snapshot. State survives daemon restarts in <app_dir>/sandboxes.json.
 import { startCheck } from '../server/startChecks.ts';
 import { mcpStatusDirs } from '../server/unityHang.ts';
-import { isGone, nonEmpty } from './goneSandboxes.ts';
+import { isGone, isThere, nonEmpty } from './goneSandboxes.ts';
 import { slotCacheEnv, type SharedLockSetting } from './slotCaches.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,7 +31,7 @@ import { daemonGit } from './storeLock.ts';
 import { fetchStoreOrigin, storeNet, StoreFetcher, type StoreNet } from './storeFetch.ts';
 import type { RawGit } from '../server/isolatedFetch.ts';
 import { lfsUnlinkWords, unlinkLfsObjects } from './lfsUnlink.ts';
-import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
+import { borrowsFrom, convertToSlotRepo, finishConversion, guardStorePrune, isSlotRepo, isSlotRepoLater, isWorktree, keepSlotBranches, makeSlotRepo, storeGitDir, takeStoreBranch } from './slotRepo.ts';
 import { lowFenceWanted, MacUnity, MacUnityWatch, realDeps, type EditorFence, type Proc, type UnityDeps, type UnityLocation } from './unity.ts';
 import { GitPackages, type GitPackagesMode } from './gitPackages.ts';
 import type { DaemonSandbox } from '../server/machineProtocol.ts';
@@ -2281,7 +2281,7 @@ export class SandboxPool {
     this.lfsSweeping = true;
     void (async () => {
       // Not a slot repo (yet): it holds no links, and is asked again at a later look.
-      for (const r of todo) if (await startCheck('lfs', 'isSlotRepo', r.path)) await this.unlinkLfs(r);
+      for (const r of todo) if (await isSlotRepoLater(r.path)) await this.unlinkLfs(r);
     })()
       .catch((e: Error) => this.o.log?.(`sandboxes: the LFS look failed: ${e.message}; tried again at a later look`))
       .finally(() => {
@@ -2362,7 +2362,7 @@ export class SandboxPool {
    */
   private async fetchStore() {
     const every = this.o.storeFetchMs ?? 0;
-    if (!(every > 0) || !this.settings || this.storeFetcher?.due() === false || !(await startCheck('notes', 'exists', this.o.repoPath))) return;
+    if (!(every > 0) || !this.settings || this.storeFetcher?.due() === false || !(await isThere(this.o.repoPath))) return;
     this.storeFetcher ??= new StoreFetcher({
       git: (args, opts) => this.d.git(args, opts),
       net: () => this.storeNet(),
@@ -2489,7 +2489,7 @@ export class SandboxPool {
   }
 
   private async diskGuard(s: SandboxPoolSettings): Promise<boolean> {
-    const free = await this.d.freeBytes((await startCheck('notes', 'exists', s.root)) ? s.root : path.dirname(s.root));
+    const free = await this.d.freeBytes((await isThere(s.root)) ? s.root : path.dirname(s.root));
     const was = this.disk.level;
     const level = diskLevel(free === undefined ? undefined : free / GB, was, { warnFreeGB: s.diskWarnGB, criticalFreeGB: s.diskCriticalGB, hysteresisGB: 5 });
     // w10898: against the figure last told, not the last look's: a build that wrote under 1 GB between two looks was never told,
