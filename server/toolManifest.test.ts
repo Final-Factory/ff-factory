@@ -187,7 +187,7 @@ test('w11857: ask_person, set_app_config, and list_work descriptions match valid
     assert.ok(ask.description.includes(ALLOWS_FORMS), 'ask_person description lists ALLOWS_FORMS');
     assert.ok(ask.description.includes(`"${ALLOWS_NOTHING}"`), 'ask_person description lists ALLOWS_NOTHING');
     assert.match(ask.description, /set_app_config and message_person use no allows/);
-    for (const term of ['warn-only', 'daemon', 'per-slot', 'agent slot', 'bare request/report IDs', 'worker/session/commit IDs']) {
+    for (const term of ['warn-only', 'warn mode', 'daemon', 'per-slot', 'agent slot', 'bare request/report IDs', 'worker/session/commit IDs']) {
       assert.ok(ask.description.includes(term), `ask_person description mentions banned term "${term}"`);
     }
 
