@@ -9,7 +9,7 @@ export const YES_EMOJI = ['👍', '✅'] as const;
 export const NO_EMOJI = ['👎', '❌'] as const;
 
 /** What a reaction can stand in for. Each is a gate that needs the person's own words. */
-export type GateVerb = 'approve' | 'decline' | 'close_done' | 'close_cancelled' | 'main_clone' | 'deploy' | 'restart' | 'cell_start' | 'job' | 'approve_delegation';
+export type GateVerb = 'approve' | 'decline' | 'close_done' | 'close_cancelled' | 'main_clone' | 'deploy' | 'restart' | 'cell_start' | 'job' | 'approve_delegation' | 'set_app_config';
 
 /** What the call a gate is about to refuse is: the action, the things it names, and facts the proposal must mention. */
 export interface GateNeed {
@@ -81,6 +81,7 @@ const VERBS: Record<GateVerb, (sentence: string, refs: readonly string[]) => boo
   cell_start: startsPortalOf,
   job: () => true,
   approve_delegation: (s) => /\bapprov|\baccept|\bgo ahead/i.test(s),
+  set_app_config: () => false,
 };
 
 const OFFER_WORDS = /\b(can|could|shall|should|want|wish|propose|proposal|suggest|recommend|let me|i'?ll|i will|would you|ok to|okay to|go ahead|say (so|if|the word)|ready to|plan to|about to|ok if|okay if|may i|do you)\b/i;
@@ -850,6 +851,7 @@ function ownWords(text: string): string {
  * action named only in a plain statement is covered only when another sentence says go to it ("Should I go ahead?").
  */
 export function grantCovers(g: ReactionGrant, need: GateNeed): string | undefined {
+  if (need.verb === 'set_app_config') return undefined;
   const key = grantKey(need);
   if (g.used.includes(key)) return undefined;
   if (!proposes(g.text)) return undefined;

@@ -6,8 +6,10 @@ import {
   assessWork,
   autoDispatchMode,
   autoDispatchPrompt,
+  autoDispatchSmallReason,
   classifyDispatcherNotice,
   hasJudgementSignals,
+  planSummary,
   type AutoDispatchAssessContext,
 } from './autoDispatch.ts';
 import { BEN, setup, setupOnMachine, until } from './orchestratorsTestKit.ts';
@@ -194,6 +196,96 @@ test('assessWork on capacity_freed starts already-triaged queued work without re
   });
   const plan = assessWork(w, 'capacity_freed', cleanCtx());
   assert.equal(plan.decision, 'start');
+});
+
+test('w11860: autoDispatchSmallReason and assessWork route Small: and worktree-salvage requests to Small tasks, not regular or complex work', () => {
+  // 1. Explicitly marked Small in title
+  const smallTitle = baseWork({
+    title: 'Small: tighten ask_person, set_app_config, and list_work tool descriptions',
+    brief: 'Trim redundant wording in the three tool descriptions.',
+    needs: 'agent',
+  });
+  assert.match(autoDispatchSmallReason(smallTitle) ?? '', /^small:/i);
+  const smallPlan = assessWork(smallTitle, 'work_request', cleanCtx({ fittingMachines: [{ id: 'beast' }] }));
+  assert.equal(smallPlan.decision, 'start');
+  assert.match(smallPlan.modelReason ?? '', /^small:/i);
+  assert.match(planSummary(smallPlan), /\(small\)$/);
+
+  assert.match(autoDispatchSmallReason(baseWork({ title: '[Small] Update changelog wording' })) ?? '', /^small:/i);
+  assert.match(autoDispatchSmallReason(baseWork({ title: 'Small task: check nightly log output' })) ?? '', /^small:/i);
+
+  // 2. Explicitly marked Small in brief
+  assert.match(
+    autoDispatchSmallReason(baseWork({
+      title: '24h post-deploy check',
+      brief: 'Check portal logs after deploy.\n\nNote: Read-only measurement check (fits Small tasks).',
+    })) ?? '',
+    /^small:/i,
+  );
+  assert.match(
+    autoDispatchSmallReason(baseWork({
+      title: 'Bump lodash patch version',
+      brief: 'Size: Small\nUpdate package.json and run tests.',
+    })) ?? '',
+    /^small:/i,
+  );
+
+  // 3. Routine worktree-salvage jobs (by title or folderSave)
+  const salvageByTitle = baseWork({
+    title: 'Save or drop the work left in beast/agent12 (from w9800: Architecture redesign of IPC)',
+    brief: 'Check uncommitted files in beast/agent12 and push or drop.',
+    needs: 'agent',
+  });
+  assert.equal(autoDispatchSmallReason(salvageByTitle), 'small: routine worktree-salvage job');
+  const salvagePlan = assessWork(salvageByTitle, 'work_request', cleanCtx({ fittingMachines: [{ id: 'beast' }], pinIds: ['beast'] }));
+  assert.equal(salvagePlan.decision, 'start');
+  assert.equal(salvagePlan.modelReason, 'small: routine worktree-salvage job');
+
+  const salvageByField = baseWork({
+    title: 'Clean up leftover branch in m3/agent4',
+    brief: 'Inspect folder and salvage commits.',
+    folderSave: { machine: 'm3', folder: 'agent4', mark: 'abc123', session: 'deadbeef' },
+  });
+  assert.equal(autoDispatchSmallReason(salvageByField), 'small: routine worktree-salvage job');
+
+  // 4. Regular, security, root-cause, architecture, and complex multi-system requests are NOT auto-downgraded
+  const nonSmallCases = [
+    baseWork(),
+    baseWork({
+      title: 'Harden daemonReads security fence against path traversal',
+      brief: 'Audit server/daemonReads.ts and close any bypass in path normalization.',
+    }),
+    baseWork({
+      title: 'Root-cause hunt: intermittent desync in multiplayer simulation',
+      brief: 'Investigate desync reports across tick determinism and netcode state.',
+    }),
+    baseWork({
+      title: 'Architecture redesign: multi-subsystem IPC protocol',
+      brief: 'Design and implement a new cross-repo streaming protocol.',
+    }),
+    baseWork({
+      title: 'Small memory leak in netcode snapshot buffer',
+      brief: 'Track down why snapshot buffers retain stale references across reconnects.',
+    }),
+    baseWork({
+      title: 'Estimate Sonnet-class task share and update small-task categorization in portal prompts/docs',
+      brief: 'Update MODEL_REASON_HELP so the dispatcher tags Sonnet-class tasks with model_reason "small: <why>".',
+    }),
+  ];
+  for (const w of nonSmallCases) {
+    assert.equal(autoDispatchSmallReason(w), undefined, `should not auto-downgrade: ${w.title}`);
+    const plan = assessWork(w, 'work_request', cleanCtx());
+    assert.equal(plan.decision, 'start');
+    assert.equal(plan.modelReason, undefined);
+    assert.doesNotMatch(planSummary(plan), /\(small\)$/);
+  }
+
+  // 5. Security/root-cause request explicitly marked Small IS routed to Small
+  const explicitSmallSecurity = baseWork({
+    title: 'Small: fix typo in security fence error message',
+    brief: 'Fix spelling mistake in server/daemonReads.ts error text.',
+  });
+  assert.match(autoDispatchSmallReason(explicitSmallSecurity) ?? '', /^small:/i);
 });
 
 // ---------------------------------------------------------------- shadow-mode tracker
@@ -416,4 +508,62 @@ test('integration: unblocked fresh request auto-dispatches in live mode without 
   await until('w1 started by auto-dispatch on unblock', () => k.store.work.get('w1')?.status === 'active');
   assert.equal(k.agents.autoDispatch.stats().liveStarted, 1);
   assert.equal(k.heard(k.dispatcher().info.id, 'is unblocked').length, beforeMsgs);
+});
+
+test('integration (w11860): live auto-dispatch routes Small: and worktree-salvage requests to Small tasks model list, and regular requests to Workers list', async (t) => {
+  const k = await setupOnMachine(t, { autoDispatch: 'live' });
+  const ben = k.chat(BEN).info;
+  // Configure distinct Workers (opus) vs Small tasks (sonnet) lists for BEN
+  k.store.settings.modelLists = {
+    [BEN.userId]: {
+      worker: { primary: ['opus'], fallback: [] },
+      small: { primary: ['sonnet'], fallback: [] },
+    },
+  };
+
+  // 1. Small:-prefixed request -> Small tasks model list (sonnet)
+  await k.call(ben, 'request_work', {
+    title: 'Small: tighten tool descriptions in server/agents.ts',
+    brief: 'Trim redundant wording in ask_person and list_work descriptions.',
+    needs: 'agent',
+  });
+  await until('w1 started by auto-dispatch', () => k.store.work.get('w1')?.status === 'active');
+  const w1 = k.store.work.get('w1')!;
+  const s1 = k.store.sessions.get(w1.sessionIds[0]!)!;
+  assert.equal(s1.modelList, 'small');
+  assert.equal(s1.model, 'sonnet');
+  assert.ok(w1.log.some((l) => l.includes('small:') && l.includes('Small tasks list')), `expected small: in w1 log, got: ${w1.log.join(' | ')}`);
+
+  // 2. Routine worktree-salvage request (via fileFolderSave) -> Small tasks model list (sonnet)
+  const salvage = k.o.fileFolderSave({
+    title: 'Save or drop the work left in pc/agent9 (from w800: Security fence audit)',
+    brief: 'Inspect uncommitted files left in pc/agent9 and push or drop them.',
+    machine: 'pc',
+    folder: 'agent9',
+    mark: 'deadbeef01',
+    session: 'old00001',
+    from: undefined,
+    requestedBy: BEN,
+    untrusted: false,
+  });
+  await until('salvage started by auto-dispatch', () => k.store.work.get(salvage.id)?.status === 'active');
+  const w2 = k.store.work.get(salvage.id)!;
+  const s2 = k.store.sessions.get(w2.sessionIds[0]!)!;
+  assert.equal(s2.modelList, 'small');
+  assert.equal(s2.model, 'sonnet');
+  assert.ok(w2.log.some((l) => l.includes('small: routine worktree-salvage job') && l.includes('Small tasks list')), `expected salvage small: in w2 log, got: ${w2.log.join(' | ')}`);
+
+  // 3. Regular non-small request -> regular Workers model list (opus)
+  await k.call(ben, 'request_work', {
+    title: 'Harden security fence for daemon reads',
+    brief: 'Audit and strengthen path checks in server/daemonReads.ts.',
+    needs: 'agent',
+  });
+  await until('w3 started by auto-dispatch', () => k.store.work.get('w3')?.status === 'active');
+  const w3 = k.store.work.get('w3')!;
+  const s3 = k.store.sessions.get(w3.sessionIds[0]!)!;
+  assert.equal(s3.modelList, undefined);
+  assert.equal(s3.model, 'opus');
+  assert.ok(!w3.log.some((l) => l.includes('Small tasks list')), `expected regular Workers list in w3 log, got: ${w3.log.join(' | ')}`);
+  assert.equal(k.agents.autoDispatch.stats().liveStarted, 3);
 });

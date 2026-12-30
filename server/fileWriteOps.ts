@@ -105,6 +105,132 @@ function removeFile(file: string) {
   }
 }
 
+const AMEND_CHUNK = 1024 * 1024;
+
+/**
+ * w11850: locate the byte range [start, end) of one JSONL transcript line matching `seq` (or `sentAs === seq` when `sent`
+ * is true, falling back to `seq`) by scanning backwards in fixed chunks. Peak memory stays ~1 MB even on gigabyte
+ * coordinator transcripts (never loads the file into a single V8 string or parses unrelated lines).
+ */
+export function findLineRangeInFd(fd: number, size: number, seq: number, sent: boolean): { start: number; end: number } | undefined {
+  const needle = Buffer.from(String(seq));
+  let fallback: { start: number; end: number } | undefined;
+  let pos = size;
+  let carry = Buffer.alloc(0);
+  while (pos > 0) {
+    const from = Math.max(0, pos - AMEND_CHUNK);
+    const part = Buffer.alloc(pos - from);
+    let got = 0;
+    while (got < part.length) {
+      const n = fs.readSync(fd, part, got, part.length - got, from + got); // sync-ok: write thread (or Store.amend tail scan)
+      if (n <= 0) break;
+      got += n;
+    }
+    const chunk = got === part.length ? part : part.subarray(0, got);
+    const buf = carry.length ? Buffer.concat([chunk, carry]) : chunk;
+    let scanStart = 0;
+    let nextCarry = Buffer.alloc(0);
+    if (from > 0) {
+      const firstNl = buf.indexOf(0x0a);
+      if (firstNl < 0) {
+        carry = buf;
+        pos = from;
+        continue;
+      }
+      scanStart = firstNl + 1;
+      nextCarry = buf.subarray(0, scanStart);
+    }
+    let lineEnd = buf.length;
+    while (lineEnd > scanStart) {
+      const contentEnd = buf[lineEnd - 1] === 0x0a ? lineEnd - 1 : lineEnd;
+      const prevNl = contentEnd > scanStart ? buf.lastIndexOf(0x0a, contentEnd - 1) : -1;
+      const lineStart = prevNl >= scanStart ? prevNl + 1 : scanStart;
+      if (contentEnd > lineStart) {
+        const slice = buf.subarray(lineStart, contentEnd);
+        if (slice.includes(needle)) {
+          try {
+            const obj = JSON.parse(slice.toString('utf8').replace(/^\0+/, '')) as { seq?: number; sentAs?: number };
+            if (sent && obj.sentAs === seq) return { start: from + lineStart, end: from + lineEnd };
+            if (obj.seq === seq) {
+              if (!sent) return { start: from + lineStart, end: from + lineEnd };
+              fallback = { start: from + lineStart, end: from + lineEnd };
+            }
+          } catch {
+            // torn line; skip
+          }
+        }
+      }
+      lineEnd = lineStart;
+    }
+    carry = nextCarry;
+    pos = from;
+  }
+  return fallback;
+}
+
+/** Copy `[from, to)` bytes from `srcFd` to `dstFd` using a single reusable buffer. */
+function copyRange(srcFd: number, dstFd: number, from: number, to: number, buf: Buffer) {
+  let at = from;
+  while (at < to) {
+    const want = Math.min(buf.length, to - at);
+    const n = fs.readSync(srcFd, buf, 0, want, at); // sync-ok: write thread (server/fileWriteThread.ts)
+    if (n <= 0) break;
+    fs.writeFileSync(dstFd, n === buf.length ? buf : buf.subarray(0, n)); // sync-ok: write thread (server/fileWriteThread.ts)
+    at += n;
+  }
+}
+
+/**
+ * w11850: replace one line in a JSONL transcript durably in streaming chunks (O(1) memory, off the main thread).
+ */
+function amendLineInFile(file: string, seq: number, sent: boolean, newLine: string) {
+  // sync-ok: write thread (server/fileWriteThread.ts)
+  if (!fs.existsSync(file) && fs.existsSync(`${file}.gz`)) {
+    // sync-ok: write thread (server/fileWriteThread.ts)
+    replaceDurable(file, zlib.gunzipSync(fs.readFileSync(`${file}.gz`)), { generations: 0 });
+    fs.rmSync(`${file}.gz`, { force: true }); // sync-ok: write thread (server/fileWriteThread.ts)
+    fs.rmSync(`${file}.gz.tail`, { force: true }); // sync-ok: write thread (server/fileWriteThread.ts)
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'r'); // sync-ok: write thread (server/fileWriteThread.ts)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw e;
+  }
+  const tmp = `${file}.${process.pid}.tmp`;
+  let tmpFd: number | undefined;
+  try {
+    const st = fs.fstatSync(fd); // sync-ok: write thread (server/fileWriteThread.ts)
+    const range = findLineRangeInFd(fd, st.size, seq, sent);
+    if (!range) return;
+    tmpFd = fs.openSync(tmp, 'w', st.mode & 0o777 || 0o600); // sync-ok: write thread (server/fileWriteThread.ts)
+    const buf = Buffer.alloc(AMEND_CHUNK);
+    copyRange(fd, tmpFd, 0, range.start, buf);
+    fs.writeFileSync(tmpFd, `${newLine}\n`, 'utf8'); // sync-ok: write thread (server/fileWriteThread.ts)
+    copyRange(fd, tmpFd, range.end, st.size, buf);
+    fs.fsyncSync(tmpFd); // sync-ok: write thread (server/fileWriteThread.ts)
+    fs.closeSync(tmpFd); // sync-ok: write thread (server/fileWriteThread.ts)
+    tmpFd = undefined;
+    fs.closeSync(fd); // sync-ok: write thread (server/fileWriteThread.ts)
+    fd = -1;
+    commitDurable(file, tmp, { generations: 0 });
+    fsyncDir(path.dirname(file));
+    fs.rmSync(`${file}.gz`, { force: true }); // sync-ok: write thread (server/fileWriteThread.ts)
+    fs.rmSync(`${file}.gz.tail`, { force: true }); // sync-ok: write thread (server/fileWriteThread.ts)
+  } catch (e) {
+    if (tmpFd !== undefined) {
+      try { fs.closeSync(tmpFd); } catch { /* ignore */ } // sync-ok: write thread (server/fileWriteThread.ts)
+    }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ } // sync-ok: write thread (server/fileWriteThread.ts)
+    throw e;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch { /* ignore */ } // sync-ok: write thread (server/fileWriteThread.ts)
+    }
+  }
+}
+
 export const FILE_WRITES = {
   write: (file: string, data: string | Uint8Array, o: DurableOptions) => replaceDurable(file, data, o),
   /**
@@ -118,6 +244,8 @@ export const FILE_WRITES = {
     fs.rmSync(`${file}.gz`, { force: true });
     fs.rmSync(`${file}.gz.tail`, { force: true });
   },
+  /** w11850: replace one line in a JSONL transcript in streaming chunks (O(1) memory). */
+  amendLine: (file: string, seq: number, sent: boolean, newLine: string) => amendLineInFile(file, seq, sent, newLine),
   /** Files that go; one already gone is fine. */
   remove: (files: string[]) => files.forEach(removeFile),
   removeTree: (dir: string) => fs.rmSync(dir, { recursive: true, force: true }),

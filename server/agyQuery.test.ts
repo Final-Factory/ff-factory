@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { agyCleanups, AGY_NO_MODEL, agyQuery, agyArgs, bridgeMcp, emptyTurnNudge, isAgyEnv, modelOptionFor, permissionRule, thoughtLevelFor, toolInputOf, toolNameOf, toolResultText, AGY_ASK_ALL, standingCallProblem } from './agyQuery.ts';
+import { memoryGuard } from './orchestratorMemory.ts';
 import { turnTroubleOf } from './ledgerRules.ts';
 import { agentProviderFor, checkProviderConfig } from './config.ts';
 import { CATALOG } from './launch.ts';
@@ -851,4 +852,97 @@ test("w11751: a standing agent's calls outside its folder, its tools or its conf
   assert.match(why('Write', { file_path: `${cwd}/../x` })!, /whole path/);
   for (const d of ['.agents/hooks.json', '.Agents/x', '.gemini/settings.json', 'repo/.antigravity/x', '.agents./x', '.agent /x']) assert.match(why('Write', { file_path: `${cwd}/${d}` })!, /takes settings from/, d);
   assert.equal(why('Read', f('.agents/x')), undefined, 'reading one is fine');
+});
+
+// ---- w11850: PreToolUse permissionDecision: 'allow' (orchestrator memory writes on agy)
+
+test('w11850: orchestrator memory edits on agy succeed without prompting in a person turn, stay blocked in non-person turns, and never take allow_always', async () => {
+  const memDir = tmpDir('agyq-mem-');
+  const memFile = path.join(memDir, 'MEMORY.md');
+  const outsideFile = path.join(path.dirname(memDir), 'outside.md');
+  let personTurn = true;
+  const asked: string[] = [];
+  const r = run({
+    permissionMode: 'default',
+    tools: ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'ToolSearch'],
+    allowedTools: ['Read', 'Glob', 'Grep', 'ToolSearch', 'mcp__sandboxes'],
+    additionalDirectories: [memDir],
+    hooks: { PreToolUse: [{ hooks: [memoryGuard(memDir, () => personTurn)] }] },
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+
+  // Person turn + inside own memory folder -> allowed via memoryGuard without canUseTool, using allow_once.
+  r.input.push(`edit ${JSON.stringify({ Path: memFile, Target: 'old', Replacement: 'new' })}`);
+  assert.equal(textOf(await r.until(isResult)), 'edited:a');
+  assert.deepEqual(asked, [], 'memory write in person turn must not prompt user');
+
+  // Hook-allowed call must never accept allow_always (otherwise a later non-person turn could bypass memoryGuard).
+  r.input.push(`editalways ${JSON.stringify({ Path: memFile, Target: 'old', Replacement: 'new' })}`);
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, [], 'allow_always-only option must not fall back to prompting user');
+
+  // Non-person turn -> denied by memoryGuard, never turned into a human permission prompt.
+  personTurn = false;
+  r.input.push(`edit ${JSON.stringify({ Path: memFile, Target: 'old', Replacement: 'new' })}`);
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, [], 'non-person turn memory write must be denied without prompting');
+
+  // Person turn + outside memory folder -> denied by memoryGuard, never prompts.
+  personTurn = true;
+  r.input.push(`edit ${JSON.stringify({ Path: outsideFile, Target: 'old', Replacement: 'new' })}`);
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, []);
+
+  // Person turn + secret inside agy multi-edit Edits[] -> denied by memoryGuard.
+  // Built at runtime so gitleaks does not flag the test fixture.
+  const fakePat = ['ghp_', 'Ab3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zA1bC2'].join('');
+  r.input.push(`edit ${JSON.stringify({ Path: memFile, Edits: [{ Target: 'x', Replacement: fakePat }] })}`);
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, []);
+
+  r.q.close();
+});
+
+test('w11850: a later PreToolUse deny or disallowedTools still wins over an earlier PreToolUse allow', async () => {
+  const memDir = tmpDir('agyq-mem-deny-');
+  const memFile = path.join(memDir, 'MEMORY.md');
+  const asked: string[] = [];
+  const denyLater = async () => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: 'later guard denied' } });
+  const r = run({
+    permissionMode: 'default',
+    tools: ['Read', 'Write', 'Edit'],
+    allowedTools: ['Read'],
+    hooks: { PreToolUse: [{ hooks: [memoryGuard(memDir, () => true), denyLater] }] },
+    canUseTool: async (name, input) => {
+      asked.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r.until((m) => m.type === 'system');
+  r.input.push(`edit ${JSON.stringify({ Path: memFile, Target: 'old', Replacement: 'new' })}`);
+  assert.equal(textOf(await r.until(isResult)), 'not allowed');
+  assert.deepEqual(asked, []);
+  r.q.close();
+
+  const asked2: string[] = [];
+  const r2 = run({
+    permissionMode: 'default',
+    tools: ['Read', 'Write', 'Edit'],
+    allowedTools: ['Read'],
+    disallowedTools: ['Edit'],
+    hooks: { PreToolUse: [{ hooks: [memoryGuard(memDir, () => true)] }] },
+    canUseTool: async (name, input) => {
+      asked2.push(name);
+      return { behavior: 'allow', updatedInput: input };
+    },
+  });
+  await r2.until((m) => m.type === 'system');
+  r2.input.push(`edit ${JSON.stringify({ Path: memFile, Target: 'old', Replacement: 'new' })}`);
+  assert.equal(textOf(await r2.until(isResult)), 'not allowed');
+  assert.deepEqual(asked2, []);
+  r2.q.close();
 });

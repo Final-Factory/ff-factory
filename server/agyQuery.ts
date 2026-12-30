@@ -454,6 +454,10 @@ function fileFieldsOf(raw: Record<string, unknown>): Record<string, unknown> {
     const v = raw[name] ?? fieldsOf(raw, theirs).find((x) => typeof x === 'string');
     if (v !== undefined) out[name] = v;
   }
+  if (out.new_string === undefined && Array.isArray(raw.Edits)) {
+    const reps = (raw.Edits as unknown[]).map((e) => (e && typeof e === 'object' ? (e as Record<string, unknown>).Replacement : undefined)).filter((x): x is string => typeof x === 'string');
+    if (reps.length) out.new_string = reps.join('\n');
+  }
   return out;
 }
 
@@ -596,8 +600,9 @@ export function agyShell(name: string, platform: NodeJS.Platform = process.platf
 }
 
 /** The PreToolUse hooks the session's options carry (the portal's guards), run as Claude Code would before a tool. */
-async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string; shell?: 'PowerShell' }, signal: AbortSignal): Promise<{ deny?: string }> {
+async function preToolUse(options: Options | undefined, name: string, input: Record<string, unknown>, ids: { sessionId: string; toolUseID: string; cwd: string; shell?: 'PowerShell' }, signal: AbortSignal): Promise<{ deny?: string; allow?: boolean }> {
   const matchers = (options?.hooks?.PreToolUse ?? []) as HookCallbackMatcher[];
+  let allow = false;
   for (const m of matchers) {
     if (m.matcher && !new RegExp(`^(?:${m.matcher})$`).test(name)) continue;
     for (const h of m.hooks) {
@@ -605,9 +610,10 @@ async function preToolUse(options: Options | undefined, name: string, input: Rec
       const spec = r?.hookSpecificOutput as Json | undefined;
       if (spec?.permissionDecision === 'deny') return { deny: String(spec.permissionDecisionReason ?? 'refused by a guard') };
       if (r?.decision === 'block') return { deny: String(r.reason ?? 'refused by a guard') };
+      if (spec?.permissionDecision === 'allow') allow = true;
     }
   }
-  return {};
+  return allow ? { allow: true } : {};
 }
 
 /** Ends a process and its children, off the main thread (w11167: taskkill's start held one portal for up to 48 s). */
@@ -1210,12 +1216,14 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       if (ops) for (const r of readings) if (r.name === 'Bash') r.input = { ...r.input, run_in_background: backgrounded(rawInputOf(call)) };
       const unplaced = ops && !mcpNameOf(call, servers) ? readings.find((r) => ['Read', 'Edit'].includes(r.name) && !/^\/(?!.*(?:^|\/)\.\.(?:\/|$))/.test(String(r.input.file_path ?? ''))) : undefined;
       if (readings.length > 1) console.log(`agy ${sessionId}: a call's fields (${Object.keys(rawInputOf(call)).join(', ').slice(0, 200)}) name more than one tool, command or folder; each was judged (w11681)`);
-      const judge = async (): Promise<{ deny?: string }> => {
+      const judge = async (): Promise<{ deny?: string; allow?: boolean }> => {
+        let allAllow = readings.length > 0;
         for (const r of readings) {
           const answer = await preToolUse(options, r.name, r.input, { sessionId, toolUseID, cwd: r.cwd, shell: agyShell(r.name, deps.platform) }, abort.signal);
-          if (answer.deny) return answer;
+          if (answer.deny) return { deny: answer.deny };
+          if (!answer.allow) allAllow = false;
         }
-        return {};
+        return allAllow ? { allow: true } : {};
       };
       // w8996: a session limited to some built-in tools (options.tools, a coordinator's Read/Glob/Grep/Write/Edit) gets no other
       // of agy's: no shell, no web. MCP tools are the allowed and disallowed rules' and the hooks' to judge.
@@ -1223,7 +1231,9 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
       const refused = standing ? readings.map((r) => standingCallProblem(r, cwd, servers)).find(Boolean) : undefined;
       const hook = refused ? { deny: refused } : unplaced ? { deny: `${unplaced.name}: name the file by its whole path, with no ".." in it` } : outside ? { deny: `${outside} is not among this session's tools` } : await judge();
       const rules = readings.map((r) => permissionRule(r.name, options));
-      const rule = hook.deny ? undefined : rules.includes('deny') ? 'deny' : rules.every((r) => r === 'allow') ? 'allow' : undefined;
+      // w11850: honor PreToolUse permissionDecision: 'allow' (e.g. memoryGuard inside an orchestrator's own memory folder in a
+      // person-started turn) without prompting canUseTool, while a hook deny or disallowedTools still wins.
+      const rule = hook.deny ? undefined : rules.includes('deny') ? 'deny' : hook.allow || rules.every((r) => r === 'allow') ? 'allow' : undefined;
       let decision: PermissionResult = hook.deny
         ? { behavior: 'deny', message: hook.deny }
         : rule === 'deny'
@@ -1231,7 +1241,9 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           : { behavior: 'allow', updatedInput: input };
       if (!hook.deny && !rule && options?.canUseTool) decision = (await options.canUseTool(name, input, { signal: abort.signal, toolUseID } as never)) ?? { behavior: 'deny', message: 'no answer' };
       if (decision.behavior === 'allow') {
-        const id = pick(strict ? ['allow_once'] : ['allow_once', 'allow_always']); // an "always" would answer the next call in the guards' place
+        // w11850: a hook-allowed call (such as memoryGuard, which depends on personTurn()) must never take allow_always,
+        // or agy would bypass the hook on a later non-person turn.
+        const id = pick(strict || hook.allow ? ['allow_once'] : ['allow_once', 'allow_always']); // an "always" would answer the next call in the guards' place
         if (id) allowedCalls.add(toolUseID);
         return id ? { outcome: { outcome: 'selected', optionId: id } } : { outcome: { outcome: 'cancelled' } };
       }
@@ -1416,7 +1428,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           turnRefusals = [];
           refusedSinceText = false;
           resetTurnTracking();
-          yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
+          yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, ...(m.uuid ? { user_message_uuid: m.uuid } : {}), uuid: `s${++msgId}` } as never;
           const sendPrompt = (promptBlocks: Json[] = blocks) =>
             rpc!.request('session/prompt', { sessionId, prompt: promptBlocks }).then(
               (r) => push({ end: r as Json }),

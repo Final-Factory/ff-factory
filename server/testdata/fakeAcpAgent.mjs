@@ -59,6 +59,20 @@ async function prompt(id, p) {
     return send({ id, result: { stopReason: 'cancelled' } });
   }
   const always = text.startsWith('always ');
+  const editAlways = text.startsWith('editalways ');
+  if (text.startsWith('edit ') || editAlways) {
+    const rawInput = JSON.parse(text.slice(text.indexOf(' ')));
+    const call = { toolCallId: 'e1', title: 'Edit file', kind: 'edit', status: 'pending', rawInput };
+    update(sid, { sessionUpdate: 'tool_call', ...call });
+    const opts = editAlways
+      ? [{ optionId: 'aa', name: 'Allow always', kind: 'allow_always' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }]
+      : [{ optionId: 'a', name: 'Allow', kind: 'allow_once' }, { optionId: 'aa', name: 'Allow always', kind: 'allow_always' }, { optionId: 'r', name: 'Reject', kind: 'reject_once' }];
+    const r = await ask('session/request_permission', { sessionId: sid, toolCall: call, options: opts });
+    const ok = r.outcome?.optionId === 'a' || r.outcome?.optionId === 'aa';
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'e1', status: ok ? 'completed' : 'failed', content: [{ type: 'content', content: { type: 'text', text: ok ? `edited:${r.outcome.optionId}` : 'rejected' } }] });
+    update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ok ? `edited:${r.outcome.optionId}` : 'not allowed' } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (text === 'tool' || text === 'mcptool' || text.startsWith('shell ') || always) {
     // agy 1.5.23 titles an MCP tool call "Run mcp_<server>_<tool>" and adds a toolSummary to its input (w8946).
     const call = text.startsWith('shell ') || always
