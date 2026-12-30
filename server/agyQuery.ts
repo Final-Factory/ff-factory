@@ -1416,7 +1416,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           turnRefusals = [];
           refusedSinceText = false;
           resetTurnTracking();
-          yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, uuid: `s${++msgId}` } as never;
+          yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: sessionId, ...(m.uuid ? { user_message_uuid: m.uuid } : {}), uuid: `s${++msgId}` } as never;
           const sendPrompt = (promptBlocks: Json[] = blocks) =>
             rpc!.request('session/prompt', { sessionId, prompt: promptBlocks }).then(
               (r) => push({ end: r as Json }),
