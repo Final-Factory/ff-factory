@@ -447,3 +447,17 @@ test("a third party's text nobody answered makes the turn that reads it in the h
   assert.equal(h.turnRelayed, false, 'only that turn');
   c.letGo();
 });
+
+test('w11760: a message arriving before applyAccountConfig triggers the move shows only the one plain move line', async (t) => {
+  const c = setup(t);
+  await c.ask('Hello on Claude.');
+  c.info().account = 'token:aaaa11112222';
+  // Change the Chat model list without calling applyAccountConfig: the next message hits SessionManager.moveFor -> orchestratorPoolMove -> toGemini.
+  c.agents().setModelList('ben', 'chat', { primary: ['gemini-4-neon'], fallback: ['opus'] }, page('Ben'));
+  const before = c.events().filter((e) => e.kind === 'system').length;
+  await c.ask('Now on Gemini.');
+  assert.equal(c.last().runtime, 'agy');
+  const added = c.events().filter((e) => e.kind === 'system').slice(before);
+  assert.equal(added.length, 1, `expected 1 plain move line, got ${added.length}: ${added.map((e) => e.text).join(' | ')}`);
+  assert.match(added[0].text, /^This chat goes on with Gemini \(the Antigravity CLI\), and its conversation goes along \(w11755\)\.$/);
+});

@@ -2268,6 +2268,11 @@ export class SessionManager {
    */
   accountMove?: (s: SessionHandle, by?: string) => string | undefined;
   /**
+   * w11760: whether an idle account restart moves a coordinator between Claude Code and agy with a shared-context hand-off
+   * (w11755), so settleRuntime writes the one plain move line instead of moveFor and enqueue writing worker-restart lines.
+   */
+  runtimeMove?: (s: SessionHandle) => boolean;
+  /**
    * Why a message to this agent must wait because its computer is on hold (w1376, config placement.hold), or undefined. Set by
    * Agents. It is checked first, before any restart or slot: nothing may start, resume or run again on a held computer. The
    * message waits as `machine` (the request reads Blocked on its machine) and goes once the hold is lifted.
@@ -2501,11 +2506,14 @@ export class SessionManager {
       this.moving.delete(s.info.id);
       return undefined;
     }
+    const quiet = Boolean(account && this.runtimeMove?.(s));
     const since = this.moving.get(s.info.id);
     // w8934: never while background tasks run (a restart would end them); the message waits until they end.
     if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
-      this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? (s.info.account?.startsWith('agy:') ? 'to change its Google sign-in' : 'on another Claude account') : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
+      if (!quiet) {
+        this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? (s.info.account?.startsWith('agy:') ? 'to change its Google sign-in' : 'on another Claude account') : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });
+      }
       s.stop(false);
     }
     return why;
@@ -2659,13 +2667,15 @@ export class SessionManager {
     saveJsonSoon(this.queueFile, { queue: this.queue }, { indent: 1 }, (e) => console.warn('send queue: could not save it:', e.message));
   }
 
-  private enqueue(q: QueuedSend) {
+  private enqueue(q: QueuedSend, quiet = false) {
     // w11593: a resume waiting already is not queued twice.
     const had = q.resumeOf && this.queue.find((x) => x.id === q.id && x.text === q.text && x.resumeOf?.work === q.resumeOf!.work && x.resumeOf.note === q.resumeOf!.note);
     if (had) return had.uuid;
     this.queue.push(q);
     this.saveQueue();
-    this.store.append(q.id, { kind: 'system', text: this.sessions.get(q.id)?.info.noResume ? `A message is kept, not delivered: ${q.why}` : q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
+    if (!quiet) {
+      this.store.append(q.id, { kind: 'system', text: this.sessions.get(q.id)?.info.noResume ? `A message is kept, not delivered: ${q.why}` : q.compaction ? `A message is waiting for this conversation's compaction (${q.why}); it is delivered as soon as the compaction is done.` : q.on === 'pool' ? `A message is waiting for its person's Claude pool (${q.why}); it is delivered as soon as a token has room.` : q.on === 'machine' ? `A message is waiting for its machine (${q.why}); it is delivered as soon as it can go.` : q.account ? `A message is waiting for this worker's process to restart (${q.why}); it is delivered as soon as the new process can start.` : `A message is waiting for a free agent slot (${q.why}); it is delivered as soon as one frees.` });
+    }
     console.log(`sessions: queued a message for ${q.id}: ${q.why}`);
     return q.uuid;
   }
@@ -3210,8 +3220,8 @@ export class SessionManager {
       elsewhere();
       return '';
     }
-    const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false) =>
-      this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) });
+    const queue = (why: string, on: 'capacity' | 'machine' | 'pool', account = false, quiet = false) =>
+      this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why, on, ...(account ? { account } : {}) }, quiet);
     if (route) return queue(typeof route === 'string' ? route : 'the worker that has its request now could not take it yet', 'machine');
     if (marked) return this.queue.find((q) => q.id === id && q.from === from && q.text === text)?.uuid ?? queue(marked, 'machine');
     // A worker whose person's Claude pool is held (w1129): its message waits for the pool, never refused or dropped. On
@@ -3240,7 +3250,7 @@ export class SessionManager {
     const compacting = this.compactHold?.(s, true);
     if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
     const move = this.moveFor(s, opts.requestedBy?.userId);
-    if (move) return queue(move, 'capacity', true);
+    if (move) return queue(move, 'capacity', true, Boolean(this.runtimeMove?.(s)));
     // ALL RUNNING SLOTS BUSY (w384): the message waits and goes when a turn ends, instead of being refused. So does any
     // later message to a session that already has one waiting, so its messages keep their order.
     const full = this.fullFor(s);

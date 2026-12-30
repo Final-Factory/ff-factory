@@ -1172,6 +1172,7 @@ export class Agents {
     sessions.keepIdle = (s) => this.keepIdle(s);
     // One person's tokens per turn (w1076): a live worker whose requests changed person restarts on theirs first.
     sessions.accountMove = (s, by) => this.accountMove(s, by);
+    sessions.runtimeMove = (s) => this.isCoordinatorRuntimeMove(s);
     sessions.codeMove = (s) => this.codeMove(s);
     // w8703: a worker follows its person's default model: its process restarts on it between turns.
     sessions.modelMove = (s) => this.modelMove(s);
@@ -15918,6 +15919,16 @@ The rule for every agent: the ff-agents evidence-gate skill's lessons/whats-in-a
    * A coordinator moving between Claude and agy: its next process starts a new conversation from the portal's hand-off (w11755,
    * server/moveStart.ts), or with orchestrator.moveContext "resume" each runtime resumes its own last one (w8996).
    */
+  /** w11760: whether an idle account restart moves a coordinator between Claude Code and agy with w11755 hand-off. */
+  private isCoordinatorRuntimeMove(s: SessionHandle): boolean {
+    const i = s.info;
+    if (i.kind !== 'orchestrator' || !sharesContext(this.cfg.orchestrator)) return false;
+    const onAgy = (i.runtime ?? (i.account?.startsWith('agy:') ? 'agy' : 'claude')) === 'agy';
+    if (!onAgy) return Boolean(this.toGemini(i));
+    const owner = this.orchestrators.ownerOf(i);
+    return !this.coordinatorGemini(i.id, owner?.userId ?? null) && !this.unlistedGemini(i);
+  }
+
   private settleRuntime(info: SessionInfo, agy: boolean) {
     const said = this.moveSaid.delete(info.id);
     if (!settleMove(info, agy, sharesContext(this.cfg.orchestrator))) return;
