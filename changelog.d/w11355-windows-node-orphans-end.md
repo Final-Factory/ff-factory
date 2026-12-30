@@ -1,0 +1,1 @@
+- **Windows daemons now end leftover worker node test programs by default** (w11355, approved by lothsahn): `FF_NODE_ORPHANS` now defaults to `end` on every OS (Windows joins macOS and Linux). Set `FF_NODE_ORPHANS=log` or `off` in `daemon.json` `env` to turn a machine back.
