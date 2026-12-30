@@ -320,10 +320,10 @@ test('w754: a worker whose request waits only on a PR and another request calls 
   assert.match(spec.append, /## Waiting on other requests or pull requests[\s\S]*mcp__machine__blocked_on[\s\S]*do NOT poll with `wake_me`/);
   const live = async () => (await call(dispatcher().info, 'list_work', { id: 'w2' })).text;
 
-  // The bug: a worker polling every 20 minutes shows Working.
+  // A worker polling every 20 minutes shows Sleeping (w11865: distinct from Working and Blocked).
   await h.wake_me!({ minutes: 20, note: "w2: check PR #1291 and w1's PR" });
   assert.ok(agents.waker.pending(id));
-  assert.match(await live(), /Working/);
+  assert.match(await live(), /Sleeping/);
   // cancel_wake takes the check-in back; a second call says there is none.
   assert.match(String(await h.cancel_wake!({})), /^Cancelled your pending check-in \(\d\d:\d\d UTC: "w2: check PR #1291 and w1's PR"\)/);
   assert.equal(agents.waker.pending(id), undefined);

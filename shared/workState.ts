@@ -44,7 +44,7 @@
 import { effectivePriority } from './effectivePriority.ts';
 import { needsAwayText } from './availability.ts';
 import { asWorkPriority, questionFor, type BenchLock, type BuildHold, type Requester, type SessionInfo, type WorkItem } from './types.ts';
-import { agentState, comesBackByItself, holdsSandbox, hostFailureText } from './agentState.ts';
+import { agentState, comesBackByItself, holdsSandbox, hostFailureText, utcTime } from './agentState.ts';
 import { isFetchingDetail } from './attachments.ts';
 import { clearedByHand, gatesName, gatesOf, onRequest, resumeComing, waitElsewhere } from './blockers.ts';
 import { admitsPriority, ffuMissingText, ffuSlotsPass, holdLetsThrough, isFfuCargoWork, needsOf, pairRoom, pairText, reservedText, ROOM_STAND_MS, unfitWhy, type ReservedRoom, type RoomFit } from './capacity.ts';
@@ -912,10 +912,16 @@ function sharedCiGates(w: WorkItem, workers: readonly SessionInfo[], items: Iter
   return undefined;
 }
 
-/** Blocked on a thing (w643): the gates it records, each named, with what the first waits for and who set it. */
+/** Blocked on a thing (w643): the gates it records, each named, with what the first waits for and who set it. Time-only future gates sleep (w11865). */
 function blockedLive(w: Pick<WorkItem, 'requestedBy'>, gates: readonly NonNullable<WorkItem['blocked']>[], now: number, where = '', unread?: (id: string) => string | undefined): WorkLive {
   const first = gates[0];
   const more = gates.length > 1 ? `; also ${gates.slice(1).map((g) => g.what).join('; ')}` : '';
+  // w11865: waiting only on a future timestamp (no non-time blocker and every time readable) is Sleeping, not Blocked.
+  if (gates.length && gates.every((g) => g.kind === 'time' && !clearedByHand(g)) && gates.some((g) => Date.parse(g.until!) > now)) {
+    const latest = [...gates].sort((a, b) => Date.parse(b.until!) - Date.parse(a.until!))[0];
+    const when = gatesName([latest], now);
+    return { state: 'sleeping', why: `until ${when}: ${first.what}${more} (since ${ago(first.at, now)}, set by ${first.by})${where}` };
+  }
   // w1094: what the blocker watch last read of a CI gate's checks, so a gate that is still open says why.
   const read = gates.find((g) => g.kind === 'ci' && g.read)?.read;
   const ci = read ? `; last read: ${read.text} (${ago(read.at, now)})` : '';
@@ -1246,20 +1252,35 @@ function legLive(w: WorkItem, f: WorkLiveFacts): WorkLive | undefined {
 }
 
 /**
- * Sleeping (w2428): every worker of the request is stopped or gone, and the first check-in still ahead is a stopped worker's
- * that holds no sandbox and has no message queued. Undefined when any of that fails: the caller's Working line stands.
+ * Sleeping (w2428, w11865): no worker of the request is mid-turn or running a background job / bench ticket, and the
+ * earliest pending check-in still ahead is a timer-only wait (either a live idle worker between turns on `wake_me` or a
+ * stopped worker waiting on its check-in without a daemon-restart hold or queued message). Undefined when any worker is
+ * running a job or the check-in is already due (within OVERDUE_MS grace: Working until it fires).
  */
-function sleepingOf(mine: readonly SessionInfo[], f: Pick<WorkLiveFacts, 'queuedSend' | 'now'>): WorkLive | undefined {
-  if (mine.some((s) => s.status !== 'stopped' && s.status !== 'error')) return undefined;
+function sleepingOf(mine: readonly SessionInfo[], f: Pick<WorkLiveFacts, 'queuedSend' | 'now'>, sharedWith: (list: readonly SessionInfo[]) => string): WorkLive | undefined {
+  if (mine.some((s) => { const a = agentState(s, undefined, f.now); return a.state === 'between_turns' && a.kind === 'job'; })) return undefined;
   const sleepers = mine.filter((s) => {
     const a = agentState(s, undefined, f.now);
     const queued = f.queuedSend?.(s.id) ?? s.queuedSend;
-    return a.state === 'stopped' && !!a.resumes?.startsWith('check-in') && !a.held && !queued && !!s.wakeAt && Date.parse(s.wakeAt) > f.now;
+    if (!s.wakeAt || Date.parse(s.wakeAt) <= f.now || queued) return false;
+    if (a.state === 'between_turns' && a.kind === 'timer') return true;
+    return a.state === 'stopped' && !!a.resumes?.startsWith('check-in') && !a.held;
   });
-  // Any stopped worker that keeps a sandbox (its check-in near, not released yet) keeps the request on a machine: Working.
-  if (!sleepers.length || mine.some((s) => !!s.machineSandbox && holdsSandbox(s, f.now))) return undefined;
+  if (!sleepers.length) return undefined;
   const first = [...sleepers].sort((a, b) => Date.parse(a.wakeAt!) - Date.parse(b.wakeAt!))[0];
-  return { state: 'sleeping', why: `until ${agentState(first, undefined, f.now).resumes!.replace(/^check-in /, '')} at ${first.id}'s check-in; it is stopped and holds no sandbox, agent slot or job` };
+  const a = agentState(first, undefined, f.now);
+  const when = utcTime(first.wakeAt!, f.now);
+  if (a.state === 'stopped') {
+    const keeps = !!first.machineSandbox && holdsSandbox(first, f.now);
+    return {
+      state: 'sleeping',
+      why: keeps
+        ? `until ${when} at ${first.id}'s check-in; it is stopped (keeps its sandbox)${sharedWith([first])}`
+        : `until ${when} at ${first.id}'s check-in; it is stopped and holds no sandbox, agent slot or job`,
+    };
+  }
+  const note = a.waitsOn && a.waitsOn.includes(': ') ? a.waitsOn.slice(a.waitsOn.indexOf(': ')) : '';
+  return { state: 'sleeping', why: `until ${when} at ${first.id}'s check-in${note}; idle between turns${sharedWith([first])}` };
 }
 
 /** How long a move off a computer away past the grace (w2544, WorkItem.awayMove) stays on the request's live line. */
@@ -1400,7 +1421,8 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   // Working, between turns (w475, w643): a worker on it has its own work still going (a background job such as CI or a
   // build, or a check-in it set) and comes back to it by itself, also when stopped until that check-in (w509, w640).
   // Not Waiting: nobody else needs to act.
-  const coming = mine.flatMap((s) => { const a = comesBackByItself(s, f.now); return a ? [{ s, a }] : []; })[0];
+  const comingAll = mine.flatMap((s) => { const a = comesBackByItself(s, f.now); return a ? [{ s, a }] : []; });
+  const coming = comingAll.find((x) => x.a.kind === 'job') ?? comingAll[0];
   // Its last report says a person must act (w691, the backstop): the check-in it set does not make it Working. A job
   // still running (CI, a build) does: work goes on meanwhile.
   const people = team;
@@ -1488,7 +1510,7 @@ function workLiveOf(w: WorkItem, f: WorkLiveFacts, holdsFor?: (sessionId: string
   if (leg) return leg;
 
   if (coming) {
-    const asleep = sleepingOf(mine, f);
+    const asleep = sleepingOf(mine, f, sharedWith);
     if (asleep) return asleep;
   }
   if (coming) return withMachines({ state: 'working', why: `${coming.a.state === 'stopped' ? `${coming.s.id} stopped until its ${coming.a.resumes}` : `${coming.s.id} between turns: ${coming.a.waitsOn}`}${sharedWith([coming.s])}` }, [coming.s]);

@@ -1,0 +1,1 @@
+- **w11865**: Show timer-sleeping workers (live idle `wake_me` and stopped `wake_me`, with or without a kept sandbox) and time-only `blocked_on` waits consistently as `Sleeping` instead of `Working` or `Blocked` across `workLive`, `agentState`, `list_work`, `read_work`, and the dashboard UI.

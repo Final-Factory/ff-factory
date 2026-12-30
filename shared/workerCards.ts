@@ -176,6 +176,12 @@ function statusOf(s: SessionInfo, f: CardFacts): Pick<WorkerCard, 'status' | 'wo
   }
   const time = f.time ?? ((iso: string) => iso.slice(11, 16));
   const dueBack = () => ({ status: 'due_back' as const, word: `Back at ${time(s.wakeAt!, f.now)}`, doing: noteOf(s), since: lastSaid(s) });
+  // w11865: time-only blocked_on gate (Sleeping on a future timestamp).
+  if (f.live?.state === 'sleeping' && f.work?.status === 'blocked') {
+    const gates = gatesOf(f.work).filter((g) => g.kind === 'time' && g.until && Number.isFinite(Date.parse(g.until)));
+    const latest = [...gates].sort((a, b) => Date.parse(b.until!) - Date.parse(a.until!))[0];
+    if (latest) return { status: 'due_back', word: `Back at ${time(latest.until!, f.now)}`, doing: latest.what, since: latest.at };
+  }
   if (a.state === 'between_turns') {
     if (a.label === 'Queued') return { status: 'queued', word: 'Queued', doing: a.waitsOn, since: lastSaid(s) };
     if (a.label === 'Blocked') return { status: 'blocked', word: 'Blocked', doing: a.waitsOn, since: lastSaid(s) };

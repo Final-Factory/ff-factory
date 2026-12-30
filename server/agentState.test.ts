@@ -55,8 +55,9 @@ test('w509, w643: between turns says on what: a running job first (with its chec
   const held = st(s('a', { queuedSend: 'lothdesktop is offline: it is placed again once its daemon is back', queuedOn: 'machine' }));
   assert.equal(held.label, 'Blocked', 'its machine: a thing');
   const timer = st(s('a', { wakeAt: iso(30), wakeNote: 'check PR #1103 CI (Test in editmode); if green merge it, then publish' }));
-  assert.deepEqual([timer.label, timer.kind, timer.waitsOn], ['Working', 'timer', 'check-in 06:30 UTC: “check PR #1103 CI (Test in editmode);…”']);
-  assert.equal(agentStateText(s('a', { wakeAt: iso(30) }), undefined, NOW), 'Working: check-in 06:30 UTC', 'no note: the time alone');
+  assert.deepEqual([timer.label, timer.kind, timer.waitsOn], ['Sleeping', 'timer', 'check-in 06:30 UTC: “check PR #1103 CI (Test in editmode);…”']);
+  assert.equal(agentStateText(s('a', { wakeAt: iso(30) }), undefined, NOW), 'Sleeping: check-in 06:30 UTC', 'no note: the time alone');
+  assert.equal(st(s('a', { wakeAt: iso(-1) })).label, 'Working', 'overdue within grace: firing now');
   for (const x of [job, two, queued, held, timer]) assert.notEqual(x.label, 'Waiting', 'never Waiting: no person must act (w643)');
 });
 
@@ -113,15 +114,15 @@ test('w509: sandboxes by status: Working, Waiting, Idle, then empty or unused; t
   );
 });
 
-test("a request whose worker is between turns on its own check-in shows Working with it, not Stalled or Waiting (w643)", () => {
+test("a request whose worker is between turns on its own check-in shows Sleeping, not Working, Stalled or Waiting (w643, w11865)", () => {
   const w = { id: 'w448', title: 'x', brief: '', priority: 'normal', keys: [], requestedBy: BEN, requesters: [BEN], humanAsked: true, status: 'active', createdAt: T, updatedAt: T, sessionIds: ['eb9632fd'], overlaps: [], asks: 0, log: [] } as WorkItem;
   const worker = s('eb9632fd', { wakeAt: iso(12) });
-  assert.deepEqual(workLive(w, { items: [w], session: () => worker, now: NOW }), { state: 'working', why: 'eb9632fd between turns: check-in 06:12 UTC' });
-  assert.deepEqual(workLive(w, { items: [w], session: () => s('eb9632fd', { status: 'stopped', wakeAt: iso(12), machineSandbox: 'slot2' }), now: NOW }), { state: 'working', why: 'eb9632fd stopped until its check-in 06:12 UTC' }, 'stopped until its check-in, its sandbox kept: it comes back by itself (w2428: Working while it keeps a sandbox)');
+  assert.deepEqual(workLive(w, { items: [w], session: () => worker, now: NOW }), { state: 'sleeping', why: "until 06:12 UTC at eb9632fd's check-in; idle between turns" });
+  assert.deepEqual(workLive(w, { items: [w], session: () => s('eb9632fd', { status: 'stopped', wakeAt: iso(12), machineSandbox: 'slot2' }), now: NOW }), { state: 'sleeping', why: "until 06:12 UTC at eb9632fd's check-in; it is stopped (keeps its sandbox)" }, 'stopped until its check-in, even while keeping a sandbox: Sleeping (w11865)');
   assert.equal(workLive(w, { items: [w], session: () => s('eb9632fd'), now: NOW })?.state, 'stalled', 'Idle with nothing pending: stalled, as before');
 });
 
-test("w2428: a request whose stopped worker holds nothing until its check-in is Sleeping; a job, a kept sandbox or a due check-in is not", () => {
+test("w2428, w11865: timer-sleeping workers (live idle or stopped) are Sleeping; a running job, queued message, or due check-in is not", () => {
   const w = { id: 'w2014', title: 'x', brief: '', priority: 'normal', keys: [], requestedBy: BEN, requesters: [BEN], humanAsked: true, status: 'active', createdAt: T, updatedAt: T, sessionIds: ['71ecf40d'], overlaps: [], asks: 0, log: [] } as WorkItem;
   const live = (worker: SessionInfo, more: { now?: number; queuedSend?: (id: string) => string | undefined } = {}) => workLive(w, { items: [w], session: () => worker, now: more.now ?? NOW, ...(more.queuedSend ? { queuedSend: more.queuedSend } : {}) });
   const released = { at: iso(-5), sandbox: 'slot2', branch: 'sandbox/slot2-w2014', why: 'its check-in is 24 h away' };
@@ -133,13 +134,19 @@ test("w2428: a request whose stopped worker holds nothing until its check-in is 
   const job = live(s('71ecf40d', { backgroundTasks: 1, wakeAt: iso(60), machineSandbox: 'slot2' }));
   assert.equal(job?.state, 'working', 'between turns with a background job stays Working');
   assert.match(job!.why, /^71ecf40d between turns: /);
-  assert.equal(live(s('71ecf40d', { wakeAt: iso(60) }))?.state, 'working', 'alive between turns on its check-in alone: its process holds an agent slot');
-  assert.equal(live(s('71ecf40d', { status: 'stopped', wakeAt: iso(20), machineSandbox: 'slot2' }))?.state, 'working', 'stopped but keeping its sandbox (check-in near): Working');
+  const idleWake = live(s('71ecf40d', { wakeAt: iso(60), wakeNote: 'check CI' }));
+  assert.equal(idleWake?.state, 'sleeping', 'alive between turns on its check-in alone: Sleeping (w11865)');
+  assert.match(idleWake!.why, /until 07:00 UTC at 71ecf40d's check-in: “check CI”; idle between turns/);
+  const keptSandbox = live(s('71ecf40d', { status: 'stopped', wakeAt: iso(20), machineSandbox: 'slot2' }));
+  assert.equal(keptSandbox?.state, 'sleeping', 'stopped with check-in ahead (keeping sandbox): Sleeping (w11865)');
+  assert.match(keptSandbox!.why, /stopped \(keeps its sandbox\)/);
   // A message queued for it resumes it now (a released worker a sandbox is spoken for by): not Sleeping.
   assert.notEqual(live(sleeper, { queuedSend: () => 'waiting for a sandbox on beast' })?.state, 'sleeping');
   // The check-in passed: due within its grace, then Stalled when nothing resumed it. Never left Sleeping.
   const due = s('71ecf40d', { status: 'stopped', wakeAt: iso(-1), machineSandbox: 'slot2', placeReleased: released });
   assert.equal(live(due)?.state, 'working', 'a check-in that has come due fires: Working for its grace');
+  const dueIdle = s('71ecf40d', { wakeAt: iso(-1) });
+  assert.equal(live(dueIdle)?.state, 'working', 'an idle worker whose check-in has come due fires: Working for its grace');
   const passed = s('71ecf40d', { status: 'stopped', wakeAt: iso(-30), machineSandbox: 'slot2', placeReleased: released });
   assert.equal(live(passed)?.state, 'stalled', 'a passed check-in with no resume: the stalled check applies');
 });
@@ -231,7 +238,7 @@ test('the server copies a pending wake_me (time and note) and a queued message o
   assert.equal(store.sessions.get('eb9632fd')?.queuedSend, undefined);
 });
 
-test('list_sandboxes: between turns (Working) and on what, sandboxes by status, and a sandbox whose worker is between turns is not free', async (t) => {
+test('list_sandboxes: between turns (Sleeping on a timer check-in) and on what, sandboxes by status, and a sandbox whose worker is between turns is not free', async (t) => {
   const { agents } = await setup(t);
   const waker = (agents as unknown as { waker: WakerLike }).waker;
   const before = agents.describeAllSandboxes();
@@ -241,7 +248,7 @@ test('list_sandboxes: between turns (Working) and on what, sandboxes by status, 
   waker.schedule('eb9632fd', 15, 'merge #1083 when CI is green');
   const text = agents.describeAllSandboxes();
   assert.doesNotMatch(text, /alpha FREE/, 'its worker will come back to it');
-  assert.match(text, /- eb9632fd "w448: merge #1083" \[Working: check-in [^\]]*: “merge #1083 when CI is green”, between turns\]/);
+  assert.match(text, /- eb9632fd "w448: merge #1083" \[Sleeping: check-in [^\]]*: “merge #1083 when CI is green”, between turns\]/);
   assert.ok(text.indexOf('- pc/alpha') < text.indexOf('- pc/beta'), 'the sandbox with a Waiting agent before the one with none live');
   assert.equal(agents.places().find((p) => p.id === 'pc')?.freeSandboxes, 1, 'the capacity block and placement do not count it free');
 });

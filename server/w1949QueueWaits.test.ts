@@ -120,7 +120,7 @@ test('w1949: a worker waiting behind an exclusive bench ticket shows Blocked on 
   const after = readBenchState(root, NOW, alive)!;
   assert.equal(after.waiters, undefined);
   assert.equal(live(w, [s], { lothdesktop: { bench: after } }).state, 'working');
-  assert.equal(live(w, [stopped], { lothdesktop: { bench: after } }).state, 'working', 'its check-in brings it back');
+  assert.equal(live(w, [stopped], { lothdesktop: { bench: after } }).state, 'sleeping', 'its check-in brings it back');
 });
 
 test('w1949: a wait behind shared holders says it is a shared lock; another worker of the request still working keeps it Working', () => {
@@ -182,11 +182,11 @@ test('w1949: a Unity slot wait and a queued sandbox editor start show Blocked wi
   assert.equal(ed.state, 'blocked');
   assert.match(ed.waitsOn![0], /^the exclusive bench lock on lothdesktop \(held by w1908 \/ t00000911/);
   assert.match(ed.why, /^its sandbox slot4's editor start waits in lothdesktop's bench queue for a shared ticket t00000920 \(running editor slot4\)/);
-  // Mid-turn it does what needs no editor meanwhile: Working. A request that needs no editor beside it: not its wait.
+  // Mid-turn it does what needs no editor meanwhile: Working. A request that needs no editor beside it: not its wait (Sleeping on its check-in).
   assert.equal(live(item('w1891', { sessionIds: ['iiii9999'] }), [session('iiii9999', { machineSandbox: 'slot4' })], { lothdesktop: { bench } }).state, 'working');
-  assert.equal(live(item('w1949', { sessionIds: ['iiii9999'], needs: 'agent' }), [session('iiii9999', checkIn)], { lothdesktop: { bench } }).state, 'working');
+  assert.equal(live(item('w1949', { sessionIds: ['iiii9999'], needs: 'agent' }), [session('iiii9999', checkIn)], { lothdesktop: { bench } }).state, 'sleeping');
   // Another sandbox's editor start is no wait of this worker's.
-  assert.equal(live(item('w1891', { sessionIds: ['iiii9999'] }), [session('iiii9999', { ...checkIn, machineSandbox: 'slot1' })], { lothdesktop: { bench } }).state, 'working');
+  assert.equal(live(item('w1891', { sessionIds: ['iiii9999'] }), [session('iiii9999', { ...checkIn, machineSandbox: 'slot1' })], { lothdesktop: { bench } }).state, 'sleeping');
 });
 
 test('w1949: a worker stopped with a check-in after its editor start was refused for want of a Unity slot shows Blocked on the slot, Working once one is free', async (t) => {
@@ -211,14 +211,14 @@ test('w1949: a worker stopped with a check-in after its editor start was refused
   // Every slot in use, by the report's counts: the same.
   const busy: UnitySlotsReport = { ...slots.report()!, ramPct: 40, used: 3 };
   assert.deepEqual(live(w, [session('jjjj0000', checkIn)], { lothdesktop: { unity: busy } }).waitsOn, ['a Unity editor slot on lothdesktop (3 of 3 in use)']);
-  // A slot frees: Working (its check-in comes to start it).
+  // A slot frees: Sleeping (its check-in comes to start it).
   ram = 40;
   await slots.tick();
-  assert.equal(live(w, [session('jjjj0000', checkIn)], { lothdesktop: { unity: slots.report() } }).state, 'working');
-  // Mid-turn (it does what needs no editor meanwhile), no refusal on it, or work that needs no editor: Working.
+  assert.equal(live(w, [session('jjjj0000', checkIn)], { lothdesktop: { unity: slots.report() } }).state, 'sleeping');
+  // Mid-turn (it does what needs no editor meanwhile): Working; no refusal on it, or work that needs no editor: Sleeping on its check-in.
   assert.equal(live(w, [session('jjjj0000', { machineSandbox: 'slot4', editorRefused: refused })], { lothdesktop: { unity: busy } }).state, 'working');
-  assert.equal(live(w, [session('jjjj0000', { ...checkIn, editorRefused: undefined })], { lothdesktop: { unity: busy } }).state, 'working');
-  assert.equal(live(item('w1949', { sessionIds: ['jjjj0000'], needs: 'agent' }), [session('jjjj0000', checkIn)], { lothdesktop: { unity: busy } }).state, 'working');
+  assert.equal(live(w, [session('jjjj0000', { ...checkIn, editorRefused: undefined })], { lothdesktop: { unity: busy } }).state, 'sleeping');
+  assert.equal(live(item('w1949', { sessionIds: ['jjjj0000'], needs: 'agent' }), [session('jjjj0000', checkIn)], { lothdesktop: { unity: busy } }).state, 'sleeping');
   // Another machine full is no wait of its.
-  assert.equal(live(w, [session('jjjj0000', checkIn)], { beast: { unity: busy } }).state, 'working');
+  assert.equal(live(w, [session('jjjj0000', checkIn)], { beast: { unity: busy } }).state, 'sleeping');
 });
