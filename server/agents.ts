@@ -16846,6 +16846,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
             ...(plan.sandbox ? { sandbox: plan.sandbox } : { machine: plan.machine }),
             title: jobTitle(fresh.id, fresh.title, { clip: true }),
             prompt,
+            ...(plan.modelReason ? { model_reason: plan.modelReason } : {}),
           },
           { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy, auto: true },
         );
