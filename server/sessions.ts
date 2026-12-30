@@ -2495,7 +2495,7 @@ export class SessionManager {
    * same conversation. Mid-turn, that turn ends on the account it started on and the stop comes at its end (drain runs
    * on every turn end), so the message is never a turn of the old account's.
    */
-  private moveFor(s: SessionHandle, by?: string): { why: string; quiet: boolean } | undefined {
+  private moveFor(s: SessionHandle, by?: string): string | undefined {
     // w8934: `by` is the person whose message waits on it, counted before that message reaches the process.
     const account = this.accountMove?.(s, by);
     // w8703: or on its person's default model, when that is not the model its process started on.
@@ -2516,7 +2516,7 @@ export class SessionManager {
       }
       s.stop(false);
     }
-    return { why, quiet };
+    return why;
   }
 
   /** Why a message to this session must wait for a free running slot, or undefined (it may go now). */
@@ -3075,7 +3075,7 @@ export class SessionManager {
         free(() => this.notDelivered(q.id, orphan));
         continue;
       }
-      const restart = onHold ? undefined : this.moveFor(s, q.requestedBy?.userId)?.why;
+      const restart = onHold ? undefined : this.moveFor(s, q.requestedBy?.userId);
       // Its process may have been stopped for the restart: placement is read again.
       if (restart) {
         emptied = true;
@@ -3250,7 +3250,7 @@ export class SessionManager {
     const compacting = this.compactHold?.(s, true);
     if (compacting) return this.enqueue({ uuid: randomUUID(), id, text, from, ...(images?.length ? { images } : {}), ...(opts.requestedBy ? { requestedBy: opts.requestedBy } : {}), ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), ...(opts.bypassGate ? { bypassGate: true } : {}), ...(opts.relay ? { relay: true } : {}), ...(opts.standsFor ? { standsFor: opts.standsFor } : {}), ...(opts.resumeOf ? { resumeOf: opts.resumeOf } : {}), at: new Date().toISOString(), why: compacting, on: 'capacity', compaction: true });
     const move = this.moveFor(s, opts.requestedBy?.userId);
-    if (move) return queue(move.why, 'capacity', true, move.quiet);
+    if (move) return queue(move, 'capacity', true, Boolean(this.runtimeMove?.(s)));
     // ALL RUNNING SLOTS BUSY (w384): the message waits and goes when a turn ends, instead of being refused. So does any
     // later message to a session that already has one waiting, so its messages keep their order.
     const full = this.fullFor(s);
