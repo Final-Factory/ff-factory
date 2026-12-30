@@ -14947,7 +14947,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                   .max(4)
                   .optional(),
                 recommended: z.boolean().optional().describe('true on ONE preferred option.'),
-                allows: z.string().optional().describe('What it lets you do (w11794): deploy, restart, approve w5, set_app_config <key>, job: <text>, ...'),
+                allows: z.string().optional().describe('Action allowed: deploy, restart, approve w5, set_app_config <key>, job: ...'),
               }),
             )
             .min(MIN_OPTIONS)
