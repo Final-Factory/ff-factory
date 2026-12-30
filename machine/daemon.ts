@@ -13203,12 +13203,12 @@ export class Daemon {
    * w11548: why a light child's run may not use its folder any more. childSpec looked when the message came, but files and
    * admission can take minutes, and a run could have put a link there meanwhile: asked again right before anything is written.
    */
-  private async placeMoved(spec: LaunchSpec): Promise<string | undefined> {
+  private placeMoved(spec: LaunchSpec): string | undefined | Promise<string | undefined> {
     const root = this.cfg.root;
     const sandboxRoot = this.sandboxRoot();
     if (!fencesAll(this.cfg)) return undefined;
     if (!root || !sandboxRoot) return "this project's daemon has no root of its own to fence the run to (w11548)";
-    return await fencedPlaceProblem(spec.cwd, { project: this.cfg.project, root, sandboxRoot, platform: process.platform });
+    return fencedPlaceProblem(spec.cwd, { project: this.cfg.project, root, sandboxRoot, platform: process.platform });
   }
 
   /**
@@ -13648,9 +13648,9 @@ export class Daemon {
                 this.poolSettings = this.childPool(sent);
                 this.pool.configure(this.poolSettings);
                 this.reportSandboxes();
-                this.pool.settle();
-                this.writeCleanupFacts();
               }
+              this.pool.settle();
+              this.writeCleanupFacts();
             })
             .finally(() => {
               if (this.welcomePoolPending === p) this.welcomePoolPending = undefined;
@@ -13704,12 +13704,21 @@ export class Daemon {
         const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
         // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
         const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
-        const refusal = async () => gone() ?? (await this.placeMoved(msg.spec)) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? (await this.runPlace(msg.spec, id));
+        // Synchronous admission checks: run before async place checks (fast-fail) and again right before e.s.send() with no
+        // await in between so concurrent sends for different sessions cannot race past agentLimit (w10894, w11859).
+        const syncRefusal = () => gone() ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy));
+        const asyncPlaceRefusal = (): string | undefined | Promise<string | undefined> => {
+          const moved = this.placeMoved(msg.spec);
+          if (moved instanceof Promise) return moved.then((m) => m ?? this.runPlace(msg.spec, id));
+          if (moved) return moved;
+          return this.runPlace(msg.spec, id);
+        };
+        const refusal = async () => syncRefusal() ?? (await asyncPlaceRefusal());
         // w11745: stopped on purpose while this message waited (its admission, its slot, its files): it starts nothing. A stop
         // used to reach only a running process, so a worker taken off its request in those seconds started all the same.
         const stops = this.sendsStopped.get(id) ?? 0;
         const stopped = () => (this.sendsStopped.get(id) ?? 0) !== stops;
-        const deliver = async (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
+        const finishDeliver = (why: string | undefined, attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           if (stopped()) {
             log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
             lease?.refused();
@@ -13718,15 +13727,7 @@ export class Daemon {
             return;
           }
           try {
-            const why = await refusal();
-            if (stopped()) {
-              log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
-              lease?.refused();
-              if (portal.sentTo.has(id)) this.out({ type: 'failed', sessionId: id, error: STOPPED_BEFORE_START, uuid: msg.uuid });
-              this.awake();
-              return;
-            }
-            const whyNow = why ?? gone();
+            const whyNow = why ?? syncRefusal();
             if (whyNow) {
               // w5972: which agents a refusal counted, in this log too (the portal's queue line quotes it).
               log(`start of ${id} refused: ${whyNow}`);
@@ -13786,15 +13787,39 @@ export class Daemon {
           }
           this.awake();
         };
+        const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>): void | Promise<void> => {
+          if (stopped()) return finishDeliver(undefined, attachments);
+          const syncWhy = syncRefusal();
+          if (syncWhy) return finishDeliver(syncWhy, attachments);
+          try {
+            const placeWhy = asyncPlaceRefusal();
+            if (placeWhy instanceof Promise) {
+              return placeWhy.then(
+                (why) => finishDeliver(why, attachments),
+                (err) => {
+                  lease?.refused();
+                  this.out({ type: 'failed', sessionId: id, error: (err as Error).message, ...(msg.spec.liveOnly && msg.uuid ? { uuid: msg.uuid } : {}) });
+                  this.awake();
+                },
+              );
+            }
+            return finishDeliver(placeWhy, attachments);
+          } catch (err) {
+            lease?.refused();
+            this.out({ type: 'failed', sessionId: id, error: (err as Error).message, ...(msg.spec.liveOnly && msg.uuid ? { uuid: msg.uuid } : {}) });
+            this.awake();
+          }
+        };
         const files = msg.attachments ?? [];
         const queued = this.sending.get(id);
-        // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
-        // message sent meanwhile waits its turn behind this one. All realpath/link checks run off the event loop (w11859).
-        const job = (queued ?? Promise.resolve()).then(async () => {
-          if (this.welcomePoolPending) await this.welcomePoolPending;
-          if (isChild(this.cfg)) {
+        let childRefused = false;
+        let before: Promise<void> | undefined = queued;
+        if (this.welcomePoolPending) before = (before ?? Promise.resolve()).then(() => this.welcomePoolPending);
+        if (isChild(this.cfg)) {
+          before = (before ?? Promise.resolve()).then(async () => {
             if (stopped()) {
               log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
+              childRefused = true;
               this.awake();
               return;
             }
@@ -13802,6 +13827,7 @@ export class Daemon {
             if ('refuse' in mine) {
               log(`start of ${id} refused: ${mine.refuse}`);
               this.out({ type: 'failed', sessionId: id, error: mine.refuse });
+              childRefused = true;
               return;
             }
             msg.spec = mine;
@@ -13810,32 +13836,54 @@ export class Daemon {
             portal.removed.delete(id);
             this.removedWorkers.forget([id]);
             if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
-          }
-          // w5555: while the worker fence is still being set up, a sandbox agent's message waits for it (then starts
-          // fenced, or is refused if the fence failed) instead of starting unfenced or failing.
-          const fenceGate = this.fence.startGate(!!msg.spec.sandbox);
-          if ('wait' in fenceGate) await fenceGate.wait;
-          const into = msg.spec.sandbox;
-          if (into && !this.entries.get(id)?.s.live && this.workersOf.unknown(into)) {
+          });
+        }
+        // w5555: while the worker fence is still being set up, a sandbox agent's message waits for it (then starts
+        // fenced, or is refused if the fence failed) instead of starting unfenced or failing.
+        const fenceGate = this.fence.startGate(!!msg.spec.sandbox);
+        if ('wait' in fenceGate) before = (before ?? Promise.resolve()).then(() => (childRefused ? undefined : fenceGate.wait));
+        const into = msg.spec.sandbox;
+        if (into && !this.entries.get(id)?.s.live && this.workersOf.unknown(into)) {
+          before = (before ?? Promise.resolve()).then(async () => {
+            if (childRefused) return;
             await this.workersOf.check(into);
-          }
-          if (this.leftHosts.holds(id)) await this.leftHosts.settle(id);
-          const parentFile = this.cfg.parentAdmission;
-          if (parentFile && !this.entries.get(id)?.s.live && !stopped() && !this.startRefusal(msg.spec, id)) {
+          });
+        }
+        if (this.leftHosts.holds(id)) before = (before ?? Promise.resolve()).then(() => (childRefused ? undefined : this.leftHosts.settle(id)));
+        const parentFile = this.cfg.parentAdmission;
+        if (parentFile && !this.entries.get(id)?.s.live) {
+          before = (before ?? Promise.resolve()).then(async () => {
+            if (childRefused || stopped() || this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
             parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
+          });
+        }
+        // w5616 (lease stage 3): under daemon.json `ffuSlotLease` "start", an ffu request's worker (spec.ffuWorker, set by the portal)
+        // gets an ffu slot as it starts, after its admission, before its first message. A resumed worker that holds one takes none.
+        const sandbox = msg.spec.sandbox;
+        if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
+          before = (before ?? Promise.resolve()).then(async () => {
+            if (childRefused || stopped() || this.entries.get(id)?.s.live || (await refusal())) return;
+            lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
+            leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
+          });
+        }
+        // w11567: delivering writes in its folder with *Sync calls (its note, its files), which must not wait for the fence to start.
+        if (!files.length && !before && !(msg.spec.cwd && fenceCold(msg.spec.cwd))) {
+          const pending = deliver();
+          if (pending instanceof Promise) {
+            this.sending.set(id, pending);
+            this.writeSharedRootFacts();
+            void pending.finally(() => {
+              if (this.sending.get(id) === pending) this.sending.delete(id);
+            });
           }
-          // w5616 (lease stage 3): under daemon.json `ffuSlotLease` "start", an ffu request's worker (spec.ffuWorker, set by the portal)
-          // gets an ffu slot as it starts, after its admission, before its first message. A resumed worker that holds one takes none.
-          const sandbox = msg.spec.sandbox;
-          if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
-            if (!stopped() && !this.entries.get(id)?.s.live && !(await refusal())) {
-              lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
-              leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
-            }
-          }
-          // w11567: delivering writes in its folder with *Sync calls (its note, its files), which must not wait for the fence to start.
-          const cwd = msg.spec.cwd;
-          const warm = async () => void (cwd && !stopped() && (await warmFence(cwd)));
+          return;
+        }
+        const warm = async () => void (msg.spec.cwd && !stopped() && (await warmFence(msg.spec.cwd)));
+        // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
+        // message sent meanwhile waits its turn behind this one. All realpath/link checks run off the event loop (w11859).
+        const job = (before ?? Promise.resolve()).then(async () => {
+          if (childRefused) return;
           await warm();
           if (!files.length || stopped()) return await deliver();
           const why = await refusal();
