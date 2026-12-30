@@ -6366,6 +6366,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     return r.own ? undefined : r.hint.replace(/^; /, '');
   }
 
+  /** w11856: what would pass a gate that accepts either the person's own words or their answer to a card covering `need`. */
+  ownWordsOrCardNeed(chatId: string, need: GateNeed, quoted?: string): string | undefined {
+    const chat = this.sessions.sessions.get(chatId);
+    if (!chat) return 'no such chat';
+    const r = this.reactionTurn(chat, need, quoted);
+    return r.own ? undefined : r.hint.replace(/^; /, '');
+  }
+
   /**
    * w11674: when the person wrote `quoted` (epoch ms): the newest message of their own in this chat in the last
    * DECISION_WORDS_HOURS that holds it as whole sentences, verbatim, of at least DECISION_WORDS_MIN words; else undefined.

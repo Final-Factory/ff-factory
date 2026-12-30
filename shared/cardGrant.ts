@@ -12,7 +12,7 @@ export const ALLOWS_CHARS = JOB_CHARS + 10;
 /** An option of a card that names such an action and yet allows none says so with this. */
 export const ALLOWS_NOTHING = 'nothing';
 export const ALLOWS_FORMS =
-  '"deploy", "restart", "approve w5", "decline w5", "close_done w5", "close_cancelled w5" (each of these four also with " when pr_merged owner/repo#12", " when pr_closed owner/repo#12" or " when request_done w7"), "main_clone w5 <machine>", "cell_start <project id>" (with its memory_max behind it if you give one: "cell_start legal 2G"), "approve_delegation <id>", or "job: <the exact ops worker message>"';
+  '"deploy", "restart", "approve w5", "decline w5", "close_done w5", "close_cancelled w5" (each of these four also with " when pr_merged owner/repo#12", " when pr_closed owner/repo#12" or " when request_done w7"), "main_clone w5 <machine>", "cell_start <project id>" (with its memory_max behind it if you give one: "cell_start legal 2G"), "approve_delegation <id>", "set_app_config <key>" (or "set_app_config <key> <machine>"), or "job: <the exact ops worker message>"';
 
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
 const WHAT: Record<string, string> = { approve: 'approve', decline: 'decline', close_done: 'close as done:', close_cancelled: 'cancel:' };
@@ -45,6 +45,8 @@ export function parseAllows(raw: string): { need?: GateNeed; does: string } | { 
   if (m) return { need: { verb: 'cell_start', refs: [m[1]!], ...(m[2] ? { text: m[2] } : {}) }, does: `start the portal of project ${m[1]}${m[2] ? ` with a memory cap of ${m[2]}` : ''}` };
   m = /^approve_delegation ([\w-]+)$/.exec(s);
   if (m) return { need: { verb: 'approve_delegation', refs: [m[1]!] }, does: `approve delegation ${m[1]}` };
+  m = /^set_app_config ([a-zA-Z][\w.-]*)(?: ([\w.-]+))?$/i.exec(s);
+  if (m) return { need: { verb: 'set_app_config', refs: [m[1]!], ...(m[2] ? { also: [m[2]!] } : {}) }, does: `change setting ${m[1]}${m[2] ? ` on ${m[2]}` : ''}` };
   return bad;
 }
 
@@ -57,7 +59,7 @@ export function needKey(n: GateNeed): string {
 
 /** Whether a call that went through did what `given` allows: the same action on the same things, whatever fact, machine or cap it named. */
 export const didIt = (given: GateNeed, done: GateNeed) =>
-  given.verb === done.verb && (done.verb === 'job' ? needKey(given) === needKey(done) : needKey({ verb: given.verb, refs: given.refs }) === needKey({ verb: done.verb, refs: done.refs }));
+  given.verb === done.verb && (done.verb === 'job' || done.verb === 'set_app_config' ? needKey(given) === needKey(done) : needKey({ verb: given.verb, refs: given.refs }) === needKey({ verb: done.verb, refs: done.refs }));
 
 /** The start of FF Factory's own line on a card; nobody else may write it there (shared/ask.ts). */
 export const ALLOWS_LEAD = 'Lets your orchestrator';

@@ -1096,17 +1096,21 @@ export class Store {
     };
     const findInAmends = (): TranscriptEvent | undefined => {
       if (!p?.amends?.length) return undefined;
+      let fallback: TranscriptEvent | undefined;
       for (let i = p.amends.length - 1; i >= 0; i--) {
         const a = p.amends[i];
-        if (a.seq === seq && a.sent === sent) {
-          try {
-            return JSON.parse(a.line) as TranscriptEvent;
-          } catch {
-            // ignore
+        try {
+          const obj = JSON.parse(a.line) as Sent;
+          if (sent && obj.sentAs === seq) return obj;
+          if (obj.seq === seq) {
+            if (!sent) return obj;
+            fallback ??= obj;
           }
+        } catch {
+          // ignore
         }
       }
-      return undefined;
+      return fallback;
     };
     const findOnDisk = (): { ev?: TranscriptEvent; missing?: boolean } => {
       let fd: number;
