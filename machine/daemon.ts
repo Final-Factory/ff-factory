@@ -1425,6 +1425,9 @@ export class Daemon {
   private linkBeat?: LinkBeat;
   private ffuSlotsAudit?: FfuSlotsAudit;
   private stopped = false;
+  /** Sequence number and in-flight promise for async `poolRootProblem` checks on `welcome` (w11859). */
+  private welcomePoolSeq = 0;
+  private welcomePoolPending?: Promise<void>;
   /** What keeps the machine awake while agents run: caffeinate on a Mac, a PowerShell holding SetThreadExecutionState on Windows. */
   private caffeinate?: PipedChild;
   private readonly timers: NodeJS.Timeout[] = [];
@@ -3855,10 +3858,10 @@ export class Daemon {
       log: (line) => log(line),
     });
     // w11548 in a light child, w11566 in every other: a link in a light folder's place, or in agent-work's, is never followed.
-    const lightCheck = (p: string) => {
-      if (isLightChild(cfg) && cfg.root) return assertNoLink((fencesAll(cfg) ? undefined : this.sandboxRoot()) ?? cfg.root, p, process.platform);
+    const lightCheck = async (p: string) => {
+      if (isLightChild(cfg) && cfg.root) return await assertNoLink((fencesAll(cfg) ? undefined : this.sandboxRoot()) ?? cfg.root, p, process.platform);
       const root = this.sandboxRoot();
-      const linked = root && linkedProblem(p, root);
+      const linked = root && (await linkedProblem(p, root));
       if (linked) throw new Error(`${linked}; it was left alone (w11566)`);
     };
     this.light = new LightFolders({ root: () => this.sandboxRoot(), onChange: () => this.reportSandboxes(), borrowers: this.borrowers, check: lightCheck, ...(fencesAll(cfg) && cfg.root ? { fenced: true } : {}) });
@@ -5528,7 +5531,7 @@ export class Daemon {
         checked = `nothing unsaved in its ${scan.repos.length + inner.length} git repositories, and no file outside them`;
       }
       // Its place is looked at again: the checks took time (w11566).
-      const out = linkedProblem(temp, path.dirname(temp));
+      const out = await linkedProblem(temp, path.dirname(temp));
       if (out) return kept(out);
       // w11194: and so is its worker
       const waitsNow = async () => (await this.rootPeers.readForDelete()) ?? (this.sessionLive(id) ? 'its worker runs again' : this.removalWaits(id));
@@ -13140,15 +13143,15 @@ export class Daemon {
    * A message's spec as this daemon runs it (machine/childRuns.ts): in a light child inside the fence and its root or not at
    * all; in every child, told when the project gave it no GitHub token. Any other daemon's is left as it came.
    */
-  private childSpec(sent: LaunchSpec, session: string): LaunchSpec | { refuse: string } {
+  private async childSpec(sent: LaunchSpec, session: string): Promise<LaunchSpec | { refuse: string }> {
     if (!isChild(this.cfg)) return sent;
-    this.childWouldSay(sent, session);
+    await this.childWouldSay(sent, session);
     let spec = lendsNoLogin(this.cfg) ? withGhToken(sent) : sent;
     if (fencesAll(this.cfg)) {
       const root = this.cfg.root;
       const sandboxRoot = this.sandboxRoot();
       if (!root || !sandboxRoot) return { refuse: "this project's daemon has no root of its own to fence the run to (w11548)" };
-      const r = fencedChildSpec(spec, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
+      const r = await fencedChildSpec(spec, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
       if ('refuse' in r) return r;
       spec = r.spec;
       if (r.movedFrom && !this.entries.get(session)?.s.live && !this.movedRuns.has(session) && !fs.existsSync(spec.cwd)) this.movedRuns.set(session, r.movedFrom);
@@ -13177,7 +13180,7 @@ export class Daemon {
   }
 
   /** What the rules that only warn here would change for a run: names and folders, never a value. It must not stop the run. */
-  private childWouldSay(sent: LaunchSpec, session: string): void {
+  private async childWouldSay(sent: LaunchSpec, session: string): Promise<void> {
     try {
       if (!lendsNoLogin(this.cfg) && !hasOwnGithub(withGhToken(sent).env))
         this.wouldOnce('childGithubMode', `gh ${session}`, `agent ${session}: childGithubMode "on" would leave it without a GitHub login: its project sent no token, so today it can use this computer's`);
@@ -13186,7 +13189,7 @@ export class Daemon {
       const sandboxRoot = this.cfg.sandboxes?.root ?? path.join(root, 'sandboxes'); // the one "on" keeps to (childPool)
       const gap = this.socketGap(true);
       if (gap) this.wouldOnce('childFenceMode', 'sockets', `childFenceMode "on" would refuse every agent here: ${gap}`);
-      const r = fencedChildSpec(sent, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
+      const r = await fencedChildSpec(sent, { session, project: this.cfg.project, root, sandboxRoot, platform: process.platform });
       if ('refuse' in r) return this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: childFenceMode "on" would refuse it: ${r.refuse}`);
       if (r.movedFrom) return this.wouldOnce('childFenceMode', `run ${session}`, `agent ${session}: it runs outside the worker fence today; childFenceMode "on" would run it inside, in ${r.spec.cwd} instead of ${r.movedFrom}, with a new conversation`);
       const dropped = Object.keys(sent.env ?? {}).filter((k) => !(k in (r.spec.env ?? {})));
@@ -13200,37 +13203,37 @@ export class Daemon {
    * w11548: why a light child's run may not use its folder any more. childSpec looked when the message came, but files and
    * admission can take minutes, and a run could have put a link there meanwhile: asked again right before anything is written.
    */
-  private placeMoved(spec: LaunchSpec): string | undefined {
+  private async placeMoved(spec: LaunchSpec): Promise<string | undefined> {
     const root = this.cfg.root;
     const sandboxRoot = this.sandboxRoot();
     if (!fencesAll(this.cfg)) return undefined;
     if (!root || !sandboxRoot) return "this project's daemon has no root of its own to fence the run to (w11548)";
-    return fencedPlaceProblem(spec.cwd, { project: this.cfg.project, root, sandboxRoot, platform: process.platform });
+    return await fencedPlaceProblem(spec.cwd, { project: this.cfg.project, root, sandboxRoot, platform: process.platform });
   }
 
   /**
    * w11566: why a run may not use its folders, links followed: the one it works in, and those this daemon makes and empties by
    * its id. In every daemon; where a fenced light child's run works is placeMoved's to say.
    */
-  private runPlace(spec: LaunchSpec, id: string): string | undefined {
+  private async runPlace(spec: LaunchSpec, id: string): Promise<string | undefined> {
     const root = this.cfg.root;
     const sent = spec.guard?.workerRoot;
-    if (sent && !(root && samePlace(sent, root))) return `it names the worker root ${shown(sent)}, and this computer's is ${root ?? 'none'} (w11566)`;
+    if (sent && !(root && (await samePlace(sent, root)))) return `it names the worker root ${shown(sent)}, and this computer's is ${root ?? 'none'} (w11566)`;
     const place = spec.sandbox ? (this.pool.list().find((s) => s.id === spec.sandbox) ?? this.light.list().find((s) => s.id === spec.sandbox)) : undefined;
     const pool = place && !isLightId(place.id) ? path.dirname(place.path) : this.sandboxRoot();
     const appDir = appDirOfConfig(this.cfg);
     // A standing agent made before this computer got its worker root keeps its folder in the home one's.
     const parents = fencesAll(this.cfg) ? undefined : spec.sandbox ? (pool ? [pool] : []) : [path.join(appDir, 'agents'), path.join(HOME, '.ff-factory', 'agents')];
-    const linked = place && parents && pool ? linkedProblem(place.path, pool) : undefined;
+    const linked = place && parents && pool ? await linkedProblem(place.path, pool) : undefined;
     if (linked) return `its sandbox is not where it belongs: ${linked} (w11566)`;
     const temp = this.sessionTemp(id);
-    return runPlaceProblem({ cwd: spec.cwd, parents, ...(place ? { place: place.path } : {}), own: [{ dir: path.join(this.hostsRoot, id), parent: this.hostsRoot }, { dir: temp, parent: path.dirname(temp) }] });
+    return await runPlaceProblem({ cwd: spec.cwd, parents, ...(place ? { place: place.path } : {}), own: [{ dir: path.join(this.hostsRoot, id), parent: this.hostsRoot }, { dir: temp, parent: path.dirname(temp) }] });
   }
 
   /** Where an attachment goes in a session's Inbox, the place looked at once more in a light child (w11548) and its folder made inside the fence (w11555). */
   private async inbox(folder: string, ref: AttachmentRef): Promise<string> {
     if (!fencesAll(this.cfg)) return prepareInbox(folder, ref);
-    const why = this.placeMoved({ cwd: folder } as LaunchSpec);
+    const why = await this.placeMoved({ cwd: folder } as LaunchSpec);
     if (why) throw new Error(why);
     const dest = inboxPlace(folder, ref);
     return (await fencedFiles([{ op: 'file', path: path.join(path.dirname(dest), '.gitignore'), data: INBOX_IGNORE, keep: true }])) ? dest : prepareInbox(folder, ref);
@@ -13635,15 +13638,27 @@ export class Daemon {
         // A portal from before protocol 5 sends no pool settings: keep daemon.json's. So does a worker root install
         // (w513) whose record has no pool yet (an enrollment, never deployed from the portal): its hello tells it.
         if (msg.sandboxes !== undefined && !(msg.sandboxes === null && this.cfg.root)) {
-          const no = poolRootProblem(msg.sandboxes, { home: HOME, own: this.cfg.sandboxes?.root, root: this.cfg.root, repoPath: this.cfg.repoPath, appDir: appDirOfConfig(this.cfg) });
-          if (no) log(`the sandbox settings the portal sent were refused, and the ones in force stay: ${no} (w11566)`);
-          else {
-            this.poolSettings = this.childPool(msg.sandboxes);
-            this.pool.configure(this.poolSettings);
-            this.reportSandboxes();
-          }
+          const sent = msg.sandboxes;
+          const seq = ++this.welcomePoolSeq;
+          const p = poolRootProblem(sent, { home: HOME, own: this.cfg.sandboxes?.root, root: this.cfg.root, repoPath: this.cfg.repoPath, appDir: appDirOfConfig(this.cfg) })
+            .then((no) => {
+              if (this.welcomePoolSeq !== seq) return;
+              if (no) log(`the sandbox settings the portal sent were refused, and the ones in force stay: ${no} (w11566)`);
+              else {
+                this.poolSettings = this.childPool(sent);
+                this.pool.configure(this.poolSettings);
+                this.reportSandboxes();
+                this.pool.settle();
+                this.writeCleanupFacts();
+              }
+            })
+            .finally(() => {
+              if (this.welcomePoolPending === p) this.welcomePoolPending = undefined;
+            });
+          this.welcomePoolPending = p;
+        } else {
+          this.pool.settle();
         }
-        this.pool.settle();
         void this.whileWriting(this.noteWorkersAgain());
         this.resumeRevokesOnce();
         void this.workersOf.look();
@@ -13670,18 +13685,13 @@ export class Daemon {
           this.out({ type: 'failed', sessionId: id, error: taken });
           return;
         }
-        const mine = this.childSpec(msg.spec, id);
-        if ('refuse' in mine) {
-          log(`start of ${id} refused: ${mine.refuse}`);
-          this.out({ type: 'failed', sessionId: id, error: mine.refuse });
-          return;
+        if (!isChild(this.cfg)) {
+          portal.sentTo.add(id);
+          portal.strangers.delete(id);
+          portal.removed.delete(id);
+          this.removedWorkers.forget([id]);
+          if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
         }
-        msg.spec = mine;
-        portal.sentTo.add(id);
-        portal.strangers.delete(id);
-        portal.removed.delete(id);
-        this.removedWorkers.forget([id]);
-        if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
         // w8913 S3: a child's start also needs its parent's admission (asked below, before delivery); its refusal goes back to
         // the queue like a cap's (server/machines.ts AGENT_CAP_REFUSAL).
         let parentWhy: string | undefined;
@@ -13694,12 +13704,12 @@ export class Daemon {
         const wakes = () => !isMidTurn(this.entries.get(id)!.s.info) && !isMidTurn(msg.info);
         // w11735: a message that may only go to a running process: with none here, it goes back and the portal starts it anew.
         const gone = () => (msg.spec.liveOnly && !this.entries.get(id)?.s.live ? `${id} ${NOT_RUNNING}` : undefined);
-        const refusal = () => gone() ?? this.placeMoved(msg.spec) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? this.runPlace(msg.spec, id);
+        const refusal = async () => gone() ?? (await this.placeMoved(msg.spec)) ?? (this.entries.get(id)?.s.live ? (wakes() ? this.limitRefusal(id) : undefined) : (this.startRefusal(msg.spec, id) ?? parentWhy)) ?? (await this.runPlace(msg.spec, id));
         // w11745: stopped on purpose while this message waited (its admission, its slot, its files): it starts nothing. A stop
         // used to reach only a running process, so a worker taken off its request in those seconds started all the same.
         const stops = this.sendsStopped.get(id) ?? 0;
         const stopped = () => (this.sendsStopped.get(id) ?? 0) !== stops;
-        const deliver = (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
+        const deliver = async (attachments?: Awaited<ReturnType<typeof fetchAttachments>>) => {
           if (stopped()) {
             log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
             lease?.refused();
@@ -13708,12 +13718,20 @@ export class Daemon {
             return;
           }
           try {
-            const why = refusal();
-            if (why) {
-              // w5972: which agents a refusal counted, in this log too (the portal's queue line quotes it).
-              log(`start of ${id} refused: ${why}`);
+            const why = await refusal();
+            if (stopped()) {
+              log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
               lease?.refused();
-              throw new Error(why);
+              if (portal.sentTo.has(id)) this.out({ type: 'failed', sessionId: id, error: STOPPED_BEFORE_START, uuid: msg.uuid });
+              this.awake();
+              return;
+            }
+            const whyNow = why ?? gone();
+            if (whyNow) {
+              // w5972: which agents a refusal counted, in this log too (the portal's queue line quotes it).
+              log(`start of ${id} refused: ${whyNow}`);
+              lease?.refused();
+              throw new Error(whyNow);
             }
             const taken = msg.spec.sandbox && this.workersOf.ran(msg.spec.sandbox, id, !this.entries.get(id)?.s.live); // before anything here records the worker there
             if (taken && !this.entries.get(id)?.s.live) {
@@ -13769,44 +13787,59 @@ export class Daemon {
           this.awake();
         };
         const files = msg.attachments ?? [];
-        // w5555: while the worker fence is still being set up, a sandbox agent's message waits for it (then starts
-        // fenced, or is refused if the fence failed) instead of starting unfenced or failing.
-        const fenceGate = this.fence.startGate(!!msg.spec.sandbox);
         const queued = this.sending.get(id);
-        let before = 'wait' in fenceGate ? (queued ?? Promise.resolve()).then(() => fenceGate.wait) : queued;
-        const into = msg.spec.sandbox;
-        if (into && !this.entries.get(id)?.s.live && this.workersOf.unknown(into)) {
-          before = (before ?? Promise.resolve()).then(async () => void (await this.workersOf.check(into)));
-        }
-        if (this.leftHosts.holds(id)) before = (before ?? Promise.resolve()).then(() => this.leftHosts.settle(id));
-        const parentFile = this.cfg.parentAdmission;
-        if (parentFile && !this.entries.get(id)?.s.live) {
-          before = (before ?? Promise.resolve()).then(async () => {
-            if (stopped() || this.entries.get(id)?.s.live || this.startRefusal(msg.spec, id)) return;
-            parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
-          });
-        }
-        // w5616 (lease stage 3): under daemon.json `ffuSlotLease` "start", an ffu request's worker (spec.ffuWorker, set by the portal)
-        // gets an ffu slot as it starts, after its admission, before its first message. A resumed worker that holds one takes none.
-        const sandbox = msg.spec.sandbox;
-        if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
-          before = (before ?? Promise.resolve()).then(async () => {
-            if (stopped() || this.entries.get(id)?.s.live || refusal()) return;
-            lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
-            leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
-          });
-        }
-        // w11567: delivering writes in its folder with *Sync calls (its note, its files), which must not wait for the fence to start.
-        const cwd = msg.spec.cwd;
-        if (!files.length && !before && !(cwd && fenceCold(cwd))) return deliver();
-        const warm = async () => void (cwd && !stopped() && (await warmFence(cwd)));
         // Files first (docs/attachments.md): fetched into the place's Inbox, then the message names where each is. A
-        // message sent meanwhile waits its turn behind this one.
-        const job = (before ?? Promise.resolve()).then(async () => {
+        // message sent meanwhile waits its turn behind this one. All realpath/link checks run off the event loop (w11859).
+        const job = (queued ?? Promise.resolve()).then(async () => {
+          if (this.welcomePoolPending) await this.welcomePoolPending;
+          if (isChild(this.cfg)) {
+            if (stopped()) {
+              log(`message to ${id} not delivered: ${STOPPED_BEFORE_START}`);
+              this.awake();
+              return;
+            }
+            const mine = await this.childSpec(msg.spec, id);
+            if ('refuse' in mine) {
+              log(`start of ${id} refused: ${mine.refuse}`);
+              this.out({ type: 'failed', sessionId: id, error: mine.refuse });
+              return;
+            }
+            msg.spec = mine;
+            portal.sentTo.add(id);
+            portal.strangers.delete(id);
+            portal.removed.delete(id);
+            this.removedWorkers.forget([id]);
+            if (isLightId(msg.spec.sandbox)) this.lightSent.set(msg.spec.sandbox!, Date.now());
+          }
+          // w5555: while the worker fence is still being set up, a sandbox agent's message waits for it (then starts
+          // fenced, or is refused if the fence failed) instead of starting unfenced or failing.
+          const fenceGate = this.fence.startGate(!!msg.spec.sandbox);
+          if ('wait' in fenceGate) await fenceGate.wait;
+          const into = msg.spec.sandbox;
+          if (into && !this.entries.get(id)?.s.live && this.workersOf.unknown(into)) {
+            await this.workersOf.check(into);
+          }
+          if (this.leftHosts.holds(id)) await this.leftHosts.settle(id);
+          const parentFile = this.cfg.parentAdmission;
+          if (parentFile && !this.entries.get(id)?.s.live && !stopped() && !this.startRefusal(msg.spec, id)) {
+            parentWhy = await askAdmission(parentFile, id, this.census().midTurn.map((a) => a.id));
+          }
+          // w5616 (lease stage 3): under daemon.json `ffuSlotLease` "start", an ffu request's worker (spec.ffuWorker, set by the portal)
+          // gets an ffu slot as it starts, after its admission, before its first message. A resumed worker that holds one takes none.
+          const sandbox = msg.spec.sandbox;
+          if (sandbox && wantsLeaseAtStart(msg.spec, this.cfg.ffuSlotLease, !!this.entries.get(id)?.s.live)) {
+            if (!stopped() && !this.entries.get(id)?.s.live && !(await refusal())) {
+              lease = startLease((slot) => this.ffuReleaseLeased(id, sandbox, slot));
+              leaseNote = await this.ffuLeaseAtStart(id, sandbox, lease.taken);
+            }
+          }
+          // w11567: delivering writes in its folder with *Sync calls (its note, its files), which must not wait for the fence to start.
+          const cwd = msg.spec.cwd;
+          const warm = async () => void (cwd && !stopped() && (await warmFence(cwd)));
           await warm();
-          if (!files.length || stopped()) return deliver();
-          const why = refusal();
-          if (why) return deliver();
+          if (!files.length || stopped()) return await deliver();
+          const why = await refusal();
+          if (why) return await deliver();
           let fetched: Awaited<ReturnType<typeof fetchAttachments>>;
           try {
             if (!fencesAll(this.cfg)) await fs.promises.mkdir(msg.spec.cwd, { recursive: true }); // a light child's is made inside the fence (fetchInto)
@@ -13820,7 +13853,7 @@ export class Daemon {
             return;
           }
           await warm();
-          deliver(fetched);
+          await deliver(fetched);
         });
         this.sending.set(id, job);
         this.writeSharedRootFacts();
@@ -13970,14 +14003,12 @@ export class Daemon {
           else if (live) reply(Promise.reject(new Error(`${live} agent(s) still run in light folder ${msg.sandbox}; stop them first`)));
           else if ((msg.op === 'delete' || msg.op === 'release') && !this.cleansRoot() && !this.lightMade().has(msg.sandbox)) reply(Promise.reject(new Error(`light folder ${msg.sandbox} was not made by this project: it is another portal's on this machine, and only that portal deletes it; nothing was deleted`)));
           else if (msg.op === 'create') {
-            reply(this.dropLightCache(msg.sandbox).then(() => this.makeOwnLight(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
+            reply((this.welcomePoolPending ?? Promise.resolve()).then(() => this.dropLightCache(msg.sandbox)).then(() => this.makeOwnLight(msg.sandbox)).then((text) => this.lightClones(msg.sandbox, text)));
           }
           else if (msg.op === 'delete') {
             const since = Date.now() - (msg.retire === true ? RETIRE_QUIET_MS : 0);
             // w11566: its loose files are copied into this worker's temp folder, never through a link in its place.
             const to = msg.looseFor ? this.sessionTemp(msg.looseFor) : undefined;
-            const linked = to && linkedProblem(to, path.dirname(to));
-            if (linked) return reply(Promise.reject(new Error(`delete refused: ${linked}; nothing was deleted`)));
             // w11563: nobody may give up, or pack, work of a worker this portal does not know: only a delete whose checks find nothing unsaved.
             // Where two portals share the root, one nobody is noted in may be the other portal's, so it is not forced either.
             const given = left || this.workersOf.unknown(msg.sandbox) || (this.rootShared() && !workersNoted(this.light.pathOf(msg.sandbox) ?? msg.sandbox)?.length)
@@ -13997,26 +14028,33 @@ export class Daemon {
               : 'saved' in given && !given.retire
                 ? 'nothing unsaved in it, or it was still in the state its worker cleared as saved or not needed'
                 : `nothing unsaved in it: its repositories and the files outside them${given.retire ? ', its worker waiting' : ''}`;
-            reply(this.workersOf.alone(msg.sandbox, async () => {
-              const runs = this.workersOf.running(msg.sandbox);
-              if (runs) throw new Error(`light folder ${msg.sandbox}: ${runs}`);
-              const at = this.light.pathOf(msg.sandbox);
-              const there = !!at && fs.existsSync(at);
-              // w11705: the portal's sweep, not a person or the folder limit.
-              const sweep = there && msg.sweep && msg.force !== true && msg.retire !== true ? await this.lightSweepChecks(msg.sandbox, at, msg.sweep, since, placed) : undefined;
-              const last = there ? await lastCommits(at) : '';
-              const text = await this.light.remove(msg.sandbox, { ...given, placed: 'force' in given ? placed : placed === 'off' ? 'off' : 'warn', listOnly: () => this.workerTempsKept(), ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
-              if (there && !fs.existsSync(at)) report({ checked, last });
-              return text;
-            }).then((text) => {
-              void this.dropLightCache(msg.sandbox);
-              if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts(true);
-              if (left) {
-                this.forgetLeft(msg.sandbox);
-                this.reportSandboxes();
-              }
-              return text;
-            }));
+            reply(
+              (this.welcomePoolPending ?? Promise.resolve())
+                .then(() => (to ? linkedProblem(to, path.dirname(to)) : undefined))
+                .then((linked) => {
+                if (linked) throw new Error(`delete refused: ${linked}; nothing was deleted`);
+                return this.workersOf.alone(msg.sandbox, async () => {
+                  const runs = this.workersOf.running(msg.sandbox);
+                  if (runs) throw new Error(`light folder ${msg.sandbox}: ${runs}`);
+                  const at = this.light.pathOf(msg.sandbox);
+                  const there = !!at && fs.existsSync(at);
+                  // w11705: the portal's sweep, not a person or the folder limit.
+                  const sweep = there && msg.sweep && msg.force !== true && msg.retire !== true ? await this.lightSweepChecks(msg.sandbox, at, msg.sweep, since, placed) : undefined;
+                  const last = there ? await lastCommits(at) : '';
+                  const text = await this.light.remove(msg.sandbox, { ...given, placed: 'force' in given ? placed : placed === 'off' ? 'off' : 'warn', listOnly: () => this.workerTempsKept(), ...(sweep ? { sweep } : {}), busy: () => this.lightBusy(msg.sandbox, since) });
+                  if (there && !fs.existsSync(at)) report({ checked, last });
+                  return text;
+                }).then((text) => {
+                  void this.dropLightCache(msg.sandbox);
+                  if (this.lightMade().delete(msg.sandbox)) this.writeSharedRootFacts(true);
+                  if (left) {
+                    this.forgetLeft(msg.sandbox);
+                    this.reportSandboxes();
+                  }
+                  return text;
+                });
+              }),
+            );
           }
           else if (msg.op === 'log') reply(Promise.resolve(`light folder ${msg.sandbox} has no editor, so no editor log`));
           else reply(Promise.resolve(`light folder ${msg.sandbox} released (it stays on disk until it is deleted)`));
@@ -14155,15 +14193,17 @@ export class Daemon {
         // value up to 5 minutes old removed a folder that had just become /tmp (w3559: every bash on LothDesktop, ffu's CI
         // runners included, lost /tmp at 2026-11-08 03:30Z until the 5-minute check made it again at 03:34Z).
         const temp = this.sessionTemp(msg.sessionId);
-        const out = linkedProblem(temp, path.dirname(temp));
-        if (out) {
-          this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: `${out} (w11566)` });
-          return;
-        }
         const same = (a: string, b: string) => (process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
-        void this.bashTmpNow()
-          .catch(() => undefined)
-          .then(() => (this.bashTmp && same(this.bashTmp, temp) ? this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: "it is every Git Bash's /tmp here now (w603)" }) : this.removeSessionTemp(msg.sessionId, temp, erase, by, waits)))
+        void linkedProblem(temp, path.dirname(temp))
+          .then(async (out) => {
+            if (out) {
+              this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: `${out} (w11566)` });
+              return;
+            }
+            await this.bashTmpNow().catch(() => undefined);
+            if (this.bashTmp && same(this.bashTmp, temp)) this.deleteLog.kept({ path: temp, whose: msg.sessionId, by, why: "it is every Git Bash's /tmp here now (w603)" });
+            else await this.removeSessionTemp(msg.sessionId, temp, erase, by, waits);
+          })
           .catch(() => undefined);
         return;
       }

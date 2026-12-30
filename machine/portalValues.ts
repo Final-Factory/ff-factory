@@ -4,7 +4,7 @@ import { ATTACHMENT_ID } from '../shared/attachments.ts';
 import type { SandboxPoolSettings } from '../shared/types.ts';
 import type { ToDaemon } from '../server/machineProtocol.ts';
 import { inside } from './childDaemons.ts';
-import { realPlace } from './childRuns.ts';
+import { realPlace, type RealPath } from './childRuns.ts';
 import { samePath } from './sandboxes.ts';
 
 // w11566: what a portal sends is JSON from another computer, and some of it names a folder, a file or a git ref here: a worker's
@@ -182,24 +182,26 @@ export function portalValueProblem(msg: ToDaemon, platform: NodeJS.Platform = pr
   }
 }
 
+const realpathJs = (p: string) => new Promise<string>((resolve, reject) => fs.realpath(p, (e, r) => (e ? reject(e) : resolve(r))));
+
 /**
  * `p` with its links followed, or undefined when that cannot be told. The OS's own answer first; some drives (a RAM disk, a
  * substituted letter) have none, and there Node follows the links itself.
  */
-function settled(p: string, platform: NodeJS.Platform, real?: (p: string) => string): string | undefined {
-  return realPlace(p, platform, real) ?? (real ? undefined : realPlace(p, platform, fs.realpathSync));
+async function settled(p: string, platform: NodeJS.Platform, real?: RealPath): Promise<string | undefined> {
+  return (await realPlace(p, platform, real)) ?? (real ? undefined : await realPlace(p, platform, realpathJs));
 }
 
 /** Whether both are one folder, by name or once their links are followed. */
-export function samePlace(a: string, b: string, platform: NodeJS.Platform = process.platform, real?: (p: string) => string): boolean {
+export async function samePlace(a: string, b: string, platform: NodeJS.Platform = process.platform, real?: RealPath): Promise<boolean> {
   if (samePath(a, b, platform)) return true;
-  const [x, y] = [settled(a, platform, real), settled(b, platform, real)];
+  const [x, y] = await Promise.all([settled(a, platform, real), settled(b, platform, real)]);
   return !!x && !!y && samePath(x, y, platform);
 }
 
 /** Why `p` is not a folder below `parent` with every link followed. */
-export function placeProblem(p: string, parent: string, platform: NodeJS.Platform = process.platform, real?: (p: string) => string): string | undefined {
-  const [got, up] = [settled(p, platform, real), settled(parent, platform, real)];
+export async function placeProblem(p: string, parent: string, platform: NodeJS.Platform = process.platform, real?: RealPath): Promise<string | undefined> {
+  const [got, up] = await Promise.all([settled(p, platform, real), settled(parent, platform, real)]);
   if (!got || !up) return `where ${p} leads cannot be told`;
   return inside(got, up, platform) && !inside(up, got, platform) ? undefined : `${p} leads to ${got}, outside ${parent}`;
 }
@@ -209,9 +211,9 @@ export function placeProblem(p: string, parent: string, platform: NodeJS.Platfor
  * place, leads elsewhere, another worker's folder in the same root included. `root` may be a link itself (a sandbox root on
  * its Dev Drive).
  */
-export function linkedProblem(p: string, root: string, platform: NodeJS.Platform = process.platform, real?: (p: string) => string): string | undefined {
+export async function linkedProblem(p: string, root: string, platform: NodeJS.Platform = process.platform, real?: RealPath): Promise<string | undefined> {
   const x = at(platform);
-  const [got, top] = [settled(p, platform, real), settled(root, platform, real)];
+  const [got, top] = await Promise.all([settled(p, platform, real), settled(root, platform, real)]);
   if (!got || !top) return `where ${p} leads cannot be told`;
   const rel = x.relative(x.resolve(root), x.resolve(p));
   if (!rel || rel.split(x.sep)[0] === '..' || x.isAbsolute(rel)) return `${p} is not in ${root}`;
@@ -243,14 +245,14 @@ export interface RunPlaces {
 }
 
 /** Why a run may not use its folders, with links followed: asked right before anything is written or emptied for it. */
-export function runPlaceProblem(o: RunPlaces, platform: NodeJS.Platform = process.platform, real?: (p: string) => string): string | undefined {
+export async function runPlaceProblem(o: RunPlaces, platform: NodeJS.Platform = process.platform, real?: RealPath): Promise<string | undefined> {
   if (o.parents) {
-    const said = o.parents.map((p) => placeProblem(o.cwd, p, platform, real));
+    const said = await Promise.all(o.parents.map((p) => placeProblem(o.cwd, p, platform, real)));
     if (said.every((s) => s !== undefined)) return `it was to work in ${o.cwd}, which is not a folder of this computer's workers (${said.join('; ') || 'this computer has none'}) (w11566)`;
   }
-  if (o.place && !samePlace(o.cwd, o.place, platform, real)) return `it was to work in ${o.cwd}, and its sandbox is at ${o.place} (w11566)`;
+  if (o.place && !(await samePlace(o.cwd, o.place, platform, real))) return `it was to work in ${o.cwd}, and its sandbox is at ${o.place} (w11566)`;
   for (const { dir, parent } of o.own) {
-    const no = linkedProblem(dir, parent, platform, real);
+    const no = await linkedProblem(dir, parent, platform, real);
     if (no) return `its own folder is not where it belongs: ${no} (w11566)`;
   }
   return undefined;
@@ -262,23 +264,23 @@ export function runPlaceProblem(o: RunPlaces, platform: NodeJS.Platform = proces
  * but never a drive, a home folder, or a folder in the clone, or in or around the daemon's own. One that holds the clone is fine: no sandbox is
  * made over it (sandboxes.ts deletable).
  */
-export function poolRootProblem(
+export async function poolRootProblem(
   sent: Pick<SandboxPoolSettings, 'root' | 'librarySeed'> | null | undefined,
-  o: { own?: string; root?: string; repoPath: string; appDir: string; home: string; platform?: NodeJS.Platform; real?: (p: string) => string },
-): string | undefined {
+  o: { own?: string; root?: string; repoPath: string; appDir: string; home: string; platform?: NodeJS.Platform; real?: RealPath },
+): Promise<string | undefined> {
   if (!sent || !sent.root) return undefined;
   const platform = o.platform ?? process.platform;
   const no = folderProblem(sent.root, [platform]) ?? ifSet((v) => folderProblem(v, [platform]))(sent.librarySeed);
   if (no) return no;
-  if (o.root && o.own) return samePlace(sent.root, o.own, platform, o.real) ? undefined : `${sent.root} is not this computer's sandbox folder, ${o.own}`;
-  if (o.root) return placeProblem(sent.root, o.root, platform, o.real);
-  const got = settled(sent.root, platform, o.real);
+  if (o.root && o.own) return (await samePlace(sent.root, o.own, platform, o.real)) ? undefined : `${sent.root} is not this computer's sandbox folder, ${o.own}`;
+  if (o.root) return await placeProblem(sent.root, o.root, platform, o.real);
+  const got = await settled(sent.root, platform, o.real);
   if (!got) return `where ${sent.root} leads cannot be told`;
   const x = at(platform);
   if (x.dirname(got) === got) return `${sent.root} is a whole drive`;
-  const holds = (p: string) => inside(settled(p, platform, o.real) ?? p, got, platform);
-  if (holds(o.home)) return `${sent.root} holds a person's home folder`;
-  if (holds(o.appDir)) return `${sent.root} holds this daemon's own folder, ${o.appDir}`;
-  for (const p of [o.repoPath, o.appDir]) if (inside(got, settled(p, platform, o.real) ?? p, platform)) return `${sent.root} is in ${p}`;
+  const holds = async (p: string) => inside((await settled(p, platform, o.real)) ?? p, got, platform);
+  if (await holds(o.home)) return `${sent.root} holds a person's home folder`;
+  if (await holds(o.appDir)) return `${sent.root} holds this daemon's own folder, ${o.appDir}`;
+  for (const p of [o.repoPath, o.appDir]) if (inside(got, (await settled(p, platform, o.real)) ?? p, platform)) return `${sent.root} is in ${p}`;
   return undefined;
 }
