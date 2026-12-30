@@ -250,10 +250,36 @@ const SLOT_UPKEEP = /^(?:release|status|prune|root|fixed-root|paths|mine|guard|f
 /** The game repo's scripts that name the player's file and start none: a build in the Unity editor, a release's status, slot upkeep. */
 const startsNoPlayer = (base: string, args: string[]) => /^(?:build_player\.sh|release-status\.py)$/.test(base) || (base === 'player_slots.py' && SLOT_UPKEEP.test(args.find((w) => !w.startsWith('-')) ?? ''));
 /** The command FF Factory's own launchers start (w11757): `ff-leftovers launch <cmd>` and `unity-slot run ... -- <cmd>`, or the program behind each. */
+const UNITY_SLOT_TOOL = /^(?:unity-slot(?:\.cmd)?|unityslots\.ts)$/;
 function commandGivenTo(tool: string, args: string[]): string[] {
   if (/^(?:ff-leftovers(?:\.cmd)?|leftovers\.ts)$/.test(tool)) return args[0] === 'launch' ? args.slice(1) : [];
-  if (/^(?:unity-slot(?:\.cmd)?|unityslots\.ts)$/.test(tool)) return args[0] === 'run' && args.includes('--') ? args.slice(args.indexOf('--') + 1) : [];
+  if (UNITY_SLOT_TOOL.test(tool)) return args[0] === 'run' && args.includes('--') ? args.slice(args.indexOf('--') + 1) : [];
   return [];
+}
+/**
+ * w11866: whether `tool` + `args` is a sanctioned exclusive bench-ticketed `unity-slot run ... -- <cmd>` invocation
+ * (machine/unitySlots.ts: `--bench exclusive`, or `FF_UNITY_SLOT_BENCH=exclusive` without `--bench shared`, and without
+ * `FF_BENCH_TICKETS=off` / `FF_BENCH_TICKET` / `FF_UNITY_SLOT_HELD` bypassing the ticket).
+ */
+function isExclusiveUnitySlotRun(tool: string, args: string[], prefix: string[], vars: Vars, env: Env): boolean {
+  if (!UNITY_SLOT_TOOL.test(tool) || args[0] !== 'run') return false;
+  const sep = args.indexOf('--');
+  if (sep < 0) return false;
+  const inline = new Map<string, string>();
+  for (const w of prefix) {
+    const eq = w.indexOf('=');
+    if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(w.slice(0, eq))) inline.set(w.slice(0, eq).toLowerCase(), unquote(w.slice(eq + 1)));
+  }
+  const envVal = (name: string) => inline.get(name) ?? vars.get(name) ?? env?.[name];
+  if (envVal('ff_bench_tickets') === 'off' || envVal('ff_bench_ticket') || Number(envVal('ff_unity_slot_held'))) return false;
+  let bench: string | undefined;
+  for (let i = 1; i < sep; i++) {
+    const a = args[i];
+    if (a === '--bench') bench = args[++i];
+    else if (a.startsWith('--bench=')) bench = a.slice('--bench='.length);
+  }
+  if (bench !== undefined) return bench === 'exclusive';
+  return envVal('ff_unity_slot_bench') === 'exclusive';
 }
 /** A path that ends in a folder named like the game (`~/FinalFactory`): a checkout, not a player. */
 const isCheckoutPath = (w: string) => /[\\/]finalfactory[\\/]*$/i.test(w) && !isClientExePath(w);
@@ -265,12 +291,16 @@ export interface DetectedWorkload {
   playerLaunch?: string;
   /** Present when the command/script runs an uncapped/frame-rate/timing/load/benchmark workload. */
   loadOrUncapped?: string;
+  /** w11866: present when a gpuLaunch or loadOrUncapped workload is NOT wrapped in a sanctioned exclusive bench-ticket launcher. */
+  unticketed?: string;
   /** Present when the scan reached its bound: what lies past it was not read. */
   tooLong?: boolean;
 }
 /** What one text was found to run, and whether a client it starts is not held to a rate (isHeld). */
 interface Found extends DetectedWorkload {
   loose?: boolean;
+  unticketedGpu?: string;
+  unticketedLoad?: string;
 }
 
 function unquote(w: string): string {
@@ -605,6 +635,8 @@ interface ScanOptions {
   /** The script being read, and the arguments it was given. */
   file?: string;
   args?: string[];
+  /** w11866: true while scanning the inner command of a sanctioned exclusive bench-ticketed launcher. */
+  ticketed?: boolean;
 }
 
 interface ScannedCommand {
@@ -853,25 +885,33 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
   const isLoad = (c: ScannedCommand) => (heldBy(c) ? envMarked || UNCAPPED_OR_TIMING_MARKER.test(unheld(c)) : uncapped || FRAMES_MARKER.test(c.own));
   // `ffu-bots` and `ffu-gateway` draw nothing: their `--seconds "$S"` bound a server scenario, so only a marker written out counts, as before.
   const written = UNCAPPED_OR_TIMING_MARKER.test(source.replace(/\$/g, '?'));
-  const player = (what: string) => {
+  const markGpu = (what: string, ticketed: boolean) => {
     out.gpuLaunch ??= what;
+    if (!ticketed) out.unticketedGpu ??= what;
+  };
+  const markLoad = (what: string, ticketed: boolean) => {
+    out.loadOrUncapped ??= what;
+    if (!ticketed) out.unticketedLoad ??= what;
+  };
+  const player = (what: string, ticketed = !!o.ticketed) => {
+    markGpu(what, ticketed);
     out.playerLaunch ??= what;
   };
-  const client = (exe: string, held: boolean, load: boolean) => {
+  const client = (exe: string, held: boolean, load: boolean, ticketed = !!o.ticketed) => {
     const bare = exe.replace(/[\\/]+$/, '');
     const base = baseOf(bare).toLowerCase();
     const game = PLAYER_BINARY.test(bare);
     const drawless = /^ffu-(?:bots|gateway)(?:\.exe)?$/.test(base);
     if (!drawless) {
-      player(game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`);
+      player(game ? `a game player launch (\`${base}\`)` : `an FFU client launch (\`${base}\`)`, ticketed);
       if (!held) out.loose = true;
     }
-    if (drawless ? written : load) out.loadOrUncapped ??= game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`;
+    if (drawless ? written : load) markLoad(game ? `an uncapped/timing game player run (\`${base}\`)` : `an uncapped/frame-rate FFU client run (\`${base}\`)`, ticketed);
   };
 
   // Python and Node code names the program in a list or a string, not as a command.
   if (o.file && CODE_EXT.test(o.file)) {
-    judgeCode(source, { ...commands[0], dirs: o.dirs, vars: parentVars, own: '', raw: '', seg: '', words: [] }, [path.dirname(o.file)]);
+    judgeCode(source, { ...commands[0], dirs: o.dirs, vars: parentVars, own: '', raw: '', seg: '', words: [] }, [path.dirname(o.file)], !!o.ticketed);
     return;
   }
 
@@ -881,16 +921,16 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
   }
 
   /** Python or Node code: the client it names, and what it hands to a shell. */
-  function judgeCode(text: string, c: ScannedCommand, dirs: string[] = []): void {
+  function judgeCode(text: string, c: ScannedCommand, dirs: string[] = [], ticketed = !!o.ticketed): void {
     const code = withoutCodeComments(text);
     if (!CODE_START.test(code)) return;
     const exe = clientExeIn(code);
     if (exe) {
       const own = flat(code.replace(/\bstr\((\w+)\)/g, '$1').replace(/(["']--(?:frame-cap|vsync)["']\s*,\s*)([A-Za-z_]\w*)\b/g, (m, flag, name) => flag + (onlyValueIn(code, name) ?? name)));
       const held = isHeld(own);
-      client(exe, held, held ? ENV_MARKER.test(own) || UNCAPPED_OR_TIMING_MARKER.test(withoutHeld(own)) : CODE_VALUE_MARKER.test(code) || UNCAPPED_OR_TIMING_MARKER.test(own) || FRAMES_MARKER.test(own));
+      client(exe, held, held ? ENV_MARKER.test(own) || UNCAPPED_OR_TIMING_MARKER.test(withoutHeld(own)) : CODE_VALUE_MARKER.test(code) || UNCAPPED_OR_TIMING_MARKER.test(own) || FRAMES_MARKER.test(own), ticketed);
     }
-    for (const line of shellIn(code)) scanCode(line, c, out, { dirs: [...dirs, ...c.dirs, ...everywhere] });
+    for (const line of shellIn(code)) scanCode(line, c, out, { dirs: [...dirs, ...c.dirs, ...everywhere], ticketed });
   }
 
   /** The files a piece of code names that can be read, with sed's edits made to them. */
@@ -947,27 +987,27 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     for (const t of targets) o.written.set(baseOf(t), append || /^a/.test(prog) ? `${filesIn([t], c)[0] ?? ''}\n${text}` : text);
   };
 
-  const judge = (c: ScannedCommand, i: number): void => {
+  const judge = (c: ScannedCommand, i: number, ticketed = !!o.ticketed): void => {
     const { seg, own } = c;
     // cmd's `if exist X copy X Y`: the condition starts nothing.
     if (o.cmd && /^if$/i.test(c.words[0] ?? '')) {
       const cond = /^if\s+(?:\/i\s+)?(?:not\s+)?(?:(?:exist|defined|errorlevel)\s+("[^"]*"|\S+)|("[^"]*"|\S+?)\s*(?:==|\s(?:equ|neq|lss|leq|gtr|geq)\s)\s*("[^"]*"|\S+))\s*\(?\s*/i.exec(seg);
       if (cond) {
         const then = seg.slice(cond[0].length);
-        if (then) judge({ ...c, seg: then, words: tokenize(then).map((w) => fill(w, c.vars, o.env)) }, i);
+        if (then) judge({ ...c, seg: then, words: tokenize(then).map((w) => fill(w, c.vars, o.env)) }, i, ticketed);
         return;
       }
     }
-    const inline = (code: string, vars = c.vars, cmd = false) => scanCode(code.replace(/\\(["$`])/g, '$1'), c, out, { cmd }, vars);
+    const inline = (code: string, vars = c.vars, cmd = false) => scanCode(code.replace(/\\(["$`])/g, '$1'), c, out, { cmd, ticketed }, vars);
 
     if (PLAYER_SLOTS_LAUNCH.test(seg)) {
-      player('a game player launch (`player_slots.py launch`)');
+      player('a game player launch (`player_slots.py launch`)', ticketed);
       out.loose = true;
-      if (uncapped) out.loadOrUncapped ??= 'an uncapped/timing game player run (`player_slots.py launch`)';
+      if (uncapped) markLoad('an uncapped/timing game player run (`player_slots.py launch`)', ticketed);
     }
     if (PS_CODE_START.test(seg)) {
       const exe = clientExeIn(own);
-      if (exe) client(exe, heldBy(c), isLoad(c));
+      if (exe) client(exe, heldBy(c), isLoad(c), ticketed);
     }
 
     const { at, launcher } = programAt(c.words);
@@ -979,46 +1019,46 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
 
     // 1. A Final Factory player, or an FFU client (`ffu`, `ffu.exe`, `ffu-client`, `ffu-w9761-main.exe`, ...).
     const copied = o.clients.has(progBase);
-    if (copied || PLAYER_BINARY.test(prog) || isFfuClientBinary(prog)) client(prog, heldBy(c), isLoad(c));
+    if (copied || PLAYER_BINARY.test(prog) || isFfuClientBinary(prog)) client(prog, heldBy(c), isLoad(c), ticketed);
     // 2. `cargo bench` or `cargo run -p ffu-client` / `--bin ffu`
     else if (progBase === 'cargo' || progBase === 'cargo.exe') {
       const sub = rest.find((x) => !x.startsWith('-') && !x.startsWith('+'))?.toLowerCase();
       if (sub === 'bench' && rest.some((x) => x === '--no-run' || x === '--help')) return;
       if (sub === 'bench') {
-        out.loadOrUncapped ??= 'a `cargo bench` benchmark run';
+        markLoad('a `cargo bench` benchmark run', ticketed);
       } else if (sub === 'run' || sub === 'r') {
         const isClient = rest.some((x, k) => {
           const prev = k > 0 ? rest[k - 1] : '';
           return ((prev === '-p' || prev === '--package' || prev === '--bin') && /^ffu(?:-client)?$/i.test(x)) || /^(?:-p|--package|--bin)=ffu(?:-client)?$/i.test(x) || (/^--manifest-path(?:=|$)/.test(x) && /ffu-client[\\/]Cargo\.toml$/i.test(x.includes('=') ? x : (rest[k + 1] ?? '')));
         }) || (/[\\/]ffu-client$/i.test(c.dirs[0] ?? '') && !rest.some((x) => /^(?:-p|--package|--bin|--example|--manifest-path)(?:=|$)/.test(x)));
         if (isClient) {
-          player('an FFU client launch (`cargo run` ffu-client)');
+          player('an FFU client launch (`cargo run` ffu-client)', ticketed);
           if (!heldBy(c)) out.loose = true;
-          if (isLoad(c)) out.loadOrUncapped ??= 'an uncapped/frame-rate FFU client run (`cargo run` ffu-client)';
+          if (isLoad(c)) markLoad('an uncapped/frame-rate FFU client run (`cargo run` ffu-client)', ticketed);
         }
       }
     }
     // 3. A program the scan cannot name (`& $found --vsync off`), or a renamed one, given flags only the FFU client has.
-    else if (!runner && !SCRIPT_EXT.test(prog) && (prog.startsWith('$') || /\.exe$/i.test(prog) || (/[\\/]/.test(prog) && !/^\/(?:usr|bin)\//.test(prog))) && !PS_OPERATOR.test(rest[0] ?? '') && (CLIENT_ONLY_MARKER.test(own) || (prog.startsWith('$') && /--headless-window\b/.test(own) && FRAMES_MARKER.test(own)))) client(prog, heldBy(c), isLoad(c));
+    else if (!runner && !SCRIPT_EXT.test(prog) && (prog.startsWith('$') || /\.exe$/i.test(prog) || (/[\\/]/.test(prog) && !/^\/(?:usr|bin)\//.test(prog))) && !PS_OPERATOR.test(rest[0] ?? '') && (CLIENT_ONLY_MARKER.test(own) || (prog.startsWith('$') && /--headless-window\b/.test(own) && FRAMES_MARKER.test(own)))) client(prog, heldBy(c), isLoad(c), ticketed);
     // w11617: macOS `open -a FinalFactory.app`, which starts a player as its binary does.
     else if (progBase === 'open') {
       const opened = openedClient(rest, (base) => o.clients.has(base));
       if (opened) {
-        player(`a game player or FFU client launch (\`open\` of \`${STEAM_RUN.test(opened) ? opened : baseOf(opened)}\`)`);
+        player(`a game player or FFU client launch (\`open\` of \`${STEAM_RUN.test(opened) ? opened : baseOf(opened)}\`)`, ticketed);
         if (!heldBy(c)) out.loose = true;
-        if (isLoad(c)) out.loadOrUncapped ??= 'an uncapped/timing game or FFU client run (`open`)';
+        if (isLoad(c)) markLoad('an uncapped/timing game or FFU client run (`open`)', ticketed);
       }
       return;
     }
     // 4. `ffmpeg` screen capture
-    else if (FFMPEG_BINARY.test(prog) && SCREEN_GRAB.test(seg)) out.gpuLaunch ??= 'a screen capture (`ffmpeg`)';
+    else if (FFMPEG_BINARY.test(prog) && SCREEN_GRAB.test(seg)) markGpu('a screen capture (`ffmpeg`)', ticketed);
     // 5. `ffu-headless` load/bench/stress runs
     else if (progBase === 'ffu-headless' || progBase === 'ffu-headless.exe') {
-      if (HEADLESS_LOAD_WORDS.test(own)) out.loadOrUncapped ??= `an FFU headless load/benchmark run (\`${progBase}\`)`;
+      if (HEADLESS_LOAD_WORDS.test(own)) markLoad(`an FFU headless load/benchmark run (\`${progBase}\`)`, ticketed);
     }
     // 6. Explicit stress tools or bench scripts
-    else if (STRESS_BINARIES.has(progBase.replace(/\.exe$/, ''))) out.loadOrUncapped ??= `a load/stress tool (\`${progBase}\`)`;
-    else if (BENCH_SCRIPTS.test(prog)) out.loadOrUncapped ??= `a benchmark harness (\`${progBase}\`)`;
+    else if (STRESS_BINARIES.has(progBase.replace(/\.exe$/, ''))) markLoad(`a load/stress tool (\`${progBase}\`)`, ticketed);
+    else if (BENCH_SCRIPTS.test(prog)) markLoad(`a benchmark harness (\`${progBase}\`)`, ticketed);
 
     // 7. Code given in the command itself: `cmd /c "..."`, `iex "..."`, `pwsh -Command "..."`, `bash -c "..."`, `python -c`.
     const inCmd = o.cmd || /^cmd(?:\.exe)?$/.test(launcher);
@@ -1026,11 +1066,11 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     /** Code that is a file's text (`eval "$(cat x)"`), or what a pipe or `<` brings. */
     const fileText = (code: string, vars = c.vars) => {
       const texts = FILE_TEXT.test(code) ? filesIn(code.split(/[\s"'`,;()=[\]{}<>]+/), c) : [];
-      for (const t of texts) scanCode(t, c, out, {}, vars);
+      for (const t of texts) scanCode(t, c, out, { ticketed }, vars);
     };
     const stdin = () => {
       const texts = from.length ? filesIn(from, c) : c.piped ? [printed(i - 1)] : [];
-      for (const t of texts) if (t !== undefined) scanCode(t, c, out, { args: rest.filter((w) => !w.startsWith('-')) });
+      for (const t of texts) if (t !== undefined) scanCode(t, c, out, { args: rest.filter((w) => !w.startsWith('-')), ticketed });
     };
     if (/^(?:iex|invoke-expression|eval)$/.test(progBase)) {
       const code = rest.join(' ');
@@ -1050,7 +1090,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
         const next = rest[codeAt + 1] ?? '';
         const all = rest.slice(codeAt + 1).join(' ');
         if (code) {
-          judgeCode(next, c);
+          judgeCode(next, c, [], ticketed);
         } else if (pwsh && next === '-') stdin();
         else if (pwsh && /^-e/i.test(rest[codeAt])) inline(Buffer.from(next, 'base64').toString('utf16le'));
         else {
@@ -1079,15 +1119,22 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
       scriptArgs = rest.slice(k + 1);
       if (script === undefined || script === '-') {
         if (!code) stdin();
-        else for (const t of from.length ? filesIn(from, c) : c.piped ? [printed(i - 1)] : []) if (t !== undefined) judgeCode(t, c);
+        else for (const t of from.length ? filesIn(from, c) : c.piped ? [printed(i - 1)] : []) if (t !== undefined) judgeCode(t, c, [], ticketed);
       }
       if (script?.startsWith('<(')) {
         fileText(rest.join(' '));
         return;
       }
     } else if (SCRIPT_EXT.test(prog) || ((/[\\/]/.test(prog) || (inCmd && !READERS.test(progBase) && findScript(prog, c.dirs, o))) && !/\.exe$/i.test(prog) && !/^(?:\/usr)?\/s?bin\//.test(prog) && !copied && !isFfuClientBinary(prog) && !PLAYER_BINARY.test(prog))) script = prog;
-    const given = commandGivenTo(baseOf(script ?? prog).toLowerCase(), scriptArgs);
-    if (given.length) judge({ ...c, words: given, seg: given.join(' ') }, i);
+    const tool = baseOf(script ?? prog).toLowerCase();
+    const given = commandGivenTo(tool, scriptArgs);
+    if (given.length) {
+      const exclusiveSlot = ticketed || isExclusiveUnitySlotRun(tool, scriptArgs, c.words.slice(0, at), c.vars, o.env);
+      judge({ ...c, words: given, seg: given.join(' ') }, i, exclusiveSlot);
+      // w11866: `unity-slot run --bench exclusive -- <cmd>` has already been judged through `given` as ticketed;
+      // do not fall through and re-judge its shim or inner args as an unticketed launch.
+      if (exclusiveSlot) return;
+    }
     // A terminal multiplexer runs the command it is given as one word.
     if (/^(?:tmux|screen|su)$/.test(progBase)) for (const w of rest) if (/\s/.test(w)) inline(w);
 
@@ -1106,7 +1153,7 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
         if ((runs || start > 0) && (SCRIPT_EXT.test(w) || /^\.?\.?[\\/].*[\\/]?[\w-]+$/.test(w) && findScript(w, c.dirs, o)?.text.startsWith('#!'))) return true;
         return isClientExePath(w) && (runs || start > 0 || CLIENT_ARGS.test(words.slice(k).join(' '))) && !script;
       }) : -1;
-      if (inner >= 0) judge({ ...c, words: words.slice(inner), seg: words.slice(inner).join(' ') }, i);
+      if (inner >= 0) judge({ ...c, words: words.slice(inner), seg: words.slice(inner).join(' ') }, i, ticketed);
     }
     if (!script) return;
 
@@ -1117,26 +1164,27 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
     const playerArg = noPlayer || UNITY_EDITOR.test(progBase) ? undefined : scriptArgs.find((w) => isGameOrFfuExeArg(w) && !isCheckoutPath(w));
     if (playerArg) out.playerLaunch ??= `a script launching \`${baseOf(playerArg)}\``;
     if (BENCH_SCRIPTS.test(script)) {
-      out.loadOrUncapped ??= `a benchmark harness (\`${path.basename(script)}\`)`;
+      markLoad(`a benchmark harness (\`${path.basename(script)}\`)`, ticketed);
       return;
     }
     const dirs = [...c.dirs, ...everywhere, ...(o.file ? [path.dirname(o.file)] : [])];
     // A loop's variable holds each of its scripts.
     const hits = [script, ...(/\s/.test(script) ? script.split(/\s+/).filter((w) => SCRIPT_EXT.test(w)) : [])].flatMap((name) => findScript(name, dirs, o) ?? []);
     const base = baseOf(script);
-    const exeRun = () => {
-      if (exeArg && isLoad(c)) out.loadOrUncapped ??= `a script running uncapped/timing \`${exeBase}\``;
+    const exeRun = (isTicketed = ticketed) => {
+      if (exeArg && isLoad(c)) markLoad(`a script running uncapped/timing \`${exeBase}\``, isTicketed);
     };
     if (!hits.length) {
+      if (exeArg && !ticketed) out.unticketedGpu ??= `a script launching \`${exeBase}\``;
       exeRun();
       // It cannot be read: what it is given says whether it runs a client. Refusing every such script would stop ordinary work.
       if ((exeArg && isClientExePath(exeArg)) || (runner && CLIENT_ARGS.test(own))) {
         const what = `a script given a client's flags (\`${base}\`)`;
-        out.gpuLaunch ??= what;
+        markGpu(what, ticketed);
         if (playerArg || (!noPlayer && CLIENT_ARGS.test(own))) out.playerLaunch ??= what;
         if (!heldBy(c)) {
           out.loose = true;
-          out.loadOrUncapped ??= `a client run by a script the guard cannot read (\`${base}\`)`;
+          markLoad(`a client run by a script the guard cannot read (\`${base}\`)`, ticketed);
         }
       }
       return;
@@ -1148,20 +1196,29 @@ function scanText(source: string, o: ScanOptions, depth: number, visited: Set<st
       if (visited.has(key) || (visited.size > 400 && visited.has(file))) continue;
       visited.add(key).add(file);
       const child: Found = {};
-      scanCode(hit.text, c, child, { file: hit.file, args: scriptArgs, cmd: /\.(?:cmd|bat)$/i.test(hit.file) });
+      scanCode(hit.text, c, child, { file: hit.file, args: scriptArgs, cmd: /\.(?:cmd|bat)$/i.test(hit.file), ticketed });
       const via = ` (via ${baseOf(hit.file)})`;
       if (child.playerLaunch && !noPlayer) out.playerLaunch ??= child.playerLaunch + via;
       if (child.loose) out.loose = true;
       if (child.gpuLaunch) {
         out.gpuLaunch ??= child.gpuLaunch + via;
+        if (child.unticketedGpu && !ticketed) out.unticketedGpu ??= child.unticketedGpu + via;
         // A script whose every client is held to a rate answers here only for the environment it is given.
-        if (child.loose ? uncapped : envMarked) out.loadOrUncapped ??= `an uncapped/timing run${via}`;
-      } else exeRun();
-      if (child.loadOrUncapped) out.loadOrUncapped ??= child.loadOrUncapped + via;
+        if (child.loose ? uncapped : envMarked) markLoad(`an uncapped/timing run${via}`, ticketed || (!child.unticketedGpu && !child.unticketedLoad));
+      } else {
+        if (exeArg && !ticketed) out.unticketedGpu ??= `a script launching \`${exeBase}\``;
+        exeRun();
+      }
+      if (child.loadOrUncapped) {
+        out.loadOrUncapped ??= child.loadOrUncapped + via;
+        if (child.unticketedLoad && !ticketed) out.unticketedLoad ??= child.unticketedLoad + via;
+      }
       // Given a client and holding an uncapped flag of its own: it runs one, however it builds the command.
       else if (exeArg && isClientExePath(exeArg) && (!child.gpuLaunch || child.loose)) {
         const texts = CODE_EXT.test(hit.file) ? [hit.text] : hit.text.replace(/\\\r?\n/g, ' ').split('\n');
-        if (texts.some((t) => CLIENT_ONLY_MARKER.test(withoutHeld(flat(t)).replace(/\$\w*/g, ''))) || CODE_VALUE_MARKER.test(hit.text)) out.loadOrUncapped ??= `an uncapped/frame-rate run of \`${exeBase}\`${via}`;
+        if (texts.some((t) => CLIENT_ONLY_MARKER.test(withoutHeld(flat(t)).replace(/\$\w*/g, ''))) || CODE_VALUE_MARKER.test(hit.text)) {
+          markLoad(`an uncapped/frame-rate run of \`${exeBase}\`${via}`, ticketed || (!!child.gpuLaunch && !child.unticketedGpu && !child.unticketedLoad));
+        }
       }
     }
   };
@@ -1249,7 +1306,11 @@ export function detectWorkload(
   // cygpath's `-m` is no commit message, whose text is taken out.
   const said = cmd.replace(/\b(cygpath|wslpath)((?:\s+-\w+)*?)\s+-m\b/g, '$1$2 -w');
   scanText(takeStoredText(said, written), { platform, dirs: o.cwd ? [o.cwd] : [], env, readFile: readOnce, written, clients: new Set(), budget }, 0, new Set(), out, new Map());
+  const unticketed = out.unticketedLoad ?? out.unticketedGpu;
   delete out.loose;
+  delete out.unticketedGpu;
+  delete out.unticketedLoad;
+  if (unticketed) out.unticketed = unticketed;
   if (budget.over) out.tooLong = true;
   return out;
 }
@@ -1307,9 +1368,8 @@ export function checkWorkBarsLaunch(
     const why = bars?.noLoadTests ? 'noLoadTests ON' : bars?.noGpuWork ? 'noGpuWork ON' : bars?.noPlayers ? 'the noPlayers hold ON' : "this session's exclusive bench lock refused";
     return `Refused (w11053): this machine has ${why}, and this command is too long to check for a client launch, so nothing past the first ${MAX_COMMANDS.toLocaleString('en-US')} commands or ${MAX_LOOKUPS.toLocaleString('en-US')} files was read. Nothing in it is known to be wrong: split it into smaller commands, or write its data to a file first, and run those.`;
   }
-  if (refusal && !o.ownHold?.()) {
-    const what = workload.loadOrUncapped ?? workload.gpuLaunch!;
-    return `Refused (w9771): this session's exclusive bench lock was refused on this machine (${refusal.reason}), so ${what} cannot run unticketed here — do not strip or bypass the bench lock. ${SCALE_GUIDANCE}`;
+  if (refusal && !o.ownHold?.() && workload.unticketed) {
+    return `Refused (w9771): this session's exclusive bench lock was refused on this machine (${refusal.reason}), so ${workload.unticketed} cannot run unticketed here — do not strip or bypass the bench lock. ${SCALE_GUIDANCE}`;
   }
   return undefined;
 }
