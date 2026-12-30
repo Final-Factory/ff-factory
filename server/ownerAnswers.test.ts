@@ -26,6 +26,35 @@ test("w4238: an owner may answer the other owner's waiting question, named for w
   assert.deepEqual(ownerAnswersFor(item(), { waitsOn: ['Ben'] }, ME, OWNERS), ['Ben']);
   // A design flag for Ben, and the dispatcher's question handed to Ben, too.
   assert.deepEqual(ownerAnswersFor(item({ needsYou: undefined, flag: { kind: 'design', text: 'Per output?', at: AT, for: [BEN] } }), { waitsOn: ['Ben'] }, ME, OWNERS), ['Ben']);
+  // w11855: a handed-up follow-up card (w5577) waiting on Ben is also answerable by another owner.
+  const handUp = {
+    worker: 'wk11167',
+    at: AT,
+    card: AT,
+    count: 1,
+    to: ['ben'],
+    items: [{ title: 'Move agent spawn off main thread', brief: 'Avoid 190 s event-loop stalls.' }],
+    filed: [],
+  };
+  assert.deepEqual(ownerAnswersFor(item({ needsYou: undefined, handedUp: handUp }), { waitsOn: ['Ben'] }, ME, OWNERS), ['Ben']);
+});
+
+test('w11855: handed-up follow-up card refuses non-owners, uncarded backlog, own cards, and settled cards', () => {
+  const handUp = {
+    worker: 'wk11167',
+    at: AT,
+    card: AT,
+    count: 1,
+    to: ['ben'],
+    items: [{ title: 'Move agent spawn off main thread', brief: 'Avoid 190 s event-loop stalls.' }],
+    filed: [],
+  };
+  const w = item({ needsYou: undefined, handedUp: handUp });
+  assert.equal(ownerAnswersFor(w, { waitsOn: ['Ben'] }, { userId: 'anna', role: 'member' }, OWNERS), undefined);
+  assert.equal(ownerAnswersFor(w, { waitsOn: ['Ben'] }, { userId: 'ben', role: 'owner' }, OWNERS), undefined);
+  assert.equal(ownerAnswersFor(item({ needsYou: undefined, handedUp: { ...handUp, card: undefined } }), { waitsOn: ["Ben's orchestrator"] }, ME, OWNERS), undefined);
+  assert.equal(ownerAnswersFor(item({ needsYou: undefined, handedUp: { ...handUp, dropped: { at: AT, by: 'Ben' } } }), { waitsOn: ['Ben'] }, ME, OWNERS), undefined);
+  assert.equal(ownerAnswersFor(item({ needsYou: undefined, requestedBy: ANNA, requesters: [ANNA], handedUp: { ...handUp, to: ['anna'] } }), { waitsOn: ['Anna'] }, ME, OWNERS), undefined);
 });
 
 test('w4238: never for a member, a non-owner, an approval, a question on oneself, an answered wait, or a wait on a non-owner', () => {

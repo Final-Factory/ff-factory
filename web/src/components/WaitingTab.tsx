@@ -10,7 +10,7 @@ import { digestCaption, digestHeading, digestMissing, digestRows } from '../../.
 import { namesReporter, sourceLabel, untrustedLabel } from '../../../shared/workLabels';
 import { api } from '../api';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
-import { handUpCardOf } from '../../../shared/workState';
+import { handUpCardOf, handUpPerson } from '../../../shared/workState';
 import { attempt, flushPendingClear, focusWait, sessionIndex, sessionsByIds, toast, useStore } from '../store';
 import { fmtClock, fmtRelative, href, navigate } from '../util';
 import { LocalImages, Markdown } from './Markdown';
@@ -359,17 +359,26 @@ export function ApproveCard({ app, w, mine, reviewers, details, testId, summary 
  * (through their own orchestrator's file_follow_ups, every request_work limit included) or Drop them; the free box drops
  * them with a reason. Nothing files a hand-up by itself.
  */
-function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: boolean; details: ReactNode; testId: string; summary?: CardSummary }) {
+function HandUpCard({ w, mine, forOwner, details, testId, summary }: { w: WorkItem; mine: boolean; forOwner?: string[]; details: ReactNode; testId: string; summary?: CardSummary }) {
+  const answerable = mine || !!forOwner?.length;
+  const whom = forOwner?.join(' and ');
   const onAnswer = async (text: string) => {
     const [file, drop] = handUpAsk(w).options;
     if (text === file!.label) {
       const r = await attempt(api.fileHandUps(w.id));
       if (r === undefined) return false;
-      toast(r.left ? `${w.id}: not all filed (${r.left} left): ${r.text.slice(0, 200)}` : `${w.id}'s follow-ups are filed.`, r.left ? 'warn' : 'info');
+      toast(
+        r.left
+          ? `${w.id}: not all filed (${r.left} left): ${r.text.slice(0, 200)}`
+          : whom
+          ? `${w.id}'s follow-ups are filed for ${whom}, who is told.`
+          : `${w.id}'s follow-ups are filed.`,
+        r.left ? 'warn' : 'info',
+      );
       return true;
     }
     const ok = await attempt(api.dropHandUps(w.id, text === drop!.label ? undefined : text.slice(0, 300)));
-    if (ok !== undefined) toast(`${w.id}'s follow-ups dropped.`);
+    if (ok !== undefined) toast(whom ? `${w.id}'s follow-ups dropped for ${whom}, who is told.` : `${w.id}'s follow-ups dropped.`);
     return ok !== undefined;
   };
   return (
@@ -380,8 +389,9 @@ function HandUpCard({ w, mine, details, testId, summary }: { w: WorkItem; mine: 
       asks={[handUpAsk(w)]}
       question=""
       previews={[]}
-      mine={mine}
-      answeredBy={w.requestedBy.displayName}
+      mine={answerable}
+      answeredBy={whom ?? handUpPerson(w).displayName}
+      {...(whom && answerable ? { onBehalfOf: whom } : {})}
       onAnswer={onAnswer}
       freeLabel="Or drop them with a reason"
       details={details}
@@ -415,7 +425,7 @@ function OneWaitCard({ app, item, now, holds, forOwner, promptsOnTop, part }: { 
   // w9022: its number and whole title lead the card; the line under them says what it is in plain words.
   const summary = cardSummary(sum, now, w.title, w.id);
   if (ask === 'approve') return <ApproveCard app={app} w={w} mine={mine} reviewers={reviewers} details={details} testId={`wait-${w.id}`} summary={summary} />;
-  if (handUpCardOf(w)) return <HandUpCard w={w} mine={mine} details={details} testId={`wait-${w.id}`} summary={summary} />;
+  if (handUpCardOf(w)) return <HandUpCard w={w} mine={mine} forOwner={forOwner} details={details} testId={`wait-${w.id}`} summary={summary} />;
   const r = w.needsYou;
   const more = (w.needsYouMore ?? []).filter((x) => !x.held).length;
   const cq = cardQuestions(w);

@@ -12083,7 +12083,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const free = !pressed && ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, dr?.floorGB);
           // w11648: only with pressure read as normal: unknown waives nothing. And only for the project its places are kept for: a
           // portal with other projects there does not see a build one of them started just now, so two would start on a full CPU.
-          const empty = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          // A stale slot that the next take frees (s.free) holds no running build, even while ffuSlotSweep is on warn.
+          const empty = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder && !s.free);
           const first = empty && !this.machines.othersCounted(m.id);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {

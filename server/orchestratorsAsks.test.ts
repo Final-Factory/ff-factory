@@ -1524,6 +1524,65 @@ test('w5577: unfiled handed-up follow-ups are sent again at 2 h, become one card
   assert.equal(o.handUpStep(w2()), undefined);
 });
 
+test("w11855: another owner may file or drop an owner's handed-up follow-ups, recording who acted and notifying the owner; non-owners are refused", async (t) => {
+  const MAYA = { userId: 'maya', displayName: 'Maya' };
+  const people = [
+    { userId: 'ben', displayName: 'Ben', role: 'owner' as const },
+    { userId: 'lothsahn', displayName: 'Lothsahn', role: 'owner' as const },
+    { userId: 'maya', displayName: 'Maya', role: 'member' as const },
+  ];
+  const { store, machines, dispatcher, chat, call, heard, o } = await setupOnMachine(t, { people }, { sandboxes: ['alpha', 'beta'] });
+  o.statusAskDelayMs = 3_600_000;
+  const ben = chat(BEN).info;
+  const loth = chat(LOTH).info;
+  const m = store.machines.get('pc')!;
+  const clock = o as unknown as { now: () => Date };
+  const handedUp = async (whoChat: typeof ben, name: string, sandbox: string) => {
+    const f = await call(whoChat, 'request_work', { title: `${name} freeze fix`, brief: `Fix ${name}.` });
+    const id = /Filed (w\d+)/.exec(f.text)![1];
+    const s = await call(dispatcher().info, 'start_agent', { sandbox, prompt: 'Fix it', title: `${id}: ${name}`, work_id: id });
+    assert.equal(s.isError, false, s.text);
+    const wid = /Started agent (\w+)/.exec(s.text)![1];
+    const info = store.sessions.get(wid)!;
+    await machines.hooks!.handlersFor(info, m).hand_up_requests!({
+      items: [{ title: `Follow-up for ${name}`, brief: `Handle leftover ${name} work.` }],
+    });
+    const w = store.work.get(id)!;
+    const at = Date.parse(w.handedUp!.at);
+    clock.now = () => new Date(at + 13 * 3_600_000);
+    assert.equal(o.handUpStep(w), 'card');
+    return id;
+  };
+
+  // File on Ben's handed-up card by Lothsahn (another owner): non-owner Maya is refused; Lothsahn files it and Ben is told.
+  const id1 = await handedUp(ben, 'portal stall', 'pc/alpha');
+  await assert.rejects(() => o.fileHandUps(id1, MAYA), /handed up to Ben, who files or drops them/);
+  assert.throws(() => o.dropHandUps(id1, MAYA), /handed up to Ben, who files or drops them/);
+  const before1 = new Set(store.work.keys());
+  const r1 = await o.fileHandUps(id1, LOTH);
+  assert.equal(r1.left, 0, r1.text);
+  const made = [...store.work.values()].filter((x) => !before1.has(x.id));
+  assert.equal(made.length, 1);
+  assert.equal(made[0].title, 'Follow-up for portal stall');
+  assert.equal(made[0].requestedBy.userId, 'lothsahn');
+  assert.equal(handUpsPending(store.work.get(id1)!), 0);
+  assert.ok(store.work.get(id1)!.log.some((l) => l.includes('Lothsahn chose File for Ben')));
+  await until('Ben hears Lothsahn filed the follow-ups', () => heard(ben.id, '[from another owner] Lothsahn filed its handed-up follow-ups').length === 1, 10_000);
+
+  // Drop on Ben's handed-up card by Lothsahn: records Lothsahn as dropper with note, notifies Ben.
+  const id2 = await handedUp(ben, 'disk stall', 'pc/beta');
+  o.dropHandUps(id2, LOTH, 'already covered elsewhere');
+  const w2 = store.work.get(id2)!;
+  assert.equal(handUpsPending(w2), 0);
+  assert.deepEqual(
+    w2.handedUp!.dropped && { by: w2.handedUp!.dropped.by, note: w2.handedUp!.dropped.note },
+    { by: 'Lothsahn', note: 'already covered elsewhere' },
+  );
+  assert.ok(w2.log.some((l) => l.includes('Lothsahn dropped its 1 unfiled handed-up follow-up for Ben')));
+  await until('Ben hears Lothsahn dropped the follow-ups', () => heard(ben.id, '[from another owner] Lothsahn dropped its handed-up follow-ups').length === 1, 10_000);
+  void loth;
+});
+
 test('w6581: the person’s orchestrator drops handed-up follow-ups with file_follow_ups drop and a reason: one item, then the rest, or all at once after the card', async (t) => {
   const { store, machines, sessions, dispatcher, chat, call, heard, o } = await setupOnMachine(t, {}, { sandboxes: ['alpha', 'beta'] });
   // w6885: as in w5577 (w6852), the ledger's status question is a turn of its own; landing at the last drop or file, it

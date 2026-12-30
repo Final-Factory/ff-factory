@@ -3111,12 +3111,21 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /** w5577: the hand-up's card is for the person it was handed up to: the request and its pending hand-up, or why not. */
-  private handUpCardFor(id: string, by: Requester): { w: WorkItem; h: WorkHandedUp } {
+  private handUpCardFor(id: string, by: Requester): { w: WorkItem; h: WorkHandedUp; forOtherOwner?: boolean } {
     const w = this.store.work.get(id.trim().toLowerCase());
     const h = w?.handedUp;
     if (!w || !h || !handUpsPending(w)) throw new Error(`${w?.id ?? id} has no handed-up follow-ups waiting to be filed or dropped`);
-    if (!h.to.some((u) => same(u, by.userId))) throw new Error(`${w.id}'s follow-ups were handed up to ${handUpPerson(w).displayName}, who files or drops them`);
-    return { w, h };
+    if (h.to.some((u) => same(u, by.userId))) return { w, h };
+    // w3606 / w11855: another owner may file or drop an owner's handed-up follow-up card on their behalf.
+    const to = handUpPerson(w);
+    const allOwners =
+      this.isOwnerRole(by.userId) &&
+      this.isOwnerRole(to.userId) &&
+      this.isOwnerRole(w.requestedBy.userId) &&
+      w.requesters.length > 0 &&
+      w.requesters.every((r) => this.isOwnerRole(r.userId));
+    if (!allOwners) throw new Error(`${w.id}'s follow-ups were handed up to ${to.displayName}, who files or drops them`);
+    return { w, h, forOtherOwner: true };
   }
 
   /**
@@ -3125,13 +3134,19 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    * a repeat of an open request, a gated call. A follow-up filed already returns as the repeat it is, never twice.
    */
   async fileHandUps(id: string, by: Requester): Promise<{ text: string; left: number }> {
-    const { w, h } = this.handUpCardFor(id, by);
-    this.stamp(w, `${by.displayName} chose File on the card for its ${handUpsPending(w)} handed-up follow-ups (w5577)`);
+    const { w, h, forOtherOwner } = this.handUpCardFor(id, by);
+    const target = handUpPerson(w);
+    this.stamp(
+      w,
+      forOtherOwner
+        ? `${by.displayName} chose File for ${target.displayName} (owner, w3606) on the card for its ${handUpsPending(w)} handed-up follow-ups (w5577)`
+        : `${by.displayName} chose File on the card for its ${handUpsPending(w)} handed-up follow-ups (w5577)`,
+    );
     this.store.putWork(w);
     const chat = this.chatAbout(by, w);
     let text: string;
     if (h.items.length) {
-      text = await this.fileFollowUps(chat, { request: w.id });
+      text = await this.fileFollowUps(chat, { request: w.id }, { allowOwnerForOther: forOtherOwner });
     } else {
       // A hand-up read from a report has no briefs, only its line: one request that points at the report.
       const input = {
@@ -3157,13 +3172,15 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       }
     }
     const left = handUpsPending(this.store.work.get(w.id) ?? w);
+    if (forOtherOwner) this.tellOwnersOfAct(this.store.work.get(w.id) ?? w, by, 'filed its handed-up follow-ups', 'clicked File on the follow-ups card');
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} chose File; ${left} left (w5577)`);
     return { text, left };
   }
 
   /** w5577: the hand-up card's Drop: its person does not want the follow-ups; nothing is pending after it, and the request may close on its kept DONE. */
   dropHandUps(id: string, by: Requester, note?: string): WorkItem {
-    const { w, h } = this.handUpCardFor(id, by);
+    const { w, h, forOtherOwner } = this.handUpCardFor(id, by);
+    const target = handUpPerson(w);
     const left = handUpsPending(w);
     h.dropped = { at: this.now().toISOString(), by: by.displayName, ...(note?.trim() ? { note: clip(note.trim(), 300) } : {}) };
     // w7316: kept as declines; the card's Drop is the person's own click.
@@ -3174,13 +3191,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       droppedTitles.push(it.title);
       this.recordDecline({ what: it.title, from: w.id, words: h.dropped.note ?? `dropped on the follow-ups card by ${by.displayName}`, by: by.displayName, userId: by.userId, at: h.dropped.at, via: 'card' });
     }
-    this.stamp(w, `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`);
+    this.stamp(
+      w,
+      forOtherOwner
+        ? `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'} for ${target.displayName} (owner, w3606)${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`
+        : `${by.displayName} dropped its ${left} unfiled handed-up follow-up${left === 1 ? '' : 's'}${h.dropped.note ? `: "${h.dropped.note}"` : ''} (w5577)`,
+    );
     this.store.putWork(w);
     console.log(`ledger: ${HAND_UP_TAG} ${w.id}: ${by.userId} dropped ${left} (w5577)`);
     this.handUpSettled(w);
     this.recheckDone(w.id, `${by.displayName} dropped its handed-up follow-ups (w5577)`);
     this.tellFollowUpDropped(w, droppedTitles, by.displayName, h.dropped.note);
     this.resumeDroppedHandUpWait(w.id, by.displayName, h.dropped.note);
+    if (forOtherOwner) {
+      this.tellOwnersOfAct(
+        this.store.work.get(w.id) ?? w,
+        by,
+        'dropped its handed-up follow-ups',
+        h.dropped.note ? `"${h.dropped.note}"` : 'clicked Drop on the follow-ups card',
+      );
+    }
     return this.store.work.get(w.id) ?? w;
   }
 
@@ -3195,18 +3225,18 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   private lastFiled?: string;
 
   /** w10983: one item per turn of the event loop: ten filed in one held it for 2.1 s (15:28:19Z on 2026-12-24, 0.2 s each). */
-  fileFollowUps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): Promise<string> {
-    return runSliced(this.followUpSteps(chat, input), 0);
+  fileFollowUps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }, opts?: { allowOwnerForOther?: boolean }): Promise<string> {
+    return runSliced(this.followUpSteps(chat, input, opts), 0);
   }
 
-  private *followUpSteps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }): Steps<string> {
+  private *followUpSteps(chat: SessionHandle, input: { request?: unknown; items?: unknown; priority?: unknown; drop?: unknown; reason?: unknown }, opts?: { allowOwnerForOther?: boolean }): Steps<string> {
     const owner = this.ownerOf(chat.info);
     if (!owner) throw new Error('only a person’s own orchestrator files work requests');
     const id = String(input.request ?? '').trim().toLowerCase();
     const w = this.store.work.get(id);
     const h = w?.handedUp;
     if (!w || !h) throw new Error(`${id || 'that request'} has no handed-up follow-ups (w2969)`);
-    if (!h.to.some((u) => same(u, owner.userId))) throw new Error(`${w.id}'s follow-ups were handed up to ${h.to.join(', ') || 'nobody'}'s orchestrator, not ${owner.displayName}'s`);
+    if (!opts?.allowOwnerForOther && !h.to.some((u) => same(u, owner.userId))) throw new Error(`${w.id}'s follow-ups were handed up to ${h.to.join(', ') || 'nobody'}'s orchestrator, not ${owner.displayName}'s`);
     if (input.drop === true) return this.dropFollowUps(w, h, owner, input);
     if (!h.items.length) throw new Error(`${w.id}'s worker named its follow-ups in its report only, with no briefs: read them there (its findings) and file each with request_work, follow_up_of "${w.id}" (w9032: related_ids alone does not count it)`);
     const asked = Array.isArray(input.items) && input.items.length ? input.items.map(Number) : h.items.map((_, n) => n + 1);

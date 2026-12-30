@@ -3,7 +3,7 @@
 // live states (shared/workState.ts), so the sidebar, the phone's bell and the tab all count the same items.
 import { FLAG_LABEL, questionFor, WORK_OPEN, type OpenAsk, type SessionInfo, type WorkItem } from './types.ts';
 import { asksWhatItAsks } from './waitSummary.ts';
-import { handUpCardOf, type WorkLive } from './workState.ts';
+import { handUpCardOf, handUpPerson, type WorkLive } from './workState.ts';
 import { onRequest } from './blockers.ts';
 import { cardParts, type CardPart } from './questionCard.ts';
 import { cardHeld, standingCard } from './cardReview.ts';
@@ -292,10 +292,16 @@ export function ownerAnswersFor(
   const ownerNamed = (n: string) => owners.some((o) => same(o.displayName, n) || same(o.userId, n));
   if (!isOwner(me.userId) || w.approval?.state === 'pending') return undefined;
   if (!w.requesters.length || !w.requesters.every((r) => isOwner(r.userId)) || !isOwner(w.requestedBy.userId)) return undefined;
-  const open = !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered);
+  const handUp = handUpCardOf(w);
+  const open = !!w.question || !!w.flag || (!!w.needsYou && !w.needsYou.answered) || handUp;
   if (!open || cardHeld(w)) return undefined;
   // The server's gate reads questionFor; a design question's own people must be owners too (w3606: never a non-owner's).
-  const asked = [...questionFor(w), ...(w.flag?.for ?? [])].filter((r, i, all) => all.findIndex((x) => same(x.userId, r.userId)) === i);
+  // w11855: a handed-up follow-up card (w5577) waits on handUpPerson(w); another owner may file or drop it for them.
+  const asked = (
+    handUp && !w.question && !w.flag && !(w.needsYou && !w.needsYou.answered)
+      ? [handUpPerson(w)]
+      : [...questionFor(w), ...(w.flag?.for ?? [])]
+  ).filter((r, i, all) => all.findIndex((x) => same(x.userId, r.userId)) === i);
   if (!asked.length || !asked.every((r) => isOwner(r.userId)) || asked.some((r) => same(r.userId, me.userId))) return undefined;
   const on = live?.waitsOn ?? [];
   if (on.some((n) => !ownerNamed(n))) return undefined;
