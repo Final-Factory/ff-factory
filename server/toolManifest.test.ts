@@ -174,3 +174,34 @@ test('w9197: orchestrator MCP schemas enforce and document the five limits up fr
     assert.match(pClose.description, /closes it by itself/);
   });
 });
+
+test('w11857: ask_person, set_app_config, and list_work descriptions match validator rules', async () => {
+  const { ALLOWS_FORMS, ALLOWS_NOTHING } = await import('../shared/cardGrant.ts');
+  const { DECISION_WORDS_HOURS } = await import('./orchestrators.ts');
+  const { BLOCK } = await import('./requestNumbers.ts');
+  await withCoordinators((agents, kinds) => {
+    const personalBelt = agents.orchestratorBelt(kinds.find(([name]) => name.startsWith('owner (Ben)'))![1]);
+
+    // 1. ask_person documents exact allows forms (including set_app_config <key> from w11856), notes message_person uses no allows, and lists banned jargon/IDs.
+    const ask = personalBelt.find((t) => t.name === 'ask_person')!;
+    assert.ok(ask.description.includes(ALLOWS_FORMS), 'ask_person description lists ALLOWS_FORMS');
+    assert.ok(ask.description.includes(`"${ALLOWS_NOTHING}"`), 'ask_person description lists ALLOWS_NOTHING');
+    assert.match(ask.description, /message_person uses no allows/);
+    for (const term of ['warn-only', 'warn mode', 'daemon', 'per-slot', 'agent slot', 'bare request/report IDs', 'worker/session/commit IDs']) {
+      assert.ok(ask.description.includes(term), `ask_person description mentions banned term "${term}"`);
+    }
+
+    // 2. set_app_config documents the 72-hour expiry window on quoted words.
+    const cfg = personalBelt.find((t) => t.name === 'set_app_config')!;
+    assert.ok(cfg.description.includes(`${DECISION_WORDS_HOURS} hours`), 'set_app_config description documents 72-hour expiry');
+    assert.match(cfg.description, /expire after 72 hours/);
+    assert.match((cfg.schema.words as { description?: string }).description ?? '', /72 hours/);
+
+    // 3. list_work documents non-local < w100000 IDs belonging to the hub ledger in project cells.
+    const lw = personalBelt.find((t) => t.name === 'list_work')!;
+    assert.ok(lw.description.includes(`w${BLOCK}`), 'list_work description names w100000');
+    assert.match(lw.description, /hub ledger/);
+    assert.match(lw.description, /message_master/);
+    assert.match((lw.schema.id as { description?: string }).description ?? '', new RegExp(`w${BLOCK}`));
+  });
+});
