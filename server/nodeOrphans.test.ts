@@ -215,18 +215,10 @@ test('w11174: kept while CI marks cannot be read, before the welcome, for the da
   assert.equal(m.st.signals.length, 2);
 });
 
-test('w11174/w11355: unset defaults to end on macOS and Linux, log on Windows; explicit unknown values fall back to log', () => {
+test('w11174/w11355: unset defaults to end on every OS; explicit unknown values fall back to log', () => {
   assert.deepEqual(
-    [undefined, '', '  ', 'END ', 'off', 'log', 'on', 'enforce'].map((v) => nodeOrphanMode(v, 'darwin')),
+    [undefined, '', '  ', 'END ', 'off', 'log', 'on', 'enforce'].map((v) => nodeOrphanMode(v)),
     ['end', 'end', 'end', 'end', 'off', 'log', 'log', 'log'],
-  );
-  assert.deepEqual(
-    [undefined, '', '  '].map((v) => nodeOrphanMode(v, 'linux')),
-    ['end', 'end', 'end'],
-  );
-  assert.deepEqual(
-    [undefined, '', '  ', 'END ', 'off', 'log', 'on'].map((v) => nodeOrphanMode(v, 'win32')),
-    ['log', 'log', 'log', 'end', 'off', 'log', 'log'],
   );
 });
 
