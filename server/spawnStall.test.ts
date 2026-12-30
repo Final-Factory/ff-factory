@@ -110,8 +110,8 @@ async function startCell(baseDir: string, env: Record<string, string> = {}) {
   const secret = path.join(baseDir, 'cell-secret');
   const keyFile = path.join(baseDir, 'vault.key');
   for (const d of [data, repo, home]) fs.mkdirSync(d, { recursive: true });
-  fs.writeFileSync(secret, crypto.randomBytes(32).toString('hex'));
-  fs.writeFileSync(keyFile, crypto.randomBytes(32).toString('base64'));
+  fs.writeFileSync(secret, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+  fs.writeFileSync(keyFile, crypto.randomBytes(32).toString('base64'), { mode: 0o600 });
   const key = fs.readFileSync(secret, 'utf8');
 
   // Seed a vault with a fake Antigravity sign-in for Scott's orchestrator.
