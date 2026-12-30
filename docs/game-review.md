@@ -139,7 +139,9 @@ says `would refuse`. Only requests filed after the switch to `on` are bound.
 
 ## Reading the log
 
-Every decision is one line in the portal's log (`portal_logs`, grep `game review:`):
+Every decision is one line in the journal of the portal that holds the repository's requests — for FF1, the `final-factory`
+project cell (`fff-cell@final-factory.service`), read via `portal_logs` with `source: "cell"`, `project: "final-factory"`,
+`grep: "game review:"` (readable by the ops worker and a hub owner's orchestrator; on a single-portal install, `source: "portal"`):
 
 ```
 game review: filing would hold w123 source=nightly kind=game "Belts drop items": ...
@@ -152,6 +154,7 @@ game review: merge would refuse w124 source=request kind=tests "...": Final-Fact
 ## Switching it on
 
 1. Deploy in `warn`. Machines take the merge check with their own update.
-2. After 24 hours, count the `game review:` lines by source and kind. Look for wrong holds (tests, tooling and crash fixes)
-   and for misses (game changes that started).
-3. An owner sets the mode to `on`. `off` or `warn` undoes it at once; requests already held stay until they are decided.
+2. After 24 hours, count the `game review:` lines in that cell's journal by source and kind. Look for wrong holds (tests,
+   tooling and crash fixes) and for misses (game changes that started).
+3. An owner sets `gameReview` to `on` on that project's portal (`set_app_config`, key `gameReview`). `off` or `warn` undoes
+   it at once; requests already held stay until they are decided.
