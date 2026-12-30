@@ -238,7 +238,7 @@ test('the server copies a pending wake_me (time and note) and a queued message o
   assert.equal(store.sessions.get('eb9632fd')?.queuedSend, undefined);
 });
 
-test('list_sandboxes: between turns (Working) and on what, sandboxes by status, and a sandbox whose worker is between turns is not free', async (t) => {
+test('list_sandboxes: between turns (Sleeping on a timer check-in) and on what, sandboxes by status, and a sandbox whose worker is between turns is not free', async (t) => {
   const { agents } = await setup(t);
   const waker = (agents as unknown as { waker: WakerLike }).waker;
   const before = agents.describeAllSandboxes();
@@ -248,7 +248,7 @@ test('list_sandboxes: between turns (Working) and on what, sandboxes by status, 
   waker.schedule('eb9632fd', 15, 'merge #1083 when CI is green');
   const text = agents.describeAllSandboxes();
   assert.doesNotMatch(text, /alpha FREE/, 'its worker will come back to it');
-  assert.match(text, /- eb9632fd "w448: merge #1083" \[Working: check-in [^\]]*: “merge #1083 when CI is green”, between turns\]/);
+  assert.match(text, /- eb9632fd "w448: merge #1083" \[Sleeping: check-in [^\]]*: “merge #1083 when CI is green”, between turns\]/);
   assert.ok(text.indexOf('- pc/alpha') < text.indexOf('- pc/beta'), 'the sandbox with a Waiting agent before the one with none live');
   assert.equal(agents.places().find((p) => p.id === 'pc')?.freeSandboxes, 1, 'the capacity block and placement do not count it free');
 });
