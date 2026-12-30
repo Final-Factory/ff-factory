@@ -215,6 +215,11 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
     return out;
   }
 
+  /** w11856: uuids of messages still sitting in this queue (not yet popped by the runtime). */
+  queuedUuids(): Set<string> {
+    return new Set(this.items.flatMap((m) => (m.uuid ? [m.uuid] : [])));
+  }
+
   close() {
     this.closed = true;
     this.waiter?.({ value: undefined, done: true });
@@ -789,6 +794,8 @@ export class AgentSession implements SessionHandle {
   private firstResult = true;
   /** Messages sent but not yet answered by a finished turn, by uuid: what a restart would cut off. */
   private readonly outstanding = new Map<string, Unanswered & { attachments?: DeliveredAttachment[]; images?: ImageInput[] }>();
+  /** w11856: origin of recently sent messages by uuid, so session_state_changed(running) with user_message_uuid always seats the true sender. */
+  private readonly sentFrom = new Map<string, { from: 'human' | 'orchestrator' | 'system'; relay?: boolean }>();
   /** The message the current turn answers first (w607): its sender is turnFrom. Cleared when the turn ends. */
   private turnStarter?: { uuid: string; from: 'human' | 'orchestrator' | 'system' };
   /**
@@ -891,6 +898,16 @@ export class AgentSession implements SessionHandle {
   /** The turn is over: nothing is waiting for an answer, and the next message starts a turn of its own. */
   private clearOutstanding() {
     this.outstanding.clear();
+    this.turnStarter = undefined;
+    this.relayedInTurn = false;
+    this.unkeep();
+  }
+
+  /** w11856: drop already-pulled messages from outstanding while keeping any still queued in this.input (stopToCompact / interrupt). */
+  private clearDeliveredOutstanding() {
+    const queued = this.input?.queuedUuids();
+    if (!queued?.size) return this.clearOutstanding();
+    for (const u of [...this.outstanding.keys()]) if (!queued.has(u)) this.outstanding.delete(u);
     this.turnStarter = undefined;
     this.relayedInTurn = false;
     this.unkeep();
@@ -1053,9 +1070,15 @@ export class AgentSession implements SessionHandle {
     // w8996: a process on agy answers on its Gemini model: the Claude per-turn models are not its
     else if (pick && pick.model !== this.liveModel && !this.agyRun) this.switchModel(pick.model, pick.kind);
     // The message that opens a turn decides whose it is (w607); one sent while it runs joins it without changing that.
+    // w11856: if earlier queued messages remain in outstanding (e.g. still waiting in this.input after stopToCompact/interrupt),
+    // seat the first queued message rather than the newly appended one.
     if (opensTurn) {
-      this.turnStarter = { uuid, from };
-      this.relayedInTurn = this.leadRelayed;
+      if (this.outstanding.size > 0) {
+        this.seatNext();
+      } else {
+        this.turnStarter = { uuid, from };
+        this.relayedInTurn = this.leadRelayed;
+      }
     }
     // w5507: a third party's text relayed (an FFBox hand-over, another person's message_person) joining a turn they started
     // marks the turn relayed, so a gate reserved for their own words asks for those words (turnRelayed), and says so to
@@ -1071,6 +1094,10 @@ export class AgentSession implements SessionHandle {
     this.lastUuid = uuid;
     this.stoppedOnPurpose = false;
     clearTimeout(this.graceTimer);
+    const metaFrom = built ? built.entry.from : from;
+    const metaRelay = built ? !!built.entry.relay : relay;
+    this.sentFrom.set(uuid, { from: metaFrom, ...(metaRelay ? { relay: true } : {}) });
+    if (this.sentFrom.size > 200) this.sentFrom.delete(this.sentFrom.keys().next().value!);
     if (built) {
       this.outstanding.set(uuid, built.entry);
       this.input!.pushMessage(built.msg);
@@ -1418,7 +1445,20 @@ export class AgentSession implements SessionHandle {
           this.update({ sdkSessionId: m.session_id, model: keptModel(this.liveModel, m.model), status: this.info.status === 'starting' ? 'running' : this.info.status });
         } else if (m.subtype === 'session_state_changed') {
           this.stateEvents = true;
-          if (m.state === 'running') this.update({ status: 'running' });
+          if (m.state === 'running') {
+            // w11856: when a one-message-per-turn runtime (agyQuery) names the exact message it just started,
+            // seat turnStarter from its harness-recorded origin so queued/interleaved turns never stick as harness turns.
+            const u = (m as { user_message_uuid?: string }).user_message_uuid;
+            if (u && !this.compactUuids.has(u)) {
+              const meta = this.outstanding.get(u) ?? this.sentFrom.get(u);
+              if (meta) {
+                const same = this.turnStarter?.uuid === u;
+                this.turnStarter = { uuid: u, from: meta.from };
+                if (!same) this.relayedInTurn = false;
+              }
+            }
+            this.update({ status: 'running', ...(u && !this.compactUuids.has(u) && !this.info.turnOpenSince ? { turnOpenSince: new Date().toISOString() } : {}) });
+          }
           else if (m.state === 'requires_action') this.update({ status: 'waiting_permission' });
           else if (m.state === 'idle') {
             this.turnIdle();
@@ -1584,6 +1624,7 @@ export class AgentSession implements SessionHandle {
         const behind = this.kept && !this.resultSinceIdle ? [...this.outstanding].find(([, x]) => x.from !== 'human') : undefined;
         if (behind) this.turnStarter = { uuid: behind[0], from: behind[1].from };
         for (const u of [...answered, ...passed]) this.outstanding.delete(u);
+        for (const u of answered) this.sentFrom.delete(u);
         // The CLI goes on with a message that waited behind the one that started this turn: the next turn is that
         // message's (a [worker update] queued behind a person's message starts a turn of the harness's, w607).
         if (this.turnStarter && [...answered, ...passed].includes(this.turnStarter.uuid)) this.seatNext();
@@ -1674,7 +1715,7 @@ export class AgentSession implements SessionHandle {
     const first = starter ? this.outstanding.get(starter) : undefined;
     this.denyAllPending('stopped to compact');
     this.q.interrupt().catch((e) => console.warn(`sessions: the compaction stop of ${this.info.id} failed: ${(e as Error).message}`));
-    this.clearOutstanding();
+    this.clearDeliveredOutstanding();
     this.store.append(this.info.id, { kind: 'system', text: `FF Factory stopped this turn ${why} to compact the conversation; it goes on after the compaction (w9038).` });
     this.update({ status: 'idle', turnOpenSince: undefined });
     try {
@@ -2150,7 +2191,7 @@ export class AgentSession implements SessionHandle {
     this.denyAllPending('interrupted');
     await this.q.interrupt();
     this.compactFailed('it was interrupted');
-    this.clearOutstanding();
+    this.clearDeliveredOutstanding();
     this.stoppedOnPurpose = true;
     this.store.append(this.info.id, { kind: 'system', text: 'Interrupted.' });
     this.update({ status: 'idle', turnOpenSince: undefined });
