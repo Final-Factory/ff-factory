@@ -9,12 +9,15 @@ import { sandboxGuard } from './guard.ts';
 import { checkWorkBarsLaunch, detectWorkload, isFfuClientBinary } from './workBarsGuard.ts';
 import { decideTimedPlace } from './timedAsk.ts';
 import {
+  benchLockDir,
   clearBenchRefusal,
+  isOwnerGoneBenchGiveUp,
   readBenchRefusal,
   readWorkBars,
   recordBenchRefusal,
   writeBenchPriorities,
 } from '../machine/benchLock.ts';
+import { benchQueueDir } from '../machine/benchQueue.ts';
 import { BenchProxy } from '../machine/benchProxy.ts';
 import type { Computer } from './placement.ts';
 
@@ -258,4 +261,144 @@ test('w9771: decideTimedPlace refuses a pinned noLoadTests/noGpuWork machine and
   assert.equal(onBeast.verdict, 'elsewhere');
   assert.deepEqual(onBeast.needs, ['lothdesktop']);
   assert.match(onBeast.why, /no load tests.*even though the brief names beast/i);
+});
+
+test('w11866 (a): owner-gone give-up from a killed host PID is not recorded and stale on-disk entries do not wedge resumed sessions', async (t) => {
+  const root = makeTempRoot(t);
+  const sandbox = path.join(root, 'sandboxes', 'agent11');
+  const tmp = path.join(root, 'tmp', 'ffa-efefa983');
+  fs.mkdirSync(sandbox, { recursive: true });
+  fs.mkdirSync(tmp, { recursive: true });
+
+  const giveUpLine = 'gave up: its owner pid 481000 is gone or asked to stop before its turn';
+  assert.equal(isOwnerGoneBenchGiveUp(giveUpLine), true);
+  assert.equal(isOwnerGoneBenchGiveUp('refused: lothlaptop takes no GPU work (noGpuWork)'), false);
+  assert.equal(isOwnerGoneBenchGiveUp('refused: m5 takes no timed runs (w1861)'), false);
+
+  // 1. BenchProxy.take must NOT record a refusal when the helper exits after an owner-gone give-up (e.g. w3673 watchdog kill).
+  let exitCb: ((code: number | null) => void) | undefined;
+  const proxy = new BenchProxy({
+    root,
+    dir: path.join(root, 'daemon', 'bench.handles'),
+    lock: () => benchLockDir(root),
+    sandboxPath: () => sandbox,
+    alive: () => true,
+    sessionOf: async () => 'efefa983',
+    spawnHelper: (_exe, args) => {
+      const statusIdx = args.indexOf('--status');
+      const statusFile = statusIdx >= 0 ? args[statusIdx + 1] : undefined;
+      if (statusFile) fs.writeFileSync(statusFile, giveUpLine);
+      return {
+        pid: 5151,
+        onExit: (cb) => {
+          exitCb = cb;
+        },
+      };
+    },
+  });
+  const bqDir = path.join(sandbox, 'scripts', 'bench');
+  fs.mkdirSync(bqDir, { recursive: true });
+  fs.writeFileSync(path.join(bqDir, 'bench_queue.py'), '# stub\n');
+
+  await proxy.take({ session: 'efefa983', sandbox: 'agent11' }, { mode: 'exclusive', ownerPid: process.pid, what: 'w100411 subprofile', reason: 'timing' });
+  assert.ok(exitCb, 'helper onExit registered');
+  exitCb!(1);
+  assert.equal(readBenchRefusal(root, 'efefa983'), undefined, 'owner-gone give-up must not be recorded as a refusal');
+
+  // 2. Even if an older daemon already wrote a stale owner-gone give-up to refusals.json before upgrade,
+  //    readBenchRefusal ignores it so a resumed session is never wedged.
+  const refusalsPath = path.join(benchQueueDir(benchLockDir(root)), 'refusals.json');
+  fs.mkdirSync(path.dirname(refusalsPath), { recursive: true });
+  fs.writeFileSync(
+    refusalsPath,
+    JSON.stringify({
+      efefa983: { at: new Date().toISOString(), what: 'w100411 subprofile', reason: giveUpLine },
+      realRefused: { at: new Date().toISOString(), what: 'timed', reason: 'refused: m5 takes no timed runs (w1861)' },
+    }),
+  );
+  assert.equal(readBenchRefusal(root, 'efefa983'), undefined, 'stale owner-gone give-up in refusals.json must be ignored');
+  assert.ok(readBenchRefusal(root, 'realRefused'), 'genuine policy refusal in refusals.json stays active');
+
+  // 3. Resumed worker session can run both ticketed and normal commands without being wedged by the stale give-up.
+  const profilePy = path.join(tmp, 'profile_wittlebase3.py');
+  fs.writeFileSync(profilePy, 'import subprocess\nsubprocess.run(["V:/ffw/ffu/target/release/ffu.exe", "--uncapped", "--seconds", "20"])\n');
+  const guard = sandboxGuard({
+    sandboxId: 'agent11',
+    sandboxPath: sandbox,
+    protectedPaths: [],
+    workerRoot: root,
+    session: 'efefa983',
+    env: { TMPDIR: tmp },
+    workBars: () => readWorkBars(root),
+    benchRefusal: () => readBenchRefusal(root, 'efefa983'),
+    timingHold: () => undefined,
+  });
+  const resumed = await runBash(guard, `unity-slot run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`, sandbox);
+  assert.equal(resumed.denied, false, `resumed session must not be refused, got: ${resumed.reason}`);
+});
+
+test('w11866 (b): sanctioned ticketed unity-slot run --bench exclusive is never refused as unticketed, while bypasses and workBars still refuse', async (t) => {
+  const root = makeTempRoot(t);
+  const sandbox = path.join(root, 'sandboxes', 'agent11');
+  const tmp = path.join(root, 'tmp', 'ffa-efefa983');
+  fs.mkdirSync(sandbox, { recursive: true });
+  fs.mkdirSync(tmp, { recursive: true });
+
+  const profilePy = path.join(tmp, 'profile_wittlebase3.py');
+  fs.writeFileSync(profilePy, 'import subprocess\nsubprocess.run(["V:/ffw/ffu/target/release/ffu.exe", "--uncapped", "--seconds", "20"])\n');
+
+  // Session has a genuine active refusal and holds no ticket yet.
+  recordBenchRefusal(root, 'sess-refused', {
+    at: new Date().toISOString(),
+    what: 'earlier attempt',
+    reason: 'refused: exclusive bench ticket refused (exit 77)',
+  });
+  assert.ok(readBenchRefusal(root, 'sess-refused'));
+
+  const guard = sandboxGuard({
+    sandboxId: 'agent11',
+    sandboxPath: sandbox,
+    protectedPaths: [],
+    workerRoot: root,
+    session: 'sess-refused',
+    env: { TMPDIR: tmp },
+    workBars: () => readWorkBars(root),
+    benchRefusal: () => readBenchRefusal(root, 'sess-refused'),
+    timingHold: () => undefined,
+  });
+
+  // Sanctioned exclusive ticketed unity-slot runs are allowed (unity-slot itself asks BenchProxy and stops if refused).
+  for (const cmd of [
+    `unity-slot run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`,
+    `unity-slot run --bench=exclusive --count 0 -- V:/ffw/ffu/target/release/ffu.exe --uncapped --seconds 20`,
+    `unity-slot.cmd run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`,
+    `FF_UNITY_SLOT_BENCH=exclusive unity-slot run --count 0 -- python "${profilePy}" subprofile_main both`,
+  ]) {
+    const res = await runBash(guard, cmd, sandbox);
+    assert.equal(res.denied, false, `sanctioned ticketed command should be allowed (${cmd}), got: ${res.reason}`);
+  }
+
+  // Unticketed runs, non-exclusive unity-slot runs, ticket-disabling env overrides, and chained unticketed commands are still refused.
+  for (const cmd of [
+    `python "${profilePy}" subprofile_main both`,
+    `unity-slot run --count 0 --bench shared -- python "${profilePy}" subprofile_main both`,
+    `unity-slot run --count 0 -- python "${profilePy}" subprofile_main both`,
+    `FF_BENCH_TICKETS=off unity-slot run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`,
+    `FF_BENCH_TICKET=t00000001 unity-slot run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`,
+    `FF_UNITY_SLOT_HELD=1 unity-slot run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`,
+    `unity-slot run --count 0 --bench exclusive -- true; python "${profilePy}" subprofile_main both`,
+  ]) {
+    const res = await runBash(guard, cmd, sandbox);
+    assert.equal(res.denied, true, `unticketed/bypass command must be refused: ${cmd}`);
+    assert.match(res.reason, /Refused \(w9771\):.*cannot run unticketed here/);
+  }
+
+  // Machine workBars (noGpuWork / noLoadTests / noPlayers) STILL refuse even a ticketed unity-slot run.
+  const barred = checkWorkBarsLaunch(`unity-slot run --count 0 --bench exclusive -- python "${profilePy}" subprofile_main both`, {
+    cwd: sandbox,
+    env: { TMPDIR: tmp },
+    workBars: () => ({ noLoadTests: 'BEAST failing CPU' }),
+    benchRefusal: () => readBenchRefusal(root, 'sess-refused'),
+  });
+  assert.match(barred ?? '', /Refused \(w9771\):.*noLoadTests ON/);
 });

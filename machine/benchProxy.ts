@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { benchQueueDir, newestBenchQueueScript, pythonExe, queueTickets, refreshTrustedBenchAsync, supportsKeep, supportsPlace, trustedBenchRun, trustedBenchScript, type BenchMode, type HelperLoss, type TrustedBench } from './benchQueue.ts';
-import { clearBenchRefusal, recordBenchRefusal } from './benchLock.ts';
+import { clearBenchRefusal, isOwnerGoneBenchGiveUp, recordBenchRefusal } from './benchLock.ts';
 import { RpcRefused, type Caller, type RpcHandler } from './daemonRpc.ts';
 
 const HANDLE = /^h[0-9a-f]{16}$/;
@@ -230,7 +230,7 @@ export class BenchProxy {
         } catch {
           // status file may not have been written before an immediate refusal exit
         }
-        if (!/^(?:released|revoked)\b/i.test(line) && ((code !== null && code !== 0) || /^(?:gave up|refused)\b/i.test(line))) {
+        if (!/^(?:released|revoked)\b/i.test(line) && !isOwnerGoneBenchGiveUp(line) && ((code !== null && code !== 0) || /^(?:gave up|refused)\b/i.test(line))) {
           recordBenchRefusal(this.d.root, rec.session, { at: new Date(this.now()).toISOString(), ...(rec.what ? { what: rec.what } : {}), reason: line || `exclusive bench ticket refused (exit ${code ?? -1})` }, this.now());
         }
       }

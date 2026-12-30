@@ -136,9 +136,16 @@ export const BENCH_REFUSAL_TTL_MS = 6 * 60 * 60_000;
 
 const refusalsFile = (root: string) => path.join(benchQueueDir(benchLockDir(root)), 'refusals.json');
 
+/**
+ * w11866: a `bench_queue.py` give-up because the queued caller/host PID died or was killed before its turn
+ * (`gave up: its owner pid <pid> is gone or asked to stop before its turn`). This is not a policy refusal of the
+ * machine's exclusive bench lock and must neither be recorded as one nor wedge a resumed session.
+ */
+export const isOwnerGoneBenchGiveUp = (reason: string): boolean => /^gave up:.*\bowner(?:\s+pid)?\s+\d+\s+is\s+gone\b/i.test(reason.trim());
+
 /** w9771: record that `session`'s exclusive bench-lock request was refused on this machine. */
 export function recordBenchRefusal(root: string | undefined, session: string | undefined, rec: BenchRefusalMark, now = Date.now()): void {
-  if (!root || !session) return;
+  if (!root || !session || isOwnerGoneBenchGiveUp(rec.reason)) return;
   const file = refusalsFile(root);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -185,6 +192,7 @@ export function readBenchRefusal(root: string | undefined, session: string | und
     const raw = JSON.parse(fs.readFileSync(refusalsFile(root), 'utf8')) as Record<string, BenchRefusalMark>;
     const r = raw?.[session];
     if (!r || typeof r.reason !== 'string' || typeof r.at !== 'string') return undefined;
+    if (isOwnerGoneBenchGiveUp(r.reason)) return undefined;
     const ts = Date.parse(r.at);
     if (!Number.isFinite(ts) || now - ts > BENCH_REFUSAL_TTL_MS) return undefined;
     return r;
