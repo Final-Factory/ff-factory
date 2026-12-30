@@ -88,6 +88,7 @@ import { PoolHeldError, SUBSCRIPTION_KINDS, githubPersonForWork, isSamePerson, p
 import { mergeHubPrefs, type HubUserPrefsPayload } from './accountBroker.ts';
 import type { PoolAnswer, PoolAsk } from './poolAsks.ts';
 import type { GateWho } from './usageGate.ts';
+import type { GateNeed } from '../shared/reactionGrant.ts';
 import { opsGithub } from './opsGithub.ts';
 import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from './githubAuthority.ts';
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
@@ -12084,7 +12085,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           const free = !pressed && ffuSlotFreeOf(st?.ffuSlots, ffuPlaced, dr?.freeBytes, dr?.warnGB, dr?.floorGB);
           // w11648: only with pressure read as normal: unknown waives nothing. And only for the project its places are kept for: a
           // portal with other projects there does not see a build one of them started just now, so two would start on a full CPU.
-          const empty = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder);
+          // A stale slot that the next take frees (s.free) holds no running build, even while ffuSlotSweep is on warn.
+          const empty = !!m.steadyFfu && free && !cs && !ffuPlaced && st?.memPressure === 'normal' && !st.ffuSlots?.slots.some((s) => s.holder && !s.free);
           const first = empty && !this.machines.othersCounted(m.id);
           const slotsFree = st?.ffuSlots ? Math.max(0, ffuSlotsToTake(st.ffuSlots, dr?.freeBytes) - ffuPlaced) : awaitingFfu ? 0 : undefined;
           return {
@@ -13424,10 +13426,20 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           wrap(async (a) => {
             const { key, value, machine } = a;
             // Lothsahn's and Ben's own orchestrators (w1078): only in a turn their person started with a message of their own,
-            // never because relayed text or a harness message asks. The dispatcher's runs under its own user_asked guard (belts.ts).
+            // or on their answer to a card that explicitly allows this setting (w11856), never because relayed text or a harness
+            // message asks. The dispatcher's runs under its own user_asked guard (belts.ts).
+            let settingNeed: GateNeed | undefined;
+            let byCard = false;
             if (ctx.role === 'personal') {
               const caller = ctx.sessionId ? this.store.sessions.get(ctx.sessionId) : undefined;
-              const problem = personalSettingProblem(caller, (id) => this.personTurn(id, a.words), (id) => this.personTurnNeed(id, a.words));
+              settingNeed = { verb: 'set_app_config', refs: [key], ...(machine ? { also: [machine] } : {}) };
+              const byWords = caller ? this.personTurn(caller.id, a.words) : false;
+              byCard = !byWords && !!caller && !!this.orchestrators.reactionCovers(caller.id, settingNeed, { peek: true });
+              const problem = personalSettingProblem(
+                caller,
+                () => byWords || byCard,
+                (id) => this.orchestrators.ownWordsOrCardNeed(id, settingNeed!, a.words) ?? this.personTurnNeed(id, a.words),
+              );
               if (problem) throw new Error(problem);
             }
             if (OWNER_ONLY_KEYS.has(key)) {
@@ -13453,6 +13465,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             if (!back.ok) {
               console.log(`app config: ${key} READ BACK MISMATCH: wrote ${JSON.stringify(after ?? null)}, the running server holds ${JSON.stringify(back.live ?? null)} (w5895)`);
               throw new Error(`${key} was written to config.json as ${JSON.stringify(after ?? null)}, but READ BACK the running server holds ${JSON.stringify(back.live ?? null)}: it is NOT in effect. Do not tell anyone it is set; report this (w5895).`);
+            }
+            if (ctx.role === 'personal' && ctx.sessionId && settingNeed) {
+              if (byCard) this.orchestrators.reactionCovers(ctx.sessionId, settingNeed);
+              else this.orchestrators.cardSpent(ctx.sessionId, settingNeed);
             }
             // Who changed what, for the journal (fffctl logs); a secret key's values are masked, the pool limits are numbers.
             {
@@ -14908,7 +14924,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       ),
       tool(
         ASK_TOOL,
-        `Ask ONE decision with ${MIN_OPTIONS}-${MAX_OPTIONS} one-click answers (w1397, w9238), recommended first, plus "${CHAT_MORE_LABEL}". Plain short words (<=200 chars, w9137): no paths, file names, inline code, snake_case/camelCase, CLI flags, worker/session/commit IDs, bare request/report IDs without plain meaning (bare ID OK in option labels), or internal jargon (daemon, warn-only, warn mode, enforcing mode/fence, per-slot/agent slot/slot fence, light folder, worktree, allowlist/denylist, tsv, fifo, shell-group, leftover sweep, hand-up, merge/pr gate, fast-suite, ffu-slot/ff-pr/ff-leftovers). Accepted allows (w11794): ${ALLOWS_FORMS}, or "${ALLOWS_NOTHING}" (job: <=${JOB_CHARS} chars); set_app_config and message_person use no allows. Stills (/srv/fff/review/..., card only, w2664; design pick: still/option <=4) + changes/cost. Complete labels, not "Yes".`,
+        `Ask ONE decision with ${MIN_OPTIONS}-${MAX_OPTIONS} one-click answers (w1397, w9238), recommended first, plus "${CHAT_MORE_LABEL}". Plain short words (<=200 chars, w9137): no paths, file names, inline code, snake_case/camelCase, CLI flags, worker/session/commit IDs, bare request/report IDs without plain meaning (bare ID OK in option labels), or internal jargon (daemon, warn-only, warn mode, enforcing mode/fence, per-slot/agent slot/slot fence, light folder, worktree, allowlist/denylist, tsv, fifo, shell-group, leftover sweep, hand-up, merge/pr gate, fast-suite, ffu-slot/ff-pr/ff-leftovers). Accepted allows (w11794): ${ALLOWS_FORMS}, or "${ALLOWS_NOTHING}" (job: <=${JOB_CHARS} chars); message_person uses no allows. Stills (/srv/fff/review/..., card only, w2664; design pick: still/option <=4) + changes/cost. Complete labels, not "Yes".`,
         {
           question: z.string().min(1).max(QUESTION_CHARS + MEDIA_CHARS).describe('One decision in a short plain sentence.'),
           stills: z
@@ -14944,7 +14960,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
                   .string()
                   .optional()
                   .describe(
-                    `Once within 2h (w11794): accepted forms above, or "${ALLOWS_NOTHING}" (job: <=${JOB_CHARS} chars); set_app_config/message_person use no allows.`,
+                    `Once within 2h (w11794): accepted forms above, or "${ALLOWS_NOTHING}" (job: <=${JOB_CHARS} chars); message_person uses no allows.`,
                   ),
               }),
             )
@@ -16858,6 +16874,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
             ...(plan.sandbox ? { sandbox: plan.sandbox } : { machine: plan.machine }),
             title: jobTitle(fresh.id, fresh.title, { clip: true }),
             prompt,
+            ...(plan.modelReason ? { model_reason: plan.modelReason } : {}),
           },
           { role: 'dispatcher', from: 'orchestrator', actor: () => fresh.requestedBy, auto: true },
         );

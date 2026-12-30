@@ -75,3 +75,29 @@ test('w11648: with pressure unknown the usual 30 GB floor holds, and a portal wi
   assert.equal(e.row().firstFfuBuild, undefined);
   assert.equal(e.row().emptyFfuSlot, true, 'its empty slot still comes first, within the CPU rule');
 });
+
+test('w11648: a stale-free slot still triggers emptyFfuSlot and firstFfuBuild, while an actively held one does not', async (t) => {
+  const e = await small(t, true);
+  e.now.ffuSlots = {
+    at: new Date().toISOString(),
+    max: 1,
+    slots: [{ id: 'slot1', holder: 'b296f1c2', holderIs: 'stopped', free: true, stale: true }],
+  };
+  assert.equal(e.row().ffuSlotFree, true);
+  assert.equal(e.row().emptyFfuSlot, true, 'stale-free slot counts as empty even while ffuSlotSweep is warn');
+  assert.equal(e.row().firstFfuBuild, true, 'stale-free slot still waives CPU for the first FFU build');
+  e.now.memPressure = 'warn';
+  assert.equal(e.row().emptyFfuSlot, undefined, 'memory pressure warn still blocks');
+  assert.equal(e.row().firstFfuBuild, undefined);
+  e.now.memPressure = 'normal';
+  e.now.ffuSlots = {
+    at: new Date().toISOString(),
+    max: 2,
+    slots: [
+      { id: 'slot1', holder: 'b296f1c2', holderIs: 'stopped', free: true, stale: true },
+      { id: 'slot2', holder: 'live1111', holderIs: 'live', free: false, stale: false },
+    ],
+  };
+  assert.equal(e.row().emptyFfuSlot, undefined, 'another slot is actively held');
+  assert.equal(e.row().firstFfuBuild, undefined);
+});

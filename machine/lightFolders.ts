@@ -1399,7 +1399,7 @@ interface LightOptions {
   /** Asks GitHub for the warn-only look (w11491), in place of its own asker. */
   lookGithub?: AskGithub;
   /** Throws when a folder about to be made or deleted is not plainly where its path says: a link a worker planted (w11548). */
-  check?: (p: string) => void;
+  check?: (p: string) => void | Promise<void>;
   /** w11555: folders are made, moved aside and deleted inside the worker fence (server/fencedFiles.ts), whatever a worker swaps in after `check`. */
   fenced?: boolean;
   /** Instead of CHECK_MS, for tests. */
@@ -1577,21 +1577,39 @@ export class LightFolders {
 
   /** `create` for the daemon's loop: a project's folder is made by a program inside the worker fence, whose start took 6.6 s on LothDesktop (w11567). */
   async make(id: string): Promise<string> {
-    if (!this.o.fenced) return this.create(id);
-    const p = this.mayMake(id);
-    if (await fs.promises.stat(p).catch(() => undefined)) return this.wasMade(id, p, true);
-    if (!(await fencedFiles([{ op: 'dir', path: p }], 60_000))) return this.create(id);
-    this.mayMake(id); // a delete of this number may have begun meanwhile
-    return this.wasMade(id, p, false);
+    const p = await this.mayMakeAsync(id);
+    const had = !!(await fs.promises.stat(p).catch(() => undefined));
+    if (!had) {
+      if (this.o.fenced) {
+        if (!(await fencedFiles([{ op: 'dir', path: p }], 60_000))) await fs.promises.mkdir(p, { recursive: true });
+        await this.mayMakeAsync(id); // a delete of this number may have begun meanwhile
+      } else {
+        await fs.promises.mkdir(p, { recursive: true });
+      }
+    }
+    return this.wasMade(id, p, had);
   }
 
-  /** Where light folder `id` goes; throws when it may not be made now. */
-  private mayMake(id: string): string {
+  /** Where light folder `id` goes; throws when it may not be made now (without running `check`). */
+  private mayMakePath(id: string): string {
     const p = this.pathOf(id);
     if (!p) throw new Error(this.dir() ? `"${id}" is not a light folder id (agent1, agent2, ...)` : 'this machine has no sandbox_root, so no light folders');
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is still being deleted; nothing was made`);
     if (this.last.length && !this.read(path.dirname(p))) throw new Error(`the light folders of this computer cannot be read now, so light folder ${id} was not made`);
-    this.o.check?.(p);
+    return p;
+  }
+
+  /** Where light folder `id` goes; throws when it may not be made now. */
+  private mayMake(id: string): string {
+    const p = this.mayMakePath(id);
+    const r = this.o.check?.(p);
+    if (r && typeof (r as Promise<void>).then === 'function') throw new Error('LightFolders.create requires a synchronous check; use make()');
+    return p;
+  }
+
+  private async mayMakeAsync(id: string): Promise<string> {
+    const p = this.mayMakePath(id);
+    await this.o.check?.(p);
     return p;
   }
 
@@ -1630,7 +1648,7 @@ export class LightFolders {
     if (this.deleting.has(id)) throw new Error(`light folder ${id} is being deleted already`);
     if (p && !this.read(path.dirname(p))) throw new Error(`delete refused: the folder light folder ${id} is in could not be read; nothing was deleted`);
     if (!p || !fs.existsSync(p)) return `no light folder ${id}; nothing to delete`;
-    this.o.check?.(p);
+    await this.o.check?.(p);
     const asIs = this.o.git ?? realGit;
     const placing: LightCapMode = o.placed ?? 'warn';
     const began = performance.now();
@@ -1839,7 +1857,7 @@ export class LightFolders {
       };
       const used = o.sweep && (await usedNow(p));
       if (used) throw waits(used);
-      this.o.check?.(p);
+      await this.o.check?.(p);
       try {
         const look = `${trash}.look`;
         await this.move(p, o.sweep ? look : trash);
@@ -1858,7 +1876,7 @@ export class LightFolders {
       }
       if (copy) held.unshift(`${loose.length} file(s) outside any repository, copied to ${copy.dir}`);
       copy = undefined;
-      this.o.check?.(trash);
+      await this.o.check?.(trash);
       const r = await removeTree(trash);
       const left = fs.existsSync(trash) ? ` Part of it is still at ${trash} (${(r.stderr || r.stdout).trim().split('\n')[0] || `exit ${r.code}`}); the daemon tries again within 10 min.` : '';
       const savedNote = matchedLoose.length ? ` Loose file(s) already in attachment store: ${matchedLoose.map((m) => `${m.path} (${m.id})`).join(', ')}.` : '';
@@ -1975,7 +1993,7 @@ export class LightFolders {
       const p = path.join(d, id);
       const look = path.join(d, name);
       try {
-        this.o.check?.(look);
+        await this.o.check?.(look);
       } catch {
         continue; // a link leads out of its place: left alone
       }
@@ -2049,7 +2067,7 @@ export class LightFolders {
     const gone: string[] = [];
     for (const p of await this.trashLater()) {
       try {
-        this.o.check?.(p);
+        await this.o.check?.(p);
       } catch {
         continue; // a link leads out of its place: left alone
       }

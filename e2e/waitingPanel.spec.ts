@@ -217,4 +217,204 @@ test.describe("w6825: Waiting on you", () => {
     await expect(page).toHaveURL(/#\/waiting$/);
     await expect(page.getByTestId("waiting-panel-count")).toHaveText("3");
   });
+
+  test("w11855: clicking another owner's Waiting on someone else card opens it inline and lets an owner answer it (including handed-up follow-ups), while non-owners cannot answer", async ({ page, browser }) => {
+    test.skip(isMobile(page), "the panel is the wide window's; the phone's list page uses the same WaitingPanel component");
+    const BEN = { userId: "ben", displayName: "Ben" };
+    const t = new Date(Date.now() - 72 * 3_600_000).toISOString();
+    const qAsks = [
+      {
+        question: "Ship the portal state-write fix now?",
+        options: [
+          { label: "Ship it", description: "Deploy to BEAST." },
+          { label: "Wait", description: "Hold for more data." },
+        ],
+      },
+    ];
+    const rigBenCards = async (p: Page, viewerRole: "owner" | "member") => {
+      const patch = (s: AppState): AppState => {
+        const me =
+          viewerRole === "owner"
+            ? { userId: s.me!.userId, displayName: s.me!.displayName, role: "owner" as const }
+            : { userId: "anna", displayName: "Anna", role: "member" as const };
+        const owners = [
+          { userId: s.me!.userId, displayName: s.me!.displayName },
+          BEN,
+        ];
+        const handUpWork = {
+          id: "w11167",
+          title: "Project portals on BEAST freeze for up to 90 s when drive F: stalls",
+          brief: "Keep portal state writes off the main thread.",
+          priority: "high",
+          keys: [],
+          requestedBy: BEN,
+          requesters: [BEN],
+          humanAsked: true,
+          status: "active",
+          ledger: "portal",
+          createdAt: t,
+          updatedAt: t,
+          sessionIds: [],
+          overlaps: [],
+          asks: 0,
+          log: [],
+          handedUp: {
+            worker: "wk11167a",
+            at: t,
+            card: t,
+            count: 1,
+            to: ["ben"],
+            items: [
+              {
+                title: "Move agent process spawn off the main thread",
+                brief: "Starting an agent blocked the event loop for 190 s on BEAST.",
+              },
+            ],
+            filed: [],
+          },
+        } as unknown as WorkItem;
+        const questionWork = {
+          id: "w11168",
+          title: "Portal watchdog rollout check",
+          brief: "Confirm rollout of the watchdog patch.",
+          priority: "normal",
+          keys: [],
+          requestedBy: BEN,
+          requesters: [BEN],
+          humanAsked: true,
+          status: "active",
+          ledger: "portal",
+          createdAt: t,
+          updatedAt: t,
+          sessionIds: ["wk11168a"],
+          overlaps: [],
+          asks: 0,
+          log: [],
+          needsYou: {
+            key: `declared:wk11168a:${t}`,
+            kind: "declared",
+            question: "Ship the portal state-write fix now?",
+            who: ["Ben"],
+            to: ["ben"],
+            at: t,
+            previews: [],
+            prs: [],
+            worker: "wk11168a",
+            asks: qAsks,
+          },
+        } as unknown as WorkItem;
+        const worker = {
+          id: "wk11168a",
+          kind: "worker",
+          title: "w11168: worker",
+          status: "idle",
+          createdAt: t,
+          lastActivityAt: t,
+          requestedBy: BEN,
+          pendingPermissions: [],
+          waitingOn: { who: "Ben", what: "Ship the portal state-write fix now?", at: t, asks: qAsks },
+        } as unknown as SessionInfo;
+        const quiet = s.sessions.map((x) => ({ ...x, pendingPermissions: [], openAsks: [], waitingOn: undefined }) as SessionInfo);
+        return { ...s, me: { ...s.me!, ...me }, owners, work: [handUpWork, questionWork], sessions: [...quiet, worker], delegations: [] };
+      };
+      await p.route("**/api/projects", async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        const res = await route.fetch();
+        const body = (await res.json()) as { projects: { id: string }[] };
+        await route.fulfill({ response: res, json: { ...body, current: "portal", portal: true, portalWaiting: 0 } });
+      });
+      await p.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+        const server = ws.connectToServer();
+        server.onMessage((raw) => {
+          const e = JSON.parse(String(raw)) as ServerEvent;
+          if (e.type === "state") return ws.send(JSON.stringify({ type: "state", state: patch(e.state) } satisfies ServerEvent));
+          if (e.type === "session" || e.type === "session_removed" || e.type === "work" || e.type === "delegation") return;
+          ws.send(raw);
+        });
+        ws.onMessage((m) => server.send(m));
+      });
+      await p.route(/\/api\/state(\?|$)/, async (route) => {
+        const res = await route.fetch();
+        if (!res.ok()) return route.fulfill({ response: res });
+        await route.fulfill({ response: res, json: patch((await res.json()) as AppState) });
+      });
+      const sent: Sent[] = [];
+      const keep = (body: string) => async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
+        sent.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
+        await route.fulfill({ status: 200, contentType: "application/json", body });
+      };
+      await p.route("**/api/work/*/handups/file", keep('{"id":"w11167","text":"Filed","left":0}'));
+      await p.route("**/api/work/*/handups/drop", keep('{"id":"w11167","status":"active"}'));
+      await p.route("**/api/sessions/*/message", keep('{"ok":true,"queued":false}'));
+      return sent;
+    };
+
+    // Owner: clicking Ben's handed-up follow-up card (w11167) and question card (w11168) opens them inline with answer controls.
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    const sent = await rigBenCards(page, "owner");
+    await signIn(page);
+    await page.goto("/#/");
+    const panel = page.getByTestId("waiting-panel");
+    const others = panel.getByTestId("wp-others");
+    await expect(others).toContainText("Waiting on someone else · 2");
+    await expect(others.getByTestId("wp-other-w11167")).toContainText("you can answer");
+
+    await others.getByTestId("wp-other-w11167").click();
+    // Stays in the Waiting panel instead of jumping to the portal Dispatcher's Requests list.
+    await expect(page).not.toHaveURL(/dispatcher/);
+    const openHandUp = others.getByTestId("wp-other-open-w11167");
+    await expect(openHandUp).toBeVisible();
+    await expect(openHandUp.getByTestId("qc-behalf")).toContainText("For Ben");
+    await expect(openHandUp.getByTestId("qc-question")).toContainText("File this follow-up as a new request?");
+    await expect(openHandUp).toContainText("Move agent process spawn off the main thread");
+    await expect(openHandUp.getByTestId("qc-option")).toHaveCount(2);
+    if (process.env.W11855_SHOTS) {
+      await panel.screenshot({ path: `${process.env.W11855_SHOTS}/w11855-inline-handup.png`, animations: "disabled" });
+    }
+    await openHandUp.getByTestId("qc-option").first().click();
+    await expect.poll(() => sent.filter((x) => x.path.endsWith("/api/work/w11167/handups/file")).length).toBe(1);
+
+    // Clicking Ben's waiting question card (w11168) opens it inline and lets the owner answer for Ben.
+    await others.getByTestId("wp-other-w11168").click();
+    const openQ = others.getByTestId("wp-other-open-w11168");
+    await expect(openQ).toBeVisible();
+    await expect(openQ.getByTestId("qc-behalf")).toContainText("For Ben");
+    await expect(openQ.getByTestId("qc-question")).toContainText("Ship the portal state-write fix now?");
+    await openQ.getByTestId("qc-option").first().click();
+    await expect.poll(() => sent.filter((x) => x.path.endsWith("/message")).length).toBe(1);
+    const msg = sent.find((x) => x.path.endsWith("/message"))!.body as { text: string };
+    expect(msg.text).toContain("This is Ben's question; I answer it for Ben as an owner (w3606)");
+
+    // "Everyone's waits, in the Dispatcher" on a portal-only hub opens the Waiting on input tab with Ben's cards.
+    await panel.getByTestId("wp-everyone").click();
+    const tab = page.getByTestId("waiting-tab");
+    await expect(tab).toBeVisible();
+    const benSection = tab.getByTestId("waiting-owner");
+    await expect(benSection.locator("h3")).toHaveText("Waiting on Ben · 2");
+    await expect(benSection.getByTestId("wait-w11167")).toBeVisible();
+    await expect(benSection.getByTestId("wait-w11168")).toBeVisible();
+    if (process.env.W11855_SHOTS) {
+      await tab.screenshot({ path: `${process.env.W11855_SHOTS}/w11855-dispatcher-waiting.png`, animations: "disabled" });
+    }
+
+    // Non-owner (member): sees the full card inline when clicked, but has no answer buttons or "For Ben" badge.
+    const ctx = await browser.newContext({ baseURL: test.info().project.use.baseURL, viewport: { width: 1600, height: 1000 }, colorScheme: "dark" });
+    const memberPage = await ctx.newPage();
+    await rigBenCards(memberPage, "member");
+    await signIn(memberPage);
+    await memberPage.goto("/#/");
+    const mOthers = memberPage.getByTestId("waiting-panel").getByTestId("wp-others");
+    await expect(mOthers.getByTestId("wp-other-w11167")).not.toContainText("you can answer");
+    await mOthers.getByTestId("wp-other-w11167").click();
+    const mOpen = mOthers.getByTestId("wp-other-open-w11167");
+    await expect(mOpen).toBeVisible();
+    await expect(mOpen).toContainText("Move agent process spawn off the main thread");
+    await expect(mOpen).toContainText("Ben answers this");
+    await expect(mOpen.getByTestId("qc-behalf")).toHaveCount(0);
+    await expect(mOpen.getByTestId("qc-option")).toHaveCount(2);
+    await expect(mOpen.getByTestId("qc-option").nth(0)).toBeDisabled();
+    await expect(mOpen.getByTestId("qc-option").nth(1)).toBeDisabled();
+    await expect(mOpen.locator("textarea")).toHaveCount(0);
+    await ctx.close();
+  });
 });

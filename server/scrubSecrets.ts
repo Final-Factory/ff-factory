@@ -283,7 +283,7 @@ function scrubOnThread(dataDir: string, fresh: boolean, started: (s: ScrubStart)
         void (async () => {
           // (An append to a compressed transcript is asked under the plain file's name.) Lines the disk refused wait their next try.
           const f = c.file.replace(/\.gz$/, '');
-          while (fileWrites.writing(f) || fileWrites.pending(f)?.whole !== undefined) await fileWrites.landed(f);
+          while (fileWrites.writing(f) || fileWrites.pending(f)?.whole !== undefined || fileWrites.pending(f)?.amends?.length) await fileWrites.landed(f);
           w.postMessage(timed(() => commitScrubbed(c)));
         })();
       } else if (m.done) {

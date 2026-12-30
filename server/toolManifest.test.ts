@@ -182,11 +182,11 @@ test('w11857: ask_person, set_app_config, and list_work descriptions match valid
   await withCoordinators((agents, kinds) => {
     const personalBelt = agents.orchestratorBelt(kinds.find(([name]) => name.startsWith('owner (Ben)'))![1]);
 
-    // 1. ask_person documents exact allows forms, notes set_app_config/message_person use no allows, and lists banned jargon/IDs.
+    // 1. ask_person documents exact allows forms (including set_app_config <key> from w11856), notes message_person uses no allows, and lists banned jargon/IDs.
     const ask = personalBelt.find((t) => t.name === 'ask_person')!;
     assert.ok(ask.description.includes(ALLOWS_FORMS), 'ask_person description lists ALLOWS_FORMS');
     assert.ok(ask.description.includes(`"${ALLOWS_NOTHING}"`), 'ask_person description lists ALLOWS_NOTHING');
-    assert.match(ask.description, /set_app_config and message_person use no allows/);
+    assert.match(ask.description, /message_person uses no allows/);
     for (const term of ['warn-only', 'warn mode', 'daemon', 'per-slot', 'agent slot', 'bare request/report IDs', 'worker/session/commit IDs']) {
       assert.ok(ask.description.includes(term), `ask_person description mentions banned term "${term}"`);
     }

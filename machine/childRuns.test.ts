@@ -42,9 +42,9 @@ for (const os of OSES) {
   const at = (...p: string[]) => [pool, ...p].join(os.sep);
   const make = (s: Partial<LaunchSpec>, session = 'abc-1', real: (p: string) => string = same) => fencedChildSpec(specOf(s), { session, project: 'demo', root: os.root, sandboxRoot: pool, platform: os.platform, real });
 
-  test(`${os.platform}: a run sent without a sandbox is given a folder in the child's root and fenced there`, () => {
+  test(`${os.platform}: a run sent without a sandbox is given a folder in the child's root and fenced there`, async () => {
     const was = `${os.root}${os.sep}daemon${os.sep}agents${os.sep}7`;
-    const r = make({ cwd: was, env: { FF_STANDING_AGENT: 'Night Watch' }, append: `Work in ${was}.`, guard: { ...guard(was), standing: { folder: was } } as unknown as LaunchSpec['guard'] });
+    const r = await make({ cwd: was, env: { FF_STANDING_AGENT: 'Night Watch' }, append: `Work in ${was}.`, guard: { ...guard(was), standing: { folder: was } } as unknown as LaunchSpec['guard'] });
     assert.ok('spec' in r, JSON.stringify(r));
     assert.equal(r.spec.sandbox, 'own-night-watch');
     assert.equal(r.spec.cwd, at('own-night-watch'));
@@ -55,27 +55,27 @@ for (const os of OSES) {
     assert.ok(r.spec.append!.startsWith(`Work in ${r.spec.cwd}.`) && !r.spec.append!.includes(was));
     assert.ok(isOwnRun(r.spec, pool, os.platform));
     // Outside the child's root the cell's folder is not used either.
-    const far = make({ cwd: os.out });
+    const far = await make({ cwd: os.out });
     assert.ok('spec' in far && far.spec.cwd === at('own-abc-1'));
   });
 
-  test(`${os.platform}: a run whose folder is not in the child's sandbox root is refused with the reason`, () => {
+  test(`${os.platform}: a run whose folder is not in the child's sandbox root is refused with the reason`, async () => {
     for (const cwd of [os.out, os.root, pool, `${os.root}-other${os.sep}sandboxes${os.sep}a`, at('..', '..', 'x'), 'a', '']) {
-      const r = make({ sandbox: 'agent1', cwd });
+      const r = await make({ sandbox: 'agent1', cwd });
       assert.ok('refuse' in r, cwd);
       assert.match(r.refuse, /demo's daemon on this computer runs agents only inside its own folder.*cannot be fenced/);
     }
     // A link in the sandbox root that leads out of it.
-    const link = make({ sandbox: 'agent1', cwd: at('agent1') }, 'abc-1', (p) => (p === at('agent1') ? os.out : p));
+    const link = await make({ sandbox: 'agent1', cwd: at('agent1') }, 'abc-1', (p) => (p === at('agent1') ? os.out : p));
     assert.ok('refuse' in link);
-    assert.ok('spec' in make({ sandbox: 'agent1', cwd: at('agent1') }));
+    assert.ok('spec' in (await make({ sandbox: 'agent1', cwd: at('agent1') })));
     for (const [s, session] of [[{ sandbox: '../x', cwd: at('a') }], [{ cwd: at('a') }, '../../x'], [{ sandbox: 'a', cwd: at('a'), init: { files: { '../x.md': '' } } }], [{ sandbox: 'a', cwd: at('a'), init: { files: { 'a:b': '' } } }]] as [Partial<LaunchSpec>, string?][])
-      assert.ok('refuse' in make(s, session), JSON.stringify(s));
+      assert.ok('refuse' in (await make(s, session)), JSON.stringify(s));
   });
 
-  test(`${os.platform}: nothing the cell sends chooses the fence, the programs started or what they load`, () => {
+  test(`${os.platform}: nothing the cell sends chooses the fence, the programs started or what they load`, async () => {
     const env = { PATH: 'x', Path: 'x', LD_PRELOAD: 'x', DYLD_INSERT_LIBRARIES: 'x', PYTHONPATH: 'x', NODE_OPTIONS: 'x', HOME: 'x', GH_CONFIG_DIR: 'x', GIT_CONFIG_COUNT: '1', GIT_SSH_COMMAND: 'x', GH_TOKEN: 'its-own', FF_SESSION_ID: 's' };
-    const r = make({ sandbox: 'a', cwd: at('a'), env, fence: 'x', writeLock: ['x'], claudeExecutable: 'x', stdioMcp: {} } as unknown as Partial<LaunchSpec>);
+    const r = await make({ sandbox: 'a', cwd: at('a'), env, fence: 'x', writeLock: ['x'], claudeExecutable: 'x', stdioMcp: {} } as unknown as Partial<LaunchSpec>);
     assert.ok('spec' in r);
     assert.deepEqual(r.spec.env, { GH_TOKEN: 'its-own', FF_SESSION_ID: 's' });
     for (const k of ['fence', 'writeLock', 'claudeExecutable', 'stdioMcp']) assert.ok(!(k in r.spec), k);
@@ -100,21 +100,21 @@ for (const os of OSES) {
     assert.equal(childPoolSettings(null, { sandboxRoot: pool }), null);
   });
 
-  test(`${os.platform}: a folder reached through a link is not one the daemon makes, fills or deletes`, () => {
+  test(`${os.platform}: a folder reached through a link is not one the daemon makes, fills or deletes`, async () => {
     const p = [os.root, 'sandboxes', 'agent-work', 'agent1'].join(os.sep);
-    assertNoLink(os.root, p, os.platform, same);
+    await assertNoLink(os.root, p, os.platform, same);
     const linked = (q: string) => (q.includes('agent-work') ? q.replace(os.root, os.out) : q);
-    assert.throws(() => assertNoLink(os.root, p, os.platform, linked), /a link leads out of its place/);
+    await assert.rejects(() => assertNoLink(os.root, p, os.platform, linked), /a link leads out of its place/);
     // One that stays inside the root is refused too: the daemon's own folder is there.
-    assert.throws(() => assertNoLink(os.root, p, os.platform, (q) => q.replace('agent-work', 'daemon')), /a link/);
-    assert.throws(() => assertNoLink(os.root, os.root, os.platform, same), /a link/);
-    assert.throws(() => assertNoLink(os.root, os.out, os.platform, same), /a link/);
+    await assert.rejects(() => assertNoLink(os.root, p, os.platform, (q) => q.replace('agent-work', 'daemon')), /a link/);
+    await assert.rejects(() => assertNoLink(os.root, os.root, os.platform, same), /a link/);
+    await assert.rejects(() => assertNoLink(os.root, os.out, os.platform, same), /a link/);
   });
 
-  test(`${os.platform}: a cell's FF_ variables are the known ones; none that names a folder or program of the daemon's`, () => {
+  test(`${os.platform}: a cell's FF_ variables are the known ones; none that names a folder or program of the daemon's`, async () => {
     const cwd = [os.root, 'sandboxes', 'agent-work', 'agent1'].join(os.sep);
     const env = { FF_AGY_HOME: os.out, ff_agy_home: os.out, FF_AGY_PATH: 'x', FF_PYTHON: 'x', FF_GH_APP_HELPER: 'x', FF_AGY_BUNDLE: 'b', FF_FACTORY_URL: 'u', FF_FACTORY_NIGHTLY_KEY: 'k', FF_NIGHTLY_FIRED_AT: 'a', FF_SESSION_ID: 's', FFU_MUTE: '1', GH_TOKEN: 't', MCP_TIMEOUT: '1' };
-    const r = fencedChildSpec(specOf({ sandbox: 'agent1', cwd, env, childFenced: true }), { session: 's', root: os.root, sandboxRoot: `${os.root}${os.sep}sandboxes`, platform: os.platform, real: same });
+    const r = await fencedChildSpec(specOf({ sandbox: 'agent1', cwd, env, childFenced: true }), { session: 's', root: os.root, sandboxRoot: `${os.root}${os.sep}sandboxes`, platform: os.platform, real: same });
     assert.ok('spec' in r);
     assert.deepEqual(Object.keys(r.spec.env!).sort(), ['FFU_MUTE', 'FF_AGY_BUNDLE', 'FF_FACTORY_NIGHTLY_KEY', 'FF_FACTORY_URL', 'FF_NIGHTLY_FIRED_AT', 'FF_SESSION_ID', 'GH_TOKEN', 'MCP_TIMEOUT']);
     assert.equal(r.spec.childFenced, undefined, 'the mark is the daemon\'s alone');
@@ -154,13 +154,13 @@ test('light, full and parent daemons are told apart; a run id is always a folder
   for (const [who, id] of [['../..', 'own-run'], ['A b', 'own-a-b'], ['x'.repeat(80), `own-${'x'.repeat(35)}`]]) assert.equal(ownRunId({ env: { FF_STANDING_AGENT: who } } as unknown as LaunchSpec, 's'), id);
 });
 
-test('realPlace resolves the part that exists and refuses a link that leads nowhere', { skip: process.platform === 'win32' ? 'making a link needs a privilege on Windows' : false }, (t) => {
+test('realPlace resolves the part that exists and refuses a link that leads nowhere', { skip: process.platform === 'win32' ? 'making a link needs a privilege on Windows' : false }, async (t) => {
   const dir = fs.realpathSync(tmpDir('w11548-real-', t));
   fs.mkdirSync(path.join(dir, 'a'));
   fs.symlinkSync(path.join(dir, 'a'), path.join(dir, 'in'));
   fs.symlinkSync(path.join(dir, 'gone'), path.join(dir, 'dangling'));
-  assert.equal(realPlace(path.join(dir, 'in', 'new', 'x'), process.platform), path.join(dir, 'a', 'new', 'x'));
-  assert.equal(realPlace(path.join(dir, 'dangling', 'x'), process.platform), undefined);
+  assert.equal(await realPlace(path.join(dir, 'in', 'new', 'x'), process.platform), path.join(dir, 'a', 'new', 'x'));
+  assert.equal(await realPlace(path.join(dir, 'dangling', 'x'), process.platform), undefined);
 });
 
 test('FenceGate must: no start without a sandbox or with the fence off; a parent keeps both', async () => {
@@ -224,10 +224,11 @@ function childDaemon(t: Parameters<typeof tmpDir>[1] & { after(fn: () => void): 
   return { root, x, sent, run, started, ghReads: () => ghReads };
 }
 
-test('a real light child: its fence is on whatever its file says; an unfenceable run and a refused message are answered; the login is never read', (t) => {
+test('a real light child: its fence is on whatever its file says; an unfenceable run and a refused message are answered; the login is never read', async (t) => {
   const c = childDaemon(t, { workerFence: undefined, writeLock: false, workerIntegrity: undefined });
   assert.equal(c.x.fence.state.state, 'setting_up', 'the fence is wanted though no key asks for it');
   c.run('s-out', { sandbox: 'agent1', cwd: path.dirname(c.root) });
+  await (c.x as unknown as { sending: Map<string, Promise<void>> }).sending.get('s-out');
   const failed = c.sent.find((m) => m.type === 'failed');
   assert.equal(failed?.sessionId, 's-out');
   assert.match(String(failed?.error), /cannot be fenced and was not started/);
@@ -423,13 +424,13 @@ test('a real light child makes, fills and deletes nothing through a link a run p
   fs.writeFileSync(path.join(theirs, 'keep.txt'), 'x');
   const pool = path.join(c.root, 'sandboxes');
   fs.symlinkSync(other, path.join(pool, 'agent-work'), 'junction');
-  const x = c.x as unknown as { light: { create(id: string): string; remove(id: string, o: object): Promise<string>; emptyTrash(): Promise<string[]> }; placeMoved(s: LaunchSpec): string | undefined; inbox(f: string, r: object): Promise<string> };
-  assert.throws(() => x.light.create('agent2'), /a link leads out of its place/);
+  const x = c.x as unknown as { light: { make(id: string): Promise<string>; remove(id: string, o: object): Promise<string>; emptyTrash(): Promise<string[]> }; placeMoved(s: LaunchSpec): Promise<string | undefined>; inbox(f: string, r: object): Promise<string> };
+  await assert.rejects(x.light.make('agent2'), /a link leads out of its place/);
   await assert.rejects(x.light.remove('agent1', { force: true }), /a link leads out of its place/);
   fs.mkdirSync(path.join(other, '.trash-agent3-1'));
   assert.deepEqual(await x.light.emptyTrash(), []);
   const cwd = path.join(pool, 'agent-work', 'agent1');
-  assert.match(String(x.placeMoved(specOf({ cwd }))), /cannot be fenced/);
+  assert.match(String(await x.placeMoved(specOf({ cwd }))), /cannot be fenced/);
   await assert.rejects(x.inbox(cwd, { id: 'att_abcdefghijkl', name: 'a.txt' }), /cannot be fenced/);
   assert.deepEqual(fs.readdirSync(other).sort(), ['.trash-agent3-1', 'agent1']);
   assert.deepEqual(fs.readdirSync(theirs), ['keep.txt']);
@@ -539,34 +540,34 @@ test('a real light child with neither rule turned on: every run as before, and t
   assert.equal(c.x.fence.state.state, 'off', 'no fence is forced');
   const outside = path.dirname(c.root);
   // As onMessage does it: what the rules make of the launch, then the launch itself.
-  const x = c.x as unknown as { childSpec(s: LaunchSpec, id: string): LaunchSpec };
-  const start = (id: string, spec: LaunchSpec) => {
-    const made = x.childSpec(spec, id);
+  const x = c.x as unknown as { childSpec(s: LaunchSpec, id: string): Promise<LaunchSpec> };
+  const start = async (id: string, spec: LaunchSpec) => {
+    const made = await x.childSpec(spec, id);
     assert.equal(made, spec, 'the launch is the very one its portal sent');
     return c.x.runSpec({ id }, made);
   };
   const sent = specOf({ cwd: outside, env: { PATH: 'theirs', LANG: 'C' } });
-  const s = start('s-standing', sent);
+  const s = await start('s-standing', sent);
   assert.equal(s.cwd, outside);
   assert.equal(s.env?.PATH, 'theirs');
   assert.notEqual(s.env?.GH_TOKEN, NO_GITHUB_TOKEN);
   assert.equal(s.childFenced, undefined);
-  assert.equal(start('s-claims', specOf({ sandbox: 'agent1', cwd: outside, childFenced: true, env: { GH_TOKEN: 'a' } })).childFenced, undefined, "the mark is never a portal's word");
+  assert.equal((await start('s-claims', specOf({ sandbox: 'agent1', cwd: outside, childFenced: true, env: { GH_TOKEN: 'a' } }))).childFenced, undefined, "the mark is never a portal's word");
   // Its portal's own sandbox folder, outside the root, is still followed; a link planted inside it still is not.
-  const y = c.x as unknown as { childPool(p: SandboxPoolSettings): SandboxPoolSettings; light: { o: { check(p: string): void } }; sandboxRoot(): string | undefined; leftoverWouldSay(id: string, p: object | undefined): void };
+  const y = c.x as unknown as { childPool(p: SandboxPoolSettings): SandboxPoolSettings; light: { o: { check(p: string): Promise<void> } }; sandboxRoot(): string | undefined; leftoverWouldSay(id: string, p: object | undefined): void };
   const theirs = path.join(outside, 'their-boxes');
   fs.mkdirSync(path.join(theirs, 'agent-work'), { recursive: true });
   const pool = { root: theirs } as SandboxPoolSettings;
   assert.equal(y.childPool(pool), pool);
   y.sandboxRoot = () => theirs;
-  y.light.o.check(path.join(theirs, 'agent-work', 'agent1'));
+  await y.light.o.check(path.join(theirs, 'agent-work', 'agent1'));
   fs.symlinkSync(c.root, path.join(theirs, 'agent-work', 'agent2'), 'junction');
-  assert.throws(() => y.light.o.check(path.join(theirs, 'agent-work', 'agent2')), /a link leads out/);
+  await assert.rejects(() => y.light.o.check(path.join(theirs, 'agent-work', 'agent2')), /a link leads out/);
   y.leftoverWouldSay('s-left', {});
   y.leftoverWouldSay('s-marked', { childFenced: true });
-  start('s-standing', sent);
-  start('s-out', specOf({ sandbox: 'agent1', cwd: outside, env: { GH_TOKEN: 'SECRET-VALUE' } }));
-  start('s-vars', specOf({ sandbox: 'agent1', cwd: path.join(c.root, 'sandboxes', 'agent-work', 'agent1'), env: { LD_PRELOAD: 'SECRET-VALUE' } }));
+  await start('s-standing', sent);
+  await start('s-out', specOf({ sandbox: 'agent1', cwd: outside, env: { GH_TOKEN: 'SECRET-VALUE' } }));
+  await start('s-vars', specOf({ sandbox: 'agent1', cwd: path.join(c.root, 'sandboxes', 'agent-work', 'agent1'), env: { LD_PRELOAD: 'SECRET-VALUE' } }));
   c.x.onMessage({ type: 'no_such_message' });
   assert.ok(!c.sent.some((m) => /w11548|project's daemon/.test(String(m.error ?? m.message ?? ''))), 'no message is refused by the rule');
   const said = lines.filter((l) => l.includes('(warn only, w11548)'));
@@ -582,13 +583,13 @@ test('a real light child with neither rule turned on: every run as before, and t
   assert.ok(!said.some((l) => /s-out: childGithubMode|SECRET-VALUE/.test(l)), 'a project with its own token is not named, and no value is logged');
 });
 
-test('w11556: a rule in off changes nothing for a run and logs nothing, while the other still warns', (t) => {
+test('w11556: a rule in off changes nothing for a run and logs nothing, while the other still warns', async (t) => {
   const lines: string[] = [];
   t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.join(' ')));
   const c = childDaemon(t, { childFenceMode: 'off', childGithubMode: 'warn', workerFence: undefined, writeLock: false, workerIntegrity: undefined });
-  const x = c.x as unknown as { childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  const x = c.x as unknown as { childSpec(s: LaunchSpec, id: string): Promise<LaunchSpec> };
   const sent = specOf({ cwd: path.dirname(c.root), env: { LANG: 'C' } });
-  assert.equal(x.childSpec(sent, 's-off'), sent);
+  assert.equal(await x.childSpec(sent, 's-off'), sent);
   const said = lines.filter((l) => l.includes('(warn only, w11548)'));
   assert.ok(said.some((l) => /s-off: childGithubMode "on" would leave it/.test(l)), said.join('\n'));
   assert.ok(!said.some((l) => /childFenceMode/.test(l)), said.join('\n'));
@@ -598,29 +599,29 @@ test('w11556: a child daemon with childGithubMode on never reads the machine gh 
   const lines: string[] = [];
   t.mock.method(console, 'log', (...a: unknown[]) => void lines.push(a.join(' ')));
   const c = childDaemon(t, { childFenceMode: 'off', childGithubMode: 'on', workerFence: undefined, writeLock: false, workerIntegrity: undefined });
-  const x = c.x as unknown as { readMachineGh(): Promise<void>; ghMemo?: { at: number; token?: string }; ghReading?: Promise<void>; childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  const x = c.x as unknown as { readMachineGh(): Promise<void>; ghMemo?: { at: number; token?: string }; ghReading?: Promise<void>; childSpec(s: LaunchSpec, id: string): Promise<LaunchSpec> };
   await x.readMachineGh();
   assert.equal(x.ghReading, undefined, 'readMachineGh returned immediately without spawning gh auth token');
   assert.equal(x.ghMemo, undefined, 'the machine gh token is never read into memory');
   assert.ok(!lines.some((l) => l.includes('gets the machine gh login as GH_TOKEN')), `misleading start line must not be logged:\n${lines.join('\n')}`);
   // Even if ghMemo held a token, childGithubMode "on" still wins for a run with no vault token.
   x.ghMemo = { at: Date.now(), token: 'gho_machine_token_must_not_be_lent' };
-  const built = c.x.runSpec({ id: 's-no-vault' }, x.childSpec(specOf({ sandbox: 'agent1', cwd: path.join(c.root, 'sandboxes', 'agent-work', 'agent1') }), 's-no-vault'));
+  const built = c.x.runSpec({ id: 's-no-vault' }, await x.childSpec(specOf({ sandbox: 'agent1', cwd: path.join(c.root, 'sandboxes', 'agent-work', 'agent1') }), 's-no-vault'));
   assert.equal(built.env?.GH_TOKEN, NO_GITHUB_TOKEN);
 });
 
-test("a real child's own git keeps the project's token when another run is sent without one", (t) => {
+test("a real child's own git keeps the project's token when another run is sent without one", async (t) => {
   const c = childDaemon(t, {});
-  const x = c.x as unknown as { ownGitEnv: boolean; childSpec(s: LaunchSpec, id: string): LaunchSpec };
+  const x = c.x as unknown as { ownGitEnv: boolean; childSpec(s: LaunchSpec, id: string): Promise<LaunchSpec> };
   const was = process.env.GH_TOKEN;
   t.after(() => void (was === undefined ? delete process.env.GH_TOKEN : (process.env.GH_TOKEN = was)));
   process.env.GH_TOKEN = NO_GITHUB_TOKEN;
   x.ownGitEnv = true;
-  inProject({}, () => {
-    x.childSpec(specOf({}), 's-1');
+  await inProject({}, async () => {
+    await x.childSpec(specOf({}), 's-1');
     assert.equal(projectEnv().GH_TOKEN, NO_GITHUB_TOKEN);
-    x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
-    x.childSpec(specOf({}), 's-3');
+    await x.childSpec(specOf({ env: { GH_TOKEN: 'the-projects' } }), 's-2');
+    await x.childSpec(specOf({}), 's-3');
     assert.equal(projectEnv().GH_TOKEN, 'the-projects');
     assert.equal(process.env.GH_TOKEN, NO_GITHUB_TOKEN, 'the environment every project shares holds no login (w11567)');
   });

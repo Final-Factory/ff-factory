@@ -50,7 +50,7 @@ test("the fence is made once, not again by each file call its making makes, and 
   useChildLogins(cfg);
   assert.ok(filesGuarded(), 'the settings above make a fenced light child');
   const d = new Daemon(cfg, (() => ({ stop() {} })) as never, { gh: async () => ({ status: 0, stdout: '', stderr: '' }) } as never) as unknown as {
-    childGit(): { cmd?: string; refuse?: string }; light: { create(id: string): string };
+    childGit(): { cmd?: string; refuse?: string }; light: { make(id: string): Promise<string> };
     lowSetup(): Promise<void>; low?: { editor?: unknown }; lowWhy?: string; timers: NodeJS.Timeout[];
   };
   t.after(async () => {
@@ -74,7 +74,7 @@ test("the fence is made once, not again by each file call its making makes, and 
   assert.equal(first.refuse, undefined);
   assert.ok(calls < 200, `${calls} asks for the launcher while the fence was made`);
 
-  d.light.create('agent1');
+  await d.light.make('agent1');
   assert.ok(fs.statSync(path.join(root, 'sandboxes', 'agent-work', 'agent1')).isDirectory());
   for (const [i, sub] of ['unity-slots', 'ffu-sandboxes', 'test-history'].entries()) {
     fs.mkdirSync(path.join(root, sub, 'a', String(i)), { recursive: true });

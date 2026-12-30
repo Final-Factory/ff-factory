@@ -365,12 +365,13 @@ async function fakeSystemd(o: { exitMs: number; unitLagMs: number }) {
           if (m.request?.subtype === 'interrupt' && turn) endTurn('interrupted');
         } else if (m.type === 'user') {
           const text = String(m.message?.content ?? '');
-          log.push(`${id} runs: ${text.split('\n').pop()}`);
-          if (/fail/.test(text)) refuseNext = true;
+          const lastLine = text.split('\n').pop() ?? '';
+          log.push(`${id} runs: ${lastLine}`);
+          if (/fail/.test(lastLine)) refuseNext = true;
           turn = true;
           out({ type: 'system', subtype: 'init', model: 'fake' });
           out({ type: 'system', subtype: 'session_state_changed', state: 'running' });
-          if (!/slow/.test(text)) setTimeout(() => endTurn(`ran: ${text.split('\n').pop()}`), 20);
+          if (!/slow/.test(lastLine)) setTimeout(() => endTurn(`ran: ${lastLine}`), 20);
         }
       }
     });
@@ -2491,11 +2492,12 @@ test('w10644: portal restart mid-task waits for old ops-worker process to exit, 
     }
   };
 
-  // Start a slow task so ops-worker is mid-turn when the portal restarts.
-  ops1.send(ben, 'slow check m5');
-  await until('slow task running', () => sd.log.some((l) => l.endsWith('runs: slow check m5')) && isMidTurn(sessions1.get(OPS_ID).info));
+  // Start a slow read-only task so ops-worker is mid-turn when the portal restarts.
+  ops1.send(ben, 'slow check m5', false, [], false, false, undefined, true);
+  await until('slow task running', () => sd.log.some((l) => l.includes('runs:') && l.includes('slow check m5')) && isMidTurn(sessions1.get(OPS_ID).info));
   const savedBefore = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.ok(savedBefore.inFlight?.id, 'inFlight persisted while mid-turn');
+  assert.equal(savedBefore.inFlight?.readOnly, true, 'readOnly persisted on inFlight for diagnose job');
   assert.equal(told.length, 0);
 
   // Simulate portal restart: old process is still alive initially, then exits after 3 polls.
@@ -2573,8 +2575,8 @@ test('w10644: repeated restarts are idempotent, do not nest recovery prefixes, a
   fs.writeFileSync(
     file,
     JSON.stringify({
-      job: { by: BEN, at: sentAt, what: 'restart-prone task' },
-      inFlight: { id: 'loop-1', by: BEN, sentAt, text: 'run unstable check', kind: 'orchestrator', retries: 0 },
+      job: { by: BEN, at: sentAt, what: 'restart-prone read-only task', readOnly: true },
+      inFlight: { id: 'loop-1', by: BEN, sentAt, text: 'run unstable check', kind: 'orchestrator', readOnly: true, retries: 0 },
     }),
   );
   ops1.close();
@@ -2653,7 +2655,7 @@ test('w10644: legacy restart without inFlight in ops-worker.json synthesizes rec
   store.putSession(h.info);
   store.append(OPS_ID, { kind: 'user', text: 'check biscuit logs', from: 'orchestrator' });
   store.flush();
-  fs.writeFileSync(file, JSON.stringify({ job: { by: BEN, at: h.info.turnOpenSince, what: 'check biscuit logs' } }));
+  fs.writeFileSync(file, JSON.stringify({ job: { by: BEN, at: h.info.turnOpenSince, what: 'check biscuit logs', readOnly: true } }));
 
   const store2 = new Store(dir);
   const sessions2 = new SessionManager({} as Config, store2);
@@ -2686,4 +2688,319 @@ test('w10644: defaultOpsProcessAlive checks systemd fff-ops@*.service on linux+s
     }) as never;
   assert.equal(await defaultOpsProcessAlive(fakeExec('fff-ops@12-34.service loaded active running FF Factory orchestration worker\n'), 'linux', 'systemd'), true);
   assert.equal(await defaultOpsProcessAlive(fakeExec(''), 'linux', 'systemd'), false);
+});
+
+test('w11854: mutating in-flight job cut off by portal restart (old process already exited) clears error state without auto-retrying and notifies orchestrator', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w11854-mut-before-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store1 = new Store(dir);
+  const sessions1 = new SessionManager({} as Config, store1);
+  const h1 = sessions1.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: LOTH });
+  const sentAt = new Date(Date.now() - 5_000).toISOString();
+  // Simulate session left in error + stale statusDetail/turnOpenSince when portal restarted.
+  h1.info.status = 'error';
+  h1.info.statusDetail = 'the orchestration worker socket closed unexpectedly';
+  h1.info.turnOpenSince = sentAt;
+  h1.info.lastRequestedBy = LOTH;
+  store1.putSession(h1.info);
+  store1.flush();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: LOTH, at: sentAt, what: 'restart daemon on m5' },
+      inFlight: { id: 'mut-1', by: LOTH, sentAt, text: 'ssh m5 "sudo launchctl kickstart -k ..."', kind: 'orchestrator' },
+    }),
+  );
+
+  const store2 = new Store(dir);
+  const sessions2 = new SessionManager({} as Config, store2);
+  const cutOff = sessions2.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  // Even if status was restored to error directly (e.g. without restore resetting it), recovery clears it.
+  const h2 = sessions2.get(OPS_ID);
+  h2.info.status = 'error';
+  store2.putSession(h2.info);
+
+  let spawned = 0;
+  const origSend = sessions2.send.bind(sessions2);
+  sessions2.send = ((...args: Parameters<typeof origSend>) => {
+    spawned++;
+    return origSend(...args);
+  }) as typeof sessions2.send;
+  const told: { who: string; text: string }[] = [];
+  let offered = 0;
+  const ops2 = new OpsWorker({
+    sessions: sessions2,
+    store: store2,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => true,
+    offerCards: () => void offered++,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  ops2.start(0, { cutOff: cutOff.find((i) => i.id === OPS_ID), pollMs: 10 });
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(spawned, 0, 'mutating job must NOT be auto-retried');
+  assert.equal(h2.info.status, 'stopped', 'stale error status cleared');
+  assert.equal(h2.info.statusDetail, undefined, 'stale statusDetail cleared');
+  assert.equal(h2.info.turnOpenSince, undefined, 'stale turnOpenSince cleared');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined, 'inFlight cleared');
+  assert.equal(told.length, 1, 'owning orchestrator notified');
+  assert.equal(told[0].who, 'lothsahn');
+  assert.match(told[0].text, /Did not automatically retry/);
+  assert.match(told[0].text, /cleared and ready for a fresh job/);
+  assert.ok(offered >= 1, 'offerCards called once cleared');
+  assert.doesNotMatch(ops2.status(), /\berror\b/);
+
+  // A fresh job runs immediately without manual intervention.
+  ops2.send(orch('lo', LOTH), 'fresh check after recovery');
+  for (const end = Date.now() + 3_000; told.length < 2 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(told.length, 2, 'fresh job completed and delivered');
+  ops2.close();
+});
+
+test('w11854: mutating in-flight job waits for old process exiting AFTER restart, then clears error state without auto-retrying', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w11854-mut-after-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store1 = new Store(dir);
+  const sessions1 = new SessionManager({} as Config, store1);
+  const h1 = sessions1.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: BEN });
+  const sentAt = new Date(Date.now() - 5_000).toISOString();
+  h1.info.status = 'running';
+  h1.info.turnOpenSince = sentAt;
+  h1.info.lastRequestedBy = BEN;
+  store1.putSession(h1.info);
+  store1.flush();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: BEN, at: sentAt, what: 'write config on m3' },
+      inFlight: { id: 'mut-2', by: BEN, sentAt, text: 'update config on m3', kind: 'orchestrator' },
+    }),
+  );
+
+  const store2 = new Store(dir);
+  const sessions2 = new SessionManager({} as Config, store2);
+  const cutOff = sessions2.restore((info) => (info.kind === 'ops' ? () => ({}) : undefined));
+  let oldAlive = true;
+  let polls = 0;
+  let spawned = 0;
+  const origSend = sessions2.send.bind(sessions2);
+  sessions2.send = ((...args: Parameters<typeof origSend>) => {
+    spawned++;
+    return origSend(...args);
+  }) as typeof sessions2.send;
+  const told: { who: string; text: string }[] = [];
+  const ops2 = new OpsWorker({
+    sessions: sessions2,
+    store: store2,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => true,
+    file,
+    isOldProcessAlive: () => {
+      polls++;
+      return oldAlive;
+    },
+  });
+  ops2.start(0, { cutOff: cutOff.find((i) => i.id === OPS_ID), pollMs: 20, maxWaitMs: 5_000 });
+  for (const end = Date.now() + 3_000; polls < 2 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 15));
+  assert.match(ops2.status(), /recovering after portal restart, waiting for previous process to exit/);
+  assert.equal(told.length, 0, 'must wait until old process exits before clearing/notifying');
+  assert.equal(spawned, 0);
+
+  // Old process exits after restart.
+  oldAlive = false;
+  for (const end = Date.now() + 3_000; told.length < 1 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 15));
+  assert.equal(spawned, 0, 'must not auto-retry mutating job after old process exits');
+  assert.equal(told.length, 1);
+  assert.equal(told[0].who, 'ben');
+  assert.match(told[0].text, /Did not automatically retry/);
+  assert.equal(sessions2.get(OPS_ID).info.status, 'stopped');
+  assert.equal(sessions2.get(OPS_ID).info.turnOpenSince, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined);
+  ops2.close();
+});
+
+test('w11854: post-restart recovery failure clears stale error state and notifies orchestrator instead of staying wedged in error', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w11854-err-clear-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const h = sessions.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: LOTH });
+  const sentAt = new Date(Date.now() - 2_000).toISOString();
+  h.info.lastRequestedBy = LOTH;
+  store.putSession(h.info);
+  store.flush();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: LOTH, at: sentAt, what: 'read-only status check', readOnly: true },
+      inFlight: { id: 'rec-err-1', by: LOTH, sentAt, text: 'fffctl status', kind: 'resume', readOnly: true, retries: 1 },
+    }),
+  );
+
+  const told: { who: string; text: string }[] = [];
+  let offered = 0;
+  const ops = new OpsWorker({
+    sessions,
+    store,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => true,
+    offerCards: () => void offered++,
+    file,
+    isOldProcessAlive: () => false,
+  });
+
+  // Simulate the resumed process ending in error (e.g. launcher/runtime failure after restart).
+  h.info.status = 'error';
+  h.info.statusDetail = 'the orchestration worker process exited unexpectedly';
+  h.info.turnOpenSince = sentAt;
+  store.putSession(h.info);
+  sessions.events.emit('ended', h);
+
+  assert.equal(h.info.status, 'stopped', 'stale error status cleared after recovery failure');
+  assert.equal(h.info.statusDetail, undefined, 'stale statusDetail cleared');
+  assert.equal(h.info.turnOpenSince, undefined, 'stale turnOpenSince cleared');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined, 'inFlight cleared');
+  assert.equal(told.length, 1, 'orchestrator notified of recovery failure and clean state');
+  assert.equal(told[0].who, 'lothsahn');
+  assert.match(told[0].text, /Post-restart recovery failed/);
+  assert.match(told[0].text, /Cleared the stale error state/);
+  assert.ok(offered >= 1);
+  ops.close();
+});
+
+test('w11854: post-restart [restart] report waits for previous ops-worker process to exit before sending', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w11854-restart-wait-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const h = sessions.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: LOTH });
+  const at = new Date().toISOString();
+  h.info.status = 'error';
+  h.info.statusDetail = 'previous turn cut off';
+  store.putSession(h.info);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: LOTH, at, what: 'restart the portal (fffctl restart)' },
+      restart: { by: LOTH, at },
+    }),
+  );
+
+  let oldAlive = true;
+  let polls = 0;
+  const told: string[] = [];
+  const ops = new OpsWorker({
+    sessions,
+    store,
+    options: () => ({}),
+    tellOrchestrator: (_p, text) => void told.push(text),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => {
+      polls++;
+      return oldAlive;
+    },
+  });
+  ops.start(0, { pollMs: 20, maxWaitMs: 5_000 });
+  for (const end = Date.now() + 3_000; polls < 2 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.live, false, 'post-restart report must not start while old process is alive');
+  assert.equal(told.length, 0);
+
+  oldAlive = false;
+  for (const end = Date.now() + 3_000; told.length < 1 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 15));
+  assert.equal(told.length, 1, 'post-restart report sent and delivered once old process exited');
+  assert.notEqual(h.info.status, 'error');
+  ops.close();
+});
+
+test('w11854: start() clears stale error state on ops-worker even when no inFlight task exists', () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w11854-stale-err-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const h = sessions.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: LOTH });
+  h.info.status = 'error';
+  h.info.statusDetail = 'stale error from before restart';
+  h.info.turnOpenSince = new Date(Date.now() - 10_000).toISOString();
+  store.putSession(h.info);
+
+  const ops = new OpsWorker({
+    sessions,
+    store,
+    options: () => ({}),
+    tellOrchestrator: () => {},
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => false,
+  });
+  ops.start(0, { pollMs: 10 });
+  assert.equal(h.info.status, 'stopped');
+  assert.equal(h.info.statusDetail, undefined);
+  assert.equal(h.info.turnOpenSince, undefined);
+  assert.doesNotMatch(ops.status(), /\berror\b/);
+  ops.close();
+});
+
+test('w11854: socket contention error after restart waits for old process to exit and recovers read-only task instead of staying in error', async () => {
+  setQueryForTesting(fakeQuery({ stepMs: 1 }) as never);
+  const dir = tmpDir('ffsb-ops-w11854-sock-');
+  const file = path.join(dir, 'ops-worker.json');
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  const h = sessions.create({ id: OPS_ID, kind: 'ops', title: 'Orchestration worker', permissionMode: 'bypassPermissions', options: () => ({}), requestedBy: LOTH });
+  const sentAt = new Date(Date.now() - 2_000).toISOString();
+  h.info.lastRequestedBy = LOTH;
+  store.putSession(h.info);
+  store.flush();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      job: { by: LOTH, at: sentAt, what: 'read-only check', readOnly: true },
+      inFlight: { id: 'sock-1', by: LOTH, sentAt, text: 'check m5', kind: 'orchestrator', readOnly: true, retries: 0 },
+    }),
+  );
+
+  let oldAlive = true;
+  let polls = 0;
+  const told: { who: string; text: string }[] = [];
+  const ops = new OpsWorker({
+    sessions,
+    store,
+    options: () => ({}),
+    tellOrchestrator: (p, text) => void told.push({ who: p.userId, text }),
+    personTurn: () => false,
+    file,
+    isOldProcessAlive: () => {
+      polls++;
+      return oldAlive;
+    },
+  });
+  ops.start(0, { skipRecovery: true, pollMs: 20, maxWaitMs: 5_000 });
+
+  // Simulate opsSpawner hitting the 60s socket contention timeout while an old process is still exiting.
+  h.info.status = 'error';
+  h.info.statusDetail = "the orchestration worker's socket still had its one process after 60 s";
+  store.putSession(h.info);
+  sessions.events.emit('ended', h);
+
+  for (const end = Date.now() + 3_000; polls < 2 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 15));
+  assert.match(ops.status(), /recovering after portal restart, waiting for previous process to exit/);
+  assert.equal(told.length, 0);
+
+  oldAlive = false;
+  for (const end = Date.now() + 3_000; told.length < 1 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 15));
+  assert.equal(told.length, 1, 'read-only task retried and delivered once old process exited');
+  assert.notEqual(h.info.status, 'error');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).inFlight, undefined);
+  ops.close();
 });

@@ -4,6 +4,7 @@ import { redactInPlace, redactValue } from './secrets.ts';
 import { runSliced, type Steps } from './slices.ts';
 import { declineStore, type DeclineStore } from './declines.ts';
 import { SnapshotFile, REFRESH_EVERY, STRINGIFY_SLICE_MS, dataRecoveries, prettyLeaf, isObject, readJsonDurable, writeFileDurable, type Check } from './durable.ts';
+import { findLineRangeInFd } from './fileWriteOps.ts';
 import { fileWrites, withPending } from './writeLane.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1062,35 +1063,109 @@ export class Store {
   /** Changes that wait for lines on their way (amend). */
   private readonly amending = new Map<string, Promise<void>>();
 
-  /** Rewrite one already-persisted event (used to record a permission decision). `sent`: `seq` is the number its computer gave it. */
+  /**
+   * Rewrite one already-persisted event (used to record a permission decision). `sent`: `seq` is the number its computer gave it.
+   * w11850: locates only the matching line (in pending writes or by scanning backwards in chunks on disk) and streams the
+   * replacement off the main thread via `fileWrites.amendLine`, avoiding full-file reads/parses that OOM-crashed memory-capped
+   * cells on long-lived coordinator transcripts.
+   */
   amend(sessionId: string, seq: number, patch: Partial<TranscriptEvent>, how: { again?: boolean; sent?: boolean } = {}) {
     const f = this.transcriptPath(sessionId);
+    const sent = !!how.sent;
     const p = fileWrites.pending(f);
-    const disk = p?.whole === undefined ? this.textOnDisk(f) : undefined;
-    const all = parseLines(withPending(disk, p) ?? '');
-    // w11167: this writes the file whole, so what was read must be all of it. Only lines on their way, and not the session's first:
-    // what is on disk could not be read just now.
-    if (p && p.whole === undefined && disk === undefined && all.length && all[0].seq !== 1) {
-      if (how.again) {
-        this.lostText.add(sessionId);
-        console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
-      } else {
-        const later = fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, { ...how, again: true }));
-        this.amending.set(sessionId, later);
-        void later.finally(() => this.amending.get(sessionId) === later && this.amending.delete(sessionId));
+    const findInText = (text: string | undefined): TranscriptEvent | undefined => {
+      if (!text) return undefined;
+      const needle = String(seq);
+      const rows = text.split('\n');
+      let fallback: TranscriptEvent | undefined;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (!r || !r.includes(needle)) continue;
+        try {
+          const obj = JSON.parse(r.replace(/^\0+/, '')) as Sent;
+          if (sent && obj.sentAs === seq) return obj;
+          if (obj.seq === seq) {
+            if (!sent) return obj;
+            fallback ??= obj;
+          }
+        } catch {
+          // torn line; skip
+        }
       }
-      return;
+      return fallback;
+    };
+    const findInAmends = (): TranscriptEvent | undefined => {
+      if (!p?.amends?.length) return undefined;
+      const needle = String(seq);
+      let fallback: TranscriptEvent | undefined;
+      for (let i = p.amends.length - 1; i >= 0; i--) {
+        const r = p.amends[i].line;
+        if (!r || !r.includes(needle)) continue;
+        try {
+          const obj = JSON.parse(r.replace(/^\0+/, '')) as Sent;
+          if (sent && obj.sentAs === seq) return obj;
+          if (obj.seq === seq) {
+            if (!sent) return obj;
+            fallback ??= obj;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return fallback;
+    };
+    const findOnDisk = (): { ev?: TranscriptEvent; missing?: boolean } => {
+      let fd: number;
+      try {
+        fd = fs.openSync(f, 'r'); // sync-ok: synchronous Store.amend tail-scans one line instead of full-file textOnDisk
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+        if (fs.existsSync(`${f}.gz`)) return { ev: findInText(this.textOnDisk(f)) }; // sync-ok: synchronous Store.amend fallback for compressed transcript
+        return { missing: true };
+      }
+      try {
+        const size = fs.fstatSync(fd).size; // sync-ok: synchronous Store.amend tail-scans one line instead of full-file textOnDisk
+        const range = findLineRangeInFd(fd, size, seq, sent);
+        if (!range) return {};
+        const buf = Buffer.alloc(range.end - range.start);
+        let got = 0;
+        while (got < buf.length) {
+          const n = fs.readSync(fd, buf, got, buf.length - got, range.start + got); // sync-ok: synchronous Store.amend reads one matched line
+          if (n <= 0) break;
+          got += n;
+        }
+        const raw = buf.subarray(0, got).toString('utf8').replace(/\n$/, '').replace(/^\0+/, '');
+        return { ev: JSON.parse(raw) as TranscriptEvent };
+      } catch {
+        return {};
+      } finally {
+        fs.closeSync(fd); // sync-ok: synchronous Store.amend tail-scans one line instead of full-file textOnDisk
+      }
+    };
+    let ev = findInAmends() ?? findInText(p?.waiting) ?? findInText(p?.landing) ?? (p?.whole !== undefined ? findInText(p.whole) : undefined);
+    if (!ev && p?.whole === undefined) {
+      const disk = findOnDisk();
+      if (disk.missing && p) {
+        if (how.again) {
+          this.lostText.add(sessionId);
+          console.error(`store: a change in ${sessionId} was not saved: its transcript could not be read`);
+        } else {
+          const later = fileWrites.landed(f).then(() => this.amend(sessionId, seq, patch, { ...how, again: true }));
+          this.amending.set(sessionId, later);
+          void later.finally(() => this.amending.get(sessionId) === later && this.amending.delete(sessionId));
+        }
+        return;
+      }
+      ev = disk.ev;
     }
-    const moved = how.sent ? all.findLastIndex((e: Sent) => e.sentAs === seq) : -1;
-    const i = moved >= 0 ? moved : all.findIndex((e) => e.seq === seq);
-    if (i < 0) return;
-    all[i] = redactValue({ ...all[i], ...patch } as TranscriptEvent);
+    if (!ev) return;
+    const updated = redactValue({ ...ev, ...patch } as TranscriptEvent);
     this.transcriptRewrites++;
-    fileWrites.rewrite(f, all.map((e) => JSON.stringify(e)).join('\n') + '\n').catch((e: Error) => {
+    fileWrites.amendLine(f, seq, sent, JSON.stringify(updated)).catch((e: Error) => {
       this.lostText.add(sessionId);
       console.error(`store: a change in ${sessionId} was not saved: ${e.message}`);
     });
-    emit({ type: 'transcript', sessionId, event: all[i] });
+    emit({ type: 'transcript', sessionId, event: updated });
   }
 
   /** The last `limit` events (all without one). A limited read takes only the end of the file (tailText), whatever its size. */
