@@ -15,6 +15,7 @@
  * It costs one gate run, once per pull request on each route, never a refusal for good: machine/clashGate.ts (`ff-pr merge`,
  * local git) and server/blockerWatch.ts (merge on green at its recheck cap, checkStaleAtCap). Both fail open.
  */
+import type { WorkItem } from '../shared/types.ts';
 import { ffuConflictRpc } from './ffuConflicts.ts';
 import { clashRpc, oneLine, rpcPr, type ClashRoute, type ClashRpcDeps } from './clashCheck.ts';
 import { mergeTrunkIn, trunkSinceGreen, type FreshCheckResult } from './freshBeforeMerge.ts';
@@ -64,6 +65,32 @@ export function staleHeldLine(h: { route: ClashRoute; pr: string; head: string; 
 export const staleOpenLine = (route: ClashRoute, pr: string, why: string) => `stale files: not checked route=${route} pr=${pr} (fail open): ${oneLine(why, 300)}`;
 
 // ---------------------------------------------------------------- ff-pr merge's question to the portal
+
+/**
+ * w11868: the open request of this worker that a `pr_clash` RPC is about. Matches the PR ref first when the worker serves
+ * more than one open request, then a `w<n>` id in the branch/headRef, else the worker's first open request.
+ */
+export function clashRequestId(
+  open: readonly Pick<WorkItem, 'id' | 'prs'>[],
+  args: Record<string, unknown>,
+): string | undefined {
+  if (open.length <= 1) return open[0]?.id;
+  const repo = typeof args.repo === 'string' ? args.repo : '';
+  const pr = Number.isInteger(args.pr) && Number(args.pr) >= 1 ? Number(args.pr) : undefined;
+  if (repo && pr !== undefined) {
+    const wantRepo = repo.toLowerCase();
+    const byPr = open.find((w) => (w.prs ?? []).some((p) => p.number === pr && p.repo.toLowerCase() === wantRepo));
+    if (byPr) return byPr.id;
+  }
+  const branch = typeof args.branch === 'string' ? args.branch : typeof args.headRef === 'string' ? args.headRef : '';
+  const m = /\b(w\d+)\b/i.exec(branch);
+  if (m) {
+    const want = m[1].toLowerCase();
+    const byBranch = open.find((w) => w.id.toLowerCase() === want);
+    if (byBranch) return byBranch.id;
+  }
+  return open[0]?.id;
+}
 
 export interface MergeCheckRpcDeps extends ClashRpcDeps {
   staleOn: () => boolean;

@@ -94,7 +94,7 @@ import { OWNER_ONLY_REPOS, githubAuthority, portalRoleOf, requestPeople } from '
 import { ghRunner, githubFromVault, githubPersonOf, githubTokens, githubVaultOnly } from './githubTokens.ts';
 import { ghRpc } from './ghThrottleHub.ts';
 import { clashCheckOn, rpcPr } from './clashCheck.ts';
-import { mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
+import { clashRequestId, mergeCheckRpc, staleFilesOn } from './staleFiles.ts';
 import { evalAgyRpc } from './evalAgy.ts';
 import { clashLine, expectedFiles, type FfuClash, ffuStartClashes, FfuPrReads, peerFilesNote, sharedFilesNote } from './ffuOverlap.ts';
 import { namedIds, READ_LIST_MAX, READ_MAX_CHARS, readWork, type ReadWorkArgs } from './workRead.ts';
@@ -1857,7 +1857,9 @@ export class Agents {
           runner: (what) => ghRunner(this.githubUserOf(info.id) ?? info.requestedBy?.userId, what),
         }),
       clashRpc: (info, args) => {
-        const work = [...this.workOf(info.id)];
+        // w11868: workOf() returns all store.work outside a placement pass; filter to requests actually with this session
+        // so open[0]?.id is not an unrelated older open request (e.g. w3133) on ff-pr-push / script-merge-pushed logs.
+        const work = [...this.workOfIndexed(info.id)].filter((w) => isWith(w, info.id));
         // w11793: what `ff-pr merge` and a worker's own gh pr merge ask before they merge.
         if (args.op === 'game-review') return this.orchestrators.gameMergeCheck(rpcPr(args), { works: work, userId: this.githubUserOf(info.id) ?? info.requestedBy?.userId }).then((a) => JSON.stringify(a));
         const open = work.filter((w) => WORK_OPEN.includes(w.status));
@@ -1866,7 +1868,7 @@ export class Agents {
           staleOn: () => staleFilesOn(this.cfg.ciStaleFilesCheck),
           redFix: (repo, pr, headRef) => this.orchestrators.isOwnTrunkFix(open, repo, pr, headRef),
           paused: (repo) => this.orchestrators.ciQueuePaused(repo),
-          request: open[0]?.id,
+          request: clashRequestId(open, args),
           log: (line) => console.log(line),
         });
       },
