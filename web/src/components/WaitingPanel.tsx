@@ -3,14 +3,14 @@
 // item a folded row, one card open in full; an answered card leaves a one-line receipt and the next one opens. The cards
 // are the Waiting on input tab's own (WaitCard, AskWaitCard, PermissionCard, DelegationActions): a click sends exactly what
 // it sends there.
-import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState } from '../../../shared/types';
-import { ownerAnswersFor, receiptFor, type OnYouItem, type WaitingItem } from '../../../shared/waiting';
+import { holdsWorker, ownerAnswersFor, receiptFor, type OnYouItem, type WaitingItem } from '../../../shared/waiting';
 import { waitedFor } from '../../../shared/waitSummary';
 import { partCardId } from '../../../shared/questionCard';
 import { splitMedia } from '../../../shared/ask';
 import { promptFrom, sessionRoute, useOnYou } from '../attention';
-import { focusWait, openWait, sessionIndex, useStore, type AnsweredCard } from '../store';
+import { openWait, sessionIndex, useStore, type AnsweredCard } from '../store';
 import { useKeepScroll } from '../scrollKeep';
 import { navigate, useNow } from '../util';
 import { Markdown } from './Markdown';
@@ -156,6 +156,7 @@ export const WaitingPanel = memo(function WaitingPanel({ app, page }: { app: App
   const { list } = useOnYou();
   const answered = useStore((s) => s.answered);
   const wanted = useStore((s) => s.waitOpen);
+  const [openOther, setOpenOther] = useState<string | null>(null);
   const prompts = useMemo(() => list.items.filter((i): i is Extract<OnYouItem, { kind: 'permission' }> => i.kind === 'permission'), [list]);
   const cards = useMemo(() => list.items.filter((i): i is Card => i.kind !== 'permission'), [list]);
   const open = openKey(cards, answered, wanted);
@@ -297,9 +298,37 @@ export const WaitingPanel = memo(function WaitingPanel({ app, page }: { app: App
         {list.others.length > 0 && (
           <section className="wp-sec" data-testid="wp-others">
             <h3 className="wp-h">Waiting on someone else · {list.others.length}</h3>
-            {(total === 0 ? list.others : list.others.slice(0, 3)).map((i) => (
-              <OtherRow key={i.w.id} i={i} now={now} />
-            ))}
+            {(total === 0 ? list.others : list.others.slice(0, 3)).map((i) => {
+              const forOwner = ownerAnswersFor(i.w, i.live, app.me, app.owners);
+              if (openOther === i.w.id) {
+                return (
+                  <div key={i.w.id} className="wp-open wp-other-open" data-testid={`wp-other-open-${i.w.id}`}>
+                    <div className="wp-other-head">
+                      <span className="small dim">
+                        on {i.on.join(', ') || 'someone else'} · waiting {waitedFor(i.since, now)} · {i.w.id}
+                      </span>
+                      <button
+                        type="button"
+                        className="link-btn small"
+                        data-testid={`wp-other-close-${i.w.id}`}
+                        onClick={() => setOpenOther(null)}
+                      >
+                        Collapse
+                      </button>
+                    </div>
+                    <WaitCard
+                      app={app}
+                      item={i}
+                      now={now}
+                      holds={holdsWorker(i.w, app.sessions)}
+                      promptsOnTop
+                      {...(forOwner ? { forOwner } : {})}
+                    />
+                  </div>
+                );
+              }
+              return <OtherRow key={i.w.id} i={i} now={now} canAnswer={!!forOwner?.length} onOpen={() => setOpenOther(i.w.id)} />;
+            })}
             {total > 0 && list.others.length > 3 && <p className="dim small wp-more">and {list.others.length - 3} more</p>}
           </section>
         )}
@@ -322,20 +351,19 @@ export const WaitingPanel = memo(function WaitingPanel({ app, page }: { app: App
   prev.app.orchestratorId === next.app.orchestratorId,
 );
 
-function OtherRow({ i, now }: { i: WaitingItem; now: number }) {
+function OtherRow({ i, now, canAnswer, onOpen }: { i: WaitingItem; now: number; canAnswer: boolean; onOpen: () => void }) {
   return (
     <button
+      type="button"
       className="wp-row wp-row-other"
       data-testid={`wp-other-${i.w.id}`}
-      onClick={() => {
-        focusWait(i.w.id);
-        navigate({ view: 'dispatcher', tab: 'waiting' });
-      }}
+      onClick={onOpen}
     >
       <span className="wp-row-body">
         <span className="wp-row-q">{i.w.title}</span>
         <span className="wp-row-meta small dim">
           on {i.on.join(', ') || 'someone else'} · waiting {waitedFor(i.since, now)} · {i.w.id}
+          {canAnswer ? ' · you can answer' : ''}
         </span>
       </span>
       <Icon name="chevron" size={14} />

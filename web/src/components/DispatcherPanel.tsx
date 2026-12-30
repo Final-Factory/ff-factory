@@ -100,7 +100,7 @@ function revealRow(row: HTMLElement | null) {
   row.scrollIntoView({ block: 'nearest' });
 }
 
-export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app: AppState; tab?: string; onClose?: () => void; scope?: LedgerScope }) {
+export function DispatcherPanel({ app, tab, onClose, scope = 'project', portalOnly = false }: { app: AppState; tab?: string; onClose?: () => void; scope?: LedgerScope; portalOnly?: boolean }) {
   const now = useNow(15_000);
   const [confirmReset, setConfirmReset] = useState(false);
   const session = app.dispatcherId ? sessionIndex(app.sessions).get(app.dispatcherId) : undefined;
@@ -137,7 +137,9 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
   const picked: Tab = tab === 'conversation' ? 'conversation' : tab === 'waiting' ? 'waiting' : tab === 'intake' ? 'intake' : tab === 'reports' || reportId ? 'reports' : tab === 'spend' ? 'spend' : tab === 'ci' ? 'ci' : 'requests';
   // w8997: the All projects Dispatcher lists the portal's requests and the dispatcher's own conversation (its log); the
   // tabs of the whole page (everyone's waits, intake, reports, spend) stay on the project's.
-  const current: Tab = portal && picked !== 'conversation' ? 'requests' : picked;
+  // w11855: on a portal-only hub there is no project tab, so the portal Dispatcher also owns the Waiting on input tab.
+  const showWaitingTab = !portal || portalOnly;
+  const current: Tab = portal && picked !== 'conversation' && !(portalOnly && picked === 'waiting') ? 'requests' : picked;
   const focus = tab && /^w\d+$/.test(tab) && !elsewhere ? tab : undefined;
   const setTab = (t: Tab) => navigate(dispatcherIn(scope, t === 'requests' ? undefined : t), true);
   const owner = app.me?.role === 'owner';
@@ -228,7 +230,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
         <button role="tab" aria-selected={current === 'requests'} className={`tab${current === 'requests' ? ' active' : ''}`} onClick={() => setTab('requests')}>
           Requests <span className="dim">{open.length}</span>
         </button>
-        {!portal && (
+        {showWaitingTab && (
         <button role="tab" aria-selected={current === 'waiting'} className={`tab${current === 'waiting' ? ' active' : ''}`} onClick={() => setTab('waiting')} data-testid="tab-waiting" title="Waiting on input">
           {/* A narrow row shows "Waiting" alone (TabRow's .tab-tail): beside the chat the six tabs then fit (w8938). The
               label is one element: the tab is a flex row, and a tail put straight in it would hold a gap open. */}
@@ -266,7 +268,7 @@ export function DispatcherPanel({ app, tab, onClose, scope = 'project' }: { app:
       </TabRow>
 
       {current === 'requests' && focus && <RequestNotFound work={app.work} id={focus} scope={scope} />}
-      {current === 'requests' && <Requests app={app} live={live} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={portal ? 0 : totals.total} onMe={onMe} scope={scope} />}
+      {current === 'requests' && <Requests app={app} live={live} open={open} stalled={stalled} closed={closed} focus={focus} now={now} waiting={showWaitingTab ? totals.total : 0} onMe={onMe} scope={scope} />}
       {current === 'waiting' && <WaitingTab app={app} now={now} />}
       {current === 'intake' && app.intake && <IntakeTab app={app} intake={app.intake} work={work} live={live} now={now} />}
       <Suspense fallback={<div className="panel-empty"><span className="spinner" /></div>}>

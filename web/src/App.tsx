@@ -500,7 +500,7 @@ function renderRoute(
     if (route.view === 'workers') return { layout: 'single', title: 'Overview', node: <OverviewBoard app={app} scope="portal" initialMode="workers" onNewMachine={onNewMachine} /> };
     if (route.view === 'computers') return { layout: 'single', title: 'Overview', node: <OverviewBoard app={app} scope="portal" initialMode="machines" onNewMachine={onNewMachine} /> };
     if (route.view === 'overview') return { layout: 'single', title: 'Overview', node: <OverviewBoard app={app} scope="portal" onNewMachine={onNewMachine} /> };
-    const panel = <DispatcherPanel app={app} tab={route.tab} scope="portal" onClose={() => navigate(homeRoute)} />;
+    const panel = <DispatcherPanel app={app} tab={route.tab} scope="portal" portalOnly={portalOnly} onClose={() => navigate(homeRoute)} />;
     if (wide) {
       return {
         layout: 'split',

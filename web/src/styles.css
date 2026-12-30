@@ -9115,6 +9115,14 @@ a.wc-pr:hover {
   scroll-margin-top: var(--s-2);
 }
 
+.wp-other-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-2);
+  margin-bottom: var(--s-1);
+}
+
 /* The open card. Amber down the left edge means a worker waits on it (w8983 item 3), as in All projects, so the open
    card has it only when one does (QuestionCard's .qc-holding), not for being open. */
 .wp-open > * {
