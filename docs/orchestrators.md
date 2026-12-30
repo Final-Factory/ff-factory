@@ -696,8 +696,8 @@ workers are working on vs which are waiting on input"). It is derived live from 
 | **Blocked** | a worker it serves has no agent host: its message found none to run in (`hostFailure`, w691) | on that machine; goes when its host's first event arrives |
 | **Waiting on input** | a worker it serves declared it waits on a person (`waiting_on_person`, w691), or its report's `wNNN: still open:` line says one must act (the backstop), and that person has not answered since nor has a PR it names merged (w1504); on a Blocked request only a wait newer than its gates | on the person named, or its requesters |
 | **Waiting on input** (on the orchestrator) | a worker of it ended its turn with a `wNNN: still open:` line that waits on the orchestrator for a step workers have no tool for ("waiting on the orchestrator to send me the run files", or the orchestrator as the one who acts: "the orchestrator runs the live ffbox_activity demo ... workers don't have those tools"; `orchestratorAskIn`, w2870), and the requester has not added a note since; a check-in it set does not make it Working, and it wins over **Merged, follow-up pending**. Not its own work (a pair or two-machine check, a build, its CI), a restart of its host or tools, a pair run, nor the dispatcher's: those keep their rows below | "a53036df waits on the orchestrator for a step workers have no tool for (sent to it once): ...", on "lothsahn's orchestrator"; its orchestrator was sent `[orchestrator step]` once ("Waiting, Queued, Blocked", below) |
-| **Working** (between turns) | a worker that holds it is between turns with its own work still going: a background job (CI it watches, a build, a test run) or a check-in it set with `wake_me` (w475's Waiting, renamed by w643), also while it is stopped until that check-in and still keeps its sandbox | "ab12cd34 between turns: CI on PR #1098 · check-in 06:10 UTC" |
-| **Sleeping** | the only thing ahead is its own worker's check-in, still to come, and nothing of it is on a machine (w2428): every worker that holds it is stopped (no process: no agent slot, no background job, no bench ticket), one of them has a check-in ahead with no message queued for it, and none keeps a sandbox (`holdsSandbox`: released, or none). Every row above wins over it | "Sleeping (until tomorrow 16:04 UTC at 71ecf40d's check-in; it is stopped and holds no sandbox, agent slot or job)" |
+| **Working** (between turns) | a worker that holds it is between turns with a running background job (CI it watches, a build, a test run) or a bench ticket it holds (w475, w643, w11865) | "ab12cd34 between turns: CI on PR #1098 · check-in 06:10 UTC" |
+| **Sleeping** | waiting only on a timer (w2428, w11865): a live idle worker between turns on a future `wake_me` check-in (no running job or bench ticket), a stopped worker waiting on its future check-in (with or without its sandbox kept, no daemon-restart hold or queued message), or a request blocked only on future readable `time` gate(s). Every row above wins over it; a check-in that has come due is Working for its 2-minute grace (`OVERDUE_MS`) | "Sleeping (until 16:42 UTC at 42a4d8bd's check-in; idle between turns)", "Sleeping (until tomorrow 16:04 UTC at 71ecf40d's check-in; it is stopped and holds no sandbox, agent slot or job)", or "Sleeping (until 12-31 07:00 UTC: after the nightly run (since 2 h ago, set by dispatcher))" |
 | **Waiting on input** | a worker it serves stopped asking for a decision (its last report ends asking a person to decide, or with a question) | on its requesters |
 | **Blocked** | a message to a worker it serves waits in the send queue for its machine (offline, its daemon outdated, the host guard) | on that machine |
 | **Queued** | a message to a worker it serves waits in the send queue for a free agent slot or sandbox | the queue's reason |
@@ -1615,21 +1615,20 @@ without one means it is off or failing, worth a person's look.
      proves too slow.
 - **Any other decision ends the block** (`decide_work` reject, done, merge): the capacity note and the gates belong to an open
   request only (`Orchestrators.stamp`).
-- **A request that only sleeps until its worker's check-in is Sleeping** (w2428, lothsahn: "If it's not on a machine and
-  it's not actively doing work it shouldn't be working"; w2014 read "Working (71ecf40d stopped until its check-in tomorrow
-  16:04 UTC)" while 71ecf40d had released beast/slot2 and ran nothing). `sleepingOf` (`shared/workState.ts`) decides it
-  where the Working-between-turns line would: every worker that holds the request is stopped or failed, the earliest
-  check-in still ahead belongs to a stopped worker with no message queued (a queued message resumes it now; that is also
-  the only way a released worker has a sandbox spoken for it, `PlaceAgain.claims`), and no stopped worker of it keeps a
-  sandbox (one whose check-in is within 30 minutes, or whose worktree is not clean, keeps it: Working). A worker alive
-  between turns (idle with a job, a bench ticket or only its check-in) has a process and an agent slot: Working. A
-  check-in that has come due is not Sleeping: Working for its 2-minute grace (`OVERDUE_MS`) while it fires, then the
-  Stalled line when nothing resumed it, so Sleeping never hides a stuck request.
-- **Workers between turns are Working** (w643's decision). A worker waiting for CI or a long run on a check-in it set,
-  or on a background job it started, holds the request and comes back to it by itself: nobody else must act, no place is
-  missing, and nothing outside it has to clear for it to go on, so it is neither Waiting nor Queued nor Blocked. The
-  same applies to the agent itself (below, "Agent states"). Blocked is for a request held back by something outside it,
-  which the ledger watches and clears; a worker's own check-in needs no unblocking.
+- **Timer-sleeping workers and time-only waits are Sleeping** (w2428, w11865, lothsahn: "Can we have processes that are
+  sleeping on timers represented differently or as a different status? I think some show working and some show blocked?").
+  `sleepingOf` (`shared/workState.ts`) classifies any request with no mid-turn worker and no running background job / bench
+  ticket whose earliest future `wake_me` check-in belongs to either a live idle worker (`between_turns` with `kind: 'timer'`)
+  or a stopped worker (with or without its sandbox kept, no daemon-restart hold or queued message) as **Sleeping**, naming
+  whether the worker is idle between turns or stopped. Likewise, `blockedLive` classifies a request whose gates are all
+  readable `time` gates with a future timestamp as **Sleeping** instead of **Blocked** (while non-time blockers, mixed
+  time+non-time blockers, and unreadable time gates stay **Blocked**). At the agent level (`shared/agentState.ts`), a live
+  idle worker waiting only on a future check-in timer carries the label `Sleeping` (grey in the dashboard UI). A check-in
+  that has come due is not Sleeping: Working for its 2-minute grace (`OVERDUE_MS`) while it fires, then Stalled when nothing
+  resumed it, so Sleeping never hides a stuck request.
+- **Workers between turns with a running job are Working** (w643, w11865). A worker waiting on a background job it started
+  or a bench ticket it holds stays Working: active work is still running. A timer-only check-in without a running job is
+  Sleeping (above).
 - **A worker that waits on a person is Waiting on input, never Working** (w691, Lothsahn; the case was w665, where a worker
   that needed Ben to reboot and log in to the m3, after FileVault, set `wake_me` check-ins of 2 h and 6 h and the ledger
   showed Working for about 10 hours). A check-in is for a machine or a job: it comes back to the work by itself, and no

@@ -171,7 +171,6 @@ test('w643: Blocked names its blocker, for every kind; a message held for its ma
     [{ kind: 'machine', ref: 'm5', what: 'the M5 asleep', at, by: 'dispatcher' }, 'm5 coming back online'],
     [{ kind: 'usage', ref: 'ben@example.com', what: "Ben's weekly limit", at, by: 'dispatcher' }, "ben@example.com's usage limit"],
     [{ kind: 'lock', ref: 'lab.lock', holder: 'w633', what: 'the nightly lab', at, by: 'dispatcher' }, 'lab.lock (held by w633)'],
-    [{ kind: 'time', until: '2026-10-05T09:30:00.000Z', what: 'after the nightly run', at, by: 'dispatcher' }, '09:30 UTC'],
     [{ kind: 'ci', ref: 'Final-Factory/ff-factory#205', what: "#205's CI", at, by: 'dispatcher' }, 'CI on Final-Factory/ff-factory#205'],
   ];
   for (const [blocked, name] of cases) {
@@ -179,6 +178,11 @@ test('w643: Blocked names its blocker, for every kind; a message held for its ma
     assert.deepEqual([l?.state, l?.waitsOn], ['blocked', [name]], blocked!.kind);
     assert.match(l!.why, new RegExp(`^${blocked!.what.replace(/[()]/g, '.')} \\(since 2 h ago, set by dispatcher\\)$`));
   }
+  // w11865: a time-only future gate sleeps instead of showing Blocked.
+  const timed = b({ kind: 'time', until: '2026-10-05T09:30:00.000Z', what: 'after the nightly run', at, by: 'dispatcher' });
+  assert.equal(timed?.state, 'sleeping');
+  assert.equal(timed?.waitsOn, undefined);
+  assert.equal(timed?.why, 'until 09:30 UTC: after the nightly run (since 2 h ago, set by dispatcher)');
   const held = one(item('w3', { sessionIds: ['a'] }), [session('a', { status: 'stopped', machineId: 'lothdesktop', queuedSend: 'its daemon is outdated', queuedOn: 'machine' })]);
   assert.deepEqual([held?.state, held?.waitsOn], ['blocked', ['lothdesktop']]);
   // Its worker mid-turn on it wins: it is being worked.
@@ -234,8 +238,8 @@ test('w691: w665 as it was: idle with a check-in pending and "(a person)" on its
   const l = one(w, [d]);
   assert.deepEqual([l?.state, l?.waitsOn], ['waiting', ['Ben']]);
   assert.match(l!.why, /^d's report says a person must act: "w665: still open: m3 reboot and login \(a person\)/);
-  // Without the backstop's words, the same worker is Working on its check-in (the case the declaration is for).
-  assert.equal(one(w, [{ ...d, lastResult: 'w665: still open: the m3 reboot and login' }])?.state, 'working');
+  // Without the backstop's words, the same worker is Sleeping on its check-in (the case the declaration is for).
+  assert.equal(one(w, [{ ...d, lastResult: 'w665: still open: the m3 reboot and login' }])?.state, 'sleeping');
   // Stopped until the check-in is the same.
   assert.equal(one(w, [{ ...d, status: 'stopped' }])?.state, 'waiting');
 });
@@ -255,7 +259,7 @@ test('w691: a worker that declared it waits on a person is Waiting on input (on 
   const a = item('w1', { sessionIds: ['d'], createdAt: ago(5) });
   const b = item('w2', { sessionIds: ['d'], createdAt: ago(5), links: { d: { at: ago(4), how: 'linked' } } });
   const scoped = { ...declared, waitingOn: { ...declared.waitingOn!, request: 'w2' } };
-  assert.equal(one(a, [scoped], [b])?.state, 'working', 'w1 is not the one it waits on');
+  assert.equal(one(a, [scoped], [b])?.state, 'sleeping', 'w1 is not the one it waits on');
   assert.equal(one(b, [scoped], [a])?.state, 'waiting');
 });
 
@@ -312,8 +316,8 @@ test("w754: w750 as it was: a request blocked on other requests' gates is Blocke
   const l = one(w, [polling]);
   assert.deepEqual([l?.state, l?.waitsOn], ['blocked', ['w752 finishing', 'PR Final-Factory/FinalFactory#1291 merging']]);
   assert.match(l!.why, /^w752 finishing; also PR Final-Factory\/FinalFactory#1291 merged \(since 1 h ago, set by dispatcher\)$/);
-  // The same request, not blocked yet (the stored status is active): the check-in is what the ledger saw, Working (the bug).
-  assert.equal(one({ ...w, status: 'active', blocked: undefined, alsoBlocked: undefined }, [polling])?.state, 'working');
+  // The same request, not blocked yet (the stored status is active): the check-in alone is Sleeping (w11865).
+  assert.equal(one({ ...w, status: 'active', blocked: undefined, alsoBlocked: undefined }, [polling])?.state, 'sleeping');
   // Stopped until its check-in, the same worker: still Blocked.
   assert.equal(one(w, [{ ...polling, status: 'stopped' }])?.state, 'blocked');
   // Mid-turn it works (it is answering a message); a background job it runs is work too.
@@ -340,13 +344,17 @@ test('w915: a worker sent wA, then wB, mid-turn on both: both show Working, each
   assert.deepEqual([...servedBy('a', [wA, wB])], ['w911'], 'the current turn still serves one (spend, the wrap-up and who a request waits on read that)');
 });
 
-test('w915: held between turns too: a background job or a check-in keeps the first request Working', () => {
+test('w915: held between turns too: a background job keeps the first request Working and a check-in keeps it Sleeping', () => {
   const wA = sentAt('w909', ago(5));
   const wB = sentAt('w911', ago(1));
+  const idleWithJob = session('a', { status: 'idle', backgroundTasks: 1, wakeAt: new Date(NOW + 20 * 60_000).toISOString(), wakeNote: 'CI on PR #1404' });
+  const allJob = live915([wA, wB], [idleWithJob]);
+  assert.equal(allJob.get('w909')?.state, 'working');
+  assert.match(allJob.get('w909')!.why, /between turns: .*shared with w911/);
   const idleWithCheckIn = session('a', { status: 'idle', wakeAt: new Date(NOW + 20 * 60_000).toISOString(), wakeNote: 'CI on PR #1404' });
   const all = live915([wA, wB], [idleWithCheckIn]);
-  assert.equal(all.get('w909')?.state, 'working');
-  assert.match(all.get('w909')!.why, /between turns: .*shared with w911/);
+  assert.equal(all.get('w909')?.state, 'sleeping');
+  assert.match(all.get('w909')!.why, /idle between turns, shared with w911/);
   const idle = live915([wA, wB], [session('a', { status: 'idle', lastActivityAt: ago(0.1) })]);
   assert.equal(idle.get('w909')?.state, 'stalled', 'nothing running and no check-in: nothing works on it');
   assert.match(idle.get('w909')!.why, /^a finished its turn 6 min ago, nothing waits on a person$/);
@@ -412,8 +420,8 @@ test('workState: a Working request names the machines its working workers run on
   assert.deepEqual(one(w, [session('a', { status: 'idle', ...at('beast', 'agent-a') }), session('b', { status: 'running', ...at('m3', 'slot1') })])?.machines, ['m3'], 'only the workers that make it Working');
   assert.equal(one(w, [session('a', { status: 'running', sandboxId: 'alpha' })])?.machines, undefined, 'a worker on no machine names none');
   assert.equal(one(item('w2', { ffbox: { requestId: 'r', state: 'accepted', class: 'fenced', sentAt: ago(1) } }))?.machines, undefined, 'FFBox runs it: no machine of ours');
-  const between = one(w, [session('a', { status: 'idle', wakeAt: new Date(NOW + 20 * 60_000).toISOString(), wakeNote: 'CI', ...at('beast', 'agent-a') })]);
-  assert.equal(between?.state, 'working', 'a check-in keeps it Working between turns');
+  const between = one(w, [session('a', { status: 'idle', backgroundTasks: 1, wakeAt: new Date(NOW + 20 * 60_000).toISOString(), wakeNote: 'CI', ...at('beast', 'agent-a') })]);
+  assert.equal(between?.state, 'working', 'a background job keeps it Working between turns');
   assert.deepEqual(between?.machines, ['beast']);
 });
 
@@ -606,10 +614,10 @@ test('w1841 (a): a report that waits on a bench lock a timed run holds is Blocke
   const l = workLive(w, { ...facts([w], [idle]), benchLock: BENCH })!;
   assert.deepEqual([l.state, l.waitsOn], ['blocked', ["beast's bench lock"]]);
   assert.match(l.why, /^83aa4ecd waits on beast's bench lock \(held since 30 min ago: beast pid 4121 lothsahn w1739 timed run/);
-  // Its check-in does not make it Working while the lock is held (a gate, w754); a free lock leaves it to its check-in.
+  // Its check-in does not make it Sleeping while the lock is held (a gate, w754); a free lock leaves it to its check-in.
   const polling = session('83aa4ecd', { status: 'idle', lastResult: report, machineId: 'beast', wakeAt: new Date(NOW + 30 * 60_000).toISOString(), wakeNote: 'bench' });
   assert.equal(workLive(w, { ...facts([w], [polling]), benchLock: BENCH })?.state, 'blocked');
-  assert.equal(workLive(w, { ...facts([w], [polling]), benchLock: () => undefined })?.state, 'working');
+  assert.equal(workLive(w, { ...facts([w], [polling]), benchLock: () => undefined })?.state, 'sleeping');
   assert.equal(workLive(w, { ...facts([w], [idle]), benchLock: () => undefined })?.state, 'stalled', 'a free lock: Agents.resumeBenchWaits tells it');
   // A line naming no machine is read on the worker's own.
   const w2 = item('w2', { sessionIds: ['a'] });
@@ -812,4 +820,50 @@ test('w10691: a worker\'s open wait on one of its requests shows on its others, 
   assert.equal(one(w, [a], [{ ...w10248, blocked: { ...back, ref: 'w7' } }, mid])?.state, 'stalled', 'through a third');
   const asked = session('a', { status: 'stopped', lastResult: 'w9035: still open: waiting on Ben to pick the color' });
   assert.equal(one(w, [asked], [w10248])?.state, 'waiting', 'a person must act on it');
+});
+
+test('w11865: timer waits (live idle wake_me, stopped wake_me, time-only blocked_on) show Sleeping; active turns, jobs, and non-time blockers do not', () => {
+  const future = new Date(NOW + 90 * 60_000).toISOString();
+  // 1. Live idle worker on wake_me -> Sleeping
+  const wIdle = item('w11865a', { sessionIds: ['s1'] });
+  const idleWake = one(wIdle, [session('s1', { status: 'idle', wakeAt: future, wakeNote: 'check build' })]);
+  assert.equal(idleWake?.state, 'sleeping');
+  assert.match(idleWake!.why, /until 07:30 UTC at s1's check-in: “check build”; idle between turns/);
+
+  // 2. Stopped worker on wake_me (without sandbox and with sandbox) -> Sleeping
+  const wStopped = item('w11865b', { sessionIds: ['s2'] });
+  assert.equal(one(wStopped, [session('s2', { status: 'stopped', wakeAt: future })])?.state, 'sleeping');
+  const kept = one(wStopped, [session('s2', { status: 'stopped', wakeAt: future, machineSandbox: 'slot1' })]);
+  assert.equal(kept?.state, 'sleeping');
+  assert.match(kept!.why, /stopped \(keeps its sandbox\)/);
+
+  // 3. Time-only blocked_on with future timestamp -> Sleeping
+  const timeGate = { kind: 'time' as const, until: future, what: 'after the nightly run', at: ago(1), by: 'dispatcher' };
+  const wTime = item('w11865c', { status: 'blocked', blocked: timeGate });
+  const timed = one(wTime);
+  assert.equal(timed?.state, 'sleeping');
+  assert.match(timed!.why, /^until 07:30 UTC: after the nightly run/);
+
+  // Mixed time + non-time blocker -> stays Blocked
+  const reqGate = { kind: 'request' as const, ref: 'w999', what: 'w999 finishing', at: ago(1), by: 'dispatcher' };
+  const wMixed = item('w11865d', { status: 'blocked', blocked: timeGate, alsoBlocked: [reqGate] });
+  assert.equal(one(wMixed)?.state, 'blocked');
+
+  // Unreadable time gate (cleared by hand) -> stays Blocked
+  const wBadTime = item('w11865e', { status: 'blocked', blocked: { kind: 'time', until: 'soon', what: 'later', at: ago(1), by: 'dispatcher' } });
+  assert.equal(one(wBadTime)?.state, 'blocked');
+
+  // Past time gate -> stays Blocked until blockerWatch clears it
+  const wPastTime = item('w11865f', { status: 'blocked', blocked: { kind: 'time', until: ago(1), what: 'earlier', at: ago(2), by: 'dispatcher' } });
+  assert.equal(one(wPastTime)?.state, 'blocked');
+
+  // Active mid-turn worker -> stays Working even if a check-in is set
+  assert.equal(one(wIdle, [session('s1', { status: 'running', wakeAt: future })])?.state, 'working');
+
+  // Between turns with a background job -> stays Working (even alongside a timer-sleeping sibling worker)
+  const wTwo = item('w11865g', { sessionIds: ['s1', 's2'] });
+  assert.equal(
+    one(wTwo, [session('s1', { status: 'idle', wakeAt: future }), session('s2', { status: 'idle', backgroundTasks: 1, wakeAt: future })])?.state,
+    'working',
+  );
 });

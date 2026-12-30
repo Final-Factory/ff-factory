@@ -136,6 +136,11 @@ test('w1837: between turns a card is Working on its job or check-in, Queued or B
   const st = cardStatus(s, { work: w, live: { state: 'blocked', why: 'CI on #551', waitsOn: ['CI on Final-Factory/ff-factory#551'] }, now: NOW });
   assert.deepEqual([st.status, st.word, st.doing, st.since], ['blocked', 'Blocked', 'Waits for CI on Final-Factory/ff-factory#551', ago(25)]);
 
+  // w11865: a time-only blocked_on gate (Sleeping) renders as due_back with its wake time.
+  const wt = item('w10', 'blocked', ['f'], { blocked: { kind: 'time', until: new Date(NOW + 45 * 60_000).toISOString(), what: 'after the nightly run', at: ago(15), by: 'dispatcher' } });
+  const stTime = cardStatus(s, { work: wt, live: { state: 'sleeping', why: 'until 12:45 UTC: after the nightly run' }, now: NOW, time: () => '12:45' });
+  assert.deepEqual([stTime.status, stTime.word, stTime.doing, stTime.since], ['due_back', 'Back at 12:45', 'After the nightly run', ago(15)]);
+
   assert.equal(cardStatus(session('g', 'idle'), { now: NOW }).status, 'idle');
   // Its request is Stalled (nothing works on it, nothing waits on a person): the ledger's red state.
   const stalled = cardStatus(session('g2', 'stopped'), { live: { state: 'stalled', why: 'g2 stopped 3h ago, nothing waits on a person' }, now: NOW });

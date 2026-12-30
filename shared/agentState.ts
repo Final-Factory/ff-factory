@@ -10,9 +10,10 @@
 // overdue check-in (one that should have fired) does not count.
 //
 // w643 (Lothsahn: Waiting is a person, Queued is capacity, Blocked is a thing): an agent alive between turns
-// (`between_turns`, w475's Waiting) is shown as Working when its own work is still going (a background job such as CI,
-// a check-in it set), Queued when a message to it waits for a free agent slot, and Blocked when that message waits for
-// its machine (offline, or its daemon outdated). Needs you is the one state where a person must act.
+// (`between_turns`, w475's Waiting) is shown as Working when its own job or bench ticket is still running, Sleeping
+// (w11865) when it only waits on a future check-in timer, Queued when a message to it waits for a free agent slot, and
+// Blocked when that message waits for its machine (offline, or its daemon outdated). Needs you is the one state where a
+// person must act.
 //
 // w691 (w665: a worker whose agent host never started was shown mid-turn for hours): an agent whose last message found no
 // agent host to run in (`hostFailure`) is Blocked on its machine, whatever its status says; nothing runs for it.
@@ -153,7 +154,8 @@ export function agentState(s: AgentFacts, time: (iso: string, now: number) => st
   if (s.queuedSend) return { ...v('between_turns', { kind: 'queued', waitsOn: `a queued message (${s.queuedSend})` }), label: s.queuedOn === 'machine' || s.queuedOn === 'pool' ? 'Blocked' : 'Queued' };
   if (checkIn) {
     const note = firstWords(s.wakeNote);
-    return v('between_turns', { kind: 'timer', waitsOn: note ? `${checkIn}: ${note}` : checkIn, until: s.wakeAt });
+    const label = Date.parse(s.wakeAt!) > now ? 'Sleeping' : 'Working';
+    return { ...v('between_turns', { kind: 'timer', waitsOn: note ? `${checkIn}: ${note}` : checkIn, until: s.wakeAt }), label };
   }
   return v('idle');
 }

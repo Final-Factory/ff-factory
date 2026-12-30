@@ -299,7 +299,7 @@ export function fmtUntil(iso: string | undefined, now: number): string {
  * Blocked (violet) on its machine.
  */
 const STATE_TONE: Record<AgentState, Tone> = { working: 'blue', needs_you: 'amber', between_turns: 'blue', idle: 'grey', error: 'red', stopped: 'grey' };
-const LABEL_TONE: Record<string, Tone> = { Queued: 'grey', Blocked: 'violet' };
+const LABEL_TONE: Record<string, Tone> = { Queued: 'grey', Blocked: 'violet', Sleeping: 'grey' };
 /** "06:10", "tomorrow 00:08" or a date: the browser's clock, with the day when it is not today (w509). */
 export const localTime = (iso: string, now: number) => {
   const at = new Date(iso);
