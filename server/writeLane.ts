@@ -36,7 +36,7 @@ type Op = keyof FileWrites;
 /** A snapshot's steps (durable.ts SnapshotFile) were in the background everywhere before the thread, and stay so. */
 const SNAPSHOT_STEPS: ReadonlySet<Op> = new Set(['piece', 'commitPieces', 'dropPieces', 'exists']);
 /** Nothing newer follows these, so a refused one is tried again. */
-const KEPT: ReadonlySet<Op> = new Set(['appendLines', 'rewrite', 'image']);
+const KEPT: ReadonlySet<Op> = new Set(['appendLines', 'rewrite', 'amendLine', 'image']);
 interface Entry {
   /** Its place in the order asked. */
   seq: number;
@@ -66,6 +66,8 @@ export interface PendingWrites {
   landing: string;
   /** Lines waiting behind those: none is on disk. */
   waiting: string;
+  /** w11850: single-line transcript amends still on their way to disk, in order. */
+  amends?: { seq: number; sent: boolean; line: string }[];
 }
 
 type Step = Pick<Entry, 'op' | 'args' | 'lines' | 'tries'>;
@@ -161,6 +163,11 @@ export class WriteLane {
     return new Promise((resolve, reject) => first.waiters.push({ resolve: resolve as () => void, reject }));
   }
 
+  /** w11850: replace one JSONL line in `file` off the main thread in streaming chunks (O(1) memory). */
+  amendLine(file: string, seq: number, sent: boolean, line: string): Promise<void> {
+    return this.add(keyOf(file), 'amendLine', [file, seq, sent, line]) as Promise<void>;
+  }
+
   /** Remove a file and those that belong to it, after a write under way; what waits for it is dropped, or it would come back. */
   remove(file: string, ...beside: string[]): Promise<void> {
     const key = keyOf(file);
@@ -215,6 +222,9 @@ export class WriteLane {
         // tried before: cut off, perhaps, part of the way
         if ((e.posted || e.tries) && out.whole === undefined) out.landing += e.lines;
         else out.waiting += e.lines;
+      } else if (e.op === 'amendLine') {
+        out ??= { landing: '', waiting: '' };
+        (out.amends ??= []).push({ seq: e.args[1] as number, sent: e.args[2] as boolean, line: e.args[3] as string });
       }
     }
     return out;
@@ -458,21 +468,58 @@ export class WriteLane {
   }
 }
 
+/** Apply pending single-line JSONL amends to a transcript text (w11850). */
+function applyPendingAmends(text: string, amends: readonly { seq: number; sent: boolean; line: string }[]): string {
+  const rows = text.split('\n');
+  for (const a of amends) {
+    const needle = String(a.seq);
+    let idx = -1;
+    let fallback = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i];
+      if (!r || !r.includes(needle)) continue;
+      try {
+        const obj = JSON.parse(r.replace(/^\0+/, '')) as { seq?: number; sentAs?: number };
+        if (a.sent && obj.sentAs === a.seq) {
+          idx = i;
+          break;
+        }
+        if (obj.seq === a.seq) {
+          if (!a.sent) {
+            idx = i;
+            break;
+          }
+          if (fallback < 0) fallback = i;
+        }
+      } catch {
+        // torn line; skip
+      }
+    }
+    const at = idx >= 0 ? idx : fallback;
+    if (at >= 0) rows[at] = a.line;
+  }
+  return rows.join('\n');
+}
+
 /** A file's text with what is still on its way to it. `text`: what was read, undefined when there is no file yet. */
 export function withPending(text: string | undefined, p: PendingWrites | undefined): string | undefined {
   if (!p) return text;
-  if (p.whole !== undefined) return p.gone && !p.waiting ? undefined : p.whole + p.waiting;
-  // A last line without its end is one half appended (it follows whole, below) or one a crash tore.
-  const base = (text ?? '').slice(0, (text ?? '').lastIndexOf('\n') + 1);
-  const { landing } = p;
-  // How many of the landing lines the file has: `text` may be only its end, shorter than they are.
-  let k = base ? landing.length : 0;
-  while (k > 0) {
-    const there = landing.slice(0, k);
-    if (base.endsWith(there) || there.endsWith(`\n${base}`)) break;
-    k = landing.lastIndexOf('\n', k - 2) + 1;
+  let out: string | undefined;
+  if (p.whole !== undefined) out = p.gone && !p.waiting ? undefined : p.whole + p.waiting;
+  else {
+    // A last line without its end is one half appended (it follows whole, below) or one a crash tore.
+    const base = (text ?? '').slice(0, (text ?? '').lastIndexOf('\n') + 1);
+    const { landing } = p;
+    // How many of the landing lines the file has: `text` may be only its end, shorter than they are.
+    let k = base ? landing.length : 0;
+    while (k > 0) {
+      const there = landing.slice(0, k);
+      if (base.endsWith(there) || there.endsWith(`\n${base}`)) break;
+      k = landing.lastIndexOf('\n', k - 2) + 1;
+    }
+    out = base + landing.slice(k) + p.waiting;
   }
-  return base + landing.slice(k) + p.waiting;
+  return out !== undefined && p.amends?.length ? applyPendingAmends(out, p.amends) : out;
 }
 
 /** This process's lane: every write of the portal's normal operation goes through it. */
