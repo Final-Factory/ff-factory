@@ -8,7 +8,9 @@ import { fakeQuery } from '../e2e/fakeAgent.ts';
 import { Store } from './store.ts';
 import type { Config } from './config.ts';
 import type { SessionInfo, TranscriptEvent } from '../shared/types.ts';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import { tmpDir } from './testTmp.ts';
+import { useSpawnThread } from './spawnThread.ts';
 
 test('after a portal restart a machine agent that was mid-turn shows stopped, saying it may still run there (w424)', (t) => {
   const dir = tmpDir('ffsb-sessions-', t);
@@ -334,4 +336,51 @@ test('w2007: the counters start again with each turn: turns of 100 calls each, a
   await cli.settle();
   assert.equal(hits.length, 0);
   assert.equal(cli.state.interrupts, 0);
+});
+
+test('w11864: startClaude wires off-thread spawnClaudeCodeProcess when the spawn thread is on and forwards stderr', async (t) => {
+  useSpawnThread('thread', () => {});
+  const dir = tmpDir('ffsb-w11864-claude-', t);
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  let capturedSpawn: ((o: { command: string; args: string[]; cwd?: string; env: Record<string, string | undefined>; signal: AbortSignal }) => { stdout: NodeJS.ReadableStream; stdin: NodeJS.WritableStream; pid?: number; once?: (e: string, f: () => void) => void }) | undefined;
+  const stderrChunks: string[] = [];
+  setQueryForTesting(((p: { options?: { spawnClaudeCodeProcess?: typeof capturedSpawn } }) => {
+    capturedSpawn = p.options?.spawnClaudeCodeProcess;
+    async function* empty() {
+      // no messages needed
+    }
+    return Object.assign(empty(), { interrupt: async () => undefined, setPermissionMode: async () => undefined, setModel: async () => undefined });
+  }) as unknown as Parameters<typeof setQueryForTesting>[0]);
+  t.after(() => {
+    setQueryForTesting(query);
+    sessions.stopAll();
+    useSpawnThread(false);
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const s = sessions.create({
+    kind: 'orchestrator',
+    title: 'claude-off-thread',
+    permissionMode: 'bypassPermissions',
+    options: () => ({ stderr: (chunk: string) => stderrChunks.push(chunk) }),
+  });
+  sessions.send(s.info.id, 'hi', 'human');
+  assert.equal(typeof capturedSpawn, 'function', 'startClaude installed off-thread spawnClaudeCodeProcess');
+  const ac = new AbortController();
+  const child = capturedSpawn!({
+    command: process.execPath,
+    args: ['-e', "process.stdout.write('ok\\n'); process.stderr.write('err-line\\n');"],
+    cwd: dir,
+    env: { ...process.env },
+    signal: ac.signal,
+  });
+  let out = '';
+  const spawned = new Promise<number>((r) => child.once!('spawn', () => r(child.pid!)));
+  const ended = new Promise<void>((r) => child.stdout.once('end', () => r()));
+  child.stdout.on('data', (d: Buffer) => (out += d.toString('utf8')));
+  const [pid] = await Promise.all([spawned, ended]);
+  assert.ok(pid > 0, 'spawn event reports pid');
+  assert.equal(out, 'ok\n');
+  assert.equal(stderrChunks.join(''), 'err-line\n');
 });

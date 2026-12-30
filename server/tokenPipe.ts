@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
+import { spawnOffThread, spawnThreadOn } from './spawnThread.ts';
 
 /**
  * The Claude credentials Claude Code takes from a descriptor instead of its environment (the ops worker's launcher,
@@ -43,6 +44,14 @@ export function pipedEnv(env: Record<string, string | undefined>): { env: Record
 export function tokenPipeSpawner(run: typeof spawn = spawn) {
   return (o: SpawnOptions): SpawnedProcess => {
     const { env, secret } = pipedEnv(o.env as Record<string, string | undefined>);
+    if (run === spawn && spawnThreadOn()) {
+      return spawnOffThread(o.command, o.args, {
+        cwd: o.cwd,
+        env,
+        signal: o.signal,
+        ...(secret !== undefined ? { credentialFd: { fd: CREDENTIAL_FD, secret } } : {}),
+      }) as unknown as SpawnedProcess;
+    }
     const child: ChildProcess = run(o.command, o.args, { cwd: o.cwd, env, signal: o.signal, stdio: ['pipe', 'pipe', 'pipe', secret === undefined ? 'ignore' : 'pipe'] });
     const pipe = child.stdio[CREDENTIAL_FD] as NodeJS.WritableStream | null | undefined;
     if (pipe && secret !== undefined) {

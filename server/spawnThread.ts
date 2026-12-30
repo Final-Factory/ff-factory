@@ -15,9 +15,11 @@
  * (mode 'process'): starting it is one fork, and every later one is of the small helper.
  */
 import { AsyncResource } from 'node:async_hooks';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import { probeBegin } from './probeGuard.ts';
 import { countSpawn } from './spawnCount.ts';
@@ -105,7 +107,10 @@ const HELPER_PORT = `const parentPort = {
   on: (_event, f) => process.on('message', f),
   postMessage: (m) => { if (process.connected) process.send(m, () => {}); },
 };
-process.on('disconnect', () => process.exit(0));
+process.on('disconnect', () => {
+  if (typeof cleanupOnDisconnect === 'function') cleanupOnDisconnect();
+  process.exit(0);
+});
 process.on('SIGINT', () => {});
 `;
 
@@ -175,12 +180,143 @@ export function portalSpawnMode(env: NodeJS.ProcessEnv, platform: NodeJS.Platfor
 
 /** The thread's (or helper's) code, plain JavaScript so it runs from the source tree and from the installed app alike. */
 const THREAD = `
-const { execFile, spawn } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const kids = new Map();
+const streamKids = new Map();
+const STREAM_WINDOW = 256 * 1024;
+function killPidTreeOnExit(pid) {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    // sync-ok: helper process disconnect handler right before process.exit(0)
+    try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+}
+function killTreeAsync(c, signal) {
+  if (process.platform === 'win32' && c.pid) {
+    try {
+      const k = spawn('taskkill', ['/PID', String(c.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      k.on('error', () => { try { c.kill(signal); } catch {} });
+      k.unref();
+      return;
+    } catch {}
+  }
+  try { c.kill(signal); } catch {}
+}
+function cleanupOnDisconnect() {
+  for (const c of kids.values()) killPidTreeOnExit(c.pid);
+  for (const entry of streamKids.values()) killPidTreeOnExit(entry.c.pid);
+}
+function packErr(e) {
+  return { message: e.message, code: e.code, errno: e.errno, syscall: e.syscall, path: e.path };
+}
 ${GROUP_EXEC_JS}
+function startStream(m) {
+  const id = m.sSpawn;
+  const stdio = ['pipe', 'pipe', 'pipe'];
+  if (m.credFd) {
+    while (stdio.length < m.credFd.fd) stdio.push('ignore');
+    stdio[m.credFd.fd] = 'pipe';
+  }
+  let c;
+  try {
+    c = spawn(m.cmd, m.args, { cwd: m.cwd, env: m.env, windowsHide: m.windowsHide !== false, stdio });
+  } catch (e) {
+    parentPort.postMessage({ sErr: id, err: packErr(e) });
+    return;
+  }
+  if (m.credFd) {
+    const p = c.stdio[m.credFd.fd];
+    if (p) {
+      p.on('error', () => {});
+      p.end(m.credFd.secret);
+    }
+  }
+  const state = {
+    c,
+    outWin: STREAM_WINDOW,
+    outPaused: false,
+    errWin: STREAM_WINDOW,
+    errPaused: false,
+  };
+  streamKids.set(id, state);
+  if (c.pid) parentPort.postMessage({ sSpawn: id, pid: c.pid });
+  const wireRead = (stream, which) => {
+    const winKey = which === 'stdout' ? 'outWin' : 'errWin';
+    const pauseKey = which === 'stdout' ? 'outPaused' : 'errPaused';
+    stream.on('data', (chunk) => {
+      state[winKey] -= chunk.length;
+      parentPort.postMessage({ sData: id, which, data: chunk });
+      if (state[winKey] <= 0 && !state[pauseKey]) {
+        state[pauseKey] = true;
+        stream.pause();
+      }
+    });
+    stream.on('end', () => parentPort.postMessage({ sEnd: id, which }));
+    stream.on('error', () => {});
+  };
+  wireRead(c.stdout, 'stdout');
+  wireRead(c.stderr, 'stderr');
+  c.stdin.on('error', (e) => parentPort.postMessage({ sInErr: id, err: packErr(e) }));
+  c.on('error', (e) => {
+    streamKids.delete(id);
+    parentPort.postMessage({ sErr: id, err: packErr(e) });
+  });
+  c.on('exit', (code, signal) => {
+    parentPort.postMessage({ sExit: id, code, signal });
+  });
+  c.on('close', (code, signal) => {
+    streamKids.delete(id);
+    parentPort.postMessage({ sClose: id, code, signal });
+  });
+}
 parentPort.on('message', (m) => {
+  if (m.sSpawn !== undefined) return startStream(m);
+  if (m.sIn !== undefined) {
+    const st = streamKids.get(m.sIn);
+    if (!st || !st.c.stdin || st.c.stdin.destroyed || !st.c.stdin.writable) {
+      parentPort.postMessage({ sInErr: m.sIn, seq: m.seq, err: { message: 'write EPIPE', code: 'EPIPE' } });
+      return;
+    }
+    const buf = Buffer.isBuffer(m.data) ? m.data : Buffer.from(m.data.buffer, m.data.byteOffset, m.data.byteLength);
+    try {
+      const ok = st.c.stdin.write(buf);
+      if (ok) parentPort.postMessage({ sInAck: m.sIn, seq: m.seq });
+      else st.c.stdin.once('drain', () => parentPort.postMessage({ sInAck: m.sIn, seq: m.seq }));
+    } catch (e) {
+      parentPort.postMessage({ sInErr: m.sIn, seq: m.seq, err: packErr(e) });
+    }
+    return;
+  }
+  if (m.sInEnd !== undefined) {
+    const st = streamKids.get(m.sInEnd);
+    if (!st || !st.c.stdin || st.c.stdin.destroyed) {
+      parentPort.postMessage({ sInEnded: m.sInEnd });
+      return;
+    }
+    st.c.stdin.end(() => parentPort.postMessage({ sInEnded: m.sInEnd }));
+    return;
+  }
+  if (m.sCredit !== undefined) {
+    const st = streamKids.get(m.sCredit);
+    if (!st) return;
+    const isOut = m.which === 'stdout';
+    const winKey = isOut ? 'outWin' : 'errWin';
+    const pauseKey = isOut ? 'outPaused' : 'errPaused';
+    st[winKey] += m.bytes;
+    if (st[winKey] > 0 && st[pauseKey]) {
+      st[pauseKey] = false;
+      (isOut ? st.c.stdout : st.c.stderr).resume();
+    }
+    return;
+  }
+  if (m.sKill !== undefined) {
+    const st = streamKids.get(m.sKill);
+    if (st) killTreeAsync(st.c, m.signal);
+    return;
+  }
   if (m.launch !== undefined) return launch(m);
   if (m.kill !== undefined) {
     const c = kids.get(m.kill);
@@ -300,8 +436,69 @@ const pids = new Map<number, number>();
 const launches = new Map<number, (err: Error | null, pid: number) => void>();
 /** w6784: each pending program's pid goes to its probe guard ticket too, by call id. */
 const starts = new Map<number, (pid: number) => void>();
+/** w11864: long-lived streaming processes (agents) running on the spawn carrier, by call id. */
+const streams = new Map<number, { handle: (m: StreamMsg) => void; crash: (why: string) => void }>();
+/** w11864: pids of live streaming processes, so a carrier crash or portal exit leaves no orphan. */
+const streamPids = new Map<number, number>();
+let streamExitHooked = false;
 let deaths: number[] = [];
 let say: (line: string) => void = (l) => console.warn(l);
+
+interface PackedErr {
+  message: string;
+  code?: number | string;
+  errno?: number;
+  syscall?: string;
+  path?: string;
+}
+
+interface StreamMsg {
+  sSpawn?: number;
+  sData?: number;
+  sEnd?: number;
+  sInAck?: number;
+  sInEnded?: number;
+  sInErr?: number;
+  sErr?: number;
+  sExit?: number;
+  sClose?: number;
+  pid?: number;
+  which?: 'stdout' | 'stderr';
+  data?: Uint8Array;
+  seq?: number;
+  code?: number | null;
+  signal?: NodeJS.Signals | null;
+  err?: PackedErr;
+}
+
+function maybeUnref(w: Carrier) {
+  if (!pending.size && !launches.size && !streams.size) w.unref();
+}
+
+function killPidTreeOnExit(pid: number) {
+  if (process.platform === 'win32') {
+    try {
+      // sync-ok: process.on('exit') handler where async calls cannot run; prevents orphan agent processes
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } catch {
+      // fall through to process.kill
+    }
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // Already gone.
+  }
+}
+
+function ensureStreamExitHook() {
+  if (streamExitHooked) return;
+  streamExitHooked = true;
+  process.prependListener('exit', () => {
+    for (const pid of streamPids.values()) killPidTreeOnExit(pid);
+    streamPids.clear();
+  });
+}
 
 /**
  * Turn the thread on (the daemon and the portal, at start) or off; `log` gets its one-off lines. true is 'thread'. Off:
@@ -352,6 +549,23 @@ function settle(why: string) {
   const starts = [...launches.values()];
   launches.clear();
   for (const cb of starts) cb(err, 0);
+  // w11864: end live streaming processes (agents) whose carrier died, so no orphan is left behind.
+  const sPids = [...streamPids.values()];
+  streamPids.clear();
+  for (const pid of sPids) {
+    if (process.platform === 'win32') {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+    } else {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+  const sHandlers = [...streams.values()];
+  streams.clear();
+  for (const h of sHandlers) h.crash(why);
 }
 
 function lost(why: string) {
@@ -368,11 +582,16 @@ function lost(why: string) {
 function thread(): Carrier | undefined {
   if (worker || !enabled) return worker;
   try {
-    const w: Carrier = startCarrier(enabled, THREAD, (m: { launched?: number; started?: number; pid?: number; id: number; err: { message: string; code?: number | string; signal?: string | null; killed?: boolean } | null; stdout: string; stderr: string }) => {
+    const w: Carrier = startCarrier(enabled, THREAD, (m: StreamMsg & { launched?: number; started?: number; pid?: number; id: number; err: { message: string; code?: number | string; signal?: string | null; killed?: boolean } | null; stdout: string; stderr: string }) => {
+      const sid = m.sSpawn ?? m.sData ?? m.sEnd ?? m.sInAck ?? m.sInEnded ?? m.sInErr ?? m.sErr ?? m.sExit ?? m.sClose;
+      if (sid !== undefined) {
+        streams.get(sid)?.handle(m);
+        return;
+      }
       if (m.launched !== undefined) {
         const cb = launches.get(m.launched);
         launches.delete(m.launched);
-        if (!pending.size && !launches.size) w.unref();
+        maybeUnref(w);
         cb?.(m.err ? new Error(m.err as unknown as string) : null, m.pid ?? 0);
         return;
       }
@@ -385,7 +604,7 @@ function thread(): Carrier | undefined {
       pids.delete(m.id);
       if (!cb) return;
       pending.delete(m.id);
-      if (!pending.size && !launches.size) w.unref();
+      maybeUnref(w);
       cb(m.err ? Object.assign(new Error(m.err.message), { code: m.err.code, signal: m.err.signal, killed: m.err.killed }) : null, m.stdout, m.stderr);
     }, (why) => worker === w && lost(why));
     w.unref();
@@ -477,7 +696,7 @@ export function execFileOffThread(cmd: string, args: string[], opts: ThreadExecO
     w.postMessage({ id, cmd, args, opts: { ...rest, env: { ...(rest.env ?? process.env) }, encoding: rest.encoding ?? 'utf8' }, ...(input !== undefined ? { input } : {}) });
   } catch (e) {
     pending.delete(id);
-    if (!pending.size && !launches.size) w.unref();
+    maybeUnref(w);
     finish(Object.assign(new Error(`spawn thread: ${(e as Error).message}`), { code: -1 }), '', '');
     return;
   }
@@ -596,8 +815,350 @@ export function launchDetached(s: DetachedStart): number | Promise<number> {
       w.postMessage({ launch: id, cmd: s.cmd, args: s.args, cwd: s.cwd, env: { ...s.env }, log: s.log, input: s.input, noPid: s.noPid, ...(s.setup ? { setup: s.setup } : {}) });
     } catch (e) {
       launches.delete(id);
-      if (!pending.size && !launches.size) w.unref();
+      maybeUnref(w);
       reject(new Error(`spawn thread: ${(e as Error).message}`));
     }
   });
+}
+
+/** w11864: options for a long-lived streaming process started on the spawn carrier (spawnOffThread). */
+export interface ThreadSpawnOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  windowsHide?: boolean;
+  signal?: AbortSignal;
+  /** Optional credential written to an extra pipe descriptor on POSIX (e.g. fd 3 for tokenPipeSpawner). */
+  credentialFd?: { fd: number; secret: string };
+}
+
+/** w11864: a ChildProcess-like handle backed by the spawn carrier, satisfying both the Agent SDK's SpawnedProcess and agyQuery's ChildProcess usage. */
+export interface OffThreadChild extends EventEmitter {
+  readonly stdin: Writable;
+  readonly stdout: Readable;
+  readonly stderr: Readable;
+  readonly pid: number | undefined;
+  readonly killed: boolean;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+const CREDIT_BATCH = 64 * 1024;
+
+function unpackErr(e: PackedErr): NodeJS.ErrnoException {
+  const err: NodeJS.ErrnoException = new Error(e.message);
+  if (e.code !== undefined) err.code = String(e.code);
+  if (e.errno !== undefined) err.errno = e.errno;
+  if (e.syscall !== undefined) err.syscall = e.syscall;
+  if (e.path !== undefined) err.path = e.path;
+  return err;
+}
+
+/**
+ * w11864: spawns a long-lived process with live piped stdin/stdout/stderr on the spawn carrier (worker thread or helper process),
+ * keeping slow OS process creation (CreateProcess on Windows, fork on Linux) off the portal's main thread. Preserves strict
+ * FIFO stream ordering, credit-based back-pressure on stdout/stderr, drain-based back-pressure on stdin, full process-tree
+ * kill on Windows, and orphan-free shutdown on portal exit or carrier crash. Falls back to direct spawn when the spawn thread
+ * is off.
+ */
+export function spawnOffThread(cmd: string, args: string[], opts: ThreadSpawnOptions = {}): OffThreadChild {
+  const w = enabled ? thread() : undefined;
+  if (!w) {
+    const stdio: ('pipe' | 'ignore')[] = ['pipe', 'pipe', 'pipe'];
+    if (opts.credentialFd) {
+      while (stdio.length < opts.credentialFd.fd) stdio.push('ignore');
+      stdio[opts.credentialFd.fd] = 'pipe';
+    }
+    const c = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, windowsHide: opts.windowsHide ?? true, signal: opts.signal, stdio });
+    if (opts.credentialFd) {
+      const p = c.stdio[opts.credentialFd.fd] as NodeJS.WritableStream | null | undefined;
+      if (p) {
+        (p as unknown as { on(e: 'error', f: () => void): void }).on('error', () => {});
+        p.end(opts.credentialFd.secret);
+      }
+    }
+    return c as unknown as OffThreadChild;
+  }
+
+  const id = nextId++;
+  let pid: number | undefined;
+  let killed = false;
+  let exitCode: number | null = null;
+  let signalCode: NodeJS.Signals | null = null;
+  let exited = false;
+  let dead = false;
+
+  const writeCbs = new Map<number, (err?: Error | null) => void>();
+  let writeSeq = 1;
+  let finalCb: ((err?: Error | null) => void) | undefined;
+
+  const stdin = new Writable({
+    write(chunk, _encoding, cb) {
+      if (exited || dead) {
+        cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+        return;
+      }
+      const seq = writeSeq++;
+      writeCbs.set(seq, cb);
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      try {
+        w.postMessage({ sIn: id, seq, data: buf });
+      } catch (e) {
+        writeCbs.delete(seq);
+        cb(e as Error);
+      }
+    },
+    final(cb) {
+      if (exited || dead) {
+        cb();
+        return;
+      }
+      finalCb = cb;
+      try {
+        w.postMessage({ sInEnd: id });
+      } catch {
+        finalCb = undefined;
+        cb();
+      }
+    },
+  });
+
+  const makeReadable = (which: 'stdout' | 'stderr') => {
+    let pendingCredit = 0;
+    let paused = false;
+    let ended = false;
+    const flushCredit = (force: boolean) => {
+      if (ended || exited || dead || pendingCredit === 0) return;
+      if (force || pendingCredit >= CREDIT_BATCH) {
+        const bytes = pendingCredit;
+        pendingCredit = 0;
+        try {
+          w.postMessage({ sCredit: id, which, bytes });
+        } catch {
+          // carrier closing
+        }
+      }
+    };
+    const stream = new Readable({
+      read() {
+        paused = false;
+        flushCredit(true);
+      },
+    });
+    return {
+      stream,
+      pushData(data: Uint8Array) {
+        if (ended) return;
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+        const ok = stream.push(buf);
+        pendingCredit += buf.length;
+        if (ok && !paused) flushCredit(false);
+        else paused = true;
+      },
+      end() {
+        if (ended) return;
+        ended = true;
+        stream.push(null);
+      },
+    };
+  };
+
+  const out = makeReadable('stdout');
+  const errOut = makeReadable('stderr');
+
+  const ev = new EventEmitter();
+  const child = Object.defineProperties(ev, Object.getOwnPropertyDescriptors({
+    stdin,
+    stdout: out.stream,
+    stderr: errOut.stream,
+    get pid() {
+      return pid;
+    },
+    get killed() {
+      return killed;
+    },
+    get exitCode() {
+      return exitCode;
+    },
+    get signalCode() {
+      return signalCode;
+    },
+    kill(signal: NodeJS.Signals | number = 'SIGTERM'): boolean {
+      if (exited || dead) return false;
+      killed = true;
+      try {
+        w.postMessage({ sKill: id, signal });
+      } catch {
+        return false;
+      }
+      return true;
+    },
+  })) as OffThreadChild;
+
+  const onAbort = () => {
+    child.kill('SIGTERM');
+  };
+
+  const failPendingWrites = (e: Error) => {
+    const cbs = [...writeCbs.values()];
+    writeCbs.clear();
+    for (const cb of cbs) cb(e);
+    if (finalCb) {
+      const f = finalCb;
+      finalCb = undefined;
+      f(e);
+    }
+  };
+
+  const finishCleanup = () => {
+    opts.signal?.removeEventListener('abort', onAbort);
+    streamPids.delete(id);
+    streams.delete(id);
+    maybeUnref(w);
+  };
+
+  const handle = AsyncResource.bind((m: StreamMsg) => {
+    if (m.sSpawn !== undefined) {
+      pid = m.pid;
+      if (pid !== undefined) {
+        streamPids.set(id, pid);
+        ensureStreamExitHook();
+      }
+      ev.emit('spawn');
+      return;
+    }
+    if (m.sData !== undefined && m.data !== undefined) {
+      if (m.which === 'stdout') out.pushData(m.data);
+      else errOut.pushData(m.data);
+      return;
+    }
+    if (m.sEnd !== undefined) {
+      if (m.which === 'stdout') out.end();
+      else errOut.end();
+      return;
+    }
+    if (m.sInAck !== undefined && m.seq !== undefined) {
+      const cb = writeCbs.get(m.seq);
+      if (cb) {
+        writeCbs.delete(m.seq);
+        cb(null);
+      }
+      return;
+    }
+    if (m.sInEnded !== undefined) {
+      const f = finalCb;
+      finalCb = undefined;
+      f?.(null);
+      return;
+    }
+    if (m.sInErr !== undefined && m.err) {
+      const e = unpackErr(m.err);
+      if (m.seq !== undefined) {
+        const cb = writeCbs.get(m.seq);
+        if (cb) {
+          writeCbs.delete(m.seq);
+          cb(e);
+          return;
+        }
+      }
+      if (writeCbs.size > 0) {
+        failPendingWrites(e);
+      } else if (stdin.listenerCount('error') > 0) {
+        stdin.emit('error', e);
+      }
+      return;
+    }
+    if (m.sErr !== undefined && m.err) {
+      dead = true;
+      finishCleanup();
+      const e = unpackErr(m.err);
+      failPendingWrites(e);
+      out.end();
+      errOut.end();
+      ev.emit('error', e);
+      return;
+    }
+    if (m.sExit !== undefined) {
+      exited = true;
+      exitCode = m.code ?? null;
+      signalCode = m.signal ?? null;
+      opts.signal?.removeEventListener('abort', onAbort);
+      streamPids.delete(id);
+      ev.emit('exit', exitCode, signalCode);
+      return;
+    }
+    if (m.sClose !== undefined) {
+      exited = true;
+      if (exitCode === null && signalCode === null) {
+        exitCode = m.code ?? null;
+        signalCode = m.signal ?? null;
+      }
+      finishCleanup();
+      out.end();
+      errOut.end();
+      if (finalCb) {
+        const f = finalCb;
+        finalCb = undefined;
+        f(null);
+      }
+      failPendingWrites(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      ev.emit('close', exitCode, signalCode);
+    }
+  });
+
+  const crash = AsyncResource.bind((why: string) => {
+    if (dead || exited) return;
+    dead = true;
+    exited = true;
+    signalCode = 'SIGKILL';
+    opts.signal?.removeEventListener('abort', onAbort);
+    const e = new Error(`spawn thread ended (${why})`);
+    failPendingWrites(e);
+    out.end();
+    errOut.end();
+    if (ev.listenerCount('error') > 0) ev.emit('error', e);
+    ev.emit('exit', null, 'SIGKILL');
+    ev.emit('close', null, 'SIGKILL');
+  });
+
+  if (opts.signal?.aborted) {
+    dead = true;
+    queueMicrotask(() => {
+      const e = Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' });
+      out.end();
+      errOut.end();
+      ev.emit('error', e);
+    });
+    return child;
+  }
+
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.env ?? process.env)) if (v !== undefined) env[k] = v;
+
+  streams.set(id, { handle, crash });
+  w.ref();
+  countSpawn(cmd);
+  try {
+    w.postMessage({
+      sSpawn: id,
+      cmd,
+      args,
+      cwd: opts.cwd,
+      env,
+      windowsHide: opts.windowsHide ?? true,
+      ...(opts.credentialFd ? { credFd: opts.credentialFd } : {}),
+    });
+  } catch (e) {
+    dead = true;
+    finishCleanup();
+    queueMicrotask(() => {
+      out.end();
+      errOut.end();
+      ev.emit('error', new Error(`spawn thread: ${(e as Error).message}`));
+    });
+    return child;
+  }
+
+  if (opts.signal) opts.signal.addEventListener('abort', onAbort, { once: true });
+  return child;
 }

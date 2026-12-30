@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { query, type Options, type PermissionResult, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { StringDecoder } from 'node:string_decoder';
+import { query, type Options, type PermissionResult, type Query, type SDKMessage, type SDKUserMessage, type SpawnedProcess, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import type { Store } from './store.ts';
 import type { CompactionTrigger, DeliveredAttachment, EffortLevel, ImageInput, ImageRef, NoResume, OrchestratorRole, PendingPermission, PermissionMode, Requester, SessionInfo, SessionKind } from '../shared/types.ts';
@@ -37,6 +38,7 @@ import { closedTempHook, tmpWriteHook } from './tmpWriteFence.ts';
 import { agyQuery, isAgyEnv } from './agyQuery.ts';
 import { AGY_CAP_MOVE_WHY } from './agyCap.ts';
 import { keptModel } from './workerModel.ts';
+import { spawnOffThread, spawnThreadOn } from './spawnThread.ts';
 
 /** A session is mid-turn: working, starting or waiting for a permission answer. Only these count toward the agent limits (w384). */
 export const MID_TURN: ReadonlySet<SessionInfo['status']> = new Set(['running', 'starting', 'waiting_permission']);
@@ -731,6 +733,26 @@ export type AgyFailed = (info: SessionInfo, why: string) => string | undefined;
 export type TurnModelPick = (info: SessionInfo, from: 'human' | 'orchestrator' | 'system', text: string, opens: boolean) => { model: string; kind: string } | undefined;
 
 /**
+ * w11864: spawns Claude Code on the portal's spawn thread / helper process so slow OS process creation (CreateProcess on
+ * Windows, fork on Linux) never blocks the portal's main event loop. Drains stderr and forwards it to options.stderr if set.
+ */
+function offThreadClaudeSpawner(onStderr?: (data: string) => void) {
+  return (s: SpawnOptions): SpawnedProcess => {
+    const child = spawnOffThread(s.command, s.args, { cwd: s.cwd, env: s.env, signal: s.signal, windowsHide: true });
+    const dec = new StringDecoder('utf8');
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = dec.write(chunk);
+      if (text) onStderr?.(text);
+    });
+    child.stderr.on('end', () => {
+      const tail = dec.end();
+      if (tail) onStderr?.(tail);
+    });
+    return child as unknown as SpawnedProcess;
+  };
+}
+
+/**
  * w5563: the claude process's pid, for the seal taken once it has exited: from the SDK's own spawn (its onProcessSpawned
  * hook, in its code since 0.3.x but not in its types; transcriptSeal.test.ts fails when it goes) or a custom spawner's child.
  */
@@ -747,6 +769,11 @@ function watchPid(options: Options, gen: SealGen) {
       const child = custom(s);
       const pid = (child as { pid?: unknown }).pid;
       if (typeof pid === 'number') gen.pid = pid;
+      else
+        (child as { once?: (e: string, f: () => void) => void }).once?.('spawn', () => {
+          const p = (child as { pid?: unknown }).pid;
+          if (typeof p === 'number') gen.pid = p;
+        });
       return child;
     };
 }
@@ -1316,6 +1343,8 @@ export class AgentSession implements SessionHandle {
     const gen: SealGen = { sid: sid ?? randomUUID(), fresh: !sid, cwd, env: this.cli.env };
     this.sealGen = gen;
     if (!sid) options.sessionId = gen.sid;
+    // w11864: when no custom spawner was supplied (e.g. Windows portals), start Claude Code off the main thread.
+    if (!options.spawnClaudeCodeProcess && spawnThreadOn()) options.spawnClaudeCodeProcess = offThreadClaudeSpawner(options.stderr);
     watchPid(options, gen);
     this.firstResult = true;
     // A new process: the last one's background tasks ended with it.

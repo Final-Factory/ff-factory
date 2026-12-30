@@ -589,7 +589,7 @@ const agySignIn = new AgySignIn(agyAccounts, agyDeps);
 // sessions (orchestrators, the dispatcher, the orchestration worker); machines run their own (machine/sharedCaches.ts pinnedAgy).
 // w8996: and so does one whose coordinators run on Gemini (config orchestrator.gemini), also when that is set later: the 30-second
 // account check asks again (portalAgyWanted), and a failed download is tried again there.
-let portalAgy: string | undefined;
+let portalAgy: string | undefined = process.env.FF_AGY_PATH || undefined;
 let portalAgyGetting = false;
 // w9100: and one with any Antigravity sign-in, since chat lists (Auto's included) and the dispatcher's may pick Gemini.
 const portalAgyWanted = () => !isDryRun && (PROVIDER_ROLES.some((r) => agentProviderFor(cfg, r) === 'agy') || !!coordinatorGeminiModel(cfg.orchestrator.gemini) || agyAccounts.list().length > 0);
