@@ -38,7 +38,7 @@ type Internals = {
   fenceSetup(): Promise<void>;
   prepareRun(id: string, spec: LaunchSpec): Promise<void>;
   runSpec(info: { id: string }, spec: LaunchSpec): LaunchSpec;
-  light: { create(id: string): string };
+  light: { make(id: string): Promise<string> };
   sharedLock: string;
   storeLock: { locked: boolean };
   timers: NodeJS.Timeout[];
@@ -194,10 +194,10 @@ test(LIVE, { timeout: 290_000 }, async (t) => {
   const round = setInterval(() => parent.sharedRootTick(), 1000);
   t.after(() => clearInterval(round));
 
-  child.light.create('agent1');
+  await child.light.make('agent1');
   problems.push(...(await wrongWrites(child, 'project', c.dir, c.root, ['slot1', 'agent1'])));
   // The main portal's own workers, after the project's daemon has started beside them.
-  parent.light.create('agent2');
+  await parent.light.make('agent2');
   problems.push(...(await wrongWrites(parent, 'main', c.dir, c.root, ['agent2'])));
   assert.deepEqual(problems, []);
 });
@@ -243,7 +243,7 @@ test('a project worker\'s light folder gets its caches from the main daemon befo
   const parent = c.parent();
   assert.equal(parent.sharedLock, 'on');
   const child = c.child();
-  child.light.create('agent1');
+  await child.light.make('agent1');
   assert.ok(missingSlotCaches(c.root, 'agent1').length);
   const started = child.startClones('agent1');
   const round = setInterval(() => parent.sharedRootTick(), 1000);
@@ -328,7 +328,7 @@ test('w11580: a worker of either daemon that starts while the main one copies ke
     assert.equal(parent.sharedLock, 'on');
     parent.slots.holds = async () => ({ reqs: [], unity: [] }); // no process list on some computers
     const child = c.child();
-    if (id === 'agent1') parent.light.create(id);
+    if (id === 'agent1') await parent.light.make(id);
     writeWorkers(path.join(c.root, 'sandboxes', id === 'agent1' ? 'agent-work' : '', id), []); // no unknown worker's files there
     child.ownSandboxes = () => (id === 'slot1' ? [{ id, path: path.join(c.root, 'sandboxes', id), ready: true, editorRunning: false } as PeerSandbox] : []);
     child.writeSharedRootFacts();

@@ -110,19 +110,22 @@ export function childFenceOn<T extends { workerFence?: string; writeLock?: boole
 
 const at = (platform: NodeJS.Platform) => (platform === 'win32' ? path.win32 : path.posix);
 
+/** A realpath implementation (sync or async); defaults to `fs.promises.realpath` so disk stalls stay off the event loop (w11859). */
+export type RealPath = (p: string) => string | Promise<string>;
+
 /** `p` with its links resolved: of its nearest folder that exists, then the rest. Undefined when that cannot be read. */
-export function realPlace(p: string, platform: NodeJS.Platform, real: (p: string) => string = fs.realpathSync.native): string | undefined {
+export async function realPlace(p: string, platform: NodeJS.Platform, real: RealPath = (at) => fs.promises.realpath(at)): Promise<string | undefined> {
   const x = at(platform);
   let head = x.resolve(p);
   const rest: string[] = [];
   for (;;) {
     try {
-      return x.join(real(head), ...rest);
+      return x.join(await real(head), ...rest);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
       // A link to a place that is not there: making the folder would follow it.
       try {
-        if (fs.lstatSync(head).isSymbolicLink()) return undefined;
+        if ((await fs.promises.lstat(head)).isSymbolicLink()) return undefined;
       } catch {
         /* nothing there */
       }
@@ -139,10 +142,9 @@ export function realPlace(p: string, platform: NodeJS.Platform, real: (p: string
  * it asks this right before it makes, fills or deletes a folder where a run could have planted one. A link swapped in after the
  * look is worth nothing: the work itself is done inside the fence (server/fencedFiles.ts, w11555).
  */
-export function assertNoLink(root: string, p: string, platform: NodeJS.Platform, real?: (p: string) => string): void {
+export async function assertNoLink(root: string, p: string, platform: NodeJS.Platform, real?: RealPath): Promise<void> {
   const x = at(platform);
-  const top = realPlace(root, platform, real);
-  const got = realPlace(p, platform, real);
+  const [top, got] = await Promise.all([realPlace(root, platform, real), realPlace(p, platform, real)]);
   const rel = x.relative(x.resolve(root), x.resolve(p));
   const fold = (s: string) => (platform === 'darwin' ? s.normalize('NFC').toLowerCase() : s);
   if (!top || !got || !rel || rel.startsWith('..') || x.isAbsolute(rel) || x.relative(fold(x.join(top, rel)), fold(got)) !== '')
@@ -204,10 +206,12 @@ export interface ChildSpec {
 const whose = (o: { project?: string; root: string }) => `${o.project ?? 'this project'}'s daemon on this computer runs agents only inside its own folder, ${o.root}`;
 
 /** Why a run in `cwd` cannot be fenced: it is not a folder below the child's sandbox root, itself inside the child's root, with links followed. */
-export function fencedPlaceProblem(cwd: unknown, o: { project?: string; root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: (p: string) => string }): string | undefined {
-  const root = realPlace(o.root, o.platform, o.real);
-  const pool = realPlace(o.sandboxRoot, o.platform, o.real);
-  const got = typeof cwd === 'string' && at(o.platform).isAbsolute(cwd) ? realPlace(cwd, o.platform, o.real) : undefined;
+export async function fencedPlaceProblem(cwd: unknown, o: { project?: string; root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: RealPath }): Promise<string | undefined> {
+  const [root, pool, got] = await Promise.all([
+    realPlace(o.root, o.platform, o.real),
+    realPlace(o.sandboxRoot, o.platform, o.real),
+    typeof cwd === 'string' && at(o.platform).isAbsolute(cwd) ? realPlace(cwd, o.platform, o.real) : Promise.resolve(undefined),
+  ]);
   if (!root || !pool || !inside(pool, root, o.platform)) return `${whose(o)}: its sandbox folder ${o.sandboxRoot} is not inside it, so the run cannot be fenced (w11548)`;
   if (!got || !inside(got, pool, o.platform) || inside(pool, got, o.platform)) return `${whose(o)}: ${String(cwd)} is not a folder in it, so the run cannot be fenced and was not started (w11548)`;
   return undefined;
@@ -217,10 +221,10 @@ export function fencedPlaceProblem(cwd: unknown, o: { project?: string; root: st
  * A run a light child's cell sent, as this daemon runs it: in a sandbox, in a folder inside the child's sandbox root, with
  * nothing in it that only the daemon decides. `refuse` names why one cannot be.
  */
-export function fencedChildSpec(
+export async function fencedChildSpec(
   sent: LaunchSpec,
-  o: { session: string; project?: string; root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: (p: string) => string },
-): ChildSpec | { refuse: string } {
+  o: { session: string; project?: string; root: string; sandboxRoot: string; platform: NodeJS.Platform; real?: RealPath },
+): Promise<ChildSpec | { refuse: string }> {
   const who = whose(o);
   if (!SESSION_ID.test(o.session)) return { refuse: `${who}: the session id is not one it can keep files under (w11548)` };
   const spec: LaunchSpec = { ...sent };
@@ -244,7 +248,7 @@ export function fencedChildSpec(
   } else if (!SANDBOX_ID.test(spec.sandbox)) return { refuse: `${who}: ${JSON.stringify(spec.sandbox)} is not a sandbox id (w11548)` };
   if (spec.guard) spec.guard = { ...spec.guard, workerRoot: o.root };
 
-  const no = fencedPlaceProblem(spec.cwd, o);
+  const no = await fencedPlaceProblem(spec.cwd, o);
   if (no) return { refuse: no };
   return { spec, ...(movedFrom ? { movedFrom } : {}) };
 }

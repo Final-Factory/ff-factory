@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { EventEmitter } from 'node:events';
 import { Daemon, withRootDefaults, type DaemonConfig, type Probes } from './daemon.ts';
+import { realPlace } from './childRuns.ts';
 import { folderProblem, linkedProblem, placeProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, withoutBadRoots } from './portalValues.ts';
 import { tmpDir } from '../server/testTmp.ts';
 import type { LaunchSpec } from '../server/launch.ts';
@@ -108,7 +109,7 @@ test('w11566: a folder\'s full path is this OS\'s own kind, with no way up and n
   }
 });
 
-test('w11566: the sandbox folder a portal names is this computer\'s own, or on an older install never a drive, a home or the clone\'s', () => {
+test('w11566: the sandbox folder a portal names is this computer\'s own, or on an older install never a drive, a home or the clone\'s', async () => {
   const real = (p: string) => p;
   for (const os of OSES) {
     const x = os === 'win32' ? path.win32 : path.posix;
@@ -116,24 +117,24 @@ test('w11566: the sandbox folder a portal names is this computer\'s own, or on a
     const own = x.join(root, 'sandboxes');
     const o = { root, own, repoPath: x.join(root, 'repo'), appDir: x.join(root, 'daemon'), home: x.dirname(root), platform: os, real };
     const no = (sent: string | null, over: object = {}) => poolRootProblem(sent === null ? null : { root: sent }, { ...o, ...over });
-    assert.equal(no(own), undefined);
-    assert.equal(no(own + x.sep), undefined);
-    assert.equal(no(null), undefined);
-    if (os === 'win32') assert.equal(no(own.toUpperCase()), undefined);
-    for (const bad of [root, x.dirname(root), x.join(root, 'repo'), x.join(own, '..', 'daemon'), `${own}/../daemon`, 'sandboxes']) assert.ok(no(bad), `${os} ${bad}`);
-    assert.ok(poolRootProblem({ root: own, librarySeed: '../Library' }, o));
+    assert.equal(await no(own), undefined);
+    assert.equal(await no(own + x.sep), undefined);
+    assert.equal(await no(null), undefined);
+    if (os === 'win32') assert.equal(await no(own.toUpperCase()), undefined);
+    for (const bad of [root, x.dirname(root), x.join(root, 'repo'), x.join(own, '..', 'daemon'), `${own}/../daemon`, 'sandboxes']) assert.ok(await no(bad), `${os} ${bad}`);
+    assert.ok(await poolRootProblem({ root: own, librarySeed: '../Library' }, o));
     // A root whose own pool this daemon does not know yet: inside it.
-    assert.equal(no(own, { own: undefined }), undefined);
-    assert.ok(no(x.join(x.dirname(root), 'Documents'), { own: undefined }));
+    assert.equal(await no(own, { own: undefined }), undefined);
+    assert.ok(await no(x.join(x.dirname(root), 'Documents'), { own: undefined }));
     // An install from before worker roots: its portal decides.
     const old = { root: undefined, own: undefined };
-    assert.equal(no(x.join(x.dirname(root), 'ff-sandboxes'), old), undefined);
-    assert.equal(no(root, { ...old, appDir: x.join(x.dirname(root), 'app') }), undefined, 'one that holds the clone: no sandbox is made over it');
-    for (const bad of [x.parse(root).root, x.dirname(root), x.dirname(x.dirname(root)), x.join(root, 'repo'), x.join(root, 'repo', 'in'), x.join(root, 'daemon'), root]) assert.ok(no(bad, old), `${os} old ${bad}`);
+    assert.equal(await no(x.join(x.dirname(root), 'ff-sandboxes'), old), undefined);
+    assert.equal(await no(root, { ...old, appDir: x.join(x.dirname(root), 'app') }), undefined, 'one that holds the clone: no sandbox is made over it');
+    for (const bad of [x.parse(root).root, x.dirname(root), x.dirname(x.dirname(root)), x.join(root, 'repo'), x.join(root, 'repo', 'in'), x.join(root, 'daemon'), root]) assert.ok(await no(bad, old), `${os} old ${bad}`);
   }
 });
 
-test('w11566: links and junctions are followed: what leads out is refused, what stays in is not', (t) => {
+test('w11566: links and junctions are followed: what leads out is refused, what stays in is not', async (t) => {
   const top = fs.realpathSync(tmpDir('w11566-', t));
   const [parent, out] = [path.join(top, 'parent'), path.join(top, 'out')];
   fs.mkdirSync(path.join(parent, 'real'), { recursive: true });
@@ -142,18 +143,18 @@ test('w11566: links and junctions are followed: what leads out is refused, what 
   fs.symlinkSync(path.join(parent, 'real'), path.join(parent, 'stays'), 'junction');
   fs.symlinkSync(parent, path.join(top, 'alias'), 'junction');
   fs.symlinkSync(path.join(top, 'gone'), path.join(parent, 'dangles'), 'junction');
-  assert.equal(placeProblem(path.join(parent, 'real'), parent), undefined);
-  assert.equal(placeProblem(path.join(parent, 'new', 'deep'), parent), undefined, 'not made yet');
-  assert.equal(placeProblem(path.join(parent, 'stays'), parent), undefined);
-  assert.equal(placeProblem(path.join(top, 'alias', 'real'), parent), undefined, 'the parent under another name');
-  assert.equal(placeProblem(path.join(parent, 'real'), path.join(top, 'alias')), undefined);
-  for (const bad of ['leaves', 'leaves/new', 'dangles', 'dangles/new', '.', '..', '../out', '../parent-2']) assert.ok(placeProblem(path.join(parent, bad), parent), bad);
-  assert.ok(samePlace(parent, path.join(top, 'alias')));
-  assert.ok(!samePlace(parent, out));
-  assert.match(runPlaceProblem({ cwd: path.join(parent, 'leaves'), parents: [parent], own: [] }) ?? '', /outside/);
-  assert.match(runPlaceProblem({ cwd: parent, own: [{ dir: path.join(parent, 'leaves'), parent }] }) ?? '', /not where it belongs/);
-  assert.ok(runPlaceProblem({ cwd: parent, parents: [], own: [] }), 'a computer with no such folder');
-  assert.equal(runPlaceProblem({ cwd: path.join(parent, 'real'), parents: [out, parent], own: [{ dir: path.join(parent, 'h'), parent }] }), undefined);
+  assert.equal(await placeProblem(path.join(parent, 'real'), parent), undefined);
+  assert.equal(await placeProblem(path.join(parent, 'new', 'deep'), parent), undefined, 'not made yet');
+  assert.equal(await placeProblem(path.join(parent, 'stays'), parent), undefined);
+  assert.equal(await placeProblem(path.join(top, 'alias', 'real'), parent), undefined, 'the parent under another name');
+  assert.equal(await placeProblem(path.join(parent, 'real'), path.join(top, 'alias')), undefined);
+  for (const bad of ['leaves', 'leaves/new', 'dangles', 'dangles/new', '.', '..', '../out', '../parent-2']) assert.ok(await placeProblem(path.join(parent, bad), parent), bad);
+  assert.ok(await samePlace(parent, path.join(top, 'alias')));
+  assert.ok(!(await samePlace(parent, out)));
+  assert.match((await runPlaceProblem({ cwd: path.join(parent, 'leaves'), parents: [parent], own: [] })) ?? '', /outside/);
+  assert.match((await runPlaceProblem({ cwd: parent, own: [{ dir: path.join(parent, 'leaves'), parent }] })) ?? '', /not where it belongs/);
+  assert.ok(await runPlaceProblem({ cwd: parent, parents: [], own: [] }), 'a computer with no such folder');
+  assert.equal(await runPlaceProblem({ cwd: path.join(parent, 'real'), parents: [out, parent], own: [{ dir: path.join(parent, 'h'), parent }] }), undefined);
 });
 
 /** A real Daemon with no portal, in a worker root of this test's; `victim` stands for a person's own folder beside it. */
@@ -172,69 +173,75 @@ function daemonIn(t: Parameters<typeof tmpDir>[1] & { after(fn: () => void): voi
     (info, _s, _o, _e: EventEmitter) => ({ info, live: false, send: () => void started.push(info.id), stop() {}, interrupt: async () => {} }) as unknown as SessionHandle,
     { gh: async () => ({ status: 0, stdout: '', stderr: '' }) } as unknown as Probes,
   );
-  const x = d as unknown as { send(m: unknown): void; out(m: unknown): void; onMessage(m: unknown): void; hostsRoot: string; sessionTemp(id: string): string; sandboxRoot(): string | undefined };
+  const x = d as unknown as { send(m: unknown): void; out(m: unknown): void; onMessage(m: unknown): void; hostsRoot: string; sessionTemp(id: string): string; sandboxRoot(): string | undefined; sending: Map<string, Promise<void>> };
   const sent: { type: string; error?: string; text?: string }[] = [];
   x.send = x.out = (m) => void sent.push(m as never);
   t.after(() => d.shutdown());
   const agents = path.join(root, 'daemon', 'agents');
-  const run = (id: string, spec: Partial<LaunchSpec> = {}, more: object = {}) =>
+  const run = async (id: string, spec: Partial<LaunchSpec> = {}, more: object = {}) => {
     x.onMessage({ type: 'send', info: { id, kind: 'standing', title: id, status: 'idle', pendingPermissions: [] }, lastSeq: 0, spec: { cwd: path.join(agents, 'watcher'), append: '', mcp: {}, ...spec }, text: 'go', from: 'human', ...more });
+    await x.sending.get(id);
+  };
   const intact = () => assert.deepEqual([fs.readdirSync(top).sort(), fs.readdirSync(victim), fs.readFileSync(path.join(victim, 'thesis.txt'), 'utf8')], [['ffw', 'victim'], ['thesis.txt'], 'mine']);
   return { top, root, victim, agents, d, x, sent, started, run, intact };
 }
 
-test('w11566: a real daemon refuses a worker whose id or folder leads out, answers it, and touches nothing', (t) => {
+test('w11566: a real daemon refuses a worker whose id or folder leads out, answers it, and touches nothing', async (t) => {
   const c = daemonIn(t);
   const up = path.relative(c.x.hostsRoot, c.victim);
   for (const id of [up, up.replaceAll('/', '\\'), c.victim, '..', '.']) {
-    c.run(id);
+    await c.run(id);
     assert.equal(c.sent.at(-1)?.type, 'failed', id);
     assert.match(c.sent.at(-1)?.error ?? '', /is not a worker's id; nothing was done/);
     c.x.onMessage({ type: 'remove', sessionId: id });
     c.intact();
   }
   for (const cwd of [c.victim, path.join(c.victim, 'new'), c.agents, c.root]) {
-    c.run('90169263', { cwd });
+    await c.run('90169263', { cwd });
     assert.match(c.sent.at(-1)?.error ?? '', /not a folder of this computer's workers/, cwd);
     c.intact();
   }
-  c.run('90169263', { guard: { workerRoot: c.victim } as LaunchSpec['guard'] });
+  await c.run('90169263', { guard: { workerRoot: c.victim } as LaunchSpec['guard'] });
   assert.match(c.sent.at(-1)?.error ?? '', /worker root/);
   c.intact();
   assert.deepEqual(c.started, []);
   assert.ok(!fs.existsSync(c.agents), 'no folder was made for any of them');
 
-  c.run('90169263', { guard: { workerRoot: c.root } as LaunchSpec['guard'] });
+  await c.run('90169263', { guard: { workerRoot: c.root } as LaunchSpec['guard'] });
   assert.deepEqual(c.started, ['90169263'], JSON.stringify(c.sent.at(-1)));
 });
 
-test('w11566: a real daemon follows links right before it starts or removes a worker', (t) => {
+test('w11566: a real daemon follows links right before it starts or removes a worker', async (t) => {
   const c = daemonIn(t);
   fs.mkdirSync(c.agents, { recursive: true });
   fs.symlinkSync(c.victim, path.join(c.agents, 'linked'), 'junction');
-  c.run('90169263', { cwd: path.join(c.agents, 'linked') });
+  await c.run('90169263', { cwd: path.join(c.agents, 'linked') });
   assert.match(c.sent.at(-1)?.error ?? '', /leads to .*victim/);
   fs.mkdirSync(c.x.hostsRoot, { recursive: true });
   fs.symlinkSync(c.victim, path.join(c.x.hostsRoot, '12455fde'), 'junction');
-  c.run('12455fde');
+  await c.run('12455fde');
   assert.match(c.sent.at(-1)?.error ?? '', /not where it belongs/);
   const temp = c.x.sessionTemp('56edf0bd');
   fs.mkdirSync(path.dirname(temp), { recursive: true });
   fs.symlinkSync(c.victim, temp, 'junction');
-  c.run('56edf0bd');
+  await c.run('56edf0bd');
   assert.match(c.sent.at(-1)?.error ?? '', /not where it belongs/);
   c.x.onMessage({ type: 'remove', sessionId: '56edf0bd' });
+  await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(c.started, []);
   assert.deepEqual(fs.readdirSync(c.victim), ['thesis.txt']);
 });
 
-test('w11566: a real daemon keeps its own sandbox folder when its portal names another, and stays linked', (t) => {
+test('w11566: a real daemon keeps its own sandbox folder when its portal names another, and stays linked', async (t) => {
   const c = daemonIn(t);
   const own = path.join(c.root, 'sandboxes');
-  const welcome = (root: string) => c.x.onMessage({ type: 'welcome', machineId: 'pc', maxSessions: 3, sessions: [], sandboxes: { root, maxSandboxes: 1, maxAgentsPerSandbox: 1, maxUnity: 0, diskWarnGB: 1, diskCriticalGB: 1 } });
-  welcome(own);
+  const welcome = async (root: string) => {
+    c.x.onMessage({ type: 'welcome', machineId: 'pc', maxSessions: 3, sessions: [], sandboxes: { root, maxSandboxes: 1, maxAgentsPerSandbox: 1, maxUnity: 0, diskWarnGB: 1, diskCriticalGB: 1 } });
+    await new Promise((r) => setTimeout(r, 30));
+  };
+  await welcome(own);
   assert.equal(c.x.sandboxRoot(), own);
-  welcome(path.join(c.victim, 'pool'));
+  await welcome(path.join(c.victim, 'pool'));
   assert.equal(c.x.sandboxRoot(), own);
   assert.ok(c.sent.some((m) => m.type === 'worker_fence'), 'the rest of the welcome was followed');
   c.intact();
@@ -272,7 +279,7 @@ test('w11566: a mistyped nightly folder is refused by itself, and the clean-up k
   assert.deepEqual(kept.staleOutput.nightlyRoots, [c.victim]);
 });
 
-test('w11566: linkedProblem: a folder is itself in its root, whatever the root is reached by', (t) => {
+test('w11566: linkedProblem: a folder is itself in its root, whatever the root is reached by', async (t) => {
   const top = fs.realpathSync(tmpDir('w11566-', t));
   const root = path.join(top, 'drive');
   fs.mkdirSync(path.join(root, 'slot1'), { recursive: true });
@@ -281,21 +288,67 @@ test('w11566: linkedProblem: a folder is itself in its root, whatever the root i
   fs.symlinkSync(root, alias, 'junction');
   fs.symlinkSync(path.join(root, 'slot2'), path.join(root, 'slot3'), 'junction');
   for (const r of [root, alias]) {
-    assert.equal(linkedProblem(path.join(r, 'slot1'), r), undefined);
-    assert.equal(linkedProblem(path.join(r, 'not-there', 'yet'), r), undefined);
-    assert.match(linkedProblem(path.join(r, 'slot3'), r) ?? '', /is a link/, 'another worker\'s folder in the same root');
-    assert.ok(linkedProblem(r, r));
-    assert.ok(linkedProblem(path.join(r, '..', 'x'), r));
+    assert.equal(await linkedProblem(path.join(r, 'slot1'), r), undefined);
+    assert.equal(await linkedProblem(path.join(r, 'not-there', 'yet'), r), undefined);
+    assert.match((await linkedProblem(path.join(r, 'slot3'), r)) ?? '', /is a link/, 'another worker\'s folder in the same root');
+    assert.ok(await linkedProblem(r, r));
+    assert.ok(await linkedProblem(path.join(r, '..', 'x'), r));
   }
-  assert.equal(linkedProblem(path.join(root, '..dots'), root), undefined);
-  assert.equal(linkedProblem('/w/slot1', '/w', 'darwin', (p) => p.replace('slot', 'Slot')), undefined, 'a Mac takes them for one');
+  assert.equal(await linkedProblem(path.join(root, '..dots'), root), undefined);
+  assert.equal(await linkedProblem('/w/slot1', '/w', 'darwin', (p) => p.replace('slot', 'Slot')), undefined, 'a Mac takes them for one');
 });
 
-test('w11566: a run works in the sandbox it names, not in another one', () => {
+test('w11566: a run works in the sandbox it names, not in another one', async () => {
   const real = (p: string) => p;
   const at = (cwd: string) => runPlaceProblem({ cwd, parents: ['/w/sandboxes'], place: '/w/sandboxes/slot1', own: [] }, 'linux', real);
-  assert.equal(at('/w/sandboxes/slot1'), undefined);
-  assert.match(at('/w/sandboxes/slot2') ?? '', /its sandbox is at/);
+  assert.equal(await at('/w/sandboxes/slot1'), undefined);
+  assert.match((await at('/w/sandboxes/slot2')) ?? '', /its sandbox is at/);
+});
+
+test('w11859: realPlace, linkedProblem, and daemon message delivery perform no synchronous fs.realpathSync on the main event loop', async (t) => {
+  const c = daemonIn(t);
+  const top = fs.realpathSync(tmpDir('w11859-', t));
+  const root = path.join(top, 'drive');
+  fs.mkdirSync(path.join(root, 'slot1'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'slot2'));
+  const alias = path.join(top, 'sandboxes');
+  fs.symlinkSync(root, alias, 'junction');
+  fs.symlinkSync(path.join(root, 'slot2'), path.join(root, 'slot3'), 'junction');
+  fs.symlinkSync(path.join(top, 'gone'), path.join(root, 'dangling'), 'junction');
+  fs.mkdirSync(c.agents, { recursive: true });
+  fs.symlinkSync(c.victim, path.join(c.agents, 'linked'), 'junction');
+
+  const orig = {
+    realpathSync: fs.realpathSync,
+    realpathNative: fs.realpathSync.native,
+    lstatSync: fs.lstatSync,
+  };
+  const boom = (name: string) => () => {
+    throw new Error(`unexpected sync fs call: ${name}`);
+  };
+  try {
+    (fs as unknown as Record<string, unknown>).realpathSync = Object.assign(boom('realpathSync'), { native: boom('realpathSync.native') });
+    (fs as unknown as Record<string, unknown>).lstatSync = boom('lstatSync');
+
+    assert.equal(await realPlace(path.join(alias, 'slot1', 'new'), process.platform), path.join(root, 'slot1', 'new'));
+    assert.equal(await realPlace(path.join(root, 'dangling', 'x'), process.platform), undefined);
+    assert.equal(await linkedProblem(path.join(alias, 'slot1'), alias), undefined);
+    assert.equal(await linkedProblem(path.join(alias, 'not-there', 'yet'), alias), undefined);
+    assert.match((await linkedProblem(path.join(alias, 'slot3'), alias)) ?? '', /is a link/);
+    assert.match((await runPlaceProblem({ cwd: path.join(c.agents, 'linked'), parents: [c.agents], own: [] })) ?? '', /outside/);
+
+    // Restore lstatSync before full daemon delivery (prepare/notePlacement may inspect paths),
+    // while keeping realpathSync / realpathSync.native blocked across deliver -> refusal -> runPlace -> linkedProblem -> settled -> realPlace.
+    (fs as unknown as Record<string, unknown>).lstatSync = orig.lstatSync;
+    await c.run('90169263', { cwd: path.join(c.agents, 'linked') });
+    assert.match(c.sent.at(-1)?.error ?? '', /leads to .*victim/);
+    await c.run('90169263', { guard: { workerRoot: c.root } as LaunchSpec['guard'] });
+    assert.deepEqual(c.started, ['90169263']);
+  } finally {
+    (fs as unknown as Record<string, unknown>).realpathSync = orig.realpathSync;
+    (fs.realpathSync as unknown as Record<string, unknown>).native = orig.realpathNative;
+    (fs as unknown as Record<string, unknown>).lstatSync = orig.lstatSync;
+  }
 });
 
 test('w11566: light folders are neither made nor deleted through a link, their loose files neither copied through one', async (t) => {

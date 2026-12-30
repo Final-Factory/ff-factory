@@ -166,33 +166,35 @@ test('w10337: the portal tells the daemon which sleeper it resumed for a slot', 
   assert.equal(mark().slotGranted, undefined, 'the grant ran out');
 });
 
-test('w10337: the clean-up facts carry the portal\'s disk lines, never daemon.json\'s from before its welcome', (t) => {
+test('w10337: the clean-up facts carry the portal\'s disk lines, never daemon.json\'s from before its welcome', async (t) => {
   const root = tmpDir('ff-w10337w-', t);
   const pool = { root: path.join(root, 'sandboxes'), max: 0, diskWarnGB: 50, diskCriticalGB: 20 };
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10337-box', token: 't', repoPath: root, appDir: root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, sandboxes: pool } as unknown as ConstructorParameters<typeof Daemon>[0]);
   t.after(() => d.shutdown());
-  const dd = d as unknown as { cleanupFacts(): CleanupFacts; writeCleanupFacts(): void; onMessage(m: unknown): unknown };
+  const dd = d as unknown as { cleanupFacts(): CleanupFacts; writeCleanupFacts(): void; onMessage(m: unknown): unknown; welcomePoolPending?: Promise<void> };
   assert.deepEqual([dd.cleanupFacts().warnFreeGB, dd.cleanupFacts().criticalFreeGB], [undefined, undefined]);
   let written = 0;
   dd.writeCleanupFacts = () => void written++;
   dd.onMessage({ type: 'welcome', machineId: 'w10337-box', maxSessions: 1, sessions: [], sandboxes: { ...pool, diskWarnGB: 15, diskCriticalGB: 10 } });
+  await dd.welcomePoolPending;
   assert.deepEqual([dd.cleanupFacts().warnFreeGB, dd.cleanupFacts().criticalFreeGB], [15, 10]);
   assert.ok(written >= 1, 'and are written at once');
 });
 
-test('w10337: until the welcome a daemon cleans up to the standard disk lines, not its daemon.json\'s; a computer\'s own line comes from the portal', (t) => {
+test('w10337: until the welcome a daemon cleans up to the standard disk lines, not its daemon.json\'s; a computer\'s own line comes from the portal', async (t) => {
   const root = tmpDir('ff-w10337l-', t);
   fs.mkdirSync(path.join(root, 'ffu-sandboxes'));
   const pool = { root: path.join(root, 'sandboxes'), maxSandboxes: 0, maxAgentsPerSandbox: 1, maxUnity: 0, diskWarnGB: 50, diskCriticalGB: 25 };
   const d = new Daemon({ portalUrl: 'http://127.0.0.1:1', id: 'w10337-box', token: 't', root, repoPath: root, appDir: root, claude: 'definitely-not-a-claude-binary', maxEventsFile: null, sandboxes: pool } as unknown as ConstructorParameters<typeof Daemon>[0]);
   t.after(() => d.shutdown());
-  const dd = d as unknown as { currentPool(): typeof pool; ffuFloorStep(): { floorBytes: number } | undefined; pool: { settings: typeof pool }; onMessage(m: unknown): unknown };
+  const dd = d as unknown as { currentPool(): typeof pool; ffuFloorStep(): { floorBytes: number } | undefined; pool: { settings: typeof pool }; onMessage(m: unknown): unknown; welcomePoolPending?: Promise<void> };
   const lines = () => [dd.currentPool().diskWarnGB, dd.currentPool().diskCriticalGB, dd.pool.settings.diskWarnGB, dd.pool.settings.diskCriticalGB];
   const floorGB = () => (dd.ffuFloorStep()?.floorBytes ?? 0) / 1024 ** 3;
   assert.deepEqual(lines(), [15, 10, 15, 10]);
   assert.equal(floorGB(), 30, 'a daemon.json at 50 made this 64, so warm targets went while the portal was away');
   assert.equal(dd.currentPool().root, pool.root, 'the rest of its pool is daemon.json\'s');
   dd.onMessage({ type: 'welcome', machineId: 'w10337-box', maxSessions: 1, sessions: [], sandboxes: { ...pool, diskWarnGB: 40, diskCriticalGB: 20 } });
+  await dd.welcomePoolPending;
   assert.deepEqual(lines(), [40, 20, 40, 20]);
   assert.equal(floorGB(), 54);
 });

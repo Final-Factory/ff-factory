@@ -1042,7 +1042,7 @@ export class SandboxPool {
     const dir = path.join(s.root, id);
     if (fs.existsSync(dir)) throw new Error(`${dir} already exists on disk; delete it or pick another name`);
     if (!deletable(dir, id, s.root, this.o.repoPath)) throw new Error(`${dir} overlaps the main clone ${this.o.repoPath}; pick another sandbox_root`);
-    const linked = linkedProblem(dir, s.root); // w11566: git would make the worktree wherever a link leads
+    const linked = await linkedProblem(dir, s.root); // w11566: git would make the worktree wherever a link leads
     if (linked) throw new Error(linked);
     const problem = await sandboxBranchProblem(req.branch, this.d.git);
     if (problem) throw new Error(problem);
@@ -1133,7 +1133,7 @@ export class SandboxPool {
         // Its base may have been its own branch on origin (a create that tracked it), never pushed again: the default branch then.
         if (remake && local.code !== 0 && remote.code !== 0 && (await this.d.git(['rev-parse', '--verify', '--quiet', `${r.base}^{commit}`], { signal })).code !== 0) r.base = 'HEAD';
         step();
-        const linked = linkedProblem(into, this.need().root); // w11566: looked at again, the fetch took a while
+        const linked = await linkedProblem(into, this.need().root); // w11566: looked at again, the fetch took a while
         if (linked) throw new Error(linked);
         // --no-checkout keeps the lock short; the checkout below touches only this worktree.
         if (local.code === 0) await must(['worktree', 'add', '--no-checkout', into, r.branch], 10 * 60_000);
@@ -1226,7 +1226,7 @@ export class SandboxPool {
     if (!fs.existsSync(path.join(this.o.repoPath, 'HEAD')) && !fs.existsSync(path.join(this.o.repoPath, '.git'))) return;
     for (const r of [...gone.map((i) => ready[i]), ...ready.filter((x, i) => x.remaking && !gone.includes(i))]) {
       if (this.recs.get(r.id) !== r || r.status !== 'ready' || this.busy.has(r.id) || this.remade.has(r.id) || (!isGone(r.path) && !r.remaking)) continue;
-      if (!deletable(r.path, r.id, s.root, this.o.repoPath) || linkedProblem(r.path, s.root)) continue;
+      if (!deletable(r.path, r.id, s.root, this.o.repoPath) || (await linkedProblem(r.path, s.root))) continue;
       this.remade.add(r.id);
       const live = this.o.liveAgents?.(r.id) ?? 0;
       const what = fs.existsSync(r.path) ? `its folder ${r.path} has no checkout (the drive was reset or emptied; an agent start made the folder again)` : `its folder ${r.path} is gone (the drive was reset or emptied)`;
@@ -1372,11 +1372,11 @@ export class SandboxPool {
       throw new Error(`refusing to delete ${r.path}`);
     }
     // w11566: a link in its place would have the folder it leads to emptied. Looked at again before each removal below.
-    const inPlace = () => {
-      const linked = linkedProblem(r.path, s.root);
+    const inPlace = async () => {
+      const linked = await linkedProblem(r.path, s.root);
       if (linked) throw new Error(linked);
     };
-    const linked = linkedProblem(r.path, s.root);
+    const linked = await linkedProblem(r.path, s.root);
     if (linked) throw new Error(`refusing to delete ${r.path}: ${linked}`); // its status stays: a drive that is away comes back
     this.warnLiveRun(id, r.path, 'delete');
     const prov = this.provisioning.get(id);
@@ -1398,7 +1398,7 @@ export class SandboxPool {
         await ed.unity.stop({ force: false }).catch((e) => problems.push(`Unity: ${(e as Error).message}`));
       }
       this.changed(r, { statusDetail: 'looking for unsaved work' });
-      inPlace();
+      await inPlace();
       const look = await this.savedBeforeDelete(r, from, deleteBranch, o);
       checked = look.checked;
       last = fs.existsSync(path.join(r.path, '.git')) ? await lastCommits(r.path, (cwd, args) => this.d.git(['-C', cwd, ...args], { timeoutMs: 60_000 })) : 'no git folder in it';
@@ -1411,7 +1411,7 @@ export class SandboxPool {
         if (lost) checked += `; ${lost}`;
       }
       if (look.ignored.length) {
-        inPlace();
+        await inPlace();
         const to = await this.moveAside(r, look.ignored);
         checked += `; ${look.ignored.length} file(s) or folder(s) git ignores (${someFiles(look.ignored)}) moved to ${to}`;
       }
@@ -1419,20 +1419,20 @@ export class SandboxPool {
       this.changed(r, { statusDetail: 'removing Library' });
       const lib = path.join(r.path, 'Library');
       if (fs.existsSync(lib)) {
-        inPlace();
+        await inPlace();
         const res = await this.d.removeTree(lib);
         if (fs.existsSync(lib)) problems.push(`Library removal failed (${res.code}): ${tail(res.stderr || res.stdout)}`);
       }
       if (!slot) {
         this.changed(r, { statusDetail: 'removing worktree' });
         await withBaseRepoLock(async () => {
-          inPlace();
+          await inPlace();
           const res = await this.d.git(['worktree', 'remove', '--force', '--force', r.path], { timeoutMs: 30 * 60_000 });
           if (res.code !== 0 && fs.existsSync(r.path)) problems.push(`git worktree remove failed (${res.code}): ${tail(res.stderr)}`);
         });
       }
       if (fs.existsSync(r.path)) {
-        inPlace();
+        await inPlace();
         const res = await this.d.removeTree(r.path);
         if (fs.existsSync(r.path)) problems.push(`folder removal failed (${res.code}): ${tail(res.stderr || res.stdout)}`);
       }
@@ -1485,9 +1485,9 @@ export class SandboxPool {
     if (!deletable(req.path, id, s.root, this.o.repoPath)) throw new Error(`${req.path} is not a folder named ${id} directly in the sandbox root ${s.root}`);
     if (!fs.existsSync(req.path)) throw new Error(`${req.path} does not exist`);
     // w11566: a link of that name would have the pool empty and delete the folder it leads to; its log is read out to the portal.
-    const led = linkedProblem(req.path, s.root);
+    const led = await linkedProblem(req.path, s.root);
     if (led) throw new Error(led);
-    if (req.logPath && placeProblem(req.logPath, req.path)) throw new Error(`the log ${req.logPath} is not in sandbox ${id}'s own folder`);
+    if (req.logPath && (await placeProblem(req.logPath, req.path))) throw new Error(`the log ${req.logPath} is not in sandbox ${id}'s own folder`);
     const common = await this.d.git(['-C', req.path, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (common.code !== 0) throw new Error(`${req.path} is not a git worktree: ${tail(common.stderr || common.stdout)}`);
     // A slot repo (w5614) is its own repo: it must borrow this machine's clone's objects instead.
@@ -1551,7 +1551,7 @@ export class SandboxPool {
     if (!deletable(newPath, toId, s.root, this.o.repoPath)) {
       throw new Error(`refusing to rename into ${newPath}: not a direct child of ${s.root}`);
     }
-    const linked = linkedProblem(r.path, s.root) ?? linkedProblem(newPath, s.root);
+    const linked = (await linkedProblem(r.path, s.root)) ?? (await linkedProblem(newPath, s.root));
     if (linked) throw new Error(`refusing to rename ${fromId}: ${linked}`);
     if (!fs.existsSync(r.path)) throw new Error(`${r.path} does not exist`);
     if (fs.existsSync(newPath)) throw new Error(`${newPath} already exists on disk`);
