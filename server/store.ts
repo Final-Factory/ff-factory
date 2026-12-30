@@ -1096,11 +1096,13 @@ export class Store {
     };
     const findInAmends = (): TranscriptEvent | undefined => {
       if (!p?.amends?.length) return undefined;
+      const needle = String(seq);
       let fallback: TranscriptEvent | undefined;
       for (let i = p.amends.length - 1; i >= 0; i--) {
-        const a = p.amends[i];
+        const r = p.amends[i].line;
+        if (!r || !r.includes(needle)) continue;
         try {
-          const obj = JSON.parse(a.line) as Sent;
+          const obj = JSON.parse(r.replace(/^\0+/, '')) as Sent;
           if (sent && obj.sentAs === seq) return obj;
           if (obj.seq === seq) {
             if (!sent) return obj;

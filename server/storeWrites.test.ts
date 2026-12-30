@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { checkLane } from './checkLane.ts';
 import { scrubAtStart } from './scrubSecrets.ts';
-import { Store } from './store.ts';
+import { bus, Store } from './store.ts';
 import { fileWrites } from './writeLane.ts';
 
 // w11167: the transcript's readers while its lines are on their way to the disk. This file's process writes on the thread.
@@ -200,4 +200,53 @@ test('w11850: back-to-back amends with mixed sent flags (portal decidedBy + remo
   assert.equal((landed[0] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'lothsahn');
   assert.equal((landed[1] as { decision?: string }).decision, 'deny');
   assert.equal((landed[1] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'ben');
+});
+
+test('w11861: pending sent:false and sent:true amends on the same permission event merge without dropping decidedBy (with and without sentAs)', async (t) => {
+  const { s, f } = store(t);
+  const evPlain = { seq: 5, t: '2026-12-30T00:00:00Z', kind: 'permission', requestId: 'req-plain', toolName: 'Bash', input: {} };
+  const evSentAs = { seq: 10, sentAs: 42, t: '2026-12-30T00:00:01Z', kind: 'permission', requestId: 'req-sentas', toolName: 'Bash', input: {} };
+  const evReverse = { seq: 12, sentAs: 77, t: '2026-12-30T00:00:02Z', kind: 'permission', requestId: 'req-rev', toolName: 'Bash', input: {} };
+  fs.writeFileSync(f, `${JSON.stringify(evPlain)}\n${JSON.stringify(evSentAs)}\n${JSON.stringify(evReverse)}\n`);
+
+  const emitted: Record<string, unknown>[] = [];
+  const onEvent = (e: { type: string; sessionId?: string; event?: unknown }) => {
+    if (e.type === 'transcript' && e.sessionId === 's1') emitted.push(e.event as Record<string, unknown>);
+  };
+  bus.on('event', onEvent);
+  t.after(() => bus.off('event', onEvent));
+
+  const by = { userId: 'lothsahn', displayName: 'Lothsahn' };
+
+  // Case 1: no sentAs — sent:false (decidedBy) followed immediately by sent:true (decision: allow) while still pending.
+  s.amend('s1', 5, { decidedBy: by } as never);
+  s.amend('s1', 5, { decision: 'allow' } as never, { sent: true });
+
+  // Case 2: sentAs !== seq — sent:false by portal seq (10), then sent:true by daemon seq (42) while still pending.
+  s.amend('s1', 10, { decidedBy: by } as never);
+  s.amend('s1', 42, { decision: 'allow' } as never, { sent: true });
+
+  // Case 3: reverse order with sentAs !== seq — sent:true by daemon seq (77), then sent:false by portal seq (12).
+  s.amend('s1', 77, { decision: 'deny' } as never, { sent: true });
+  s.amend('s1', 12, { decidedBy: by } as never);
+
+  // Verify the emitted events (second amend of each pair) carry BOTH decidedBy and decision.
+  assert.equal(emitted.length, 6);
+  assert.equal(emitted[1].decision, 'allow');
+  assert.deepEqual(emitted[1].decidedBy, by);
+  assert.equal(emitted[3].decision, 'allow');
+  assert.deepEqual(emitted[3].decidedBy, by);
+  assert.equal(emitted[5].decision, 'deny');
+  assert.deepEqual(emitted[5].decidedBy, by);
+
+  // Verify immediate pending read and final on-disk transcript both keep both fields.
+  await fileWrites.idle();
+  const all = s.readTranscript('s1') as unknown as Record<string, unknown>[];
+  assert.equal(all.length, 3);
+  assert.equal(all[0].decision, 'allow');
+  assert.deepEqual(all[0].decidedBy, by);
+  assert.equal(all[1].decision, 'allow');
+  assert.deepEqual(all[1].decidedBy, by);
+  assert.equal(all[2].decision, 'deny');
+  assert.deepEqual(all[2].decidedBy, by);
 });
