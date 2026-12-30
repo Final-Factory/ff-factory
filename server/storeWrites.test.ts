@@ -172,3 +172,32 @@ test('w11850: amend on a multi-megabyte transcript streams the replacement witho
   assert.equal((all[140] as { decision?: string }).decision, 'allow');
   assert.equal((all[140] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'lothsahn');
 });
+
+test('w11850: back-to-back amends with mixed sent flags (portal decidedBy + remote mirror decision) preserve both fields', async (t) => {
+  const { s, f } = store(t);
+  fs.writeFileSync(
+    f,
+    `${JSON.stringify({ seq: 1, t: '2026-12-30T00:00:00Z', kind: 'permission', requestId: 'req-1', toolName: 'Bash', input: {} })}\n` +
+      `${JSON.stringify({ seq: 5, sentAs: 2, t: '2026-12-30T00:00:01Z', kind: 'permission', requestId: 'req-2', toolName: 'Bash', input: {} })}\n`,
+  );
+
+  // Same seq (no sentAs): portal amends decidedBy (sent: false), then remote mirror amends decision (sent: true).
+  s.amend('s1', 1, { decidedBy: { userId: 'lothsahn', displayName: 'Lothsahn' } } as never);
+  s.amend('s1', 1, { decision: 'allow' } as never, { sent: true });
+  // Shifted seq (sentAs: 2, portal seq: 5): portal amends decidedBy (sent: false), then remote mirror amends decision (sent: true).
+  s.amend('s1', 5, { decidedBy: { userId: 'ben', displayName: 'Ben' } } as never);
+  s.amend('s1', 2, { decision: 'deny' } as never, { sent: true });
+
+  const now = s.readTranscript('s1');
+  assert.equal((now[0] as { decision?: string }).decision, 'allow');
+  assert.equal((now[0] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'lothsahn');
+  assert.equal((now[1] as { decision?: string }).decision, 'deny');
+  assert.equal((now[1] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'ben');
+
+  await fileWrites.idle();
+  const landed = s.readTranscript('s1');
+  assert.equal((landed[0] as { decision?: string }).decision, 'allow');
+  assert.equal((landed[0] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'lothsahn');
+  assert.equal((landed[1] as { decision?: string }).decision, 'deny');
+  assert.equal((landed[1] as { decidedBy?: { userId: string } }).decidedBy?.userId, 'ben');
+});
