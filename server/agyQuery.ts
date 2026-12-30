@@ -16,7 +16,7 @@
  */
 import { fencedFiles, fencedFilesSync, fencedRead } from './fencedFiles.ts';
 import type { HookCallbackMatcher, McpServerConfig, Options, PermissionResult, Query, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { spawn as nodeSpawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -27,7 +27,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { opsAgyTool } from './opsAgyProxy.ts';
 import { restoreBundle } from './agyAccounts.ts';
 import { guardStdin } from './childStdin.ts';
-import { execFileOffThread } from './spawnThread.ts';
+import { execFileOffThread, spawnOffThread } from './spawnThread.ts';
 import { shimNode } from './agentNode.ts';
 import { allowedServers, pluginsOffByMarketplace } from './sessionTools.ts';
 import { listUsd, OUTPUT_TOKENS_PER_CHAR } from '../shared/spend.ts';
@@ -618,14 +618,23 @@ async function preToolUse(options: Options | undefined, name: string, input: Rec
 
 /** Ends a process and its children, off the main thread (w11167: taskkill's start held one portal for up to 48 s). */
 async function killTree(p: ChildProcess): Promise<void> {
-  if (p.exitCode !== null || p.pid === undefined) return;
+  if (p.exitCode !== null) return;
+  if (p.pid === undefined) {
+    // w11864: still starting on the spawn thread; queue the kill behind the spawn so it ends as soon as it starts.
+    p.kill('SIGKILL');
+    return;
+  }
   if (process.platform !== 'win32') return void p.kill('SIGKILL');
   await new Promise<void>((r) => execFileOffThread('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true }, () => r()));
 }
 
 /** The same on the main thread, for the process's exit. */
 function killTreeNow(p: ChildProcess) {
-  if (p.exitCode !== null || p.pid === undefined) return;
+  if (p.exitCode !== null) return;
+  if (p.pid === undefined) {
+    p.kill('SIGKILL');
+    return;
+  }
   if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
   else p.kill('SIGKILL');
 }
@@ -1298,7 +1307,7 @@ export function agyQuery(deps: AgyQueryDeps = {}) {
           ? deps.spawn(agy, args, { cwd, env: runEnv })
           : fenced
             ? (fenced({ command: agy, args, cwd, env: runEnv, signal: abort.signal }) as unknown as ChildProcess)
-            : nodeSpawn(agy, args, { cwd, env: runEnv, stdio: 'pipe', windowsHide: true });
+            : (spawnOffThread(agy, args, { cwd, env: runEnv, windowsHide: true }) as unknown as ChildProcess);
       }
       const r = new Rpc(proc);
       rpc = r;

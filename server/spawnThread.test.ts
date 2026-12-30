@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { run } from './proc.ts';
 import { runOffThread } from './hostProbe.ts';
-import { endSpawnThreadForTest, execFileOffThread, execFileOffThreadP, portalSpawnMode, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
+import { endSpawnThreadForTest, execFileOffThread, execFileOffThreadP, portalSpawnMode, spawnOffThread, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
 
 const node = process.execPath;
 /** The daemon's worker thread and the Linux portal's helper process (w10867): the same code, held to the same answers. */
@@ -327,5 +327,195 @@ test("w9235: the machine config check starts no program on the daemon's own loop
     childProcess.execFile = real;
     syncBuiltinESMExports();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const mode of MODES) test(`w11864: spawnOffThread preserves strict stdin/stdout/stderr ordering and exit code (${mode})`, async () => {
+  useSpawnThread(mode, () => {});
+  try {
+    const child = spawnOffThread(node, [
+      '-e',
+      `let buf = '';
+       process.stdin.on('data', (c) => {
+         buf += c.toString('utf8');
+         let i;
+         while ((i = buf.indexOf('\\n')) >= 0) {
+           const line = buf.slice(0, i);
+           buf = buf.slice(i + 1);
+           process.stdout.write('out:' + line + '\\n');
+           process.stderr.write('err:' + line + '\\n');
+         }
+       });
+       process.stdin.on('end', () => process.exit(7));`,
+    ]);
+    const spawned = new Promise<number>((r) => child.once('spawn', () => r(child.pid!)));
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (d: string) => (out += d));
+    child.stderr.setEncoding('utf8').on('data', (d: string) => (err += d));
+    const closed = new Promise<number | null>((r) => child.once('close', (code) => r(code)));
+    for (let i = 0; i < 200; i++) child.stdin.write(`line-${i}\n`);
+    child.stdin.end();
+    const [pid, code] = await Promise.all([spawned, closed]);
+    assert.ok(pid > 0, 'spawn event reports child pid');
+    assert.equal(code, 7);
+    assert.equal(child.exitCode, 7);
+    const outLines = out.trim().split('\n');
+    const errLines = err.trim().split('\n');
+    assert.equal(outLines.length, 200);
+    assert.equal(errLines.length, 200);
+    for (let i = 0; i < 200; i++) {
+      assert.equal(outLines[i], `out:line-${i}`);
+      assert.equal(errLines[i], `err:line-${i}`);
+    }
+  } finally {
+    useSpawnThread(false);
+  }
+});
+
+for (const mode of MODES) test(`w11864: spawnOffThread applies back-pressure on stdout without losing or reordering data (${mode})`, async () => {
+  useSpawnThread(mode, () => {});
+  try {
+    // Child writes 1024 chunks of 1 KiB (1 MiB total), numbered so any drop or reorder is detected.
+    const child = spawnOffThread(node, [
+      '-e',
+      `let i = 0;
+       function pump() {
+         while (i < 1024) {
+           const chunk = String(i).padStart(6, '0') + ':' + 'a'.repeat(1016) + '\\n';
+           i++;
+           if (!process.stdout.write(chunk)) {
+             process.stdout.once('drain', pump);
+             return;
+           }
+         }
+         process.stdout.end();
+       }
+       pump();`,
+    ]);
+    // Pause consumer for 250 ms so the 256 KiB credit window fills and pauses the worker stream.
+    child.stdout.pause();
+    await new Promise((r) => setTimeout(r, 250));
+    const chunks: Buffer[] = [];
+    const done = new Promise<void>((r) => child.stdout.once('end', () => r()));
+    child.stdout.on('data', (b: Buffer) => chunks.push(b));
+    child.stdout.resume();
+    await done;
+    const text = Buffer.concat(chunks).toString('utf8');
+    const lines = text.trimEnd().split('\n');
+    assert.equal(lines.length, 1024);
+    assert.equal(lines[0].slice(0, 6), '000000');
+    assert.equal(lines[1023].slice(0, 6), '001023');
+    for (let i = 0; i < 1024; i++) assert.equal(lines[i].slice(0, 6), String(i).padStart(6, '0'));
+  } finally {
+    useSpawnThread(false);
+  }
+});
+
+for (const mode of MODES) test(`w11864: spawnOffThread kills the full process tree on kill() and leaves no orphan on carrier crash (${mode})`, async () => {
+  useSpawnThread(mode, () => {});
+  try {
+    const grandPidFile = path.join(os.tmpdir(), `w11864-grand-${process.pid}-${mode}.txt`);
+    fs.rmSync(grandPidFile, { force: true });
+    const child = spawnOffThread(node, [
+      '-e',
+      `const { spawn } = require('node:child_process');
+       const fs = require('node:fs');
+       const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });
+       fs.writeFileSync(${JSON.stringify(grandPidFile + '.tmp')}, String(g.pid));
+       fs.renameSync(${JSON.stringify(grandPidFile + '.tmp')}, ${JSON.stringify(grandPidFile)});
+       setTimeout(() => {}, 30000);`,
+    ]);
+    for (let i = 0; i < 100 && !fs.existsSync(grandPidFile); i++) await new Promise((r) => setTimeout(r, 50));
+    const grandPid = Number(fs.readFileSync(grandPidFile, 'utf8'));
+    fs.rmSync(grandPidFile, { force: true });
+    assert.ok(grandPid > 0 && alive(grandPid), 'grandchild is running');
+    const exited = new Promise<void>((r) => child.once('exit', () => r()));
+    child.kill('SIGTERM');
+    await exited;
+    if (process.platform === 'win32') {
+      for (let i = 0; i < 60 && alive(grandPid); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(alive(grandPid), false, 'grandchild ended with parent process tree on Windows');
+    } else {
+      try {
+        process.kill(grandPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
+
+    // Carrier crash kills live streaming child
+    const crashPidFile = path.join(os.tmpdir(), `w11864-crash-${process.pid}-${mode}.txt`);
+    fs.rmSync(crashPidFile, { force: true });
+    const c2 = spawnOffThread(node, [
+      '-e',
+      `const fs = require('node:fs');
+       fs.writeFileSync(${JSON.stringify(crashPidFile + '.tmp')}, String(process.pid));
+       fs.renameSync(${JSON.stringify(crashPidFile + '.tmp')}, ${JSON.stringify(crashPidFile)});
+       setTimeout(() => {}, 30000);`,
+    ]);
+    c2.on('error', () => {});
+    for (let i = 0; i < 100 && !fs.existsSync(crashPidFile); i++) await new Promise((r) => setTimeout(r, 50));
+    const c2Pid = Number(fs.readFileSync(crashPidFile, 'utf8'));
+    fs.rmSync(crashPidFile, { force: true });
+    assert.ok(c2Pid > 0 && alive(c2Pid), 'second child is running');
+    const c2Exited = new Promise<void>((r) => c2.once('exit', () => r()));
+    await endSpawnThreadForTest();
+    await c2Exited;
+    for (let i = 0; i < 60 && alive(c2Pid); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(alive(c2Pid), false, 'child ended when carrier died');
+  } finally {
+    useSpawnThread(false);
+  }
+});
+
+for (const mode of MODES) test(`w11864: spawnOffThread reports ENOENT errors and honours a pre-aborted AbortSignal (${mode})`, async () => {
+  useSpawnThread(mode, () => {});
+  try {
+    const missing = spawnOffThread('no-such-agent-binary-w11864', []);
+    const err = await new Promise<NodeJS.ErrnoException>((r) => missing.once('error', r));
+    assert.equal(err.code, 'ENOENT');
+
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = spawnOffThread(node, ['-e', 'setTimeout(() => {}, 10000)'], { signal: ac.signal });
+    const abortErr = await new Promise<NodeJS.ErrnoException>((r) => aborted.once('error', r));
+    assert.equal(abortErr.code, 'ABORT_ERR');
+  } finally {
+    useSpawnThread(false);
+  }
+});
+
+for (const mode of MODES) test(`w11864: portal exit leaves zero orphan streaming processes (${mode})`, async () => {
+  const pidFile = path.join(os.tmpdir(), `w11864-exit-orphan-${process.pid}-${mode}.txt`);
+  const scriptFile = path.join(os.tmpdir(), `w11864-portal-exit-${process.pid}-${mode}.mjs`);
+  fs.rmSync(pidFile, { force: true });
+  const childCode = `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidFile + '.tmp')}, String(process.pid)); fs.renameSync(${JSON.stringify(pidFile + '.tmp')}, ${JSON.stringify(pidFile)}); process.stdout.write('ready\\n'); setTimeout(() => {}, 30000);`;
+  const modUrl = new URL('./spawnThread.ts', import.meta.url).href;
+  fs.writeFileSync(
+    scriptFile,
+    `import { spawnOffThread, useSpawnThread } from ${JSON.stringify(modUrl)};\n` +
+      `useSpawnThread(${JSON.stringify(mode)}, (l) => console.error(l));\n` +
+      `const c = spawnOffThread(process.execPath, ['-e', ${JSON.stringify(childCode)}]);\n` +
+      `c.stdout.once('data', () => process.exit(0));\n`,
+  );
+  try {
+    const p = childProcess.spawn(node, [scriptFile], {
+      cwd: path.join(import.meta.dirname, '..'),
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let errLog = '';
+    p.stderr!.on('data', (d: Buffer) => (errLog += d.toString('utf8')));
+    await new Promise<void>((r) => p.once('exit', () => r()));
+    for (let i = 0; i < 40 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(fs.existsSync(pidFile), `child wrote its pid before portal exited (stderr: ${errLog})`);
+    const childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    fs.rmSync(pidFile, { force: true });
+    for (let i = 0; i < 60 && alive(childPid); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(alive(childPid), false, 'streaming child ended when portal exited');
+  } finally {
+    fs.rmSync(scriptFile, { force: true });
+    fs.rmSync(pidFile, { force: true });
   }
 });
