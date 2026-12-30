@@ -1,0 +1,2 @@
+- `ff-pr push` on `Final-Factory/ffu` now runs `rustfmt` (with the edition from `Cargo.toml` when present) on script-settled `.rs` files before staging and committing the merge, skipping cleanly with a warning if `rustfmt` is unavailable or fails (w11868).
+- Fixed `pr_clash` RPC (`server/agents.ts` `clashRpc`) to filter `workOfIndexed(info.id)` by `isWith(w, info.id)` and match the PR/branch request via `clashRequestId`, so `ffu conflict:` `ff-pr-push` and `script-merge-pushed` journal lines log the PR's actual request id instead of an unrelated older open request (w11868).

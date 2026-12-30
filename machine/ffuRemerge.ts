@@ -19,8 +19,37 @@ const TOOL = 'tools/keep_sorted.py';
 /** The merge commit the script settled and no push has carried yet: the push that does is logged, so its first CI run can be found. */
 const MERGE_KEY = 'ff-pr.scriptmerge';
 
-type Deps = Pick<PrDeps, 'run' | 'python'>;
+type Deps = Pick<PrDeps, 'run' | 'python'> & Partial<Pick<PrDeps, 'write'>>;
 export type Remerged = Pick<FfuConflictReport, 'settled' | 'why'> & Required<Pick<FfuConflictReport, 'files' | 'left' | 'places' | 'placesLeft'>>;
+
+/** Reads the Rust edition (e.g. "2024") from the repository's root Cargo.toml, or undefined if absent. */
+function rustEdition(top: string): string | undefined {
+  try {
+    return /^\s*edition\s*=\s*"(\d{4})"/m.exec(fs.readFileSync(path.join(top, 'Cargo.toml'), 'utf8'))?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * w11868: format script-settled `.rs` files before staging/committing so stray blank lines from `keep_sorted.py --remerge`
+ * do not leave unformatted Rust. Uses `rustfmt` from PATH (the worker's pinned toolchain) with the repo's Cargo.toml edition;
+ * skips cleanly with a warning if `rustfmt` is unavailable or fails.
+ */
+function formatSettledRust(d: Deps, top: string, rsFiles: string[]): void {
+  if (!rsFiles.length) return;
+  const edition = rustEdition(top);
+  const args = [...(edition ? ['--edition', edition] : []), '--', ...rsFiles];
+  const r = d.run('rustfmt', args, { cwd: top });
+  if (r.code === 0) return;
+  const msg = (r.err || r.out).trim();
+  if (r.code === 127 || /ENOENT|not found|not recognized/i.test(msg)) {
+    d.write?.('ff-pr: warning: rustfmt is not available; skipping format of script-settled Rust file(s)\n');
+  } else {
+    const first = msg.split('\n')[0]?.slice(0, 200) || `exit ${r.code}`;
+    d.write?.(`ff-pr: warning: rustfmt failed on script-settled Rust file(s) (${first}); staging unformatted\n`);
+  }
+}
 
 /** The repository of this clone's origin (owner/name), or undefined when it is not a github.com one. */
 export function originRepo(d: Pick<PrDeps, 'run'>): string | undefined {
@@ -59,6 +88,7 @@ export function remergeFiles(d: Deps, base: string, files: string[]): Remerged {
   try {
     const script = path.join(dir, 'keep_sorted.py');
     fs.writeFileSync(script, tool.out);
+    const settledFiles: string[] = [];
     const left: string[] = [];
     const whys = new Set<string>();
     let places = 0;
@@ -71,9 +101,8 @@ export function remergeFiles(d: Deps, base: string, files: string[]): Remerged {
       // Exit 0 with an empty file is git merge-file refusing the content (it wrote nothing), not a merge: put the conflict back.
       const wrote = fs.existsSync(abs) && fs.statSync(abs).size > 0;
       if (r.code === 0 && wrote && !/^(?:<{7}|>{7})(?: |\r?$)/m.test(fs.readFileSync(abs, 'utf8'))) {
-        const a = d.run('git', ['add', '--', `:(top,literal)${f}`]);
-        if (a.code === 0) continue;
-        whys.add(`git add: ${(a.err || a.out).trim().slice(0, 200)}`);
+        settledFiles.push(f);
+        continue;
       } else if (r.code === 0 && !wrote) {
         d.run('git', ['checkout', '--merge', '--', `:(top,literal)${f}`]);
       } else if (r.code !== 0 && !/conflict\(s\) outside a sorted list/.test(r.err)) {
@@ -81,6 +110,14 @@ export function remergeFiles(d: Deps, base: string, files: string[]): Remerged {
       }
       left.push(f);
       placesLeft += placesIn(abs);
+    }
+    formatSettledRust(d, top, settledFiles.filter((f) => /\.rs$/i.test(f)));
+    for (const f of settledFiles) {
+      const a = d.run('git', ['add', '--', `:(top,literal)${f}`]);
+      if (a.code === 0) continue;
+      whys.add(`git add: ${(a.err || a.out).trim().slice(0, 200)}`);
+      left.push(f);
+      placesLeft += placesIn(path.join(top, f));
     }
     const settled = !left.length ? 'all' : left.length < files.length || placesLeft < places ? 'some' : 'none';
     return { settled, files, left, places, placesLeft, ...(whys.size ? { why: [...whys].join('; ') } : {}) };
