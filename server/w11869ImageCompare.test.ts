@@ -91,6 +91,6 @@ test('w11869: publish_attachment tool description and orchestrator prompt steer 
   const agentsSrc = fs.readFileSync(new URL('./agents.ts', import.meta.url), 'utf8');
   const launchSrc = fs.readFileSync(new URL('./launch.ts', import.meta.url), 'utf8');
   assert.match(agentsSrc, /NEVER use publish_attachment for preview\/comparison images/);
-  assert.match(agentsSrc, /publish preview\/comparison images and clips with \\`publish_review\\` \(never \\`publish_attachment\\`\)/);
+  assert.match(agentsSrc, /publish preview\/comparison images\/clips with \\`publish_review\\` \(never \\`publish_attachment\\`/);
   assert.match(launchSrc, /never a preview or comparison image, which belongs in publish_review so it renders inline/);
 });

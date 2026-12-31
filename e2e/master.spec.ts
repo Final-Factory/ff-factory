@@ -733,9 +733,12 @@ test('pictures in the All projects view are read from their own project and open
   for (const [i, name] of ['hero-cockpit.png', 'hero-squadron.png', 'hero-hangar.png'].entries()) {
     await expect(stills.nth(i).locator('img')).toHaveAttribute('src', new RegExp(`^/p/wingman/api/image\\?session=a41c77d2&path=.*${name.replace('.', '\\.')}$`));
   }
-  // Three candidates sit in one row of the card, also on a phone.
+  // w11869: three candidates render in the inline comparison viewer (active preview above, remaining filmstrip thumbs in one row, also on a phone).
+  await expect(card.getByTestId('img-compare')).toBeVisible();
+  await expect(card.getByTestId('img-compare-pos')).toHaveText('1 / 3');
   const tops = await stills.evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
-  expect(new Set(tops).size, `the three stills share a row: ${tops.join(', ')}`).toBe(1);
+  expect(tops[0], `active preview sits above the filmstrip: ${tops.join(', ')}`).toBeLessThan(tops[1]);
+  expect(tops[1], `remaining filmstrip thumbs share a row: ${tops.join(', ')}`).toBe(tops[2]);
   await stills.nth(1).click();
   await expect(viewer.locator('img')).toBeVisible();
   await expect(page.getByTestId('lightbox-pos')).toHaveText('2 / 3');
