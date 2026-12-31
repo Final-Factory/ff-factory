@@ -10,7 +10,7 @@ import type { AttachmentRef, AttachmentSettings, DeliveredAttachment } from '../
 import { dataRecoveries, isObject, readJsonDurable, type Check } from './durable.ts';
 import { removedWords } from './mediaRetention.ts';
 import { fileWrites } from './writeLane.ts';
-import { isLink } from './fsLink.ts';
+import { isLink, isLinkAsync } from './fsLink.ts';
 
 /** config attachments (docs/attachments.md). */
 export interface AttachmentConfig {
@@ -143,6 +143,7 @@ export class AttachmentStore {
   private readonly writing = new Set<string>();
   /** Imports whose records are in memory while index.json is written. */
   private readonly importing = new Set<string>();
+  private importChain: Promise<unknown> = Promise.resolve();
   /** Records an import drops, until index.json is saved without them: no prune takes their files, and a failed save puts them back. */
   private dropping: AttachmentRecord[] = [];
   /** Per machine, the attachments it may fetch and until when (machines fetch only what they were handed). */
@@ -181,68 +182,85 @@ export class AttachmentStore {
 
   /**
    * w11564: take in what import/ holds. A record this store has stays as it is; one whose file is not there whole is left
-   * out. The records are in memory before anything waits, so a prune never sees a file without its record; the folder goes
-   * once index.json names them on disk.
+   * out. Records are placed in memory synchronously right after each blob rename (before any await), so a prune never sees a
+   * file without its record; the folder goes once index.json names them on disk.
+   * w11874: directory listing, link checks, manifest reads, and blob stats/moves run via fs.promises off the event loop,
+   * serialized via importChain so overlapping passes never race on the same import folder.
    */
-  async takeImports(): Promise<{ added: number; forgotten: number }> {
+  takeImports(): Promise<{ added: number; forgotten: number }> {
+    const run = this.importChain.then(() => this.takeImportsOnce());
+    this.importChain = run.catch(() => {});
+    return run;
+  }
+
+  private async takeImportsOnce(): Promise<{ added: number; forgotten: number }> {
     const dir = path.join(this.root, IMPORT_DIR);
     const done: string[] = [];
     let added = 0;
     const dropped: AttachmentRecord[] = [];
-    for (const name of safeList(dir).sort()) {
-      const from = path.join(dir, name);
-      if (name.startsWith('.') || this.importing.has(name) || isLink(from)) continue;
-      const before = dropped.length;
-      try {
-        const list = JSON.parse(fs.readFileSync(path.join(from, IMPORT_LIST), 'utf8')) as AttachmentImport;
-        for (const id of list.forget ?? []) {
-          const r = this.records.get(id);
-          if (!r) continue;
-          this.records.delete(id);
-          dropped.push(r);
-        }
-        for (const r of list.records ?? []) {
-          if (!ATTACHMENT_ID.test(r.id) || !SHA256.test(r.sha256)) continue;
-          const whole = (f: string) => {
-            const st = fs.lstatSync(f, { throwIfNoEntry: false });
-            return !!st?.isFile() && st.size === r.size;
-          };
-          const blob = this.blobPath(r.sha256);
-          if (!whole(blob) && whole(path.join(from, r.sha256))) {
-            fs.mkdirSync(path.dirname(blob), { recursive: true });
-            fs.renameSync(path.join(from, r.sha256), blob);
-          }
-          if (this.records.has(r.id)) continue;
-          if (!whole(blob)) {
-            console.warn(`attachments: import ${name}: ${r.id} has no whole file; left out`);
-            continue;
-          }
-          this.records.set(r.id, r);
-          added++;
-        }
-        done.push(name);
-      } catch (e) {
-        for (const r of dropped.splice(before)) this.records.set(r.id, r);
-        console.warn(`attachments: import ${name} could not be taken in: ${(e as Error).message}`);
-      }
-    }
-    const forgotten = dropped.length;
-    if (!done.length) return { added, forgotten };
-    for (const name of done) this.importing.add(name);
-    this.dropping.push(...dropped);
+    const claimed: string[] = [];
     try {
-      await this.writeIndex();
-      for (const name of done) await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
-      console.log(`attachments: import: ${added} record(s) added, ${forgotten} dropped`);
-    } catch (e) {
-      // Else a later save would drop them after whoever asked had given up. The folder is still there: the next look tries again.
-      for (const r of dropped) if (!this.records.has(r.id)) this.records.set(r.id, r);
-      console.warn(`attachments: import: could not save index: ${(e as Error).message}`);
+      for (const name of (await safeListAsync(dir)).sort()) {
+        if (name.startsWith('.') || this.importing.has(name)) continue;
+        this.importing.add(name);
+        claimed.push(name);
+        const from = path.join(dir, name);
+        if (await isLinkAsync(from)) continue;
+        const before = dropped.length;
+        try {
+          const list = JSON.parse(await fs.promises.readFile(path.join(from, IMPORT_LIST), 'utf8')) as AttachmentImport;
+          for (const id of list.forget ?? []) {
+            const r = this.records.get(id);
+            if (!r) continue;
+            this.records.delete(id);
+            dropped.push(r);
+            this.dropping.push(r);
+          }
+          for (const r of list.records ?? []) {
+            if (!ATTACHMENT_ID.test(r.id) || !SHA256.test(r.sha256)) continue;
+            const whole = async (f: string) => {
+              const st = await fs.promises.lstat(f).catch(() => undefined);
+              return !!st?.isFile() && st.size === r.size;
+            };
+            const blob = this.blobPath(r.sha256);
+            let hasBlob = await whole(blob);
+            if (!hasBlob && (await whole(path.join(from, r.sha256)))) {
+              await fs.promises.mkdir(path.dirname(blob), { recursive: true });
+              await fs.promises.rename(path.join(from, r.sha256), blob);
+              hasBlob = true;
+            }
+            if (this.records.has(r.id)) continue;
+            if (!hasBlob) {
+              console.warn(`attachments: import ${name}: ${r.id} has no whole file; left out`);
+              continue;
+            }
+            this.records.set(r.id, r);
+            added++;
+          }
+          done.push(name);
+        } catch (e) {
+          const rolledBack = dropped.splice(before);
+          for (const r of rolledBack) this.records.set(r.id, r);
+          if (rolledBack.length) this.dropping = this.dropping.filter((r) => !rolledBack.includes(r));
+          console.warn(`attachments: import ${name} could not be taken in: ${(e as Error).message}`);
+        }
+      }
+      const forgotten = dropped.length;
+      if (!done.length) return { added, forgotten };
+      try {
+        await this.writeIndex();
+        for (const name of done) await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
+        console.log(`attachments: import: ${added} record(s) added, ${forgotten} dropped`);
+      } catch (e) {
+        // Else a later save would drop them after whoever asked had given up. The folder is still there: the next look tries again.
+        for (const r of dropped) if (!this.records.has(r.id)) this.records.set(r.id, r);
+        console.warn(`attachments: import: could not save index: ${(e as Error).message}`);
+      }
+      return { added, forgotten };
     } finally {
-      this.dropping = this.dropping.filter((r) => !dropped.includes(r));
-      for (const name of done) this.importing.delete(name);
+      if (dropped.length) this.dropping = this.dropping.filter((r) => !dropped.includes(r));
+      for (const name of claimed) this.importing.delete(name);
     }
-    return { added, forgotten };
   }
 
   get settings(): AttachmentSettings {
@@ -965,6 +983,14 @@ interface Listed {
 function safeList(dir: string): string[] {
   try {
     return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+async function safeListAsync(dir: string): Promise<string[]> {
+  try {
+    return await fs.promises.readdir(dir);
   } catch {
     return [];
   }

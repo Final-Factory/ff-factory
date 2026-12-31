@@ -175,6 +175,7 @@ describe('w11564: files a finished split left behind', () => {
     assert.deepEqual([done.pictures.nameTaken, done.damaged, done.copied], [1, 1, { pictures: 3, attachments: 2 }]);
     assert.equal(read(cell, 'uploads/s-ff/p1.png'), 'the cell has another');
     const store = new AttachmentStore(path.join(cell, 'data'));
+    await store.takeImports();
     assert.equal(store.get(id('work')), undefined);
     assert.ok(store.get(id('old')), 'a starting portal takes them in too');
   });
@@ -189,6 +190,7 @@ describe('w11564: files a finished split left behind', () => {
     assert.equal(read(cell, 'uploads/s-ff/gone.png'), 'back');
     assert.equal(read(cell, 'uploads/s-ff/p1.png'), 'picture one');
     const store = new AttachmentStore(path.join(cell, 'data'));
+    await store.takeImports();
     assert.ok(store.get(id('nofile')) && store.get(id('pruned')));
   });
 
@@ -235,6 +237,7 @@ describe('w11564: files a finished split left behind', () => {
       assert.deepEqual(tree(at(into, 'uploads')), whole, `killed at step ${n}`);
       assert.deepEqual(fs.readdirSync(at(into, '')).filter((f) => f.startsWith('.h4')), [], `step ${n} left its scratch folder`);
       const store = new AttachmentStore(path.join(into, 'data'));
+      await store.takeImports();
       for (const a of ['work', 'old', 'person']) assert.equal(fs.readFileSync(store.pathOf(store.get(id(a))!), 'utf8'), `bytes of ${a}`, `${a}, killed at step ${n}`);
       assert.equal(store.usage().files, 3);
       const left = (await checkH4CopyFiles(hub, into)).counts;
@@ -779,7 +782,7 @@ describe('w11564: files a finished split left behind', () => {
     put(cell, 'config/config.json', config);
     const file = path.join(cell, 'config', 'config.json');
     const cfg = { attachments: {}, hostGuard: { cleanup: { mediaDays: 14 } } } as any;
-    const timer = setInterval(() => takeKeepRequest(path.join(cell, 'data'), (key, v) => void setAppConfig(file, cfg, key, v)), 20);
+    const timer = setInterval(() => void takeKeepRequest(path.join(cell, 'data'), (key, v) => void setAppConfig(file, cfg, key, v)), 20);
     return { cfg, saved: () => JSON.parse(fs.readFileSync(file, 'utf8')), stop: () => clearInterval(timer) };
   }
 
@@ -835,6 +838,100 @@ describe('w11564: files a finished split left behind', () => {
       (fs as any).statfsSync = real;
     }
     assert.ok(!has(cell, COPIED_FILE) && !has(cell, 'attachments'));
+  });
+
+  it('w11874: takeKeepRequest uses async fs.promises without sync fs calls and guards against overlapping calls', async () => {
+    const dataDir = path.join(cell, 'data');
+    const syncMethods = ['existsSync', 'readFileSync', 'rmSync'] as const;
+    const originals = new Map<string, unknown>();
+    let syncHits: string[] = [];
+    for (const m of syncMethods) {
+      originals.set(m, (fs as any)[m]);
+      (fs as any)[m] = (...args: unknown[]) => {
+        syncHits.push(m);
+        return (originals.get(m) as (...a: unknown[]) => unknown)(...args);
+      };
+    }
+    try {
+      // Missing file returns false without throwing.
+      assert.equal(await takeKeepRequest(dataDir, () => {}), false);
+      assert.deepEqual(syncHits, [], 'missing-file poll must not call sync fs methods');
+    } finally {
+      for (const m of syncMethods) (fs as any)[m] = originals.get(m);
+    }
+
+    put(cell, `data/${KEEP_REQUEST}`, { 'hostGuard.cleanup.mediaDays': 0, 'attachments.retentionDays': 3650 });
+    const applied: [string, number | null][] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    syncHits = [];
+    for (const m of syncMethods) {
+      (fs as any)[m] = (...args: unknown[]) => {
+        syncHits.push(m);
+        return (originals.get(m) as (...a: unknown[]) => unknown)(...args);
+      };
+    }
+    try {
+      const first = takeKeepRequest(dataDir, async (k, v) => {
+        applied.push([k, v]);
+        await gate;
+      });
+      // Second overlapping call on the same dataDir is skipped by the re-entrancy guard.
+      const second = takeKeepRequest(dataDir, (k, v) => {
+        applied.push([`overlap:${k}`, v]);
+      });
+      assert.equal(await second, false);
+      release();
+      assert.equal(await first, true);
+      assert.deepEqual(syncHits, [], `takeKeepRequest must not call sync fs methods on the event loop: ${syncHits.join(', ')}`);
+    } finally {
+      for (const m of syncMethods) (fs as any)[m] = originals.get(m);
+    }
+    assert.deepEqual(applied, [
+      ['hostGuard.cleanup.mediaDays', 0],
+      ['attachments.retentionDays', 3650],
+    ]);
+    assert.ok(!has(cell, KEEP_REQUEST));
+  });
+
+  it('w11874: takeImports runs off the event loop without sync fs calls and serializes overlapping passes', async () => {
+    const running = new AttachmentStore(path.join(cell, 'data'));
+    await running.takeImports(); // drain constructor pass
+
+    const allSync = ['readdirSync', 'readFileSync', 'lstatSync', 'mkdirSync', 'renameSync', 'existsSync', 'realpathSync'] as const;
+    const originals = new Map<string, unknown>();
+    const syncHits: string[] = [];
+    for (const m of allSync) originals.set(m, (fs as any)[m]);
+    const watch = (methods: readonly (typeof allSync)[number][]) => {
+      syncHits.length = 0;
+      for (const m of methods) {
+        (fs as any)[m] = (...args: unknown[]) => {
+          syncHits.push(m);
+          return (originals.get(m) as (...a: unknown[]) => unknown)(...args);
+        };
+      }
+    };
+    const restore = () => {
+      for (const m of allSync) (fs as any)[m] = originals.get(m);
+    };
+
+    try {
+      // Empty import/ poll (the periodic 60 s case) makes zero sync fs calls.
+      watch(allSync);
+      assert.deepEqual(await running.takeImports(), { added: 0, forgotten: 0 });
+      assert.deepEqual(syncHits, [], `empty takeImports must not call sync fs methods: ${syncHits.join(', ')}`);
+      restore();
+
+      // Active import with overlapping passes: zero sync fs calls in takeImports itself (writeIndex uses fileWrites.offLoop in production).
+      await applyH4CopyFiles(hub, cell);
+      watch(['readdirSync', 'readFileSync', 'lstatSync', 'mkdirSync', 'realpathSync']);
+      const [a, b] = await Promise.all([running.takeImports(), running.takeImports()]);
+      assert.equal(a.added + b.added, 3);
+      assert.equal(a.forgotten + b.forgotten, 0);
+      assert.deepEqual(syncHits, [], `takeImports must not call sync fs methods on the event loop: ${syncHits.join(', ')}`);
+    } finally {
+      restore();
+    }
   });
 });
 

@@ -26,23 +26,36 @@ function writeWhole(file: string, v: unknown) {
   fs.renameSync(`${file}.tmp`, file);
 }
 
+const keepRequestInFlight = new Set<string>();
+
 /** The portal's side: apply a request with `set`, then delete it, which is the answer. True when it did. */
-export function takeKeepRequest(dataDir: string, set: (key: Key, value: number | null) => void): boolean {
+export async function takeKeepRequest(dataDir: string, set: (key: Key, value: number | null) => void | Promise<void>): Promise<boolean> {
   const file = path.join(dataDir, KEEP_REQUEST);
-  if (!fs.existsSync(file)) return false;
+  const keyPath = path.resolve(file);
+  if (keepRequestInFlight.has(keyPath)) return false;
+  keepRequestInFlight.add(keyPath);
   try {
-    const asked = readJson<Partial<Values>>(file) ?? {};
+    let raw: string;
+    try {
+      raw = await fs.promises.readFile(file, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw e;
+    }
+    const asked = (JSON.parse(raw) as Partial<Values> | null) ?? {};
     for (const key of KEYS) {
       const v = asked[key];
       if (v !== null && typeof v !== 'number') continue;
-      set(key, v);
+      await set(key, v);
       console.log(`settings: ${key} is now ${v ?? 'the default'} (fffctl migrate-h4, w11564)`);
     }
-    fs.rmSync(file);
+    await fs.promises.rm(file);
     return true;
   } catch (e) {
     console.warn(`settings: the request of fffctl migrate-h4 could not be applied: ${(e as Error).message}`);
     return false;
+  } finally {
+    keepRequestInFlight.delete(keyPath);
   }
 }
 

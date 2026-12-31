@@ -1,7 +1,8 @@
 /**
- * No new synchronous file or process call on the daemon's loop (w10397). While one waits for a slow disk, the daemon answers
- * nobody: on LothDesktop such calls held it for up to 62.9 s, each time in another function. A branch may not add more of
- * them to the code the daemon loads (machine/daemon.ts and all it imports) than it takes away.
+ * No new synchronous file or process call on the daemon's or portal's loop (w10397, w11874). While one waits for a slow
+ * disk, the daemon or portal answers nobody: on LothDesktop and BEAST such calls held the loop for seconds to a minute. A
+ * branch may not add more of them to the code the daemon or portal loads (machine/daemon.ts, server/index.ts, and all they
+ * import) than it takes away.
  *
  *   node scripts/check-sync-calls.ts <base commit>     (CI's checks job; `npm run prepush` runs it too)
  *
@@ -27,10 +28,14 @@ export function syncCalls(source: string): { line: number; text: string }[] {
   });
 }
 
-/** `entry` and every file of the repository it loads, as paths from `root` with `/`. */
-export function loadedBy(root: string, entry: string): Set<string> {
+/** Entry points whose loaded code runs on a long-lived event loop (daemon and portal). */
+export const DEFAULT_ENTRIES = ['machine/daemon.ts', 'server/index.ts'] as const;
+
+/** `entry` (one or more paths) and every file of the repository it loads, as paths from `root` with `/`. */
+export function loadedBy(root: string, entry: string | readonly string[]): Set<string> {
   const seen = new Set<string>();
-  const todo = [path.join(root, entry)];
+  const entries = typeof entry === 'string' ? [entry] : entry;
+  const todo = entries.map((e) => path.join(root, e));
   for (let f = todo.pop(); f; f = todo.pop()) {
     const rel = path.relative(root, f).replaceAll('\\', '/');
     if (seen.has(rel) || !f.endsWith('.ts') || !fs.existsSync(f)) continue;
@@ -47,7 +52,7 @@ export interface SyncGrowth {
 }
 
 /** What the work tree at `root` adds over commit `base`. */
-export function syncGrowth(root: string, base: string, entry = 'machine/daemon.ts'): SyncGrowth {
+export function syncGrowth(root: string, base: string, entry: string | readonly string[] = DEFAULT_ENTRIES): SyncGrowth {
   const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] });
   const loaded = loadedBy(root, entry);
   const out: SyncGrowth = { net: 0, files: [] };
@@ -75,9 +80,9 @@ export function syncGrowth(root: string, base: string, entry = 'machine/daemon.t
 }
 
 export function report(g: SyncGrowth): string {
-  if (g.net <= 0) return `sync calls: ok (${g.net} in the daemon's code)`;
+  if (g.net <= 0) return `sync calls: ok (${g.net} in the daemon's and portal's code)`;
   return [
-    `sync calls: this branch adds ${g.net} synchronous call(s) to the code the daemon loads. Each stops the whole daemon while the disk is slow.`,
+    `sync calls: this branch adds ${g.net} synchronous call(s) to the code the daemon or portal loads. Each stops the event loop while the disk is slow.`,
     ...g.files.flatMap((f) => [`  ${f.file}: ${f.before} -> ${f.after}`, ...f.added.map((a) => `    ${f.file}:${a.line}: ${a.text.slice(0, 160)}`)]),
     'Use fs.promises, or a check on a thread (server/startChecks.ts startCheck, server/fsChecks.ts offLoop) when several must be one step.',
     'Where a call may be synchronous (a thread, a helper process, start-up, a step nothing may come between), say why on it or',

@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import cp, { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT, SENDER_RULE, VOICE_DEFAULTS, VOICE_RULE, checkConnectorConfig, claudeAiConnectorsFor, loadConfig, ownerLine, pruneRetiredConfig, retiredBaseLine, retiredConfigKeys, retiredKeysLine, trunkBase, windowsPathsOffWindows, withoutRetiredKeys } from './config.ts';
+import { ROOT, SENDER_RULE, VOICE_DEFAULTS, VOICE_RULE, appOriginUrl, checkConnectorConfig, claudeAiConnectorsFor, loadConfig, ownerLine, pruneRetiredConfig, resetAppOriginUrlForTest, retiredBaseLine, retiredConfigKeys, retiredKeysLine, trunkBase, warmAppOriginUrl, windowsPathsOffWindows, withoutRetiredKeys } from './config.ts';
 import { gitRemotes } from './guard.ts';
 import { appVersion, formatVersion, readSha, readVersion } from './version.ts';
 
@@ -302,4 +303,39 @@ test('the shipped config templates name their host (w5538): the PC example is lo
   const read = (f: string) => JSON.parse(fs.readFileSync(path.join(ROOT, f), 'utf8')) as { host?: string };
   assert.equal(read('config.example.json').host, '127.0.0.1');
   assert.equal(read('deploy/vm/guest/config.vm.example.json').host, '0.0.0.0', 'the VM host\'s health check calls the VM\'s own address (docs/portal-bind-address.md)');
+});
+
+test('w11874: warmAppOriginUrl resolves remote.origin.url off the main thread and caches it for appOriginUrl', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w11874-origin-'));
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), 'w11874-nongit-'));
+  t.after(() => {
+    resetAppOriginUrlForTest();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(nonGit, { recursive: true, force: true });
+  });
+  execFileSync('git', ['-C', dir, 'init', '-q'], { windowsHide: true });
+  execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://example.test/ff-factory-warm.git'], { windowsHide: true });
+
+  resetAppOriginUrlForTest();
+  const realExecFileSync = cp.execFileSync;
+  let syncCalls = 0;
+  (cp as unknown as { execFileSync: typeof cp.execFileSync }).execFileSync = ((...args: Parameters<typeof cp.execFileSync>) => {
+    syncCalls++;
+    return realExecFileSync(...args);
+  }) as typeof cp.execFileSync;
+  syncBuiltinESMExports();
+  try {
+    const warmed = await warmAppOriginUrl(dir);
+    assert.equal(warmed, 'https://example.test/ff-factory-warm.git');
+    assert.equal(appOriginUrl(), 'https://example.test/ff-factory-warm.git');
+    assert.equal(syncCalls, 0, 'neither warmAppOriginUrl nor cached appOriginUrl should call execFileSync on the event loop');
+
+    resetAppOriginUrlForTest();
+    assert.equal(await warmAppOriginUrl(nonGit), undefined);
+    assert.equal(appOriginUrl(), undefined);
+    assert.equal(syncCalls, 0, 'non-git warmAppOriginUrl should also stay off the event loop');
+  } finally {
+    (cp as unknown as { execFileSync: typeof cp.execFileSync }).execFileSync = realExecFileSync;
+    syncBuiltinESMExports();
+  }
 });
