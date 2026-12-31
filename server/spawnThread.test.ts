@@ -346,7 +346,7 @@ for (const mode of MODES) test(`w11864: spawnOffThread preserves strict stdin/st
            process.stderr.write('err:' + line + '\\n');
          }
        });
-       process.stdin.on('end', () => process.exit(7));`,
+       process.stdin.on('end', () => { process.exitCode = 7; });`,
     ]);
     const spawned = new Promise<number>((r) => child.once('spawn', () => r(child.pid!)));
     let out = '';
