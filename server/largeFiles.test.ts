@@ -1545,3 +1545,57 @@ test('w11647: copies: a copy the other counts from an earlier day than main stay
   assert.match(hub.lines.at(-1)!, /1: that portal counts its copy from an earlier day/);
   assert.ok(fs.existsSync(at('a.png')) && fs.existsSync(there));
 });
+
+test('w11647: copies: stale said stops dropCopies early and confirmCopy checks unread before reading the file', async (t) => {
+  // 1. Cell's said goes stale mid-batch (even within confirmCopy's 10-min cache window):
+  //    confirmCopy bails before find()/hashSlowly() and dropCopies stops without asking the rest.
+  {
+    const { hub, cell, read, both, drop, at, hook, asked } = dropping(t);
+    const names = ['a.png', 'b.png', 'c.png', 'd.png'];
+    for (const n of names) both(`data/uploads/ff/${n}`, 25);
+    await read();
+    assert.equal((await hub.files.list()).copies!.files.length, 4);
+    hook.after = () => {
+      // Advance cell past SAID_DELETE_MS (3h) after the 1st confirmation cached `judging`,
+      // and delete the 2nd file on cell to prove confirmCopy rejects before find()/hashSlowly().
+      cell.clock.now += 3 * 3_600_000 + 1;
+      fs.rmSync(path.join(cell.data, 'uploads/ff/b.png'));
+      hook.after = undefined;
+    };
+    const done = await drop();
+    assert.equal(done!.files, 1);
+    assert.equal(done!.skipped, 1);
+    assert.match(done!.stopped ?? '', /has not said lately what it uses/);
+    assert.equal(asked.length, 2, 'stops after the first stale answer instead of asking the remaining files');
+    assert.deepEqual(names.map((n) => fs.existsSync(at(n))), [false, true, true, true]);
+  }
+
+  // 2. Hub's own said goes stale during the batch: dropCopies stops before removing or asking the rest,
+  //    and resumes cleanly after the next swap refreshes said.
+  {
+    const { hub, cell, read, both, drop, at, hook, asked } = dropping(t);
+    const names = ['a.png', 'b.png', 'c.png', 'd.png'];
+    for (const n of names) both(`data/uploads/ff/${n}`, 25);
+    await read();
+    assert.equal((await hub.files.list()).copies!.files.length, 4);
+    hook.after = () => {
+      hub.clock.now += 3 * 3_600_000 + 1;
+      cell.clock.now += 3 * 3_600_000 + 1;
+      hook.after = undefined;
+    };
+    const first = await drop();
+    assert.equal(first!.files, 0);
+    assert.equal(first!.skipped, 0);
+    assert.match(first!.stopped ?? '', /has not said lately what it uses/);
+    assert.equal(asked.length, 1, 'stops before hashing or asking file 2');
+    assert.deepEqual(names.map((n) => fs.existsSync(at(n))), [true, true, true, true]);
+
+    // After the next hourly swap refreshes `said`, all 4 copies clear cleanly.
+    await read();
+    const second = await drop();
+    assert.equal(second!.files, 4);
+    assert.equal(second!.skipped, 0);
+    assert.equal(second!.stopped, undefined);
+    assert.deepEqual(names.map((n) => fs.existsSync(at(n))), [false, false, false, false]);
+  }
+});

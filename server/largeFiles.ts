@@ -275,7 +275,7 @@ export interface CopyQuestion {
   /** The days without use after which the main portal would remove it by its own rule; null: never. */
   lasts: number | null;
 }
-export type CopyAnswer = { ok: true; inode: string } | { ok: false; why: string };
+export type CopyAnswer = { ok: true; inode: string } | { ok: false; why: string; stop?: true };
 
 export interface Batch {
   files: number;
@@ -548,6 +548,10 @@ export class LargeFiles {
     let taken = before.bytes;
     for (const f of from) {
       if (before.files + out.files >= start.batchFiles || taken >= start.batchBytes) break;
+      if (this.d.other && (!this.said || this.now() - this.said.at > SAID_DELETE_MS)) {
+        out.stopped = `${this.d.other} has not said lately what it uses`;
+        break;
+      }
       const i = there.get(`${f.place}\n${f.file}`);
       if (!i) continue; // gone since the list
       if (!goes(i, start)) {
@@ -573,6 +577,10 @@ export class LargeFiles {
         if (!answer.ok) {
           out.skipped++;
           refused.set(answer.why, (refused.get(answer.why) ?? 0) + 1);
+          if (answer.stop || answer.why.includes('has not said lately what it uses')) {
+            out.stopped = answer.why;
+            break;
+          }
           continue;
         }
         // The disk's number may read differently in the other's process; the file's own number does not.
@@ -585,6 +593,10 @@ export class LargeFiles {
         const missing = await again();
         if (missing.length) {
           out.stopped = missing.join('; ');
+          break;
+        }
+        if (this.d.other && (!this.said || this.now() - this.said.at > SAID_DELETE_MS)) {
+          out.stopped = `${this.d.other} has not said lately what it uses`;
           break;
         }
         const s = this.d.settings();
@@ -690,7 +702,7 @@ export class LargeFiles {
    */
   confirmCopy(asked: unknown): Promise<CopyAnswer> {
     return this.alone(async () => {
-      const no = (why: string): CopyAnswer => ({ ok: false, why });
+      const no = (why: string, stop?: true): CopyAnswer => (stop ? { ok: false, why, stop } : { ok: false, why });
       const q = asked as CopyQuestion;
       if (!this.d.moved) return no('this portal keeps no copies for another');
       if (!q || !LINKED.includes(q.place) || !Array.isArray(q.places) || !q.places.length || !q.places.every((p) => typeof p === 'string') || !/^[0-9a-f]{64}$/.test(q.sha256) || !Number.isFinite(q.bytes) || !(q.lasts === null || Number.isFinite(q.lasts))) return no('not a question this portal can read');
@@ -701,8 +713,10 @@ export class LargeFiles {
         const now = this.now();
         const had = this.confirming;
         // One batch asks up to 200 times: the full look once, then only what is new.
-        const cached = had && had.said === this.said && now - had.at < 10 * 60_000 && now >= had.at;
+        const cached = had && had.said === this.said && now - had.at < 10 * 60_000 && now >= had.at && (!this.d.other || (!!this.said && now - this.said.at <= SAID_DELETE_MS));
         const judging = cached ? had.judging : await this.judging(now, SAID_DELETE_MS);
+        // Check unread (e.g. stale `said`) before reading the file on disk.
+        if (judging.unread.length) return no(`whether the copy stays is not known: ${judging.unread.join('; ')}`, true);
         const find = async () => (await this.items({ place: q.place, file: q.place === 'attachments' ? q.sha256 : q.places[0] })).find((i) => {
           const mine = new Set(this.placesOf(i));
           return q.places.every((p) => mine.has(p));
@@ -711,7 +725,7 @@ export class LargeFiles {
         if (!i || i.bytes !== q.bytes) return no('the copy is not there');
         if ((await hashSlowly(i.file, Math.max(this.d.readRate ?? READ_RATE, i.bytes / 60))) !== q.sha256) return no('the copy has other bytes');
         const missing = [...judging.unread, ...(await judging.again())];
-        if (missing.length) return no(`whether the copy stays is not known: ${missing.join('; ')}`);
+        if (missing.length) return no(`whether the copy stays is not known: ${missing.join('; ')}`, true);
         this.confirming = cached ? had : { at: now, said: this.said, judging };
         const n = await find();
         if (!n || n.inode !== i.inode || n.bytes !== i.bytes || n.mtimeMs !== i.mtimeMs || n.ctimeMs !== i.ctimeMs) return no('the copy changed while it was read');
@@ -1411,9 +1425,9 @@ const HOUR = 3_600_000;
 export async function askCopy(q: CopyQuestion, call: (body: unknown) => Promise<{ status: number; body: string }>): Promise<CopyAnswer> {
   const r = await call({ copy: q });
   if (r.status !== 200) throw new Error(`${r.status || 'no answer'}: ${r.body.slice(0, 200)}`);
-  const a = (JSON.parse(r.body) as { copy?: { ok?: unknown; inode?: unknown; why?: unknown } }).copy;
+  const a = (JSON.parse(r.body) as { copy?: { ok?: unknown; inode?: unknown; why?: unknown; stop?: unknown } }).copy;
   if (a?.ok === true && typeof a.inode === 'string') return { ok: true, inode: a.inode };
-  if (a?.ok === false) return { ok: false, why: String(a.why).slice(0, 300) };
+  if (a?.ok === false) return { ok: false, why: String(a.why).slice(0, 300), ...(a.stop === true ? { stop: true } : {}) };
   throw new Error('an answer it cannot read');
 }
 
