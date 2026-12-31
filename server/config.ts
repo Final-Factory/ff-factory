@@ -8,7 +8,7 @@ import type { ReviewConfig } from './review.ts';
 import type { DevRequestsConfig } from './devRequests.ts';
 import type { CellModeConfig } from './cellIdentity.ts';
 import net from 'node:net';
-import { gitExecFileSync } from './safeGit.ts';
+import { gitExecFileSync, gitOffThread } from './safeGit.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PermissionMode, ProjectView } from '../shared/types.ts';
@@ -1779,6 +1779,26 @@ export function ownerLine(cfg: Pick<Config, 'ownerName'>): string {
 }
 
 let appOrigin: string | undefined | null = null;
+
+/**
+ * Reads this app's own origin URL once, off the main thread, for appOriginUrl to answer from (w11874: its first use
+ * ran gitExecFileSync on the portal's event loop during the first startAgentHeld).
+ */
+export async function warmAppOriginUrl(root = ROOT): Promise<string | undefined> {
+  if (appOrigin !== null) return appOrigin;
+  try {
+    const r = await gitOffThread(['-C', root, 'config', '--get', 'remote.origin.url'], { timeoutMs: 5000 });
+    appOrigin = r.code === 0 ? r.stdout.trim() || undefined : undefined;
+  } catch {
+    appOrigin = undefined;
+  }
+  return appOrigin;
+}
+
+/** Reset the cached appOriginUrl (for tests). */
+export function resetAppOriginUrlForTest(): void {
+  appOrigin = null;
+}
 
 /** This app's own origin URL (git config), read once; undefined when it is not a git checkout. */
 export function appOriginUrl(): string | undefined {

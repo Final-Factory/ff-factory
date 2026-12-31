@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { keepIdleConnections } from './httpKeepAlive.ts';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, ownsGameCi, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT } from './config.ts';
+import { PROVIDER_ROLES, agentProviderFor, PRODUCT_NAME, brandName, configPath, isFinalFactoryInstall, isPortalOnlyHub, loadConfig, ownsGameCi, projectFeaturesOn, projectOf, projectView, machineActivityPause, machinePersonPlay, machineCleanupSettings, pruneRetiredConfig, retiredKeysLine, ROOT, warmAppOriginUrl } from './config.ts';
 import { migrateConfig, readableConfigFiles, repairCellConfig, retireOldTokenFile, secretsDirOf } from './configMigration.ts';
 import { PeerSplit, splitTime, splitWord, splitWorkers, type SplitWord } from './splitWorkers.ts';
 import { Store, bus, emit } from './store.ts';
@@ -275,8 +275,8 @@ const openedKey = takeOpenedKey();
 const WEB = path.join(ROOT, 'web', 'dist');
 
 /** This app's git HEAD as this process started, to tell the orchestrator what an update or restart changed. Read here, before the
- * first use of appVersion and portalCommit, off the main thread (w11167). */
-const [bootHead] = await Promise.all([warmVersion(), rememberLinkedProjects(process.env.CLAUDE_CONFIG_DIR)]);
+ * first use of appVersion, portalCommit, and appOriginUrl, off the main thread (w11167, w11874). */
+const [bootHead] = await Promise.all([warmVersion(), warmAppOriginUrl(), rememberLinkedProjects(process.env.CLAUDE_CONFIG_DIR)]);
 readableConfigFiles(configPath()); // each orchestrator's start answers from this look
 
 /** The server's version plus the web UI build it serves now (server/webStatic.ts): an open page reloads when that changes. */
@@ -667,10 +667,22 @@ const pruneAttachments = async () => {
 };
 setTimeout(pruneAttachments, 60_000).unref();
 setInterval(pruneAttachments, 60 * 60_000).unref();
-// w11564: files `fffctl migrate-h4 copy-files` left for this store while it runs.
-setInterval(() => void attachments.takeImports(), 60_000).unref();
-// Its two settings, changed here so that they hold at once (server/h4KeepSettings.ts).
-if (!isDryRun) setInterval(() => takeKeepRequest(cfg.dataDir, (key, v) => void setAppConfig(configPath(), cfg, key, v)), KEEP_POLL_MS).unref();
+// w11564, w11874: files `fffctl migrate-h4 copy-files` left for this store while it runs (re-entrancy guarded so slow-disk ticks cannot stack).
+let takingImports = false;
+setInterval(() => {
+  if (takingImports) return;
+  takingImports = true;
+  void attachments.takeImports().finally(() => (takingImports = false));
+}, 60_000).unref();
+// Its two settings, changed here so that they hold at once (server/h4KeepSettings.ts, async with re-entrancy guard, w11874).
+if (!isDryRun) {
+  let keepingSettings = false;
+  setInterval(() => {
+    if (keepingSettings) return;
+    keepingSettings = true;
+    void takeKeepRequest(cfg.dataDir, (key, v) => void setAppConfig(configPath(), cfg, key, v)).finally(() => (keepingSettings = false));
+  }, KEEP_POLL_MS).unref();
+}
 // FFBox, through the connector it runs (docs/ffbox-integration.md): read-only reports, off by default.
 const providers = new ProviderManager(cfg);
 // Max, the Discord bot agents post as (docs/max.md): their ffdiscord calls, the token's health, a read-only inbound.

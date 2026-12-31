@@ -490,6 +490,8 @@ export const restartMarks = { graceMs: 60_000 };
 export interface SessionHandle {
   readonly info: SessionInfo;
   readonly live: boolean;
+  /** A start or turn was just sent to its remote daemon and has not been reported back yet (MachineManager.isStarting). */
+  readonly starting?: boolean;
   lastFrom: 'human' | 'orchestrator' | 'system';
   /**
    * Who started the current turn (w607): the sender of the message that opened it, or, once the CLI moves on to a
@@ -2579,7 +2581,9 @@ export class SessionManager {
     const quiet = Boolean(account && this.runtimeMove?.(s));
     const since = this.moving.get(s.info.id);
     // w8934: never while background tasks run (a restart would end them); the message waits until they end.
-    if (!isMidTurn(s.info) && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
+    // Never while a prior send is still starting on its remote daemon either: stopping now races with the in-flight send
+    // (which has no pending:true cancel) and arms MOVE_RESTOP_MS, stranding the queued message for 60 s after the turn ends.
+    if (!isMidTurn(s.info) && !s.starting && !s.info.backgroundTasks && (since === undefined || Date.now() - since > MOVE_RESTOP_MS)) {
       this.moving.set(s.info.id, Date.now());
       if (!quiet) {
         this.store.append(s.info.id, { kind: 'system', text: `Its process stops and starts again ${account ? (s.info.account?.startsWith('agy:') ? 'to change its Google sign-in' : 'on another Claude account') : model ? `on another model, ${model.includes(AGY_CAP_MOVE_WHY) ? 'in a new conversation opened with a hand-off' : 'its conversation kept'}` : "on its machine's FF Factory code"}: ${why}.` });

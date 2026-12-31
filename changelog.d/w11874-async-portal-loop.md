@@ -1,0 +1,1 @@
+- Portal: moved `takeKeepRequest`, `takeImports`, and `appOriginUrl` warm-up off the main event loop (`fs.promises` with re-entrancy guards and off-thread git warm-up at startup), and expanded `scripts/check-sync-calls.ts` to cover `server/index.ts` and its imports (w11874).
