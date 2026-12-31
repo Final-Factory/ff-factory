@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { ffuSlotMain, readSlotState, slotCargoHome, slotFree, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, SLOT_NO_INCREMENTAL_CRATES, slotRunnerNode } from '../machine/ffuSlots.ts';
+import { spawn, spawnSync } from 'node:child_process';
+import { ffuSlotMain, readSlotState, slotCargoHome, slotFree, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, SLOT_NO_INCREMENTAL_CRATES, USAGE, slotRunnerNode, writeSlotCargoConfig } from '../machine/ffuSlots.ts';
 import { type ProcLite } from './installLeftovers.ts';
 
 /**
@@ -325,4 +325,37 @@ test("w5616 stage 3: the slot the daemon took as the worker started (no branch) 
   fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), 'note.rs'), '// written before any branch\n');
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot3', 'a branchless slot holding work is left as it is');
   assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot2'), 'note.rs')));
+});
+
+test('w11872: real cargo honors writeSlotCargoConfig — dev/test incremental for non-sim only; sim, release, and bench stay strictly non-incremental', { skip: spawnSync('cargo', ['--version'], { stdio: 'ignore', windowsHide: true }).status !== 0 && 'cargo not installed' }, (t) => {
+  assert.match(USAGE, /profiling.*non-incremental|non-incremental.*profiling/i, 'ffu-slot --help documents that profiling stays non-incremental');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11872-cargo-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const co = slotCheckout(root, 'slot1');
+  fs.mkdirSync(path.join(co, 'crates', 'ffu-sim', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(co, 'crates', 'ffu-client', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(co, 'Cargo.toml'), '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n[profile.dev]\nopt-level = 1\n[profile.dev.package.ffu-sim]\nopt-level = 3\n[profile.release]\noverflow-checks = false\n[profile.bench]\noverflow-checks = false\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-sim', 'Cargo.toml'), '[package]\nname = "ffu-sim"\nversion = "0.1.0"\nedition = "2024"\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-sim', 'src', 'lib.rs'), 'pub fn f() -> i32 { 42 }\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-client', 'Cargo.toml'), '[package]\nname = "ffu-client"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nffu-sim = { path = "../ffu-sim" }\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-client', 'src', 'lib.rs'), 'pub fn g() -> i32 { ffu_sim::f() + 1 }\n');
+  writeSlotCargoConfig(root, 'slot1', undefined);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.CARGO_INCREMENTAL;
+  delete env.RUSTC_WRAPPER;
+  const run = (args: string[]) => {
+    const r = spawnSync('cargo', [...args, '-v'], { cwd: co, env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+    assert.equal(r.status, 0, `cargo ${args.join(' ')} failed:\n${r.stderr}`);
+    return r.stderr.split(/\r?\n/).filter((l) => /Running `.*rustc/.test(l));
+  };
+  const dev = run(['build']);
+  const simDev = dev.find((l) => l.includes('--crate-name ffu_sim')) ?? '';
+  const cliDev = dev.find((l) => l.includes('--crate-name ffu_client')) ?? '';
+  assert.ok(simDev && !simDev.includes('-C incremental='), `ffu-sim dev must stay non-incremental:\n${simDev}`);
+  assert.ok(simDev.includes('-C opt-level=3'), `ffu-sim dev must keep opt-level=3:\n${simDev}`);
+  assert.ok(cliDev && cliDev.includes('-C incremental='), `ffu-client dev must be incremental:\n${cliDev}`);
+  const rel = run(['build', '--release']);
+  assert.ok(rel.length >= 2 && rel.every((l) => !l.includes('-C incremental=')), `release build must stay non-incremental:\n${rel.join('\n')}`);
+  const bench = run(['bench', '--no-run']);
+  assert.ok(bench.length >= 1 && bench.every((l) => !l.includes('-C incremental=')), `bench build must stay non-incremental:\n${bench.join('\n')}`);
 });

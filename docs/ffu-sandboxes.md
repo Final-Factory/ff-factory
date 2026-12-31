@@ -67,7 +67,7 @@ folders (w5924)".
 ## Use (a worker)
 
 ```sh
-eval "$(ffu-slot take --branch my-branch)"   # sets FFU_SLOT, FFU_DIR, CARGO_TARGET_DIR, CARGO_INCREMENTAL=0, CARGO_HOME and cds into the checkout
+eval "$(ffu-slot take --branch my-branch)"   # sets FFU_SLOT, FFU_DIR, CARGO_TARGET_DIR, CARGO_HOME, unsets CARGO_INCREMENTAL, and cds into the checkout
 cargo test --workspace --all-features --no-run
 ffu-slot release                             # once the work is pushed, as its own command, before any clean-up (w10898, below)
 ffu-slot leave                               # step out of the build slot line if you no longer need a slot (w11362)
@@ -1262,9 +1262,14 @@ Since w11872 a slot enables cargo's incremental compilation for non-sim dev and 
 (`[profile.dev] incremental = true`), while keeping the simulation crates (`ffu-sim`, `ffu-sim-base`, `ffu-sim-content`,
 `SLOT_NO_INCREMENTAL_CRATES` in `machine/ffuSlots.ts`) non-incremental (`incremental = false`) at `opt-level = 3`. `ffu-slot
 take` emits `unset CARGO_INCREMENTAL` instead of `export CARGO_INCREMENTAL=0` (and never sets `CARGO_INCREMENTAL=1`, which
-would force incremental compilation onto `--release` / `profile.release` and override per-package settings). Release/player
-builds and PR CI (`gate` keeps `CARGO_INCREMENTAL=0`) are untouched; a worker that wants non-incremental dev builds for one
-command can run `CARGO_INCREMENTAL=0 cargo ...`.
+would force incremental compilation onto `--release`, `--profile bench` / `[profile.bench]`, and override per-package
+settings). Release/player builds, `--profile bench`, and PR CI (`gate` keeps `CARGO_INCREMENTAL=0`) are strictly
+non-incremental and untouched.
+
+**Performance profiling / timed benchmark runs (lothsahn, w11872):** never use incremental-compiled binaries for performance
+profiling or timed benchmark runs. Profile `--release` or `--profile bench` (both strictly non-incremental); for any
+dev-profile timing or profiling run, pass `CARGO_INCREMENTAL=0` (e.g. `CARGO_INCREMENTAL=0 cargo ...`), and never export
+`CARGO_INCREMENTAL=1` for profiling or release/bench builds.
 
 Why (measured on lothlaptop, Ryzen 9 7945HX, Rust 1.94.0, w100477/w100478):
 

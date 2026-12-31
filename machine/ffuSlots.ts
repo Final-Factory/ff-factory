@@ -4256,6 +4256,7 @@ export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <
     exit 4: no slot is free; --wait <minutes> waits for one. Never build ffu elsewhere: wait, or call blocked_on with ffu_slot: true, end your turn and take when resumed
     exit 5: refused to an agent outside the worker fences (w5870): build in a clone in your own temp folder, as the message says
     a second branch gets a second slot of its own (its own checkout and target), up to ${FFU_SLOTS_PER_WORKER} per worker; never two checkouts in one target
+    dev/test builds use [profile.dev] incremental = true for non-sim crates (sim crates, --release, --profile bench and profiling stay non-incremental; never set CARGO_INCREMENTAL=1 for profiling or release/bench, and pass CARGO_INCREMENTAL=0 for any dev-profile timing/profiling run)
   where: the same lines for the slot you hold on --branch, else the one you used last (exit 1 if none)
   release: give back every slot you hold (or only the one on --branch, or --slot <id>) once your work is pushed; it names each one it gave back (a stopped worker's pushed slot frees itself)
   leave: step out of the ffu build slot line when you no longer need a build slot
