@@ -753,7 +753,8 @@ test('w11567: diskRootsAsync and csHelperAsync perform no synchronous fs calls o
     (fs as unknown as Record<string, unknown>).rmSync = boom('rmSync');
     (fs as unknown as Record<string, unknown>).renameSync = boom('renameSync');
 
-    const roots = await diskRootsAsync({ root: dir, sandboxRoot: path.join(dir, 'sb'), appDir: path.join(dir, 'daemon') });
+    const systemDrive = dir.toUpperCase().startsWith('Z:') ? 'Y:' : 'Z:';
+    const roots = await diskRootsAsync({ root: dir, sandboxRoot: path.join(dir, 'sb'), appDir: path.join(dir, 'daemon'), systemDrive });
     assert.equal(roots.length, 1);
     assert.equal(roots[0]!.depth, 3);
 
