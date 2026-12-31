@@ -63,12 +63,14 @@ export function AskCard({ seq, ask, sessionId }: { seq: number; ask: Ask; sessio
       )}
       {q.media.length > 0 && (
         <div className="ask-media" data-testid="ask-media">
-          {q.media.map((m) => (
-            <figure key={m.url} className="ask-still-fig">
-              <Markdown text={mediaMarkdown([m])} />
-              {m.alt && <figcaption className="small dim">{m.alt}</figcaption>}
+          {q.media.length === 1 ? (
+            <figure className="ask-still-fig">
+              <Markdown text={mediaMarkdown(q.media)} />
+              {q.media[0].alt && <figcaption className="small dim">{q.media[0].alt}</figcaption>}
             </figure>
-          ))}
+          ) : (
+            <Markdown text={mediaMarkdown(q.media)} />
+          )}
         </div>
       )}
       <div className="ask-options">

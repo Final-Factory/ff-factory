@@ -4,7 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { RED_PNG } from './fakeAgent.ts';
 import type { Locator, Page } from '@playwright/test';
-import { ALPHA, BOX, GALLERY, appState, expect, machineSandbox, openSandbox, pastePng, sendMessage, startWorker, test, uniq, useTool } from './fixtures.ts';
+import { ALPHA, BOX, GALLERY, appState, expect, expectNoHorizontalOverflow, expectTapTargets, isMobile, machineSandbox, openSandbox, pastePng, sendMessage, startWorker, test, uniq, useTool } from './fixtures.ts';
 
 /** The images are on screen and actually decoded (a broken link has no natural size). */
 async function expectLoaded(images: Locator) {
@@ -513,4 +513,134 @@ test("a message's pictures page through in the lightbox: arrows, arrow keys, the
   await expect(pos).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(box).toHaveCount(0);
+});
+
+test('w11869: inline comparison viewer flips via buttons, wheel, and arrows in chat, and Lightbox pages with mouse wheel', async ({ authed: page }) => {
+  const tag = uniq('w11869chat');
+  const app = await appState(page.request);
+  await sendMessage(
+    page.request,
+    app.orchestratorId!,
+    `Comparison ${tag}:\n\n![Left: Before — old HUD layout](${picture('#7a2a2a', 'Before')})\n\n![Right: After — new HUD layout](${picture('#2a5a7a', 'After')})\n\n![Detail: Zoomed corner](${picture('#2a6a3a', 'Detail')})`,
+  );
+  const reply = page.locator('.orch .msg-assistant', { hasText: tag });
+  await onScreen(reply);
+  const cmp = reply.getByTestId('img-compare');
+  await expect(cmp).toBeVisible();
+  await expectLoaded(cmp.locator('img'));
+
+  const pos = cmp.getByTestId('img-compare-pos');
+  const cap = cmp.getByTestId('img-compare-caption');
+  const prev = cmp.getByTestId('img-compare-prev');
+  const next = cmp.getByTestId('img-compare-next');
+
+  await expect(pos).toHaveText('1 / 3');
+  await expect(cap).toHaveText('Left: Before — old HUD layout');
+  await expect(prev).toBeDisabled();
+  await expect(next).toBeEnabled();
+
+  // Next / prev buttons
+  await next.click();
+  await expect(pos).toHaveText('2 / 3');
+  await expect(cap).toHaveText('Right: After — new HUD layout');
+  await prev.click();
+  await expect(pos).toHaveText('1 / 3');
+
+  // Keyboard arrows on focused viewer
+  await cmp.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(pos).toHaveText('2 / 3');
+  await page.keyboard.press('ArrowLeft');
+  await expect(pos).toHaveText('1 / 3');
+
+  // Mouse wheel flips inline (wait past cooldown between steps)
+  await cmp.locator('.img-compare-stage').dispatchEvent('wheel', { deltaY: 120, cancelable: true });
+  await expect(pos).toHaveText('2 / 3');
+
+  // Expand button opens Lightbox on current slide with all 3 images
+  await cmp.getByTestId('img-compare-expand').click();
+  const box = page.locator('.lightbox');
+  await expect(box).toBeVisible();
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+
+  // Mouse wheel in Lightbox pages when not zoomed
+  await page.waitForTimeout(220);
+  await box.dispatchEvent('wheel', { deltaY: 120, cancelable: true });
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('3 / 3');
+  await page.waitForTimeout(220);
+  await box.dispatchEvent('wheel', { deltaY: -120, cancelable: true });
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+
+  // When zoomed in, wheel does not page
+  await box.locator('.lightbox-stage img').click();
+  await expect(box.locator('.lightbox-stage.zoomed')).toBeVisible();
+  await page.waitForTimeout(220);
+  await box.dispatchEvent('wheel', { deltaY: 120, cancelable: true });
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+
+  await page.keyboard.press('Escape');
+  await expect(box).toHaveCount(0);
+  await expectNoHorizontalOverflow(page);
+});
+
+test('w11869: AskCard and QuestionCard multi-still comparisons flip inline and page all stills in Lightbox', async ({ authed: page }) => {
+  const port = new URL(test.info().project.use.baseURL!).port;
+  const review = path.join(os.tmpdir(), `ffsb-e2e-${port}`, 'review', 'w000-options').replace(/\\/g, '/');
+  const tag = uniq('w11869card');
+  const me = await appState(page.request);
+  const q = {
+    question: `Which blueprint layout looks better (${tag})?`,
+    about: 'Comparing three blueprint bar placements side by side before merging',
+    stills: [
+      { path: `${review}/1-option-A-left-of-item-rows-1920.png`, sides: 'Option A (1920)', look_at: 'Left of item rows' },
+      { path: `${review}/3-option-B-above-hint-1920.png`, sides: 'Option B (1920)', look_at: 'Above held-blueprint hint' },
+      { path: `${review}/5-tried-left-of-abilities-1920.png`, sides: 'Previous attempt', look_at: 'Overlaps station controls' },
+    ],
+    options: [
+      { label: `Use Option A (${tag})`, description: 'Left of item rows. No perf impact.', recommended: true },
+      { label: `Use Option B (${tag})`, description: 'Above the hint. No perf impact.' },
+    ],
+  };
+  expect(await useTool(page.request, me.orchestratorId, 'ask_person', q)).not.toMatch(/^ERROR/);
+
+  // 1. AskCard in chat
+  const askCard = page.getByTestId('ask').filter({ hasText: tag });
+  await expect(askCard).toBeVisible();
+  await askCard.scrollIntoViewIfNeeded();
+  const askCmp = askCard.getByTestId('ask-media').getByTestId('img-compare');
+  await expect(askCmp).toBeVisible();
+  await expectLoaded(askCmp.locator('img'));
+  await expect(askCmp.getByTestId('img-compare-pos')).toHaveText('1 / 3');
+  await expect(askCmp.getByTestId('img-compare-caption')).toContainText('Option A (1920) — Left of item rows');
+  await askCmp.getByTestId('img-compare-next').click();
+  await expect(askCmp.getByTestId('img-compare-pos')).toHaveText('2 / 3');
+  await expect(askCmp.getByTestId('img-compare-caption')).toContainText('Option B (1920) — Above held-blueprint hint');
+
+  // Clicking expand opens Lightbox with ALL 3 question stills (previously broken by per-still <Markdown> roots)
+  await askCmp.getByTestId('img-compare-expand').click();
+  const box = page.locator('.lightbox');
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+  await page.keyboard.press('ArrowRight');
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('3 / 3');
+  await page.keyboard.press('Escape');
+  await expect(box).toHaveCount(0);
+
+  await expectNoHorizontalOverflow(page);
+  if (isMobile(page)) await expectTapTargets(page, `[data-testid="ask"][data-seq="${await askCard.getAttribute('data-seq')}"] button`);
+
+  // 2. QuestionCard on Waiting tab
+  await page.goto('/#/dispatcher/waiting');
+  const qc = page.getByTestId('waiting-tab').locator('.qc').filter({ hasText: tag });
+  await expect(qc).toBeVisible();
+  const qcCmp = qc.getByTestId('qc-media').getByTestId('img-compare');
+  await expect(qcCmp).toBeVisible();
+  await expectLoaded(qcCmp.locator('img'));
+  await expect(qcCmp.getByTestId('img-compare-pos')).toHaveText('1 / 3');
+  await expect(qcCmp.getByTestId('img-compare-caption')).toContainText('Option A (1920) — Left of item rows');
+  await qcCmp.getByTestId('img-compare-next').click();
+  await expect(qcCmp.getByTestId('img-compare-pos')).toHaveText('2 / 3');
+  await qcCmp.getByTestId('img-compare-expand').click();
+  await expect(box.getByTestId('lightbox-pos')).toHaveText('2 / 3');
+  await page.keyboard.press('Escape');
+  await expectNoHorizontalOverflow(page);
 });

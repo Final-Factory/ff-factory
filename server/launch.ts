@@ -464,7 +464,7 @@ export const CATALOG = {
    * opens an upload bound to that machine, the daemon sends the bytes, the portal checks the SHA-256 and makes the id.
    */
   publish_attachment: {
-    file: z.string().optional().describe('The file to hand on (a save, a log, a zip, any file): its path on this computer, absolute or relative to your working folder. It must be in your working folder or your own temp folder (TMP).'),
+    file: z.string().optional().describe('The downloadable file to hand on (save, log, zip — never a preview or comparison image, which belongs in publish_review so it renders inline): path in your workdir or TMP.'),
     player: z.string().max(40).optional().describe("Instead of file (w4613): a commit (7 to 40 hex digits) whose game player this computer's shared player cache holds ready for its own OS. It is packed (player/ and build-manifest.json, about 750 MB for Windows) and comes back as an attachment that a computer of the same OS installs into its own player cache with fetch_attachment; give its id to request_pair's player. May return progress; call again to wait."),
   },
   /** docs/ffbox.md, "Players' reports". On a machine the portal fetches the report from FFBox and the daemon the files. */

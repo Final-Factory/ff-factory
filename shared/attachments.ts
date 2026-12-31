@@ -152,15 +152,21 @@ export function attachmentLine(a: DeliveredAttachment): string {
   return a.path ? `${head}\n  at ${a.path}` : head;
 }
 
+/** Whether a file name has a common preview image extension (w11869). */
+export const PREVIEW_IMAGE_EXT = /\.(?:png|jpe?g|webp|gif)$/i;
+
 /**
  * What publish_attachment and attach_review_file answer (docs/attachments.md, "Agents' files"): the new attachment and
  * how it travels on. `who`: a worker (its orchestrator passes the id on) or an orchestrator (it hands it on itself).
  */
 export function publishedAttachmentText(a: AttachmentRef, who: 'worker' | 'orchestrator'): string {
   const pass = who === 'worker'
-    ? `Pass it on by its id: put ${a.id} in your report (or answer), and your orchestrator or the dispatcher hands it to another worker with attachments: ["${a.id}"] (message_agent, start_agent or request_work). That worker gets its own copy in ${INBOX_DIR}/, on this computer or any machine. Never copy files between machines yourself (ssh, scp, shares). To hand a person a file in chat, write its bare id (${a.id}, no backticks or URL): the chat renders it as a download chip.`
-    : `Hand it to a worker with attachments: ["${a.id}"] on message_agent, start_agent or request_work: it gets its own copy in ${INBOX_DIR}/, on this host or any machine. To hand a person the file in chat, write its bare id (${a.id}, no backticks or URL): the chat renders it as a download chip.`;
-  return `Published as attachment ${a.id}:\n${attachmentLine(a)}\n${pass}`;
+    ? `Pass it on by its id: put ${a.id} in your report (or answer), and your orchestrator or the dispatcher hands it to another worker with attachments: ["${a.id}"] (message_agent, start_agent or request_work). That worker gets its own copy in ${INBOX_DIR}/, on this computer or any machine. Never copy files between machines yourself (ssh, scp, shares). To hand a person a downloadable file in chat (saves, zips, logs, bundles), write its bare id (${a.id}, no backticks or URL): the chat renders it as a download chip.`
+    : `Hand it to a worker with attachments: ["${a.id}"] on message_agent, start_agent or request_work: it gets its own copy in ${INBOX_DIR}/, on this host or any machine. To hand a person a downloadable file in chat (saves, zips, logs, bundles), write its bare id (${a.id}, no backticks or URL): the chat renders it as a download chip.`;
+  const imgNote = PREVIEW_IMAGE_EXT.test(a.name)
+    ? `\nNote: ${a.name} is an image — if this is a preview or comparison image for people to view, use publish_review (/srv/fff/review/...) instead so it renders inline with comparison scrolling (publish_attachment att_ ids render as download chips, intended for downloadable files like saves, zips, and logs).`
+    : '';
+  return `Published as attachment ${a.id}:\n${attachmentLine(a)}\n${pass}${imgNote}`;
 }
 
 /**
