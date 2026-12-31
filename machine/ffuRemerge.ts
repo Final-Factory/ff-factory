@@ -80,7 +80,8 @@ function placesIn(file: string): number {
  */
 export function remergeFiles(d: Deps, base: string, files: string[]): Remerged {
   const not = (why: string): Remerged => ({ settled: 'not-run', files, left: files, places: 0, placesLeft: 0, why });
-  const top = d.run('git', ['rev-parse', '--show-toplevel']).out.trim();
+  const rawTop = d.run('git', ['rev-parse', '--show-toplevel']).out.trim();
+  const top = rawTop ? path.normalize(rawTop) : '';
   const tool = d.run('git', ['show', `origin/${base}:${TOOL}`]);
   if (!top) return not('no checkout here');
   if (tool.code !== 0 || !tool.out.includes('--remerge')) return not(`origin/${base} has no ${TOOL} with --remerge`);

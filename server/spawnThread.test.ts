@@ -10,6 +10,8 @@ import { runOffThread } from './hostProbe.ts';
 import { endSpawnThreadForTest, execFileOffThread, execFileOffThreadP, portalSpawnMode, spawnOffThread, spawnThreadOn, useSpawnThread } from './spawnThread.ts';
 
 const node = process.execPath;
+/** Node copies NODE_V8_COVERAGE into any child whose env lacks it (w906); children killed mid-exit would write truncated coverage JSON. */
+const noCovEnv = (): NodeJS.ProcessEnv => ({ ...process.env, NODE_V8_COVERAGE: '' });
 /** The daemon's worker thread and the Linux portal's helper process (w10867): the same code, held to the same answers. */
 const MODES = ['thread', 'process'] as const;
 /** What `f` answers with programs started on this thread, then from a worker thread and a helper process, which must agree. */
@@ -347,7 +349,7 @@ for (const mode of MODES) test(`w11864: spawnOffThread preserves strict stdin/st
          }
        });
        process.stdin.on('end', () => { process.exitCode = 7; });`,
-    ]);
+    ], { env: noCovEnv() });
     const spawned = new Promise<number>((r) => child.once('spawn', () => r(child.pid!)));
     let out = '';
     let err = '';
@@ -392,7 +394,7 @@ for (const mode of MODES) test(`w11864: spawnOffThread applies back-pressure on 
          process.stdout.end();
        }
        pump();`,
-    ]);
+    ], { env: noCovEnv() });
     // Pause consumer for 250 ms so the 256 KiB credit window fills and pauses the worker stream.
     child.stdout.pause();
     await new Promise((r) => setTimeout(r, 250));
@@ -421,11 +423,11 @@ for (const mode of MODES) test(`w11864: spawnOffThread kills the full process tr
       '-e',
       `const { spawn } = require('node:child_process');
        const fs = require('node:fs');
-       const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });
+       const g = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true, env: { ...process.env, NODE_V8_COVERAGE: '' } });
        fs.writeFileSync(${JSON.stringify(grandPidFile + '.tmp')}, String(g.pid));
        fs.renameSync(${JSON.stringify(grandPidFile + '.tmp')}, ${JSON.stringify(grandPidFile)});
        setTimeout(() => {}, 30000);`,
-    ]);
+    ], { env: noCovEnv() });
     for (let i = 0; i < 100 && !fs.existsSync(grandPidFile); i++) await new Promise((r) => setTimeout(r, 50));
     const grandPid = Number(fs.readFileSync(grandPidFile, 'utf8'));
     fs.rmSync(grandPidFile, { force: true });
@@ -453,7 +455,7 @@ for (const mode of MODES) test(`w11864: spawnOffThread kills the full process tr
        fs.writeFileSync(${JSON.stringify(crashPidFile + '.tmp')}, String(process.pid));
        fs.renameSync(${JSON.stringify(crashPidFile + '.tmp')}, ${JSON.stringify(crashPidFile)});
        setTimeout(() => {}, 30000);`,
-    ]);
+    ], { env: noCovEnv() });
     c2.on('error', () => {});
     for (let i = 0; i < 100 && !fs.existsSync(crashPidFile); i++) await new Promise((r) => setTimeout(r, 50));
     const c2Pid = Number(fs.readFileSync(crashPidFile, 'utf8'));
@@ -502,6 +504,7 @@ for (const mode of MODES) test(`w11864: portal exit leaves zero orphan streaming
   try {
     const p = childProcess.spawn(node, [scriptFile], {
       cwd: path.join(import.meta.dirname, '..'),
+      env: noCovEnv(),
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true,
     });

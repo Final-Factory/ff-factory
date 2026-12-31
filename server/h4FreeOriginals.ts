@@ -184,9 +184,11 @@ function basesOf(root: string): Bases {
   return { pictures: path.join(root, 'data', 'uploads'), attachments: path.join(root, 'data', 'attachments', 'blobs'), review };
 }
 
+const lstatBig = (f: string) => fs.lstatSync(f, { bigint: true, throwIfNoEntry: false });
+
 interface Read {
   sha256: string;
-  st: fs.Stats;
+  st: fs.BigIntStats;
 }
 
 /** A plain file read whole; undefined when it is none, cannot be opened or changed meanwhile. */
@@ -198,13 +200,13 @@ function readWhole(file: string, open: AsOwner = direct): Read | undefined {
     return undefined;
   }
   try {
-    const st = fs.fstatSync(fd);
+    const st = fs.fstatSync(fd, { bigint: true });
     if (!st.isFile()) return undefined;
     const h = createHash('sha256');
     const buf = Buffer.allocUnsafe(1 << 20);
     for (let n = fs.readSync(fd, buf); n > 0; n = fs.readSync(fd, buf)) h.update(buf.subarray(0, n));
-    const after = lstat(file);
-    if (!after || after.ino !== st.ino || after.dev !== st.dev || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) return undefined;
+    const after = lstatBig(file);
+    if (!after || after.ino !== st.ino || after.dev !== st.dev || after.size !== st.size || after.mtimeNs !== st.mtimeNs || after.ctimeNs !== st.ctimeNs) return undefined;
     return { sha256: h.digest('hex'), st };
   } catch {
     return undefined;
@@ -448,7 +450,7 @@ export async function planFreeOriginals(hubRoot: string, cellRoot: string, o: Fr
     if (!pair.ok) keep(pair.why);
     else if (f.kind === 'attachments' && pair.original.sha256 !== path.posix.basename(f.rel)) keep('differs');
     else {
-      files.push({ ...f, bytes, sha256: pair.original.sha256, nlink: pair.original.st.nlink });
+      files.push({ ...f, bytes, sha256: pair.original.sha256, nlink: Number(pair.original.st.nlink) });
     }
   }
   const pageStays = pagesStay(hub.review, files);
@@ -501,10 +503,10 @@ function readPlan(hubRoot: string, cellRoot: string, id: string): FreePlan {
   return plan;
 }
 
-const sameFile = (a: fs.Stats | undefined, b: fs.Stats) => !!a?.isFile() && a.ino === b.ino && a.dev === b.dev && a.size === b.size && a.mtimeMs === b.mtimeMs;
+const sameFile = (a: fs.BigIntStats | undefined, b: fs.BigIntStats) => !!a?.isFile() && a.ino === b.ino && a.dev === b.dev && a.size === b.size && a.mtimeNs === b.mtimeNs;
 
 /** Neither it nor anything about it changed (its rename does: the time of that change is asked only before). */
-const untouched = (a: fs.Stats | undefined, b: fs.Stats) => sameFile(a, b) && a!.ctimeMs === b.ctimeMs;
+const untouched = (a: fs.BigIntStats | undefined, b: fs.BigIntStats) => sameFile(a, b) && a!.ctimeNs === b.ctimeNs;
 
 const asideRoot = (hubRoot: string) => path.join(hubRoot, 'data', DUPLICATES_DIR, ASIDE);
 const asideOf = (hubRoot: string, f: FileName) => path.join(asideRoot(hubRoot), f.kind, f.rel);
@@ -528,14 +530,14 @@ function dropAside(hubRoot: string, f: FileName) {
 /** Back in its place; false when another file is there now. */
 function putBack(hubRoot: string, f: FileName, file: string): boolean {
   const aside = asideOf(hubRoot, f);
-  const was = lstat(aside);
+  const was = lstatBig(aside);
   if (!was) return true;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.linkSync(aside, file);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    const there = lstat(file);
+    const there = lstatBig(file);
     // Cut off after it was put back, or the same bytes were written again: it is there.
     const same = there?.ino === was.ino && there.dev === was.dev;
     const read = same ? undefined : readWhole(file);
@@ -557,11 +559,11 @@ function putAllBack(hubRoot: string, hub: Bases) {
 function removeRead(hubRoot: string, f: FileName, file: string, read: Read): string | undefined {
   const aside = asideOf(hubRoot, f);
   if (lstat(aside)) return `an earlier run left ${aside}`;
-  if (!untouched(lstat(file), read.st)) return 'it changed since it was read';
+  if (!untouched(lstatBig(file), read.st)) return 'it changed since it was read';
   fs.mkdirSync(path.dirname(aside), { recursive: true, mode: 0o700 });
   // Another file may take its name right now: what was moved away is looked at again, and only that goes.
   fs.renameSync(file, aside);
-  if (!sameFile(lstat(aside), read.st)) return `it changed since it was read${putBack(hubRoot, f, file) ? '' : `; the version in between is ${aside}`}`;
+  if (!sameFile(lstatBig(aside), read.st)) return `it changed since it was read${putBack(hubRoot, f, file) ? '' : `; the version in between is ${aside}`}`;
   dropAside(hubRoot, f);
   return undefined;
 }
@@ -700,7 +702,7 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
       try {
         for (const f of files) {
           const pair = read.get(f)!;
-          const why = untouched(lstat(copyOf(f)), pair.copy.st) ? asOwner(() => removeRead(hubRoot, f, fileOf(f), pair.original)) : "Final Factory's copy changed since it was read";
+          const why = untouched(lstatBig(copyOf(f)), pair.copy.st) ? asOwner(() => removeRead(hubRoot, f, fileOf(f), pair.original)) : "Final Factory's copy changed since it was read";
           if (why) {
             stop(f, why);
             break;
@@ -715,7 +717,7 @@ export async function freeOriginals(hubRoot: string, cellRoot: string, o: ApplyO
       }
       const listed = go.filter((f) => f.ids);
       if (listed.length && !out.stopped) {
-        const changed = listed.find((f) => !untouched(lstat(copyOf(f)), read.get(f)!.copy.st));
+        const changed = listed.find((f) => !untouched(lstatBig(copyOf(f)), read.get(f)!.copy.st));
         if (changed) {
           stop(changed, "Final Factory's copy changed since it was read");
           break;
