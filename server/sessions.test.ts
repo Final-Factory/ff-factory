@@ -384,3 +384,73 @@ test('w11864: startClaude wires off-thread spawnClaudeCodeProcess when the spawn
   assert.equal(out, 'ok\n');
   assert.equal(stderrChunks.join(''), 'err-line\n');
 });
+
+test('moveFor does not stop a remote session while a prior send is still starting, and stops it once that turn ends', (t) => {
+  const dir = tmpDir('ffsb-move-starting-', t);
+  const store = new Store(dir);
+  const sessions = new SessionManager({} as Config, store);
+  t.after(() => {
+    sessions.stopAll();
+    store.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let live = true;
+  let starting = true;
+  let stopCalls = 0;
+  const delivered: string[] = [];
+  const info = {
+    id: 'sess-move-1',
+    kind: 'worker' as const,
+    title: 'worker',
+    cwd: dir,
+    permissionMode: 'bypassPermissions' as const,
+    status: 'idle' as const,
+    turns: 1,
+    costUsd: 0,
+    pendingPermissions: [],
+    createdAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(),
+  };
+  const h = {
+    info,
+    get live() {
+      return live;
+    },
+    get starting() {
+      return starting;
+    },
+    lastFrom: 'human' as const,
+    send(text: string) {
+      delivered.push(text);
+      return 'uuid-1';
+    },
+    async interrupt() {},
+    async setMode() {},
+    stop() {
+      stopCalls++;
+    },
+    decide() {
+      return false;
+    },
+  };
+  sessions.adopt(h);
+  let moveReason: string | undefined = 'its process runs on lothsahn tokens and its requests are ben now';
+  sessions.accountMove = () => moveReason;
+
+  // Message arrives while a prior send is still starting on the daemon: queue it without sending a premature stop(false).
+  sessions.send(info.id, 'One question about it', 'orchestrator');
+  assert.equal(stopCalls, 0, 'must not stop while a prior send is still starting');
+  assert.equal(delivered.length, 0);
+
+  // Prior send finishes its turn and clears starting: drain() now stops the idle process immediately (not blocked by MOVE_RESTOP_MS).
+  starting = false;
+  sessions.drain();
+  assert.equal(stopCalls, 1, 'stops the idle process once starting clears');
+  assert.equal(delivered.length, 0);
+
+  // Process exits on the daemon: drain() delivers the queued message on the new account.
+  live = false;
+  moveReason = undefined;
+  sessions.drain();
+  assert.deepEqual(delivered, ['One question about it']);
+});

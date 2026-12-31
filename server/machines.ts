@@ -635,6 +635,10 @@ export class RemoteSession implements SessionHandle {
     return this.liveFlag;
   }
 
+  get starting(): boolean {
+    return this.link.isStarting(this);
+  }
+
   send(text: string, from: 'human' | 'orchestrator' | 'system' = 'human', uuid: string = randomUUID(), images: ImageInput[] = [], requestedBy?: Requester, attachments: DeliveredAttachment[] = []): string {
     if (requestedBy && from !== 'system') this.info.lastRequestedBy = requestedBy;
     this.link.dispatchSend(this, text, from, uuid, images, requestedBy, attachments);
