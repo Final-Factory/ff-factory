@@ -3,11 +3,13 @@ import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps } 
 import remarkGfm from 'remark-gfm';
 import { attachmentDownloadId, linkAttachmentsInTree } from '../../../shared/attachments';
 import type { IdHastNode } from '../../../shared/idLinks';
+import { groupImagesInTree } from '../../../shared/imageGroups';
 import { DATA_IMAGE_URI, isVideoPath, localPath, MAX_DATA_URI } from '../../../shared/imagePaths';
 import { sanitizeSvg } from '../../../shared/svg';
 import { reportStill, watchStill } from '../mediaTrouble';
 import { openLightbox, type LightboxItem } from '../store';
 import { AttachmentBase, AttachmentChip, attachmentUrl } from './Attachments';
+import { ImageCompare, type CompareItem } from './ImageCompare';
 import { baseName, FullQualityLink, PreviewVideo } from './Images';
 import { IdRef, useIdLinkPlugin } from './IdLink';
 import { CopyButton, Icon } from './ui';
@@ -105,26 +107,86 @@ function InlineVideo({ src, name, alt }: { src: string; name: string; alt?: stri
   );
 }
 
+type ResolvedMedia = { src: string; name: string; video?: boolean } | { refused: true } | undefined;
+
+function resolveMdImage(url: string, alt: string | undefined, resolve: ((path: string) => string) | null): ResolvedMedia {
+  const path = localPath(url);
+  if (path) {
+    if (!resolve) return undefined;
+    const r = resolve(path);
+    return r ? { src: r, name: baseName(path), video: isVideoPath(path) } : { refused: true };
+  }
+  if (url.startsWith('data:')) {
+    const safe = safeDataImage(url);
+    return safe ? { src: safe, name: alt || 'image' } : { refused: true };
+  }
+  return url ? { src: url, name: alt || baseName(url) } : undefined;
+}
+
 function MdImage({ src, alt }: ComponentProps<'img'> & ExtraProps) {
   const resolve = useContext(LocalImages);
   const url = typeof src === 'string' ? src : '';
-  const shown = useMemo(() => {
-    const path = localPath(url);
-    if (path) {
-      if (!resolve) return undefined;
-      const r = resolve(path);
-      return r ? { src: r, name: baseName(path), video: isVideoPath(path) } : { refused: true };
-    }
-    if (url.startsWith('data:')) {
-      const safe = safeDataImage(url);
-      return safe ? { src: safe, name: alt || 'image' } : { refused: true };
-    }
-    return url ? { src: url, name: alt || baseName(url) } : undefined;
-  }, [url, resolve, alt]);
+  const shown = useMemo(() => resolveMdImage(url, alt, resolve), [url, resolve, alt]);
   if (!shown) return null;
   if ('refused' in shown) return <code title="Only PNG, JPEG, GIF, WebP and SVG images under 1.5 MB are shown">{alt || 'image'} (not shown)</code>;
   if ('video' in shown && shown.video) return <InlineVideo src={shown.src} name={shown.name} alt={alt} />;
   return <InlineImage src={shown.src} name={shown.name} alt={alt} />;
+}
+
+/** A group of 2+ consecutive inline images rendered as an inline scrollable/flip-able comparison viewer (w11869). */
+function ImageGroup({ node }: { node?: ExtraProps['node'] }) {
+  const resolve = useContext(LocalImages);
+  const [broken, setBroken] = useState<Set<string>>(new Set());
+  const rawImgs = useMemo(() => {
+    const list: Array<{ url: string; alt?: string }> = [];
+    for (const child of (node?.children ?? []) as Array<{ type?: string; tagName?: string; properties?: Record<string, unknown> }>) {
+      if (child.type !== 'element' || child.tagName !== 'img') continue;
+      const url = typeof child.properties?.src === 'string' ? child.properties.src : '';
+      const alt = typeof child.properties?.alt === 'string' ? child.properties.alt : undefined;
+      if (url) list.push({ url, alt });
+    }
+    return list;
+  }, [node]);
+
+  const { valid, refused } = useMemo(() => {
+    const v: CompareItem[] = [];
+    const r: string[] = [];
+    for (const item of rawImgs) {
+      const res = resolveMdImage(item.url, item.alt, resolve);
+      if (!res) continue;
+      if ('refused' in res) r.push(item.alt || 'image');
+      else if (!res.video) v.push({ src: res.src, name: res.name, alt: item.alt });
+    }
+    return { valid: v, refused: r };
+  }, [rawImgs, resolve]);
+
+  const shown = valid.filter((it) => !broken.has(it.src));
+  const brokenItems = valid.filter((it) => broken.has(it.src));
+
+  return (
+    <div className="md-img-group">
+      {shown.length >= 2 ? (
+        <ImageCompare
+          items={shown}
+          stillKind="text"
+          onOpen={(idx, from) => openLightbox(...messageMedia(from, { src: shown[idx].src, name: shown[idx].name }))}
+          onBroken={(src) => setBroken((b) => new Set(b).add(src))}
+        />
+      ) : shown.length === 1 ? (
+        <InlineImage src={shown[0].src} name={shown[0].name} alt={shown[0].alt} />
+      ) : null}
+      {brokenItems.map((it, i) => (
+        <code key={`broken-${i}`} title="This image is not available">
+          {it.alt || it.name}
+        </code>
+      ))}
+      {refused.map((label, i) => (
+        <code key={`refused-${i}`} title="Only PNG, JPEG, GIF, WebP and SVG images under 1.5 MB are shown">
+          {label} (not shown)
+        </code>
+      ))}
+    </div>
+  );
 }
 
 /**
@@ -159,6 +221,10 @@ const components: Components = {
     </div>
   ),
   pre: CodeBlock,
+  div: ({ node, ...props }) => {
+    if ((props as Record<string, unknown>)['data-img-group'] === '1') return <ImageGroup node={node} />;
+    return <div {...props} />;
+  },
   // A bare attachment id (w9241) becomes a download chip; an id in an orchestrator's chat (w6216, ./IdLink.tsx) links while known.
   span: ({ node: _node, ...props }) => {
     const attId = (props as Record<string, unknown>)['data-att-id'];
@@ -170,16 +236,19 @@ const components: Components = {
 
 const REMARK = [remarkGfm];
 const ATT_REHYPE = () => (tree: IdHastNode) => linkAttachmentsInTree(tree);
+const IMG_GROUP_REHYPE = () => (tree: IdHastNode) => groupImagesInTree(tree);
 
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const idLinks = useIdLinkPlugin();
   const hasAtt = text.includes('att_');
+  const hasImg = text.includes('![');
   const rehype = useMemo(() => {
     const list: Array<() => (tree: IdHastNode) => void> = [];
     if (idLinks) list.push(idLinks);
     if (hasAtt) list.push(ATT_REHYPE);
+    if (hasImg) list.push(IMG_GROUP_REHYPE);
     return list;
-  }, [idLinks, hasAtt]);
+  }, [idLinks, hasAtt, hasImg]);
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={rehype} components={components} urlTransform={urlTransform}>

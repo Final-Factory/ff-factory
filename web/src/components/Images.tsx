@@ -1,5 +1,5 @@
 import { at } from '../base';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { isVideoPath, mentionedPaths } from '../../../shared/imagePaths';
 import type { ImageRef } from '../../../shared/types';
 import { closeLightbox, openLightbox, toast, useStore, type LightboxItem } from '../store';
@@ -133,6 +133,7 @@ export function Lightbox() {
   const [i, setI] = useState(0);
   // Actual size, scrolled: a wide diagram or a big screenshot is unreadable fitted to the screen.
   const [zoomed, setZoomed] = useState(false);
+  const lastWheelRef = useRef(0);
   useEffect(() => setI(lb?.index ?? 0), [lb]);
   useEffect(() => setZoomed(false), [lb, i]);
   useEffect(() => {
@@ -145,6 +146,23 @@ export function Lightbox() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [lb]);
+  // w11869: mouse-wheel pages between images when not zoomed in.
+  useEffect(() => {
+    if (!lb || lb.items.length <= 1 || zoomed) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (delta === 0) return;
+      e.preventDefault();
+      const now = performance.now();
+      if (now - lastWheelRef.current < 180) return;
+      lastWheelRef.current = now;
+      if (delta > 0) setI((x) => Math.min(lb.items.length - 1, x + 1));
+      else setI((x) => Math.max(0, x - 1));
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, [lb, zoomed]);
   if (!lb) return null;
   const it = lb.items[Math.min(i, lb.items.length - 1)];
   const many = lb.items.length > 1;

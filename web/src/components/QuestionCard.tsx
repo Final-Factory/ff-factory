@@ -12,6 +12,7 @@ import { clearPending } from '../upload';
 import { fmtBytes } from '../util';
 import { useTextareaDictation } from '../voice/useTextareaDictation';
 import { DictationBar, MicButton } from './Mic';
+import { ImageCompare } from './ImageCompare';
 import { PreviewVideo } from './Images';
 import { PendingFileChips, useAnswerFiles } from './PendingFiles';
 import { Icon } from './ui';
@@ -49,15 +50,30 @@ export function Previews({ media, session, base }: { media: CardMedia[]; session
           <figcaption className="small dim">{it.name}</figcaption>
         </figure>
       ))}
-      {stills.map(({ m, it }, i) => (
-        // w6825 + w9238: show the still's caption (what to look at and which side is which), falling back to its filename.
-        <figure key={m.url} className="qc-still-fig">
-          <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
-            <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
-          </button>
-          <figcaption className="small dim qc-cap">{it.name}</figcaption>
-        </figure>
-      ))}
+      {stills.length >= 2 ? (
+        <ImageCompare
+          items={stills.map(({ it }) => ({ src: it.src, name: it.name, alt: it.name }))}
+          stillKind="card"
+          className="img-compare-card"
+          buttonClassName="qc-thumb"
+          buttonTestId="qc-still"
+          onOpen={(idx) => openLightbox(stills.map((x) => x.it), idx)}
+          onBroken={(src) => {
+            const hit = stills.find((x) => x.it.src === src);
+            if (hit) lost(hit.m.url);
+          }}
+        />
+      ) : (
+        stills.map(({ m, it }, i) => (
+          // w6825 + w9238: show the still's caption (what to look at and which side is which), falling back to its filename.
+          <figure key={m.url} className="qc-still-fig">
+            <button type="button" className="qc-thumb" data-testid="qc-still" title={`${it.name}: open full size`} aria-label={`Open ${it.name} full size`} onClick={() => openLightbox(stills.map((x) => x.it), i)}>
+              <img ref={watchStill('card')} src={it.src} alt={it.name} loading="eager" onError={(e) => (reportStill(e.currentTarget, 'card', 'error'), lost(m.url))} />
+            </button>
+            <figcaption className="small dim qc-cap">{it.name}</figcaption>
+          </figure>
+        ))
+      )}
     </div>
   );
 }
