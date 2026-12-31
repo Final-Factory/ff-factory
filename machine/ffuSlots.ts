@@ -2097,6 +2097,15 @@ export function slotRunnerProblem(root: string, id: string, exists: (p: string) 
 export const SLOT_OPT0_CRATES: readonly string[] = ['ffu-server', 'ffu-client', 'ffu-headless', 'ffu-agent', 'ffu-bots', 'ffu-gateway', 'ffu-mcp'];
 
 /**
+ * w11872: the simulation crates stay non-incremental in dev and test builds (`opt-level = 3` in ffu's Cargo.toml):
+ * enabling incremental at `opt-level = 3` regressed `ffu-sim` 1-line edit rebuilds +12.8% to +15.2% (274.61 s -> 316.39 s,
+ * measured on lothlaptop in w100477/w100478), whereas non-sim crates cut 1-line edit rebuilds by 47%-71%. Keeping the sim
+ * crates non-incremental avoids that regression, preserves `opt-level = 3` test speed, keeps them cacheable in local sccache,
+ * and keeps the largest crate out of `target/debug/incremental/`.
+ */
+export const SLOT_NO_INCREMENTAL_CRATES: readonly string[] = ['ffu-sim', 'ffu-sim-base', 'ffu-sim-content'];
+
+/**
  * `slot<N>/.cargo/config.toml` naming the slot's target (w4258): cargo reads config from every folder above where it runs,
  * so a build in the checkout lands in the slot's target even without CARGO_TARGET_DIR (a new shell, a script that resets
  * its environment), never in a second `ffu/target` beside it. The environment variable still wins when it is set.
@@ -2124,12 +2133,14 @@ export function writeSlotCargoConfig(root: string, id: string, node: string | un
     // best effort: without the runner the slot builds and tests as before, unrecorded
   }
   const runnerLines = runs ? `# w7904: FF Factory's test runner records libtest results for the test history; FF_FFU_TEST_RUNNER=off skips the record.\n[target.'cfg(all())']\nrunner = [${[fwd(node!), ...nodeArgs, fwd(runner)].map((a) => JSON.stringify(a)).join(', ')}]\n` : '';
-  // w5499: incremental off, as ffu CI builds (ci.yml, CARGO_INCREMENTAL: 0). debug/incremental was the biggest and fastest
-  // growing part of every slot target (BEAST slot2: 38 of 55 GB; a fresh workspace test build 14.2 GB with it, 9.1 GB
-  // without) for an edit rebuild about 60 s faster (docs/ffu-sandboxes.md, "Incremental off"). CARGO_INCREMENTAL=1 in a
-  // worker's shell turns it back on for a tight edit loop; the clean-up drops an idle incremental cache.
+  // w11872 (superseding w5499): enable incremental compilation in dev/test builds via [profile.dev] (never CARGO_INCREMENTAL=1
+  // or [build], which would also turn incremental on for --release / profile.release and override per-package settings).
+  // Non-sim crates cut 1-line edit rebuilds by 47%-71% (measured on lothlaptop in w100477/w100478), while SLOT_NO_INCREMENTAL_CRATES
+  // stay non-incremental at opt-level = 3 so ffu-sim does not regress (+12.8%-15.2% measured) or bloat debug/incremental/.
+  // CARGO_INCREMENTAL=0 in a worker's shell still disables incremental for one command; release builds and PR CI are untouched.
+  const incLines = `# w11872: incremental on for dev/test builds only (release/bench untouched); sim crates stay non-incremental at opt-level = 3.\n[profile.dev]\nincremental = true\n${SLOT_NO_INCREMENTAL_CRATES.map((c) => `[profile.dev.package.${c}]\nincremental = false\n`).join('')}`;
   const optLines = `# w10332: these build unoptimised in dev and test builds, as in ffu's pull request gate; release builds are untouched.\n${SLOT_OPT0_CRATES.map((c) => `[profile.dev.package.${c}]\nopt-level = 0\n`).join('')}`;
-  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n# w5499: incremental off, as ffu CI builds; CARGO_INCREMENTAL=1 turns it on for one shell.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\nincremental = false\n${optLines}${runnerLines}`;
+  const text = `# Written by FF Factory's ffu-slot (w4258): this slot's builds go in its own warm target.\n[build]\ntarget-dir = ${JSON.stringify(fwd(slotTarget(root, id)))}\n${incLines}${optLines}${runnerLines}`;
   try {
     if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -2566,7 +2577,9 @@ const fwd = (p: string) => p.replace(/\\/g, '/');
  */
 export function envLines(root: string, id: string, cargoHome?: string, rust: string[] = [], cache: string[] = []): string {
   const wt = fwd(slotCheckout(root, id));
-  return [...rust, ...cache, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'export CARGO_INCREMENTAL=0', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
+  // w11872: unset CARGO_INCREMENTAL so slot<N>/.cargo/config.toml ([profile.dev] incremental = true, sim crates false)
+  // controls dev/test builds without touching --release / profile.release (CARGO_INCREMENTAL=1 would force incremental on release).
+  return [...rust, ...cache, `export FFU_SLOT=${q(id)}`, `export FFU_DIR=${q(wt)}`, `export CARGO_TARGET_DIR=${q(fwd(slotTarget(root, id)))}`, 'unset CARGO_INCREMENTAL', ...(cargoHome ? [`export CARGO_HOME=${q(fwd(cargoHome))}`] : []), `cd ${q(wt)}`, ''].join('\n');
 }
 
 export interface TakeOptions {
@@ -4243,6 +4256,7 @@ export const USAGE = `usage: ffu-slot take [--branch <b>] [--base <b>] [--wait <
     exit 4: no slot is free; --wait <minutes> waits for one. Never build ffu elsewhere: wait, or call blocked_on with ffu_slot: true, end your turn and take when resumed
     exit 5: refused to an agent outside the worker fences (w5870): build in a clone in your own temp folder, as the message says
     a second branch gets a second slot of its own (its own checkout and target), up to ${FFU_SLOTS_PER_WORKER} per worker; never two checkouts in one target
+    dev/test builds use [profile.dev] incremental = true for non-sim crates (sim crates, --release, --profile bench and profiling stay non-incremental; never set CARGO_INCREMENTAL=1 for profiling or release/bench, and pass CARGO_INCREMENTAL=0 for any dev-profile timing/profiling run)
   where: the same lines for the slot you hold on --branch, else the one you used last (exit 1 if none)
   release: give back every slot you hold (or only the one on --branch, or --slot <id>) once your work is pushed; it names each one it gave back (a stopped worker's pushed slot frees itself)
   leave: step out of the ffu build slot line when you no longer need a build slot

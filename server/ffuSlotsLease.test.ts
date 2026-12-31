@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { ffuSlotMain, readSlotState, slotCargoHome, slotFree, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, slotRunnerNode } from '../machine/ffuSlots.ts';
+import { spawn, spawnSync } from 'node:child_process';
+import { ffuSlotMain, readSlotState, slotCargoHome, slotFree, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, SLOT_NO_INCREMENTAL_CRATES, USAGE, slotRunnerNode, writeSlotCargoConfig } from '../machine/ffuSlots.ts';
 import { type ProcLite } from './installLeftovers.ts';
 
 /**
@@ -23,9 +23,15 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   // w4258: a cargo run in the checkout without CARGO_TARGET_DIR still builds in the slot's target.
   const cfg = fs.readFileSync(path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'config.toml'), 'utf8');
   assert.match(cfg, /^\[build\]$/m);
-  assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
+  const buildSection = cfg.split(/^\[/m).find((s) => s.startsWith('build]')) ?? '';
+  assert.doesNotMatch(buildSection, /^incremental\s*=/m, 'w11872: never set build.incremental (would affect release builds)');
+  assert.ok(cfg.includes('[profile.dev]\nincremental = true\n'), 'w11872: dev/test builds enable incremental compilation');
+  for (const c of SLOT_NO_INCREMENTAL_CRATES) {
+    assert.ok(cfg.includes(`[profile.dev.package.${c}]\nincremental = false\n`), `w11872: ${c} stays non-incremental at opt-level 3`);
+    assert.doesNotMatch(cfg, new RegExp(`\\[profile\\.dev\\.package\\.${c}\\]\\nopt-level`), `w11872: ${c} keeps Cargo.toml opt-level 3`);
+  }
   for (const c of ['ffu-server', 'ffu-client']) assert.ok(cfg.includes(`[profile.dev.package.${c}]\nopt-level = 0\n`), `w10332: ${c} builds unoptimised`);
-  assert.doesNotMatch(cfg, /ffu-sim|profile\.release|profile\.bench/, 'w10332: the sim and release builds keep their levels');
+  assert.doesNotMatch(cfg, /profile\.release|profile\.bench/, 'w11872/w10332: release and bench builds are untouched');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
   // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
   const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
@@ -88,7 +94,8 @@ test('w3764: no new slot below the free-disk floor, and take prints the lines ev
   const lines = ok.out.join('');
   assert.match(lines, /^export FFU_SLOT='slot1'$/m);
   assert.match(lines, /^export CARGO_TARGET_DIR='.*ffu-sandboxes\/slot1\/target'$/m);
-  assert.match(lines, /^export CARGO_INCREMENTAL=0$/m);
+  assert.match(lines, /^unset CARGO_INCREMENTAL$/m, 'w11872: unset CARGO_INCREMENTAL so [profile.dev] controls dev/test without touching --release');
+  assert.doesNotMatch(lines, /^export CARGO_INCREMENTAL=/m);
   // w5501: the machine's cargo home inside the root, where a fenced worker can fetch a new crate.
   assert.match(lines, /^export CARGO_HOME='.*\/cache\/cargo'$/m);
   assert.match(lines, /^cd '.*ffu-sandboxes\/slot1\/ffu'$/m);
@@ -318,4 +325,42 @@ test("w5616 stage 3: the slot the daemon took as the worker started (no branch) 
   fs.writeFileSync(path.join(slotCheckout(root, 'slot2'), 'note.rs'), '// written before any branch\n');
   assert.equal(takeSlot(b, { branch: 'feat', remote }), 'slot3', 'a branchless slot holding work is left as it is');
   assert.ok(fs.existsSync(path.join(slotCheckout(root, 'slot2'), 'note.rs')));
+});
+
+test('w11872: real cargo honors writeSlotCargoConfig — dev/test incremental for non-sim only; sim, release, and bench stay strictly non-incremental', { skip: spawnSync('cargo', ['--version'], { stdio: 'ignore', windowsHide: true }).status !== 0 && 'cargo not installed' }, (t) => {
+  assert.match(USAGE, /profiling.*non-incremental|non-incremental.*profiling/i, 'ffu-slot --help documents that profiling stays non-incremental');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11872-cargo-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const co = slotCheckout(root, 'slot1');
+  fs.mkdirSync(path.join(co, 'crates', 'ffu-sim', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(co, 'crates', 'ffu-client', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(co, 'Cargo.toml'), '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n[profile.dev]\nopt-level = 1\n[profile.dev.package.ffu-sim]\nopt-level = 3\n[profile.release]\noverflow-checks = false\n[profile.bench]\noverflow-checks = false\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-sim', 'Cargo.toml'), '[package]\nname = "ffu-sim"\nversion = "0.1.0"\nedition = "2024"\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-sim', 'src', 'lib.rs'), 'pub fn f() -> i32 { 42 }\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-client', 'Cargo.toml'), '[package]\nname = "ffu-client"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nffu-sim = { path = "../ffu-sim" }\n');
+  fs.writeFileSync(path.join(co, 'crates', 'ffu-client', 'src', 'lib.rs'), 'pub fn g() -> i32 { ffu_sim::f() + 1 }\n');
+  writeSlotCargoConfig(root, 'slot1', undefined);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.CARGO_INCREMENTAL;
+  delete env.CARGO_BUILD_INCREMENTAL;
+  delete env.CARGO_PROFILE_DEV_INCREMENTAL;
+  delete env.RUSTC_WRAPPER;
+  // Cargo 1.99+ (PR #17220) automatically disables incremental compilation when CI is set;
+  // unset CI so this test exercises a worker shell rather than a CI job.
+  delete env.CI;
+  const run = (args: string[]) => {
+    const r = spawnSync('cargo', [...args, '-v'], { cwd: co, env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+    assert.equal(r.status, 0, `cargo ${args.join(' ')} failed:\n${r.stderr}`);
+    return r.stderr.split(/\r?\n/).filter((l) => /Running `.*rustc/.test(l));
+  };
+  const dev = run(['build']);
+  const simDev = dev.find((l) => l.includes('--crate-name ffu_sim')) ?? '';
+  const cliDev = dev.find((l) => l.includes('--crate-name ffu_client')) ?? '';
+  assert.ok(simDev && !simDev.includes('-C incremental='), `ffu-sim dev must stay non-incremental:\n${simDev}`);
+  assert.ok(simDev.includes('-C opt-level=3'), `ffu-sim dev must keep opt-level=3:\n${simDev}`);
+  assert.ok(cliDev && cliDev.includes('-C incremental='), `ffu-client dev must be incremental:\n${cliDev}`);
+  const rel = run(['build', '--release']);
+  assert.ok(rel.length >= 2 && rel.every((l) => !l.includes('-C incremental=')), `release build must stay non-incremental:\n${rel.join('\n')}`);
+  const bench = run(['bench', '--no-run']);
+  assert.ok(bench.length >= 1 && bench.every((l) => !l.includes('-C incremental=')), `bench build must stay non-incremental:\n${bench.join('\n')}`);
 });

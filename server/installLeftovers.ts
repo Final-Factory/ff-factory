@@ -2799,12 +2799,14 @@ export async function planInstallLeftovers(o: {
         else if (!kept) await whole(`the disk is ${o.critical ? 'critically low' : 'low'}, no running or resumable worker holds the slot, and nothing in it was written for ${settleMs / 60_000} min`);
         else trim(`the disk is low and nothing in it was written for ${settleMs / 60_000} min (${kept})`);
       }
-      // w5499: ffu slots build with incremental off (machine/ffuSlots.ts writeSlotCargoConfig), so a slot's incremental cache is
-      // what builds before that left, or a worker's own CARGO_INCREMENTAL=1 loop: it goes, held slot or not, once no build has
-      // written it for the settle time (BEAST slot2: 38 of 55 GB, measured 2026-11-24).
+      // w11872 (superseding w5499's held-slot trim): slots now build non-sim dev/test crates incrementally
+      // (machine/ffuSlots.ts writeSlotCargoConfig), so a held slot under the cap keeps its live debug/incremental
+      // while stale units inside it are still swept by planCargoSweep. An unheld slot's idle debug/incremental
+      // still goes after the settle time (the next holder builds on another branch and takeSweep drops it anyway),
+      // and held slots still shed debug/incremental when over ffuSlotTargetCapGB or on a low-disk pass (above).
       const wholeTaken = items.has(target) && !items.get(target)!.members;
-      if (incLeft > 0 && !wholeTaken && !trimmed && incIdle > 0) {
-        trim(`no build has written it for ${settleMs / 60_000} min and ffu slots now build with incremental off, as ffu CI does (w5499)${kept ? ` (${kept})` : ''}`);
+      if (incLeft > 0 && !wholeTaken && !trimmed && incIdle > 0 && !kept) {
+        trim(`no worker holds the slot and no build has written it for ${settleMs / 60_000} min (w11872)`);
       }
     }
     for (const k of nestedKept) {
