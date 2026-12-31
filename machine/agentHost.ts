@@ -91,13 +91,39 @@ export const RPC_ANSWER_MS = 20 * 60_000;
  *   working agent is that silent: a foreground Bash call ends by 10 min (Claude Code's own limit), a call to this daemon
  *   by RPC_ANSWER_MS (20), a subagent's steps reach the transcript, and waiting on a person is waiting_permission.
  * - LOOK_MS: then its tools' CPU (the processes under its claude) is read twice, this far apart.
- * - BUSY_CPU_MS: that much CPU in LOOK_MS keeps it (a build, a timed run: flagged, never ended), looked at again every
- *   LOOK_MS. Measured on beast (Git bash): one turn of an `until grep …; do sleep 30; done` wait loop costs 0.115 s of
+ * - BUSY_CPU_MS: that much CPU in LOOK_MS keeps it (a build, a timed run: flagged, looked at again every LOOK_MS) up to
+ *   MAX_BUSY_MS. Measured on beast (Git bash): one turn of an `until grep …; do sleep 30; done` wait loop costs 0.115 s of
  *   CPU, 1.2 s per 5 min; a build or a test run uses minutes of CPU per 5 min.
+ * - MAX_BUSY_MS (w11871): hard wall-time cap on a silent mid-turn agent kept alive by busy tools (default 90 min; 0 disables
+ *   the cap). Worker 5d24bde9 (w100448 on beast/agent2) spun in a single Bash call burning 298.9 s of CPU per 5 min for
+ *   287 min while holding beast/ffu slot3 stale because busy tools kept it indefinitely. 90 min clears measured healthy Unity
+ *   batch builds (longest 36.9 min, machine/unityReaper.ts ORPHAN_MAX_AGE_MS = 90 min), contended Cargo builds (up to 56 min,
+ *   docs/self-recovery.md) and 60-min foreground soaks, while catching infinite-loop child processes.
  * Otherwise its host's whole tree is ended ("its agent host made no progress ..."), and the portal resumes it (w2884's
  * hostDied, server/machines.ts HOST_DIED).
  */
-export const HANG_WATCH = { SILENT_MS: 30 * 60_000, LOOK_MS: 5 * 60_000, BUSY_CPU_MS: 30_000 };
+export const HANG_WATCH = { SILENT_MS: 30 * 60_000, LOOK_MS: 5 * 60_000, BUSY_CPU_MS: 30_000, MAX_BUSY_MS: 90 * 60_000 };
+
+/** Per-machine overrides for HANG_WATCH in daemon.json (w11871): minutes/seconds; unset or invalid fields keep the defaults. */
+export interface HangWatchConfig {
+  silentMin?: number;
+  lookMin?: number;
+  busyCpuSec?: number;
+  maxBusyMin?: number;
+}
+
+/** Convert daemon.json `hangWatch` into partial HANG_WATCH ms overrides, ignoring invalid values (w11871). */
+export function hangWatchLimits(cfg: HangWatchConfig | undefined): Partial<typeof HANG_WATCH> | undefined {
+  if (!cfg || typeof cfg !== 'object') return undefined;
+  const out: Partial<typeof HANG_WATCH> = {};
+  const pos = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+  const nonNeg = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+  if (pos(cfg.silentMin)) out.SILENT_MS = Math.round(cfg.silentMin * 60_000);
+  if (pos(cfg.lookMin)) out.LOOK_MS = Math.round(cfg.lookMin * 60_000);
+  if (nonNeg(cfg.busyCpuSec)) out.BUSY_CPU_MS = Math.round(cfg.busyCpuSec * 1000);
+  if (nonNeg(cfg.maxBusyMin)) out.MAX_BUSY_MS = Math.round(cfg.maxBusyMin * 60_000);
+  return Object.keys(out).length ? out : undefined;
+}
 /** What an agent's host writes only when its agent did something (w3673): `state` and `closed` come from the host too. */
 const PROGRESS_OPS = new Set<HostMessage['op']>(['event', 'delta', 'amend', 'image', 'rpc', 'signal']);
 
@@ -1231,7 +1257,8 @@ export class HostedSession implements SessionHandle {
     void (pid && this.deps.toolsCpu ? this.deps.toolsCpu(pid).catch(() => undefined) : Promise.resolve(undefined))
       .then((cpu) => {
         if (!this.running || this.stoppingNow || this.info.status !== 'running' || Date.now() - this.progressAt < lim.SILENT_MS) return;
-        const silent = `${Math.round((Date.now() - this.progressAt) / 60_000)} min`;
+        const silentMs = Date.now() - this.progressAt;
+        const silent = `${Math.round(silentMs / 60_000)} min`;
         const last = new Date(this.progressAt).toISOString().slice(11, 16) + ' UTC';
         if (!this.hang) {
           this.hang = { since: Date.now(), cpu };
@@ -1241,8 +1268,15 @@ export class HostedSession implements SessionHandle {
         const used = cpu && this.hang.cpu ? cpuSince(this.hang.cpu, cpu) : undefined;
         const usedText = used === undefined ? 'CPU this machine could not read' : `${(used / 1000).toFixed(1)} s of CPU in ${look}`;
         if (used !== undefined && used >= lim.BUSY_CPU_MS) {
+          const maxBusy = `${Math.round(lim.MAX_BUSY_MS / 60_000)} min`;
+          if (lim.MAX_BUSY_MS > 0 && silentMs >= lim.MAX_BUSY_MS) {
+            this.deps.log(`agent host ${id}: its agent looks stuck in a CPU loop: ${silent} without progress mid-turn (cap ${maxBusy}), while its tools kept burning CPU (${usedText})`);
+            void this.endNow(`its agent host made no progress for ${silent} mid-turn (its last transcript line or tool call at ${last}), exceeding the ${maxBusy} busy-tool cap while its tools kept burning CPU (${usedText}): its process tree was ended so that it is resumed (w3673, w11871)`);
+            return;
+          }
           this.hang = { since: Date.now(), cpu };
-          this.flag(`no progress from its agent for ${silent} mid-turn (since ${last}), but its tools are at work (${usedText}): kept, looked at again in ${look} (w3673)`);
+          const capNote = lim.MAX_BUSY_MS > 0 ? ` (capped at ${maxBusy})` : '';
+          this.flag(`no progress from its agent for ${silent} mid-turn (since ${last}), but its tools are at work (${usedText}): kept${capNote}, looked at again in ${look} (w3673${lim.MAX_BUSY_MS > 0 ? ', w11871' : ''})`);
           return;
         }
         if (pid && this.deps.toolsLowered?.(pid)) {

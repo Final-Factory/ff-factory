@@ -1945,7 +1945,7 @@ test('w2884: a worker whose host dies between turns is not resumed by the host-d
 });
 
 test('w2884: HOST_DIED names every way a daemon reports a dead agent host, and nothing else', () => {
-  for (const w of ['its agent host stopped unexpectedly', 'its agent host stopped unexpectedly (its scope u: killed by the OOM killer)', 'its agent host is gone (pid 4 is another program now)', 'its agent host gave no heartbeat for 10 min while its process ran: stopped', 'its agent host made no progress for 35 min mid-turn (its last transcript line or tool call at 02:42 UTC), and its tools used 0.4 s of CPU in 5 min: its process tree was ended so that it is resumed (w3673)']) assert.ok(HOST_DIED.test(w), w);
+  for (const w of ['its agent host stopped unexpectedly', 'its agent host stopped unexpectedly (its scope u: killed by the OOM killer)', 'its agent host is gone (pid 4 is another program now)', 'its agent host gave no heartbeat for 10 min while its process ran: stopped', 'its agent host made no progress for 35 min mid-turn (its last transcript line or tool call at 02:42 UTC), and its tools used 0.4 s of CPU in 5 min: its process tree was ended so that it is resumed (w3673)', 'its agent host made no progress for 95 min mid-turn (its last transcript line or tool call at 02:42 UTC), exceeding the 90 min busy-tool cap while its tools kept burning CPU (298.9 s of CPU in 5 min): its process tree was ended so that it is resumed (w3673, w11871)']) assert.ok(HOST_DIED.test(w), w);
   for (const w of ['its agent host did not start (see x)', 'stopped by stop_agent', 'mx is offline']) assert.ok(!HOST_DIED.test(w), w);
 });
 

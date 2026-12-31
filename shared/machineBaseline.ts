@@ -144,7 +144,7 @@ export const FEATURE_KEYS = [
 export const NON_FEATURE_KEYS = [
   'env', 'extraRoots', 'portalUrl', 'id', 'token', 'tokenFile', 'root', 'repoPath', 'claude', 'appDir', 'unityEditorRoot',
   'unityPath', 'tempDir', 'maxEventsFile', 'unityMcpServer', 'previousPortalUrl', 'relocatedAt', 'configFile',
-  'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'rustBuildJobs', 'memGate', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
+  'unitySlotsDir', 'machineStandardKeep', 'slotQueueDir', 'maxSessions', 'sandboxes', 'rustBuildJobs', 'memGate', 'hangWatch', 'sandboxIdleStopMinutes', 'sessionSweep', 'cleanup',
   'hostGuard', 'voice', 'ownRunners', 'compileCache', 'updateOrigin', 'project', 'parentAdmission', 'parentRoot', 'parentAppDir', 'rpcKeyFile', 'sharedRoot',
 ] as const;
 

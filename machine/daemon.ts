@@ -86,7 +86,7 @@ import { pinnedSccacheReadyOffLoop, type SccacheReady } from '../server/sccacheR
 import { enforcedShimDir, guardOldShimBin, guardShimModes, pathFenceLine, pathFenceMode, readyShimDir, shimDirFor, shimQuarantineDir, unlinkShimBinLink, watchShimBin, retryShimWrite, type ShimModeGuard } from './pathFence.ts';
 import { isSlotRepo } from './slotRepo.ts';
 import { moveSandboxSidecars } from './sandboxRename.ts';
-import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostPlaceAsync, placeIn, hostsDir, hostsWithPathDir, hostsWithPathDirAsync, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos } from './agentHost.ts';
+import { HANG_WATCH, HOST_PROTOCOL, HostFolderList, HostedSession, hangWatchLimits, hostFolders, hostStartedAt, hostStartedAtAsync, hostLook, hostNodeArgs, hostPidOf, hostFenced, hostPlace, hostPlaceAsync, placeIn, hostsDir, hostsWithPathDir, hostsWithPathDirAsync, hostsWithoutTranscripts, pidAlive, readHostState, restageModeOf, takeSignalPos, type HangWatchConfig } from './agentHost.ts';
 import { capsModeOf, jobHelper } from './workerCaps.ts';
 import { rustBuildJobsEnv } from './rustBuildJobs.ts';
 import { junctionRmSignalLine } from '../server/junctionRmWarn.ts';
@@ -426,6 +426,11 @@ export interface DaemonConfig {
    * `plentyAvailGB` also decides when a Unity start ignores low free swap. Read at the daemon's start; one bad value: the defaults.
    */
   memGate?: Partial<MemGateNumbers>;
+  /**
+   * w11871: overrides for the mid-turn hang watch (machine/agentHost.ts HANG_WATCH: silentMin, lookMin, busyCpuSec, maxBusyMin).
+   * Unset or invalid fields fall back to HANG_WATCH defaults (30 min silent, 5 min look, 30 s busy CPU, 90 min busy cap; 0 disables the cap).
+   */
+  hangWatch?: HangWatchConfig;
   /**
    * The Windows worker fence (w5377, docs/worker-root.md 4.1): "low" runs each sandbox agent's claude, and all it starts,
    * at Low integrity, after the root's folders are labelled Low (machine/lowIntegrity.ts). Off when unset; Windows only.
@@ -12400,6 +12405,7 @@ export class Daemon {
       capsMode: () => capsModeOf(this.cfg.workerCaps),
       toolsCpu: (pid) => this.toolsCpu(pid),
       toolsLowered: (pid) => this.winCiFirst.toolsLowered(pid),
+      hang: hangWatchLimits(this.cfg.hangWatch),
       // Its tree being stopped (w799): its sandbox is taken until it is gone.
       stopping: (h, on) => {
         const sandbox = holder.e?.spec?.sandbox ?? hostPlace(h.dir)?.sandbox;
