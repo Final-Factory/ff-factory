@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { ffuSlotMain, readSlotState, slotCargoHome, slotFree, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, slotRunnerNode } from '../machine/ffuSlots.ts';
+import { ffuSlotMain, readSlotState, slotCargoHome, slotFree, slotGitEnv, slotCheckout, slotTarget, takeSlot, releaseSlot, sweepSlots, FFU_SLOT_WAIT_GRACE_MS, FFU_SLOT_IDLE_MS, FFU_SLOTS_PER_WORKER, SLOT_NO_INCREMENTAL_CRATES, slotRunnerNode } from '../machine/ffuSlots.ts';
 import { type ProcLite } from './installLeftovers.ts';
 
 /**
@@ -23,9 +23,15 @@ test('w3764: a worker takes a slot on its branch, keeps it, and the next worker 
   // w4258: a cargo run in the checkout without CARGO_TARGET_DIR still builds in the slot's target.
   const cfg = fs.readFileSync(path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'config.toml'), 'utf8');
   assert.match(cfg, /^\[build\]$/m);
-  assert.match(cfg, /^incremental = false$/m, 'w5499: a slot builds with incremental off, as ffu CI does');
+  const buildSection = cfg.split(/^\[/m).find((s) => s.startsWith('build]')) ?? '';
+  assert.doesNotMatch(buildSection, /^incremental\s*=/m, 'w11872: never set build.incremental (would affect release builds)');
+  assert.ok(cfg.includes('[profile.dev]\nincremental = true\n'), 'w11872: dev/test builds enable incremental compilation');
+  for (const c of SLOT_NO_INCREMENTAL_CRATES) {
+    assert.ok(cfg.includes(`[profile.dev.package.${c}]\nincremental = false\n`), `w11872: ${c} stays non-incremental at opt-level 3`);
+    assert.doesNotMatch(cfg, new RegExp(`\\[profile\\.dev\\.package\\.${c}\\]\\nopt-level`), `w11872: ${c} keeps Cargo.toml opt-level 3`);
+  }
   for (const c of ['ffu-server', 'ffu-client']) assert.ok(cfg.includes(`[profile.dev.package.${c}]\nopt-level = 0\n`), `w10332: ${c} builds unoptimised`);
-  assert.doesNotMatch(cfg, /ffu-sim|profile\.release|profile\.bench/, 'w10332: the sim and release builds keep their levels');
+  assert.doesNotMatch(cfg, /profile\.release|profile\.bench/, 'w11872/w10332: release and bench builds are untouched');
   assert.ok(cfg.includes(`target-dir = ${JSON.stringify(slotTarget(root, id).split(path.sep).join('/'))}`), cfg);
   // w7904: binaries run through the slot's own copy of FF Factory's test runner, on the node FF Factory runs.
   const runner = path.join(root, 'ffu-sandboxes', 'slot1', '.cargo', 'ffu-test-runner.ts');
@@ -88,7 +94,8 @@ test('w3764: no new slot below the free-disk floor, and take prints the lines ev
   const lines = ok.out.join('');
   assert.match(lines, /^export FFU_SLOT='slot1'$/m);
   assert.match(lines, /^export CARGO_TARGET_DIR='.*ffu-sandboxes\/slot1\/target'$/m);
-  assert.match(lines, /^export CARGO_INCREMENTAL=0$/m);
+  assert.match(lines, /^unset CARGO_INCREMENTAL$/m, 'w11872: unset CARGO_INCREMENTAL so [profile.dev] controls dev/test without touching --release');
+  assert.doesNotMatch(lines, /^export CARGO_INCREMENTAL=/m);
   // w5501: the machine's cargo home inside the root, where a fenced worker can fetch a new crate.
   assert.match(lines, /^export CARGO_HOME='.*\/cache\/cargo'$/m);
   assert.match(lines, /^cd '.*ffu-sandboxes\/slot1\/ffu'$/m);

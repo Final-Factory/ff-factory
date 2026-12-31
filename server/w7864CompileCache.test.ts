@@ -2204,18 +2204,19 @@ test('the cargo home remap (w8324, w8433): every OS exports --remap-path-prefix 
   assert.ok(r.problem && r.problem.includes(CARGO_HOME_REMAP_VAR), String(r.problem));
 });
 
-test('CARGO_* parity with CI: what a slot exports that sccache hashes is exactly CARGO_HOME, CARGO_INCREMENTAL and COMPILE_CACHE_CI_CARGO_ENV; CARGO_HOME is a base dir; CARGO_TERM_COLOR is not exported; none of it with no cache', () => {
+test('CARGO_* parity with CI: what a slot exports that sccache hashes is CARGO_HOME and COMPILE_CACHE_CI_CARGO_ENV (CARGO_INCREMENTAL is unset for w11872); CARGO_HOME is a base dir; CARGO_TERM_COLOR is not exported; none of it with no cache', () => {
   const cargoHome = '/w/cache/cargo';
   const cacheOn = lines({ cargoHome, env: { ...ENV, url: 'http://h:1' } }).out;
   const all = envLines('/w', 'slot3', cargoHome, [], cacheOn).split('\n');
   const names = all.flatMap((l) => /^export (CARGO_\w+)=/.exec(l)?.[1] ?? []);
-  assert.deepEqual(names.filter((n) => !cargoVarUnhashed(n)).sort(), ['CARGO_HOME', 'CARGO_INCREMENTAL', CARGO_HOME_REMAP_VAR, ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)].sort(), 'the remap (w8324) is hashed too: on Windows CI sets it to the same value');
+  assert.deepEqual(names.filter((n) => !cargoVarUnhashed(n)).sort(), ['CARGO_HOME', CARGO_HOME_REMAP_VAR, ...Object.keys(COMPILE_CACHE_CI_CARGO_ENV)].sort(), 'the remap (w8324) is hashed too: on Windows CI sets it to the same value');
+  assert.ok(all.includes('unset CARGO_INCREMENTAL'), 'w11872: CARGO_INCREMENTAL is unset so [profile.dev] controls incremental compilation');
   for (const [k, v] of Object.entries(COMPILE_CACHE_CI_CARGO_ENV)) assert.ok(all.some((l) => l.startsWith(`export ${k}=`) && l.slice(`export ${k}=`.length).replace(/^'|'$/g, '') === v), `${k}=${v}`);
   assert.ok(!all.some((l) => l.includes('CARGO_TERM_COLOR')), 'CI\'s CARGO_TERM_COLOR is hashed too, but ffu #1639 drops it from the workflow; a worker\'s terminal is its own');
   assert.ok(all.includes(`export CARGO_HOME='${cargoHome}'`) || all.includes(`export CARGO_HOME=${cargoHome}`), all.join('\n'));
   assert.ok(cacheOn.some((l) => l.startsWith('export SCCACHE_BASEDIRS=') && l.includes(cargoHome)), 'CARGO_HOME is a base dir: its value in the key is stripped of it');
   assert.equal(COMPILE_CACHE_CI_CARGO_ENV.CARGO_PROFILE_DEV_DEBUG, 'line-tables-only');
-  // no cache: nothing of it exported (CARGO_HOME and CARGO_INCREMENTAL are the slot's own, as before the cache)
+  // no cache: nothing of it exported (CARGO_HOME is the slot's own, CARGO_INCREMENTAL is unset)
   const off = envLines('/w', 'slot3', cargoHome, [], lines({ env: { sccache: '/s' } }).out).split('\n');
   assert.ok(!off.some((l) => l.startsWith('export CARGO_PROFILE_DEV_DEBUG')));
   assert.ok(off.some((l) => l.startsWith('unset RUSTC_WRAPPER ') && l.includes('CARGO_PROFILE_DEV_DEBUG')));

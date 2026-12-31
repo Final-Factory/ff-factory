@@ -1256,16 +1256,32 @@ run), against 40 to 88 s in seven of nine ordinary gates (the other two: 289 and
 - A dev-built `ffu` or `ffu-server` runs its own code unoptimised: time a release build.
 - For one command at `Cargo.toml`'s level: `cargo test --config profile.dev.package.ffu-client.opt-level=1 ...`.
 
-## Incremental off (w5499)
+## Incremental compilation in slots (w11872, superseding w5499)
 
-Since w5499 a slot builds with cargo's incremental compilation off, as ffu CI does (`ci.yml`, `CARGO_INCREMENTAL: 0`): the
-slot's `.cargo/config.toml` says `incremental = false` and `ffu-slot take` exports `CARGO_INCREMENTAL=0`. A worker that
-wants it back for a tight edit loop runs `export CARGO_INCREMENTAL=1` in its shell. The clean-up drops a slot's
-`debug/incremental` once no build wrote it for the settle time, held slot or not.
+Since w11872 a slot enables cargo's incremental compilation for non-sim dev and test builds in `slot<N>/.cargo/config.toml`
+(`[profile.dev] incremental = true`), while keeping the simulation crates (`ffu-sim`, `ffu-sim-base`, `ffu-sim-content`,
+`SLOT_NO_INCREMENTAL_CRATES` in `machine/ffuSlots.ts`) non-incremental (`incremental = false`) at `opt-level = 3`. `ffu-slot
+take` emits `unset CARGO_INCREMENTAL` instead of `export CARGO_INCREMENTAL=0` (and never sets `CARGO_INCREMENTAL=1`, which
+would force incremental compilation onto `--release` / `profile.release` and override per-package settings). Release/player
+builds and PR CI (`gate` keeps `CARGO_INCREMENTAL=0`) are untouched; a worker that wants non-incremental dev builds for one
+command can run `CARGO_INCREMENTAL=0 cargo ...`.
 
-Why (all measured on BEAST, 2026-11-24, ffu 7d89d72a, 32 threads, exclusive bench ticket t00008552; `cargo test
---workspace --all-features --locked --no-run` into a fresh target, then two rounds of a one-line edit in
-`crates/ffu-sim/src/sector.rs`):
+Why (measured on lothlaptop, Ryzen 9 7945HX, Rust 1.94.0, w100477/w100478):
+
+- Enabling incremental compilation (with `SCCACHE_ALLOW_INCREMENTAL=1`, already exported by `ffu-slot`) cut 1-line edit
+  rebuild times on non-sim crates by 47%–71%: `ffu-client` dev bin 30.70 s -> 9.50 s (-69.1%), `ffu-client` dev test 75.10 s
+  -> 24.31 s (-67.6%), `ffu-ui` dev test 59.03 s -> 31.12 s (-47.3%).
+- `ffu-sim` at `opt-level = 3` regressed +12.8% to +15.2% (274.61 s -> 316.39 s) with incremental on, so keeping the three
+  sim crates at `incremental = false` avoids that regression, preserves `opt-level = 3` test speed, keeps them cacheable in
+  local sccache, and keeps the largest crate out of `target/debug/incremental/`.
+- **Disk cleanup:** held slots under `ffuSlotTargetCapGB` (16 GB) keep their live `debug/incremental/` while `planCargoSweep`
+  sweeps stale units inside it. Held slots still shed `debug/incremental/` when over the 16 GB cap or on a low-disk pass;
+  unheld slots drop idle `debug/incremental/` after the settle time (15 min) on the hourly pass and on `takeSweep` when a slot
+  changes hands.
+
+Earlier history (w5499, when all crates including `ffu-sim` were incremental and `debug/incremental` grew to 38 GB on BEAST,
+measured 2026-11-24, ffu 7d89d72a, 32 threads, exclusive bench ticket t00008552; `cargo test --workspace --all-features
+--locked --no-run` into a fresh target, then two rounds of a one-line edit in `crates/ffu-sim/src/sector.rs`):
 
 | | incremental on | incremental off |
 |---|---|---|

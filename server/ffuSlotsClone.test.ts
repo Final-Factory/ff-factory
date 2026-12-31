@@ -321,7 +321,7 @@ test('w8942: a low pass above the critical line trims a released target (stale u
     assert.ok(it?.members, `slot1 is swept by its members, not taken whole: ${m}`);
     assert.deepEqual(sweptHashes(it), ['2222222222222222', '4444444444444444'], m);
     const slot2 = p.items.find((i) => rel(root, i.path) === 'ffu-sandboxes/slot2/target/debug/incremental');
-    assert.match(slot2?.why ?? '', /stays warm \(w8942\)|incremental off/, m);
+    assert.match(slot2?.why ?? '', /stays warm \(w8942\)|no worker holds the slot.*\(w11872\)/, m);
   }
   // Below the critical line the released targets go whole, as before.
   const critical = await plan(root, { low: true, critical: true });

@@ -69,8 +69,10 @@ export const COMPILE_CACHE_READ_TIMEOUT_SECS = '2';
  * hit their entries.
  * The linker flag only acts on a Linux x86_64 target and is harmless elsewhere, but it is in the key everywhere (measured: a
  * reader without it got 0 hits from entries written with it). The shared set is exactly these, CARGO_HOME (the same folder or a
- * base dir: its value is stripped of the base dirs) and CARGO_INCREMENTAL (the workflow env has 0; `take` sets 0, and a worker
- * that exports 1 misses every dependency crate: measured). daemon.json `compileCache.cargoEnv` replaces them: it must equal the
+ * base dir: its value is stripped of the base dirs) and CARGO_INCREMENTAL (the workflow env has 0; since w11872 `take` unsets
+ * CARGO_INCREMENTAL so [profile.dev] incremental = true applies to non-sim dev/test crates while release stays untouched; local
+ * READ_WRITE sccache still shares non-incremental crates and registry deps across slots on the machine, and a worker can pass
+ * CARGO_INCREMENTAL=0 for a single command to match CI's keys). daemon.json `compileCache.cargoEnv` replaces them: it must equal the
  * CARGO_* env of those ffu jobs. ci.yml has no CARGO_TERM_COLOR since ffu #1639; ffu's other workflows (mainhash, fuzz,
  * rebuild-caches and more) still set it, so a slot misses the entries those write (it is not exported here: a worker's terminal
  * is its own).
@@ -688,8 +690,9 @@ export function writeConfFile(file: string, text: string): void {
  * server answers its health check and its store its check file, one try each; a server that is not there leaves the slot on
  * the local level alone, as before.
  *
- * SCCACHE_ALLOW_INCREMENTAL=1: the slot's lines set CARGO_INCREMENTAL=0, but the docs tell a worker to export 1 for a quick
- * edit loop, and sccache then refuses every compile (exit 1) unless it is told it may carry on with the non-incremental parts.
+ * SCCACHE_ALLOW_INCREMENTAL=1: since w11872 slots build non-sim dev/test crates incrementally via [profile.dev], and sccache
+ * refuses every incremental compile (exit 1) unless it is told it may pass incremental units through while still caching the
+ * non-incremental parts (registry dependencies and the sim crates).
  *
  * The CARGO_* variables of `cargoEnv` (default ciCargoEnv) are exported with the rest, only when the cache is
  * on: sccache hashes them, so a slot that does not have CI's never hits CI's entries.

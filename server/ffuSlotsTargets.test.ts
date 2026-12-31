@@ -19,8 +19,8 @@ test("w3764: a slot's warm target stays on a normal pass; one idle a week with n
   target(root, 'slot3', 8 * 24);
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot3', holder: 'live0001' }] }));
   const p = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
-  // w5499: slots build with incremental off, so an incremental cache no build wrote for the settle time goes, held or not.
-  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target/debug/incremental', 'ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot3/target/debug/incremental'], 'slot1 is recent and slot3 held by a running worker: both stay warm but for their idle incremental cache');
+  // w11872: unheld slot1 drops its idle incremental cache; unheld 8-day-old slot2 goes whole; held slot3 under cap keeps its warm target and live incremental cache.
+  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target/debug/incremental', 'ffu-sandboxes/slot2/target'], 'slot1 is unheld (drops idle incremental), slot2 is 8 days idle (goes whole), slot3 is held under cap (stays warm with incremental)');
   assert.ok(!p.items.some((i) => /slot\d\/ffu$/.test(rel(root, i.path))), 'a checkout is never an item');
 });
 
@@ -201,16 +201,24 @@ test('w5442: ffu-server has a firewall path in every slot an ffu machine can mak
   assert.match(worker, /\.\.\.\(fs\.existsSync\(node\) \? \[node\] : \[\]\), \.\.\.ffu\]/, 'firewallRepair checks them on every tools rollout');
 });
 
-test('w5499: an incremental cache a build wrote within the settle time stays; an idle one of a held slot goes', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w5499i-'));
+test('w11872: held slot keeps live debug/incremental under cap; unheld idle or low-disk pass drops it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w11872i-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  // slot1: held, idle incremental (2 h old) under cap -> kept
+  // slot2: unheld (released), idle incremental (2 h old) -> dropped
+  // slot3: unheld (released), fresh incremental (5 min old, within settle) -> kept
   target(root, 'slot1', 2);
+  target(root, 'slot2', 2);
   const fresh = (NOW - 5 * 60_000) / 1000;
-  fs.utimesSync(path.join(target(root, 'slot2', 2), 'debug', 'incremental'), fresh, fresh);
-  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0001' }, { id: 'slot2', holder: 'live0001' }] }));
+  fs.utimesSync(path.join(target(root, 'slot3', 2), 'debug', 'incremental'), fresh, fresh);
+  fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot1', holder: 'live0001' }, { id: 'slot2' }, { id: 'slot3' }] }));
   const p = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
-  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot1/target/debug/incremental'], "slot2's incremental cache was written 5 min ago (a worker's CARGO_INCREMENTAL=1 loop): kept");
-  assert.match(p.items.find((i) => i.rule === 'ffu-slot-target')!.why, /incremental off, as ffu CI does \(w5499\)/);
+  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot2/target/debug/incremental'], 'only the unheld idle slot drops debug/incremental under normal disk');
+  assert.match(p.items.find((i) => i.rule === 'ffu-slot-target')!.why, /no worker holds the slot.*\(w11872\)/);
+
+  // On a low-disk pass, a held slot's idle debug/incremental is still trimmed.
+  const low = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')], low: true });
+  assert.ok(ffuItems(root, low).includes('ffu-sandboxes/slot1/target/debug/incremental'), 'held slot sheds debug/incremental on a low-disk pass');
 });
 
 test('w5503: a released slot is swept to what its last worker built in its last hour; a held one keeps its 48 h of builds', async (t) => {
