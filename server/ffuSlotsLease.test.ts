@@ -342,7 +342,12 @@ test('w11872: real cargo honors writeSlotCargoConfig — dev/test incremental fo
   writeSlotCargoConfig(root, 'slot1', undefined);
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.CARGO_INCREMENTAL;
+  delete env.CARGO_BUILD_INCREMENTAL;
+  delete env.CARGO_PROFILE_DEV_INCREMENTAL;
   delete env.RUSTC_WRAPPER;
+  // Cargo 1.99+ (PR #17220) automatically disables incremental compilation when CI is set;
+  // unset CI so this test exercises a worker shell rather than a CI job.
+  delete env.CI;
   const run = (args: string[]) => {
     const r = spawnSync('cargo', [...args, '-v'], { cwd: co, env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
     assert.equal(r.status, 0, `cargo ${args.join(' ')} failed:\n${r.stderr}`);

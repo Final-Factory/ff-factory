@@ -118,7 +118,7 @@ test('w8597 (seventh review): the leftovers sweep keeps a slot freed while other
   target(root, 'slot3', 8 * 24);
   fs.writeFileSync(path.join(root, 'ffu-sandboxes', 'slots.json'), JSON.stringify({ slots: [{ id: 'slot2', freedFrom: 'gone0002', freedContended: true }, { id: 'slot3', freedFrom: 'live0001', freedContended: true }] }));
   const p = await plan(root, { inUse: [path.join(root, 'tmp', 'ffa-live0001')] });
-  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot2/target', 'ffu-sandboxes/slot3/target/debug/incremental'], 'slot3 stays warm as live0001\'s; slot2\'s old holder is gone');
+  assert.deepEqual(ffuItems(root, p), ['ffu-sandboxes/slot2/target'], 'slot3 stays warm as live0001\'s (including debug/incremental under w11872); slot2\'s old holder is gone');
 });
 
 test('w11563: a slot freed from a worker of another portal while others waited stays its own as a running holder\'s does', (t) => {
