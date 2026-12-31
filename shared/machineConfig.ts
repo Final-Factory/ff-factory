@@ -57,6 +57,8 @@ export const DAEMON_CHOICE_KEYS = [
   'rustBuildJobs',
   // w11788: the memory gate's numbers, which follow the computer's RAM and swap.
   'memGate',
+  // w11871: per-machine overrides for the mid-turn hang watch (silentMin, lookMin, busyCpuSec, maxBusyMin).
+  'hangWatch',
   // w7745 (w7780 review F1): the switches an explicit flag holds below the machine standard, kept by the file too.
   'machineStandardKeep',
 ] as const;

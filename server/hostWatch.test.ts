@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { HostedSession, cpuSince, hostFiles, hostFolders, hostLook, pidAlive, HOST_PROTOCOL, type HostDeps } from '../machine/agentHost.ts';
+import { HANG_WATCH, HostedSession, cpuSince, hangWatchLimits, hostFiles, hostFolders, hostLook, pidAlive, HOST_PROTOCOL, type HostDeps } from '../machine/agentHost.ts';
 import { HOST_WATCH, HostWatch, folderLastWrite, lingeringRefusal, realHostProcs, removeHostDir, sameHost, trimOutbox, unsentBytes, waitGone, type LingeringHost } from '../machine/hostWatch.ts';
 import type { FromDaemon } from './machineProtocol.ts';
 import type { SessionInfo } from '../shared/types.ts';
@@ -395,6 +395,68 @@ test('w3673: the hang watch\'s clock goes on across daemons (daemon.progress), a
   // A follow-up arrives mid-turn and is held (the 12:30 follow-up, the disk notices, the 15:00 interrupt in 316ded29).
   h.s.send('a follow-up held mid-turn', 'orchestrator');
   await until('flagged from the saved clock', () => /no progress from its agent for 4\d min mid-turn/.test(lastSession(h)?.info.statusDetail ?? ''), 10_000);
+});
+
+test('w11871: hangWatchLimits converts daemon.json hangWatch minutes/seconds to ms and ignores invalid values', () => {
+  assert.equal(hangWatchLimits(undefined), undefined);
+  assert.deepEqual(hangWatchLimits({ silentMin: 45, lookMin: 10, busyCpuSec: 20, maxBusyMin: 120 }), {
+    SILENT_MS: 45 * 60_000,
+    LOOK_MS: 10 * 60_000,
+    BUSY_CPU_MS: 20_000,
+    MAX_BUSY_MS: 120 * 60_000,
+  });
+  assert.deepEqual(hangWatchLimits({ maxBusyMin: 0 }), { MAX_BUSY_MS: 0 });
+  assert.equal(hangWatchLimits({ silentMin: 0, lookMin: -5, busyCpuSec: Number.NaN, maxBusyMin: Number.POSITIVE_INFINITY }), undefined);
+  assert.equal(HANG_WATCH.MAX_BUSY_MS, 90 * 60_000);
+});
+
+test('w11871: an infinite-loop CPU-burning child process is caught at MAX_BUSY_MS and its host tree ended', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w11871-loop-'));
+  const dir = path.join(root, 'h7');
+  const { pid, child } = await fakeHost(dir);
+  t.after(() => cleanUp(root, pid, child));
+  // Simulate w100448: last progress was 95 min ago, and a child script burns 298.9 s of CPU per 5 min in an infinite loop.
+  fs.writeFileSync(hostFiles(dir).progress, String(Date.now() - 95 * 60_000));
+  let used = 0;
+  const h = hostedOn(root, 'h7', {
+    hang: { SILENT_MS: 30 * 60_000, LOOK_MS: 500, BUSY_CPU_MS: 30_000, MAX_BUSY_MS: 90 * 60_000 },
+    toolsCpu: async () => new Map([['9@x', (used += 298_900)]]),
+  });
+  assert.equal(h.s.adopt(), true);
+  await until('its folder removed', () => !fs.existsSync(dir));
+  assert.equal(pidAlive(pid), false, 'the host was ended');
+  assert.equal(pidAlive(child), false, 'and its spinning child tree');
+  const ended = lastSession(h)!;
+  assert.equal(ended.live, false);
+  assert.match(ended.info.statusDetail ?? '', /^its agent host made no progress for 9\d min mid-turn .*exceeding the 90 min busy-tool cap while its tools kept burning CPU \(298\.9 s of CPU/);
+  assert.ok(h.logs.some((l) => /its agent looks stuck in a CPU loop: 9\d min without progress mid-turn \(cap 90 min\)/.test(l)), h.logs.join('\n'));
+});
+
+test('w11871: legitimate long-running build below MAX_BUSY_MS is kept, and MAX_BUSY_MS: 0 disables the cap', { timeout: 60_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w11871-legit-'));
+  const dir = path.join(root, 'h8');
+  const { pid, child } = await fakeHost(dir);
+  // A 45-min Cargo/Unity build: past SILENT_MS (30 min), well below MAX_BUSY_MS (90 min).
+  fs.writeFileSync(hostFiles(dir).progress, String(Date.now() - 45 * 60_000));
+  let used = 0;
+  let looks = 0;
+  const h = hostedOn(root, 'h8', {
+    hang: { SILENT_MS: 30 * 60_000, LOOK_MS: 400, BUSY_CPU_MS: 30_000, MAX_BUSY_MS: 90 * 60_000 },
+    toolsCpu: async () => (looks++, new Map([['9@x', (used += 180_000)]])),
+  });
+  t.after(async () => {
+    h.s.detach();
+    await cleanUp(root, pid, child);
+  });
+  assert.equal(h.s.adopt(), true);
+  await until('kept across multiple busy looks', () => looks >= 3 && /its tools are at work \(180\.0 s of CPU.*kept \(capped at 90 min\)/.test(lastSession(h)?.info.statusDetail ?? ''));
+  assert.ok(fs.existsSync(dir) && pidAlive(pid) && pidAlive(child), 'build host and child run on');
+  assert.ok(!h.out.some((m) => m.type === 'session' && !m.live), 'never ended below MAX_BUSY_MS');
+  // Disabling the cap (MAX_BUSY_MS: 0) keeps busy tools even past 90 min.
+  h.deps.hang = { SILENT_MS: 30 * 60_000, LOOK_MS: 400, BUSY_CPU_MS: 30_000, MAX_BUSY_MS: 0 };
+  const looksBefore = looks;
+  await until('kept with cap disabled', () => looks >= looksBefore + 2 && /kept, looked at again in/.test(lastSession(h)?.info.statusDetail ?? ''));
+  assert.ok(fs.existsSync(dir) && pidAlive(pid), 'host runs on when cap is disabled');
 });
 
 test('w6486: the poll saves its offset off the event loop, and a going daemon\'s save outlasts a slow write that lands after it', { timeout: 60_000 }, async (t) => {

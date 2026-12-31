@@ -794,8 +794,11 @@ it running, mid-turn or idle. The next daemon takes it back.
     `amend`, `image`, `rpc` or `signal` line from its host (a message held mid-turn does not count), the daemon reads the
     CPU of its tools (everything under claude: its shells, builds and MCP servers, not claude itself) and again 5 min later. 30 s or
     more of CPU keeps it, flagged in its status detail and looked at again every 5 min (a Unity build or a timed run uses
-    minutes per 5 min; a `sleep 30` wait loop on Git Bash 1.2 s, measured on BEAST); less ends its host's tree ("its agent
-    host made no progress ..."), and the portal resumes it once (`HOST_DIED`, w2884). Its clock is kept across daemons in
+    minutes per 5 min; a `sleep 30` wait loop on Git Bash 1.2 s, measured on BEAST), up to `MAX_BUSY_MS` (90 min by default,
+    configurable per machine via `daemon.json` `hangWatch`, w11871; `maxBusyMin: 0` disables the cap) so an infinite-loop
+    child process cannot bypass the watchdog indefinitely and hold a worker and build slot for hours; less CPU (or exceeding
+    `MAX_BUSY_MS` while still burning CPU) ends its host's tree ("its agent host made no progress ..."), and the portal
+    resumes it once (`HOST_DIED`, w2884). Its clock is kept across daemons in
     the host folder's `daemon.progress`. A claude Bash call ends by 10 min and an FF MCP call by 20 min (`RPC_ANSWER_MS`),
     so 30 min silent mid-turn is no wait of the agent's own.
   - **A message is kept until its worker has it** (w10691): `server/unreportedSends.ts` holds each message that starts a turn
