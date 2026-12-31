@@ -95,9 +95,9 @@ export const pictureKey = (id: string) => id.slice(0, KEY_CHARS);
 // ---------------------------------------------------------------- the main portal's text
 
 interface Seen {
-  ino: number;
-  size: number;
-  mtimeMs: number;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
 }
 
 export class HubNames {
@@ -177,14 +177,14 @@ export class HubNames {
 
   /** False when the file is gone. */
   private async read(file: string, who: NamedBy): Promise<boolean> {
-    let st: fs.Stats;
+    let st: fs.BigIntStats;
     try {
-      st = fs.statSync(file);
+      st = fs.statSync(file, { bigint: true });
     } catch {
       return false;
     }
     const was = this.seen.get(file);
-    if (was && was.ino === st.ino && was.size === st.size && was.mtimeMs === st.mtimeMs) return true;
+    if (was && was.ino === st.ino && was.size === st.size && was.mtimeNs === st.mtimeNs) return true;
     const grew = was && was.ino === st.ino && st.size > was.size && /\.(jsonl|tail)$/.test(file);
     let at = 0;
     let held = '';
@@ -208,7 +208,7 @@ export class HubNames {
       for await (const b of source) each(b);
     };
     try {
-      const raw = fs.createReadStream(file, { highWaterMark: PIECE, start: grew ? Math.max(0, was.size - AGAIN) : 0 });
+      const raw = fs.createReadStream(file, { highWaterMark: PIECE, start: grew ? Math.max(0, Number(was.size) - AGAIN) : 0 });
       if (file.endsWith('.gz')) await pipeline(raw, zlib.createGunzip({ chunkSize: PIECE }), take);
       else await pipeline(raw, take);
       reviewRefs(held, this.refs[who]);
@@ -220,7 +220,7 @@ export class HubNames {
       this.broken.add(file);
     }
     if (n) this.firstIn.set(file, (this.firstIn.get(file) ?? 0) + n);
-    this.seen.set(file, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs });
+    this.seen.set(file, { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs });
     return true;
   }
 }

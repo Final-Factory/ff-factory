@@ -134,7 +134,9 @@ export function startCarrier(mode: 'thread' | 'process', source: string, onMessa
   }
   // The portal runs with --disable-sigusr1: a signal must not open an inspector on the helper either, whose memory sees tokens.
   const flags = process.allowedNodeEnvironmentFlags.has('--disable-sigusr1') ? ['--disable-sigusr1'] : [];
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => HELPER_ENV.test(k)));
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => HELPER_ENV.test(k)));
+  // Node copies NODE_V8_COVERAGE into any child whose env lacks the key (w906); a SIGKILL on terminate() would truncate its coverage JSON.
+  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = '';
   const c = spawn(process.execPath, [...flags, '-e', HELPER_PORT + source], { env, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], serialization: 'advanced', windowsHide: true });
   const gone = new Promise<void>((resolve) => {
     c.once('exit', () => resolve());
