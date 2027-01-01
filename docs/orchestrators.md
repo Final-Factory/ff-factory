@@ -230,8 +230,11 @@ start) wins over the mark; an orchestrator's own pick does not. At start the por
 no mark, and judges again the waiting ones its own rule held not small, never a mark a person or a dispatcher set (journal:
 `small mark (w11877): queued timed legs marked: 2 small (ids), 1 not small (ids); judged again ...`). The rule goes by what
 the brief asks for, not by words it mentions (w100550: "iteration 2 after w100537 diagnosis" is an earlier leg's); in doubt, a
-leg with set commits and a listed script is small. Every start line names the list: `on sonnet (small list: sonnet; small:
-fixed-script timed leg; ...)` or `on opus (default list: opus; ...)`. Tests: `server/w11877SmallMark.test.ts`.
+leg with set commits and a listed script is small. A "no" after the verb is no ask either (w100572: "change no code, open no
+PR"). A leg's log says the verdict and its reason at filing (`FF Factory (timed_place): not small: starts on the default list
+(w11877): its brief asks for code changes ("fix the shader")`, with the words that asked). Every start line names the list: `on
+sonnet (small list: sonnet; small: fixed-script timed leg; ...)` or `on opus (default list: opus; ...)`, and for a request
+marked not small the reason too: `(default list: opus; not small: <why>; ...)`. Tests: `server/w11877SmallMark.test.ts`.
 When nothing in the list can run, the start waits for its first entry, except a Gemini entry whose pool has no Antigravity
 sign-in at all: then for the list's Claude entry. The dispatcher decides small or not at every start: its "Model" rule
 and every `[work request]` notice say so.

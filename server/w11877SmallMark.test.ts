@@ -13,6 +13,8 @@ const MARK = { small: true, why: 'fixed-script timed leg', by: 'FF Factory (time
 const SMALL_LINE = /on sonnet \(small list: sonnet; small: fixed-script timed leg; Lothsahn's Small tasks list\)/;
 const DEFAULT_LINE = /on opus \(default list: opus; Lothsahn's default model\)/;
 
+const HELD_LINE = /on opus \(default list: opus; not small: its brief asks for code changes \("fix the shader"\); Lothsahn's default model\)/;
+
 type Env = Awaited<ReturnType<typeof setupOnMachine>>;
 function lay(env: Env, leg: Partial<WorkItem>) {
   env.store.putSettings({ modelLists: structuredClone(LISTS) });
@@ -30,7 +32,7 @@ const start = (e: Env, more: Record<string, unknown> = {}) => e.call(e.dispatche
 
 test('dispatcher start: a marked request takes the small list with no reason given; an unmarked or cleared one the default list', async (t) => {
   await Promise.all(
-    ([[{ smallMark: MARK }, 'sonnet', SMALL_LINE], [{}, 'opus', DEFAULT_LINE], [{ smallMark: { ...MARK, small: false } }, 'opus', DEFAULT_LINE]] as const).map(async ([leg, model, line]) => {
+    ([[{ smallMark: MARK }, 'sonnet', SMALL_LINE], [{}, 'opus', DEFAULT_LINE], [{ smallMark: { ...MARK, small: false, why: 'its brief asks for code changes ("fix the shader")' } }, 'opus', HELD_LINE]] as const).map(async ([leg, model, line]) => {
       const e = await rig(t, leg);
       const r = await start(e);
       assert.equal(r.isError, false, r.text);
@@ -166,7 +168,42 @@ test('timed_place marks the leg it files, and not one whose brief needs the defa
   const file = (what: string, brief: string) => e.store.work.get(e.agents.orchestrators.fileTimedLeg(sid, { what, brief, from: 'pc', needs: ['biscuit'], why: 'pc is big' }).id)!;
   assert.equal(file('belt A/B', 'Build abc123 and def456, run the fixed bench script on both, report p50 and p99.').smallMark?.small, true);
   const hard = file('stall', 'Time both sides, then find the root cause of the stall.');
-  assert.deepEqual([hard.smallMark?.small, hard.smallMark?.why], [false, 'its brief asks for open-ended diagnosis']);
+  assert.deepEqual([hard.smallMark?.small, hard.smallMark?.why], [false, 'its brief asks for open-ended diagnosis ("find the root cause")']);
+  // The verdict and its reason are in the leg's log at filing, and a held leg's start line says why.
+  assert.match(hard.log!.join('\n'), /FF Factory \(timed_place\): not small: starts on the default list \(w11877\): its brief asks for open-ended diagnosis \("find the root cause"\)/);
+  assert.match(file('belts 2', 'Run bench.sh on abc1234 and def4567.').log!.join('\n'), /FF Factory \(timed_place\): small: starts on the Small tasks list \(w11877\): fixed-script timed leg/);
+});
+
+test('FF Factory\'s own start of a held leg says why it is on the default list', async (t) => {
+  const e = await rig(t, { smallMark: { ...MARK, small: false, why: 'its brief asks for code changes ("fix the shader")' } });
+  assert.equal(e.agents.startTimedLeg(w2(e), 'pc', 'pc is idle'), true);
+  await until('started', () => w2(e).sessionIds.length > 0);
+  assert.equal(last(e).model, 'opus');
+  assert.match(log(e), HELD_LINE);
+});
+
+const W100572 = [
+  "Second timed A/B for w100510 (FFU: cut 20 Hz off-screen neighbour copy CPU on ffu-copy), same harness as w100528 (the first pass's A/B).",
+  '- A = f9bb2b0b3266613cc07e22a8987f2e1f309c266f (main, the commit B is merged up to)',
+  'Measure only: change no code, open no PR.',
+  "Scripts: w100528's own (bench_w100510.py, build.sh, ab.sh, legs.py, report.py) are in attachment att_zno332249kw6; fetch it with fetch_attachment, set the A/B commits in build.sh.",
+  "The harness's DISTURBED flag and bg_cores counted paused builds in w100528: judge by what really ran.",
+  '1. ffu-copy CPU (cores, sum of its threads) and % change. Target >=60% cut.',
+  '6. OUTSIDE the timed legs, one B run of 4-core fly and one of idle under a sampling profiler if one is at hand (samply/WPR): the top functions of the ffu-copy threads by share, so a miss can be acted on without a third leg. Skip and say so if none works.',
+].join('\n');
+test('a "no" after the verb is no ask (w100572: "change no code"); a real ask beside it still counts', () => {
+  const title = 'lifesave A/B pass 2: ffu-copy CPU -60%, client+server CPU -20%, update p99 <2.5 ms (w100510)';
+  assert.deepEqual(timedLegMark({ title, brief: W100572 }, 'x', 'now'), { small: true, why: 'fixed-script timed leg', by: 'x', at: 'now' });
+  for (const line of [title, ...W100572.split('\n')]) assert.equal(timedLegNeedsDefault(line), undefined, line);
+  for (const s of ['Change no code.', 'Fix no bugs.', 'Write no code.', 'Make no code changes.', 'Edit no source, modify no shaders.', 'Run the script and change no code.', 'Then fix none of the bugs.', 'Patch zero code.', 'Implement nothing.', 'Refactor nothing; optimize nothing.',
+    'Diagnose nothing.', 'Investigate no stall.', 'Look into no regressions.', 'Find no root cause, only numbers.', 'This leg needs no diagnosis.', 'It requires no investigation.', 'It needs no picture-quality judgement.',
+    'Judge no pictures.', 'Compare no stills.', 'If B is slower, change no code.'])
+    for (const b of [s, `${s}\n${FIXED}`, `${FIXED}\nMeasure only: ${s}`]) assert.equal(timedLegNeedsDefault(b), undefined, b);
+  for (const [s, what] of [
+    ['Change no code in A, then fix the shader in B.', 'code changes'], ['If B is slower, fix the code and time again.', 'code changes'], ['Fix the no-op code.', 'code changes'],
+    ['If B misses, diagnose why.', 'open-ended diagnosis'], ['Find out why there is no gain.', 'open-ended diagnosis'], ['Investigate no-progress stalls.', 'open-ended diagnosis'], ['It needs an investigation.', 'open-ended diagnosis'],
+    ['Then judge the stills.', 'picture-quality judgement'],
+  ] as const) assert.equal(timedLegNeedsDefault(`${W100572}\n${s}`), what, s);
 });
 
 test('the mark lasts through a restart, and the start-up backfill marks only queued legs without a worker', async (t) => {
@@ -253,9 +290,10 @@ test('at start, legs the automatic rule held not small are judged again; a mark 
     leg('w5', { smallMark: held('Lothsahn', 'it needs judgement') }),
     leg('w6', { smallMark: held('FF Factory'), brief: `${FIXED} Then diagnose the stall.` }),
     leg('w7', { smallMark: held('FF Factory'), status: 'active' }),
+    leg('w8', { smallMark: held('FF Factory (timed_place)', 'its brief asks for code changes'), brief: W100572 }),
   ]);
   const m = e.agents.orchestrators.markQueuedLegs();
-  assert.deepEqual(m, { small: [], notSmall: [], judgedAgain: ['w2', 'w3'] });
+  assert.deepEqual(m, { small: [], notSmall: [], judgedAgain: ['w2', 'w3', 'w8'] });
   assert.deepEqual(['w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map((id) => e.store.work.get(id)!.smallMark!.small), [true, true, false, false, false, false]);
   assert.deepEqual(e.agents.orchestrators.markQueuedLegs().judgedAgain, []);
   assert.equal((await start(e)).isError, false);

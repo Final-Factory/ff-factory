@@ -21,7 +21,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList, needsLetEmptySlot, type ExclusionFacts } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
-import { requestSmallReason, withSmallMark } from './smallMark.ts';
+import { requestSmallReason, withHeldWhy, withSmallMark } from './smallMark.ts';
 import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, movedAtStartNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
@@ -6513,7 +6513,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const person = this.modelPersonFor(w.id, w.requestedBy?.userId);
     const forced = this.workerForcedModel(person, small, undefined, info.machineId);
     const who = (person && this.identity.get(person)?.displayName) || person;
-    return movedAtStartNote(info.model, workerModelChoice(this.cfg, small ? { model_reason: requestSmallReason(w) ?? 'small: as its worker before' } : {}, 'orchestrator', forced, who).note);
+    return withHeldWhy(movedAtStartNote(info.model, workerModelChoice(this.cfg, small ? { model_reason: requestSmallReason(w) ?? 'small: as its worker before' } : {}, 'orchestrator', forced, who).note), w);
   }
 
   /** w9100: what start_agent's "small: <why>" reason marks, so the small-task list applies. */
@@ -9107,7 +9107,7 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
       const s = this.startWorker({ sandbox: key, prompt, title: info.title, ...(keep ? { model: info.model } : {}), ...(small ? { small } : {}), ...(info.modelPinned ? { modelPinned: info.modelPinned } : {}), ...(keep && info.modelAuto ? { modelAuto: info.modelAuto } : {}), ...(info.effort ? { effort: info.effort } : {}), permissionMode: info.permissionMode, from: 'orchestrator', ...(info.requestedBy ? { requestedBy: info.requestedBy } : {}), workId: w.id });
       if (s.info.status === 'error') throw new Error(`its session ${s.info.id} did not start: ${s.info.statusDetail}`);
       try {
-        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${keep ? ` on ${s.info.model} (${info.modelPinned === 'asked' ? 'a person asked for it' : `${small ? 'small' : 'default'} list: ${s.info.model}`}; kept from worker ${info.id})` : this.listNote(w, s.info, small)} in ${key}: moved from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w2046)`, { moved: true });
+        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${keep ? withHeldWhy(` on ${s.info.model} (${info.modelPinned === 'asked' ? 'a person asked for it' : `${small ? 'small' : 'default'} list: ${s.info.model}`}; kept from worker ${info.id})`, w) : this.listNote(w, s.info, small)} in ${key}: moved from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w2046)`, { moved: true });
         if (rescued.get(w.id)) this.orchestrators.markRescue(w, s.info.id, `moved for room from rescue session ${info.id}`);
       } catch (e) {
         // w2438: never leave a started session running unlinked: the request is handed back, so its new session stops.
@@ -11277,7 +11277,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       this.lastPlaced = l.machine;
       started.push({ session: s.info.id, sandbox: l.label });
       portal?.started(started.map((x) => x.session));
-      const legNote = movedAtStartNote(s.info.model, legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason));
+      const legNote = withHeldWhy(movedAtStartNote(s.info.model, legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason)), w);
       this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${legNote} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
       if (small) this.orchestrators.rememberSmall(w.id, a.model_reason);
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
@@ -16657,7 +16657,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       // set Auto in Settings, from a copy read at its start_agent call before the light folder was made).
       const startModel = this.startModel(picked, forcedModel, modelPerson, small, this.target(a.sandbox, a.machine).machine);
       const s = this.startWorker({ sandbox: a.sandbox, machine: a.machine, prompt, title: w ? jobTitle(w.id, a.title!) : a.title, model: startModel, ...(picked.asked ? { modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), effort: a.effort, permissionMode: a.permission_mode, from, requestedBy, attachments: groupFiles, workId: w?.id });
-      const modelNote = movedAtStartNote(s.info.model, startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason));
+      const modelNote = withHeldWhy(movedAtStartNote(s.info.model, startModel ? picked.note : liveDefaultNote(this.cfg, picked.note, forcedModel, this.workerForcedModel(modelPerson, small, undefined, s.info.machineId), modelWho, a.model_reason)), a.extra_agent ? undefined : w);
       const where = `in sandbox ${s.info.machineId}/${s.info.machineSandbox}`;
       if (s.info.status === 'error') return `Created agent ${s.info.id} ${where}, but it did not start: ${s.info.statusDetail}`;
       if (newOn) this.lastPlaced = newOn;

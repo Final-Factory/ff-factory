@@ -8,7 +8,7 @@ import { exceptProblem } from './machineDrain.ts';
 import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
-import { legsToJudgeAgain, legsToMark, legWords, smallMarkOf, timedLegMark } from './smallMark.ts';
+import { legsToJudgeAgain, legsToMark, legWords, markLine, smallMarkOf, timedLegMark } from './smallMark.ts';
 import { isLiveAgent } from '../shared/fleet.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
@@ -6904,7 +6904,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
    */
   setSmallMark(w: WorkItem, small: boolean, by: string, why: string): string {
     w.smallMark = smallMarkOf(small, why, by, this.now().toISOString());
-    this.stamp(w, `${by}: ${small ? 'small: starts on the Small tasks list' : 'not small: starts on the default list'} (w11877): ${w.smallMark.why}`);
+    this.stamp(w, `${by}: ${markLine(w.smallMark)}`);
     this.store.putWork(w);
     return `${w.id} ${small ? 'is small now: its next worker starts on the Small tasks list' : 'is not small now: its next worker starts on the default list'} (w11877; a model a person names still wins, a running worker keeps its own).`;
   }
@@ -10592,6 +10592,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     };
     leg.overlaps = findOverlaps({ keys: leg.keys, title: leg.title }, this.pool(leg.id)).filter((o) => o.ref !== w.id);
     this.stamp(leg, `filed by FF Factory for worker ${sessionId} on ${w.id} (w1969 timed_place) from ${x.from}: queued for ${x.needs.join(' > ')}, the computers of the timing order (w2055: idle first, then pre-emption, then by priority): ${x.why}`);
+    this.stamp(leg, `${leg.smallMark!.by}: ${markLine(leg.smallMark!)}`);
     this.store.putWork(leg);
     this.raiseBlockers({ ping: false });
     this.gatherForDispatcher(w.requestedBy, requestNotice(leg, this.blockingOverlaps(leg)));
