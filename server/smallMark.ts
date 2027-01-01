@@ -36,6 +36,15 @@ export function requestSmallReason(w: Partial<Pick<WorkItem, 'title' | 'brief' |
   return undefined;
 }
 
+/** The request log's words for a mark, at filing and when it is set: the verdict and its reason. */
+export const markLine = (m: SmallMark): string => `${m.small ? 'small: starts on the Small tasks list' : 'not small: starts on the default list'} (w11877): ${m.why}`;
+
+/** A default-list start line says why its request was held off the Small tasks list: "(default list: opus; not small: <why>; ...". */
+export const withHeldWhy = (note: string, w: Pick<WorkItem, 'smallMark'> | undefined): string => {
+  const m = w?.smallMark;
+  return m && !m.small ? note.replace(/\(default list: [^;]+; /, (s) => `${s}not small: ${m.why}; `) : note;
+};
+
 /**
  * The model and reason a start of `w` goes by. A small request's start is a "small:" start whatever the call says, except
  * for a model a person named: "asked: <their words>", or their own dashboard start on another model than its preselected
@@ -76,7 +85,9 @@ const ORDER = /^\W*(?:\d+[.)]\s*)?(?:(?:please|then|also|next|finally|first)\b,?
 const NEGATED = /\b(?:no need to|nothing to|neither|nor|never|don't|do not|does not|not to|must not|should not|without)\b[^.;]{0,80}$/i;
 /** A line that tells the story so far. */
 const BACKGROUND = /^\W*(?:for )?(?:background|context|history|earlier|previous(?:ly)?|prior|parent|title|so far|follows|follow-up (?:of|to)|related|why)\b[^:.]{0,40}:/i;
-const NEEDED = /\b(?:(?:needs?|wants?|requires?|asks? for)\s+(?:an?\s+|the\s+)?(?:[\w-]+\s+)?(?:diagnosis|investigation|picture[- ]quality judge?ment)|(?:diagnosis|investigation|picture[- ]quality judge?ment)\s+(?:is\s+)?(?:needed|wanted|required))\b/i;
+/** A "no" the verb itself carries: "change no code", "fix none of the bugs" (w100572's "Measure only: change no code, open no PR"). */
+const NO_AFTER = /^\W*[\w-]+(?: (?:out|down|for|into))? (?:no|none|nothing|neither|zero)\b(?!-)/i;
+const NEEDED = /\b(?:(?:needs?|wants?|requires?|asks? for)\s+(?!(?:no|neither|zero)\s)(?:an?\s+|the\s+)?(?:[\w-]+\s+)?(?:diagnosis|investigation|picture[- ]quality judge?ment)|(?:diagnosis|investigation|picture[- ]quality judge?ment)\s+(?:is\s+)?(?:needed|wanted|required))\b/i;
 const QUESTION = /^\W*(?:so\s+)?(?:why|what (?:causes|caused|makes|made))\b.*\?/i;
 const PURPOSE = String.raw`(?<!\b(?:written|made|used|built|added|meant|filed|was|were|tried|order) )\bto\s+`;
 
@@ -91,15 +102,20 @@ function sentences(text: string): string[] {
   return lines.flatMap((l) => l.replace(/\b(vs|e\.g|i\.e|approx)\./gi, '$1').split(/(?<=[.!?](?<!^\W*\d+\.))\s+|;\s*/)).filter((s) => s.trim());
 }
 
-function askIn(text: string, purpose = false): string | undefined {
+/** What the text asks for that needs the default model (`what`), and the words that ask it. */
+type Ask = { what: string; words: string };
+function askIn(text: string, purpose = false): Ask | undefined {
+  const found = (what: string, words: string): Ask => ({ what, words: words.replace(/\s+/g, ' ').trim().slice(0, 60) });
   for (const s of sentences(text)) {
     if (BACKGROUND.test(s)) continue;
     const needed = NEEDED.exec(s);
-    if (needed && !/\b(?:no|not|never|without|if)\b[^.;]{0,40}$/i.test(s.slice(0, needed.index)) && !/\bw\d+\W*(?:\w+\W+){0,2}$/i.test(s.slice(0, needed.index))) return /picture/i.test(needed[0]) ? 'picture-quality judgement' : 'open-ended diagnosis';
-    if (QUESTION.test(s)) return 'open-ended diagnosis';
+    if (needed && !/\b(?:no|not|never|without|if)\b[^.;]{0,40}$/i.test(s.slice(0, needed.index)) && !/\bw\d+\W*(?:\w+\W+){0,2}$/i.test(s.slice(0, needed.index))) return found(/picture/i.test(needed[0]) ? 'picture-quality judgement' : 'open-ended diagnosis', needed[0]);
+    if (QUESTION.test(s)) return found('open-ended diagnosis', s);
     const lead = `(?:${LEAD}${ORDER.test(s) ? String.raw`|(?:,|\band\b)\s+(?:and\s+|also\s+)*` : ''}${purpose ? `|${PURPOSE}` : ''})`;
     for (const [ask, what] of ASKS) {
-      for (const m of s.matchAll(new RegExp(`${lead}(?=${ask})`, 'gi'))) if (!NEGATED.test(s.slice(0, m.index))) return what;
+      for (const m of s.matchAll(new RegExp(`${lead}(?=(?<ask>${ask}))`, 'gi'))) {
+        if (!NEGATED.test(s.slice(0, m.index)) && !NO_AFTER.test(s.slice(m.index + m[0].length))) return found(what, m.groups!.ask!);
+      }
     }
   }
   return undefined;
@@ -117,6 +133,9 @@ const quoted = (s: string) => s.replace(/"[^"\n]*"|`[^`\n]*`|“[^”\n]*”/g, 
  * script is small all the same.
  */
 export function timedLegNeedsDefault(brief: string, title = ''): string | undefined {
+  return legAsk(brief, title)?.what;
+}
+function legAsk(brief: string, title: string): Ask | undefined {
   const asked = askIn(quoted(brief));
   if (asked || (COMMIT.test(brief) && SCRIPT.test(brief))) return asked;
   return askIn(`${title}\n${brief}`, true);
@@ -126,8 +145,8 @@ export function timedLegNeedsDefault(brief: string, title = ''): string | undefi
 const NEEDS_WHY = 'its brief asks for ';
 /** The mark a timed leg is filed with: set, or cleared with what its brief asks for that needs the default model. */
 export function timedLegMark(leg: { title: string; brief: string }, by: string, at: string): SmallMark {
-  const needs = timedLegNeedsDefault(leg.brief, leg.title);
-  return smallMarkOf(!needs, needs ? `${NEEDS_WHY}${needs}` : 'fixed-script timed leg', by, at);
+  const needs = legAsk(leg.brief, leg.title);
+  return smallMarkOf(!needs, needs ? `${NEEDS_WHY}${needs.what} ("${needs.words}")` : 'fixed-script timed leg', by, at);
 }
 
 const NOT_STARTED: readonly WorkItem['status'][] = ['new', 'queued', 'blocked', 'question', 'stalled'];
