@@ -56,32 +56,97 @@ export function withSmallMark<A extends { model?: string; model_reason?: string 
   return { ...a, model: undefined, model_reason: why };
 }
 
-/** Work a timed leg's brief may add to its timing that needs the default model. A "no" or "do not" before it takes it back. */
-const NEEDS_DEFAULT: readonly [RegExp, string][] = [
-  [/\b(?:diagnos(?:e|is|ing)|root[- ]caus(?:e|ing)|investigat(?:e|ion|ing)|bisect(?:ing)?|(?:find|work) out why|hunt(?:ing)?)\b/i, 'open-ended diagnosis'],
-  [/\b(?:judg(?:e|ing)|compar(?:e|ing)|assess(?:ing)?|rat(?:e|ing))\b[^.\n]{0,40}\b(?:picture|image|visual|stills?|looks?)\b|\b(?:picture|image|visual)[- ]quality\b/i, 'picture-quality judgement'],
-  [/\b(?:implement|refactor|rewrite|optimi[sz]e|(?:fix|patch|change|edit|write|modify) (?:the |any |its )?(?:code|bugs?|shaders?|systems?|regressions?|engine|source))\b/i, 'code changes'],
+/** An ask's verb stands on its own word: not "optimize-belts" (a branch), "fix/stall" or "investigate.py" (a script). */
+const END = String.raw`\b(?![-_/]\w|\.\w)`;
+const CAUSE = String.raw`(?:root[- ]causes?|causes?\b(?! of w\d)|why\b|what (?:causes|caused|makes|made|slows|slowed))`;
+/** What a timed leg's brief may ask for beside its timing that needs the default model, as the ask itself is worded. */
+const ASKS: readonly [string, string][] = [
+  [`(?:diagnose|investigate|bisect|root[- ]cause|hunt (?:down|for)|look into|dig into)${END}`, 'open-ended diagnosis'],
+  [String.raw`(?:find|determine|identify|establish|explain|(?:work|figure|find) out|(?:track|pin|hunt) down)\b[^.;:\n]{0,30}?\b${CAUSE}`, 'open-ended diagnosis'],
+  [String.raw`(?:report|give|write|provide|produce|deliver|do|perform|run|add|include)\b(?:[^.;\n]{0,60}?\b(?:and|with|plus))?\s+(?:an?|the|your|its)\s+(?:[\w-]+\s+){0,2}?(?:diagnosis|investigation|root[- ]cause(?: analysis)?)\b(?!\s+(?:\w+\s+){0,2}(?:w\d|PR\b|#\d))`, 'open-ended diagnosis'],
+  [String.raw`(?:judge|compare|assess|rate|review|evaluate|score)\b(?:(?!\b(?:at|with|after|before|from|per|using)\b)[^.;\n]){0,40}\b(?:pictures?|images?|visuals?|stills?|screenshots?|looks?)\b(?![- ](?:quality[- ])?(?:pass|preset|setting|level|mode|script|test)s?\b)`, 'picture-quality judgement'],
+  [String.raw`(?:say|tell|report|decide|pick|choose|judge)\b[^.;\n]{0,20}\b(?:which|whether|if|how)\b[^.;\n]{0,30}\blooks?\b`, 'picture-quality judgement'],
+  [`(?:implement|refactor|rewrite|optimi[sz]e)${END}`, 'code changes'],
+  [String.raw`(?:fix|patch|change|edit|write|modify) (?:the |any |its |that |this )?(?:[\w-]+ )?(?:code|bugs?|shaders?|systems?|regressions?|engine|source)${END}`, 'code changes'],
 ];
-const NEGATED = /\b(?:no|not|never|without|don't|do not|nothing to|neither|nor)\b[^.;\n]{0,40}$/i;
+/** What puts a verb in the asking position: the sentence's start, "then", "if it is slower, ...", "you must ...", a label. */
+const LEAD = String.raw`(?:^\W*(?:\d+[.)]\s*)?(?:step \d+\W+)?(?:(?:please|also|next|finally|afterwards?|first|second|third|last|and|now)\b,?\s+)*|\bthen,?\s+(?:also\s+)?|\bplease\s+|^\W*(?:if|when|once|where|after|before|should|for)\b[^,]*,\s*|\b(?:you|(?:the|this|its) (?:worker|leg))\s+(?:must|should|needs? to|ha(?:ve|s) to|(?:is|are) to|will)\s+(?:also\s+)?|\b(?:goal|task|job|aim|ask)\b[^.:]{0,20}\bis to\s+|(?<!(?:\bw\d+|\bPR|#\d+)\)?):\s+)`;
+/** A sentence that gives orders: its later verbs ("Build both, run the script and diagnose any stall") are orders too. */
+const ORDER = /^\W*(?:\d+[.)]\s*)?(?:(?:please|then|also|next|finally|first)\b,?\s+)*(?:build|run|time|measure|report|compare|record|check|take|capture|load|play|profile|bench(?:mark)?|use|start|launch|read|post|publish|collect|repeat|clone|test|look|open|view)\b/i;
+const NEGATED = /\b(?:no need to|nothing to|neither|nor|never|don't|do not|does not|not to|must not|should not|without)\b[^.;]{0,80}$/i;
+/** A line that tells the story so far. */
+const BACKGROUND = /^\W*(?:for )?(?:background|context|history|earlier|previous(?:ly)?|prior|parent|title|so far|follows|follow-up (?:of|to)|related|why)\b[^:.]{0,40}:/i;
+const NEEDED = /\b(?:(?:needs?|wants?|requires?|asks? for)\s+(?:an?\s+|the\s+)?(?:[\w-]+\s+)?(?:diagnosis|investigation|picture[- ]quality judge?ment)|(?:diagnosis|investigation|picture[- ]quality judge?ment)\s+(?:is\s+)?(?:needed|wanted|required))\b/i;
+const QUESTION = /^\W*(?:so\s+)?(?:why|what (?:causes|caused|makes|made))\b.*\?/i;
+const PURPOSE = String.raw`(?<!\b(?:written|made|used|built|added|meant|filed|was|were|tried|order) )\bto\s+`;
 
-/** Why a timed leg's brief needs the default model, or undefined: a build and a fixed timing script, which is small. */
-export function timedLegNeedsDefault(text: string): string | undefined {
-  for (const [re, what] of NEEDS_DEFAULT) {
-    for (const m of text.matchAll(new RegExp(re.source, 'gi'))) if (!NEGATED.test(text.slice(Math.max(0, m.index - 60), m.index))) return what;
+/** The text in sentences, wrapped lines joined ("do not" / "investigate" on the next line is one sentence). */
+function sentences(text: string): string[] {
+  const lines: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const prev = lines.at(-1);
+    if (prev !== undefined && (prev.length >= 50 || /\b(?:not|never|to|the|an?|and|or|of|for)\s*$/i.test(prev)) && /^\s*[^\s\-*•\d]/.test(line) && !/[.:;!?]\s*$/.test(prev)) lines[lines.length - 1] = `${prev} ${line.trim()}`;
+    else lines.push(line);
+  }
+  return lines.flatMap((l) => l.replace(/\b(vs|e\.g|i\.e|approx)\./gi, '$1').split(/(?<=[.!?](?<!^\W*\d+\.))\s+|;\s*/)).filter((s) => s.trim());
+}
+
+function askIn(text: string, purpose = false): string | undefined {
+  for (const s of sentences(text)) {
+    if (BACKGROUND.test(s)) continue;
+    const needed = NEEDED.exec(s);
+    if (needed && !/\b(?:no|not|never|without|if)\b[^.;]{0,40}$/i.test(s.slice(0, needed.index)) && !/\bw\d+\W*(?:\w+\W+){0,2}$/i.test(s.slice(0, needed.index))) return /picture/i.test(needed[0]) ? 'picture-quality judgement' : 'open-ended diagnosis';
+    if (QUESTION.test(s)) return 'open-ended diagnosis';
+    const lead = `(?:${LEAD}${ORDER.test(s) ? String.raw`|(?:,|\band\b)\s+(?:and\s+|also\s+)*` : ''}${purpose ? `|${PURPOSE}` : ''})`;
+    for (const [ask, what] of ASKS) {
+      for (const m of s.matchAll(new RegExp(`${lead}(?=${ask})`, 'gi'))) if (!NEGATED.test(s.slice(0, m.index))) return what;
+    }
   }
   return undefined;
 }
 
-/** The mark a timed leg is filed with: set, or cleared with what in its brief needs the default model. */
-export function timedLegMark(text: string, by: string, at: string): SmallMark {
-  const needs = timedLegNeedsDefault(text);
-  return smallMarkOf(!needs, needs ? `its brief asks for ${needs}` : 'fixed-script timed leg', by, at);
+const COMMIT = /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b|\bPR\s*#?\d+|#\d+\b/i;
+const SCRIPT = /\bscripts?\b|\b[\w-]+\.(?:py|sh|ts|mjs|js|ps1)\b|\bnpm run\b|\bcargo (?:run|bench|test)\b/i;
+/** Words that quote someone or something: a pull request's title, a log line. */
+const quoted = (s: string) => s.replace(/"[^"\n]*"|`[^`\n]*`|“[^”\n]*”/g, '""').replace(/\([^()\n]*\b(?:w\d+|PR|#\d+)[^()\n]*\)/g, '()');
+
+/**
+ * Why a timed leg needs the default model, or undefined: a build and a fixed timing script, which is small. It goes by what
+ * the brief asks for, never by a word it mentions: w100550 was held not small for "iteration 2 after w100537 diagnosis", an
+ * earlier leg's. An ask only its title, a quote or a purpose ("to find why") words is in doubt: a leg with set commits and a
+ * script is small all the same.
+ */
+export function timedLegNeedsDefault(brief: string, title = ''): string | undefined {
+  const asked = askIn(quoted(brief));
+  if (asked || (COMMIT.test(brief) && SCRIPT.test(brief))) return asked;
+  return askIn(`${title}\n${brief}`, true);
 }
 
+/** What the automatic rule writes as the reason of a cleared mark. */
+const NEEDS_WHY = 'its brief asks for ';
+/** The mark a timed leg is filed with: set, or cleared with what its brief asks for that needs the default model. */
+export function timedLegMark(leg: { title: string; brief: string }, by: string, at: string): SmallMark {
+  const needs = timedLegNeedsDefault(leg.brief, leg.title);
+  return smallMarkOf(!needs, needs ? `${NEEDS_WHY}${needs}` : 'fixed-script timed leg', by, at);
+}
+
+const NOT_STARTED: readonly WorkItem['status'][] = ['new', 'queued', 'blocked', 'question', 'stalled'];
 /** Open timed legs from before the mark that have no worker and no mark yet (the one-time backfill at start). */
 export function legsToMark(items: Iterable<WorkItem>): WorkItem[] {
-  return [...items].filter((w) => w.timedLeg && !w.smallMark && !w.sessionIds.length && ['new', 'queued', 'blocked', 'question', 'stalled'].includes(w.status));
+  return [...items].filter((w) => w.timedLeg && !w.smallMark && !w.sessionIds.length && NOT_STARTED.includes(w.status));
+}
+
+/** Waiting timed legs the automatic rule itself marked not small, to judge again. One a person or a dispatcher marked never is. */
+export function legsToJudgeAgain(items: Iterable<WorkItem>, running: (w: WorkItem) => boolean): WorkItem[] {
+  return [...items].filter((w) => w.timedLeg && w.smallMark?.small === false && /^FF Factory(?: \(timed_place\))?$/.test(w.smallMark.by) && w.smallMark.why.startsWith(NEEDS_WHY) && NOT_STARTED.includes(w.status) && !running(w));
 }
 
 /** A leg's own words: its title and brief before the lines FF Factory adds (newTimedLeg). */
-export const legWords = (w: Pick<WorkItem, 'title' | 'brief'>): string => `${w.title}\n${w.brief.split(/\n*FF Factory filed this for worker /)[0]}`;
+export const legWords = (w: Pick<WorkItem, 'title' | 'brief'>): { title: string; brief: string } => ({ title: w.title.replace(/^Timed leg for w\d+:\s*/, ''), brief: w.brief.split(/\n*FF Factory filed this for worker /)[0]! });
+
+/** The journal line of the marking at start, or undefined when it marked none. */
+export function markedLegsLine(m: { small: string[]; notSmall: string[]; judgedAgain: string[] }): string | undefined {
+  const part = (ids: string[], what: string) => `${ids.length} ${what}${ids.length ? ` (${ids.join(', ')})` : ''}`;
+  if (!m.small.length && !m.notSmall.length && !m.judgedAgain.length) return undefined;
+  return `small mark (w11877): queued timed legs marked: ${part(m.small, 'small')}, ${part(m.notSmall, 'not small')}; judged again from not small to small: ${part(m.judgedAgain, 'leg(s)')}`;
+}
