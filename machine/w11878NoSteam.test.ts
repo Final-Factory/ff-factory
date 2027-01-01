@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import test from 'node:test';
 import { buildOptions } from '../server/launch.ts';
-import { NO_STEAM_ENV, withNoSteam, withoutNoSteam } from '../shared/noSteam.ts';
+import { NO_STEAM_ENV, withNoSteam, withoutNoSteam, noSteamLine } from '../shared/noSteam.ts';
 import { putDaemonEnv } from './daemon.ts';
 import { FENCED_EDITOR_ENV_ALLOW } from './editorEnv.ts';
 import { hostGets } from './hostEnvList.ts';
@@ -67,4 +67,9 @@ test('a program started for a person, and the Steam client, get neither', () => 
   const agents = withNoSteam({ PATH: 'p', HOME: '/h' });
   for (const p of PLATFORMS) assert.deepEqual(names(personEnv({ ...agents, ffu_no_steam: '1' }, 's1', p)), [], p);
   assert.deepEqual(steamEnv(agents), { PATH: 'p', HOME: '/h' });
+});
+
+test('w11878: a log line names the two variables as they are, and no other', () => {
+  assert.equal(noSteamLine({ GH_TOKEN: 'secret', FFU_NO_STEAM: '1', FF_NO_STEAM: '0' }), 'FFU_NO_STEAM=1 FF_NO_STEAM=0');
+  assert.equal(noSteamLine({ GH_TOKEN: 'secret' }), 'FFU_NO_STEAM=(not set) FF_NO_STEAM=(not set)');
 });

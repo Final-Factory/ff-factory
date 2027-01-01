@@ -18,3 +18,7 @@ export function withoutNoSteam<E extends Record<string, string | undefined>>(env
 export function withNoSteam<E extends Record<string, string | undefined>>(env: E): E & typeof NO_STEAM_ENV {
   return { ...withoutNoSteam(env), ...NO_STEAM_ENV };
 }
+
+/** Both variables as `env` really has them, for a run's log: these two only, never another name or value of `env`. */
+export const noSteamLine = (env: Record<string, string | undefined>): string =>
+  Object.keys(NO_STEAM_ENV).map((k) => `${k}=${env[k] ?? '(not set)'}`).join(' ');

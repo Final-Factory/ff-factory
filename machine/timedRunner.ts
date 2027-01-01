@@ -19,7 +19,7 @@ import { createGzip } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { playerMaxFpsOf, playerRefusedArgsIn } from '../shared/machineConfig.ts';
 import { priorityRank, type AttachmentRef } from '../shared/types.ts';
-import { withNoSteam } from '../shared/noSteam.ts';
+import { noSteamLine, withNoSteam } from '../shared/noSteam.ts';
 import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, refusedArgIn, refusedArgText, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
@@ -1253,7 +1253,7 @@ export class TimedRunner {
     await sampler;
     const seconds = Math.round((Date.now() - start) / 1000);
     fs.writeFileSync(path.join(out, 'cpu.csv'), csv.join('\n') + '\n');
-    fs.writeFileSync(path.join(out, 'launch.txt'), `${exe} ${args.join(' ')}\nfence ${fence.kind}\n${fpsCap !== undefined ? `${fpsCapLine(fpsCap)}\n` : ''}exit ${code} after ${seconds} s\n`);
+    fs.writeFileSync(path.join(out, 'launch.txt'), `${exe} ${args.join(' ')}\nfence ${fence.kind}\n${fpsCap !== undefined ? `${fpsCapLine(fpsCap)}\n` : ''}exit ${code} after ${seconds} s\nenvironment given to the player: ${noSteamLine(env)}\n`); // w11878: only these two variables
     contention.push(`${new Date().toISOString()} ${v.name} round ${round} end after ${seconds}s: exit ${code}`);
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const nums = perfSummaryOf(log);

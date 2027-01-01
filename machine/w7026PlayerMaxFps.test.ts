@@ -116,6 +116,8 @@ test("w7026: a leg's player ends with the machine's -ffFeelFps cap, and launch.t
   assert.equal(x.end.ok, true);
   assert.equal(x.end.legs[0].fpsCap, 60);
   assert.match(x.launch, new RegExp(`^.* -ffFeelFps 60\\nfence \\w+\\n${LINE(60).replace(/[()']/g, '\\$&')}\\nexit 0 after`));
+  // w11878: the player's two no-Steam variables, and nothing else of its environment
+  assert.deepEqual(x.launch.trimEnd().split('\n').slice(4), ['environment given to the player: FFU_NO_STEAM=1 FF_NO_STEAM=1']);
   assert.ok(x.contention.includes(LINE(60)));
   assert.ok(x.logs.some((l) => l.includes(LINE(60))));
   // w11514: the lines on what ran beside each turn follow the table.
