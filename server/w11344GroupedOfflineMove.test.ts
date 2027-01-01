@@ -21,7 +21,8 @@ import type { Machine, Requester, SessionInfo, UserInfo, WorkItem } from '../sha
 
 const BEN: Requester = { userId: 'ben', displayName: 'Ben' };
 const PEOPLE: UserInfo[] = [{ ...BEN, role: 'owner' }];
-const NOW = Date.parse('2026-12-25T04:28:00.000Z');
+// The real clock: a fixed date failed from 7 days on, when a pending rescue is given up (RESCUE_MAX_AGE_MS).
+const NOW = Date.now();
 const MIN = 60_000;
 const ago = (ms: number) => new Date(NOW - ms).toISOString();
 const OLD = ago(3 * 3600_000);
