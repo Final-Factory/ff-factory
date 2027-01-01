@@ -10886,19 +10886,14 @@ export class Daemon {
       Object.entries(broker.handlers).map(([k, h]): [string, RpcHandler] => [
         k,
         async (c, b) => {
-          // w6727 self-healing: a Windows launch finds Steam not running and starts it first, bounded (machine/steamStart.ts).
-          // Before the broker's one queue and the players/ write mark (w6732), so a Steam wait holds up no other sandbox.
-          if (k === 'players/launch') {
-            const steam = await this.steamStarter()?.beforePlayer(`${c.session}${c.sandbox ? ` in ${c.sandbox}` : ''}`);
-            if (steam && 'refused' in steam) throw new RpcRefused(`players/launch: ${steam.refused}`, 503);
-          }
+          // w11878: a launch no longer starts the Steam client first (w6727, SteamStarter.beforePlayer): no agent's game uses it.
           return this.sharedWrite(() => h(c, b), [path.join(root, 'players')]);
         },
       ]),
     );
   }
 
-  /** The daemon's Steam starter (w6727): Windows only, and only with the probe (tests leave it out). */
+  /** The daemon's Steam starter (w6727), for a person's steam_start only (w11878): Windows only, and only with the probe (tests leave it out). */
   private steamStarter(): SteamStarter | undefined {
     if (process.platform !== 'win32' || !this.probes.steamStart) return undefined;
     return (this.steamStarterMade ??= new SteamStarter(this.probes.steamStart((line) => log(line))));

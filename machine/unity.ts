@@ -19,6 +19,7 @@ import { noteListing } from './procListings.ts';
 import { winProcs } from './winProcs.ts';
 import { SANDBOX_EXEC, seatbeltProfile, type WorkerFence } from '../server/workerFence.ts';
 import { accessibilityStep, axPrompt, axTrusted, closeMacWindow, listMacDialogs, macPermissionProblem, nodeBinary, pressMacButton, sessionAway, sessionState, tccAccessibility, type SessionState } from './macDialogs.ts';
+import { withSteamOff } from './steamOff.ts';
 
 /**
  * The Unity editor of a machine's clone (docs/unity-lifecycle.md), managed by the daemon on the machine: status,
@@ -802,7 +803,7 @@ export class MacUnity {
     let bin = this.bin();
     await this.noAppNap(bin);
     const env = this.envOf();
-    const args = ['-projectPath', this.repo, ...(this.logFile ? ['-logFile', this.logFile] : [])];
+    const args = withSteamOff(['-projectPath', this.repo, ...(this.logFile ? ['-logFile', this.logFile] : [])]); // w11878: off Steam, every launch below
     const startedAt = this.d.now();
     const wanted = this.fence?.();
     const seatbelt = this.platform === 'darwin' && isSeatbeltFence(wanted) ? wanted : undefined;

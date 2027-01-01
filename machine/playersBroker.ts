@@ -31,6 +31,7 @@ import { isLightId } from "./lightFolders.ts";
 import { okSandboxId } from "./slotCaches.ts";
 import { firstUnplain } from "./lockIn.ts";
 import { isLinkAt, linkIn, plainDirAt, real, writeFileSafe, writeNew, type WorkerCopy } from "./workerCopy.ts";
+import { steamAskIn, steamAskText, withSteamOff } from "./steamOff.ts";
 
 /** What a running player writes into its own folder (the game's LocalMultiplayerAutomationSessionConfig): not the build. */
 export const RUNTIME_FILES = new Set([
@@ -672,6 +673,9 @@ export function playersBroker(d: PlayersBrokerDeps): {
             400,
             `players/launch: args is a list of at most ${MAX_ARGS} strings, each at most ${MAX_ARG} characters`,
           );
+        // w11878: no game an agent starts uses Steam
+        const ask = steamAskIn(args as string[]);
+        if (ask) throw refuse(403, `players/launch: ${steamAskText(ask)}`);
         const top = path.join(slot.dir, "player", m.entry);
         if (!fs.existsSync(top))
           throw refuse(
@@ -731,7 +735,7 @@ export function playersBroker(d: PlayersBrokerDeps): {
           fs.rmSync(path.join(projectRoot, AUTOMATION_CONFIG), { force: true });
         const r = await d.launch({
           exe,
-          args: args as string[],
+          args: withSteamOff(args as string[]),
           cwd: path.dirname(exe),
           slotDir: slot.dir,
           sandbox: slot.sandbox,

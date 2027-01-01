@@ -32,6 +32,7 @@ import { systemTempEnv } from './daemonTemp.ts';
 import { exeReadsGameDataDir, playerHomeEnv, playerTempEnv, preparePlayerHome, preparePlayerTemp, savesDirsFor } from './gameData.ts';
 import { run as runAsync } from '../server/proc.ts';
 import { fencedPlayer, playerFenceFor, playerWritable, type PlayerFence } from './playerFence.ts';
+import { withSteamOff } from './steamOff.ts';
 
 
 /**
@@ -1201,7 +1202,7 @@ export class TimedRunner {
     const logFile = path.join(out, 'player.log');
     // w7026: the machine's cap on its players' frame rate (a variant asking less keeps it), said in the run's logs and launch.txt
     const maxFps = playerMaxFpsOf(this.d.playerMaxFps?.());
-    const args = legArgs(o.settings, v, round, saveName, logFile, maxFps);
+    const args = withSteamOff(legArgs(o.settings, v, round, saveName, logFile, maxFps)); // w11878
     const fpsCap = maxFps !== undefined ? legFpsCap(v.args, maxFps) : undefined;
     if (fpsCap !== undefined) {
       this.d.log(`timed run ${o.id}: ${v.name} round ${round}: ${fpsCapLine(fpsCap)}`);

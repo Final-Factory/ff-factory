@@ -742,6 +742,23 @@ test("launch refuses bad args and a bad config (400) without starting anything",
   assert.equal(b.launches.length, 1);
 });
 
+test("launch refuses arguments that ask for Steam (403), and starts every player with -ffNoSteam (w11878)", async (t) => {
+  const b = broker(t);
+  await b.h["players/install"](ME, {
+    player: macBuild(path.join(b.sandbox, "Build")),
+  });
+  for (const args of [
+    ["-ffAutomationSteam", "true"],
+    ["-ffNoSteam", "-ffAutomationSteamLobby", "5"],
+    ["+connect_lobby", "5"],
+    ["steam://rungameid/1383150"],
+  ])
+    await refused(() => b.h["players/launch"](ME, { args }), 403, /asks for Steam.*w11878/);
+  assert.equal(b.launches.length, 0);
+  await b.h["players/launch"](ME, { args: ["-ffAutomationSteam", "false", "-logFile"] });
+  assert.deepEqual(b.launches[0].args, ["-ffNoSteam", "-ffAutomationSteam", "false", "-logFile"]);
+});
+
 test("launch passes the caller's mute: false on, refuses a mute that is not true or false (w9351)", async (t) => {
   const b = broker(t);
   await b.h["players/install"](ME, {
@@ -778,7 +795,7 @@ test("launch of a Mac build starts the bundle's executable and writes the automa
   assert.deepEqual(b.launches, [
     {
       exe,
-      args: ["-batchmode", "-x"],
+      args: ["-ffNoSteam", "-batchmode", "-x"],
       cwd: path.dirname(exe),
       slotDir: b.slot(),
       sandbox: "slot3",
@@ -794,7 +811,7 @@ test("launch of a Mac build starts the bundle's executable and writes the automa
   b.state.alive = false; // the first player has ended (w6212 L1: one live player per slot)
   await b.h["players/launch"](ME, {});
   assert.equal(fs.existsSync(cfgFile), false);
-  assert.deepEqual(b.launches[1].args, []);
+  assert.deepEqual(b.launches[1].args, ["-ffNoSteam"]);
 });
 
 test("launch of a Windows build puts the config beside the exe", async (t) => {
