@@ -110,7 +110,8 @@ test('an /mcp key bound to the teammate: the workers and messages its tools star
   expect(info.requestedBy).toEqual(MATE);
 
   const sent = await mcpCall(page.request, 'message_agent', { session_id: id, text: `follow-up ${tag}` });
-  expect(sent.text).toBe('Sent, for Team Mate.');
+  // A worker already between turns adds where it resumes (w4608): only the person is checked here.
+  expect(sent.text).toMatch(/^Sent, for Team Mate\./);
   // A worker on a machine: the message reaches its transcript once its daemon has it.
   await expect.poll(async () => (await transcript(page.request, id)).find((e) => e.kind === 'user' && e.text === `follow-up ${tag}`)).toMatchObject({ requestedBy: MATE });
   // A key acts for its own person only.

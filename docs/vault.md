@@ -258,7 +258,7 @@ the orchestrators we interact with) separately from the worker model (which powe
 out some way to deal with the dispatcher too", then "Use Primary + Fallback tiers with soonest-reset scheduling in Primary".
 They replace the two selects of w8628 below (whose settings migrate, and whose API still works).
 - **The lists.** Per person: **Chat** (their own orchestrator), **Workers** (the workers started for them), **Small tasks**
-  (a `start_agent` whose `model_reason` starts "small:"); and one **Dispatcher** list an owner sets. Kept in
+  (a `start_agent` whose `model_reason` starts "small:", or any start of a request marked small, w11877); and one **Dispatcher** list an owner sets. Kept in
   `AppSettings.modelLists` (`{ <user>: { chat, worker, small } }`) and `AppSettings.dispatcherModels`, each
   `{ primary: [...], fallback: [...] }` of `shared/modelPriority.ts` `MODEL_CATALOG` ids (Fable, Opus, Sonnet, and the
   Gemini models agy runs: the Gemini 4 family and, w9877, Gemini Helium `gemini-helium` / `gemini-helium-xhigh`, which

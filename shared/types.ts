@@ -3524,6 +3524,12 @@ export interface WorkItem {
    */
   timedMark?: { timed: boolean; at: string; by: string; note: string };
   /**
+   * w11877: whether its workers start on its person's Small tasks list (true) or their Workers list (false: cleared, so no
+   * rule marks it again), why, and who said so. Read at every start that names no model a person asked for
+   * (server/smallMark.ts): set by timed_place on the leg it files, request_work, update_work, decide_work, or a "small:" start.
+   */
+  smallMark?: { small: boolean; why: string; by: string; at: string };
+  /**
    * w4868: whether its work draws a window, said outright (decide_work window true or false): needsWindow then reads no words
    * for it. true: it goes only on a computer whose screen is unlocked (a capture, a screenshot, play mode, the FFU client's
    * window); false: it runs headless (batchmode, EditMode tests, an offscreen render), so a locked screen takes it.

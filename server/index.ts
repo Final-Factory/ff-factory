@@ -1729,6 +1729,11 @@ agents.reports = reports;
   const n = reports.backfillAudience((r) => backfillAudienceOf(r, store.work.get(r.workId)));
   if (n.people || n.workers) console.log(`reports: audience backfilled (w5223): ${n.people} for people, ${n.workers} worker notes`);
 }
+// w11877: timed legs still queued from before the small mark start on the Small tasks list too.
+{
+  const ids = agents.orchestrators.markQueuedLegs();
+  if (ids.length) console.log(`small mark (w11877): ${ids.length} queued timed leg(s) marked: ${ids.join(', ')}`);
+}
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).
 const playersInUse = () => pairPlayerIds(store.work.values(), isOpen);

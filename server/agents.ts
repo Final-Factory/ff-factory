@@ -21,6 +21,7 @@ import { describePortalPin } from '../machine/portalPin.ts';
 import { crashHoldMark } from './crashHolds.ts';
 import { crashHoldsLine, liveCrashHoldList, needsLetEmptySlot, type ExclusionFacts } from './exclusionAudit.ts';
 import { untimedText } from '../shared/benchGlance.ts';
+import { requestSmallReason, withSmallMark } from './smallMark.ts';
 import { autoSmallModel, autoWorkerModel, isGeminiModel, isSmallReason, liveDefaultNote, movedAtStartNote, modelChoices, startedAsked, startedOnDefault, workerModelChoice, workerModelWant, sameModel, unversionSessions } from './workerModel.ts';
 import { ModelSwitches, type ModelMoveDue } from './modelSwitch.ts';
 import path from 'node:path';
@@ -475,7 +476,7 @@ export const FF1_STILLS_RULE = `FF1 reference stills (w7865: FF1 at High for an 
 const HAND_UP_TOOL = `Hand up follow-up requests (you cannot file directly): pass one item per request (title + full brief, its repo when it is not your request's, and attachments: the ids of the files it needs) for staged work, requested follow-ups, or new scope. Your requester's orchestrator files each (or asks its person first); your DONE closes once they are filed or dropped. To wait on one, end with "<id>: still open: blocked on the follow-up I handed up": once filed it blocks your request and resumes you on close (or at once if already closed); read_work shows their ids and states. Never write "someone needs to file" instead.`;
 const REQUEST_PAIR_TOOL = `Request a multi-machine check (host + clients started together once enough computers have room). Files one pair request and Blocks your request on its report: commit and push, then end with "wNNN: still open: blocked on <pair request>". Your sandbox frees while you wait; the host's "For wNNN:" report resumes you. Fields: what (one line); brief (branch/commit, scenario, pass criteria, output; for ffnightly.py PR runs pass --scenarios-from <commit>; Linux relay clients need a headless relay lab like lab.pair-m5-relay-linux.json); legs (default 1 for single-machine host+client MP scenarios on Windows or Linux only, never a Mac — run locally on Windows/Linux if you already built the player — or 2 when cross_os, steam, timed, split, pair lab lab.pair-*, or pair_relay is named); cross_os (only when needed; Macs only host leg 1 and cannot run MP clients); timed (never on m5); steam (requires distinct signed-in Steam accounts; "none" opts out); pr/commit (defaults to your open PR; deduplicates open/finished runs on the same commit unless retry: true); avoid (machines that failed). One open pair run per request unless spent or retry: true. Never ask an orchestrator in prose for a pair run.`;
 
-export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE taking an exclusive bench ticket. Timing classes by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (never a machine that takes no timed runs or no players). On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and bench scripts until you asked; a small or medium one needs no ask. Answers "here" (holds 12 h) or "elsewhere": for Windows player A/B (via "timed_run"), build both players here under shared tickets and call timed_run on the named computer; for anything else timed (via "leg": editor snippet, Performance test, profiler, Mac player), FF Factory files a queued leg on small computers and Blocks your request on its report (commit, push, end turn). Fields: what (one line), brief (branches/commits, save, script, what to report), platform (windows|mac), machine (hardware-pinned machine; lothlaptop: dedicated GPU only), same_machine (only when one A/B side already ran here, with why), via (timed_run|leg), cancel (tr_... id + what reason), status (tr_... id to check queue wait).`;
+export const TIMED_PLACE_TOOL = `Ask where a timed leg runs BEFORE taking an exclusive bench ticket. Timing classes by agent slots: small 1 agent slot, medium 2-3, large 4-6, xlarge 7+ (never a machine that takes no timed runs or no players). On a large or xlarge computer the harness refuses bench_queue.py timed, --timed, bench_lock --timing, unity-slot --bench exclusive and bench scripts until you asked; a small or medium one needs no ask. Answers "here" (holds 12 h) or "elsewhere": for Windows player A/B (via "timed_run"), build both players here under shared tickets and call timed_run on the named computer; for anything else timed (via "leg": editor snippet, Performance test, profiler, Mac player), FF Factory files a queued leg on small computers (Small tasks models; the default ones when its brief asks for diagnosis, code changes or picture judgement) and Blocks your request on its report (commit, push, end turn). Fields: what (one line), brief (branches/commits, save, script, what to report), platform (windows|mac), machine (hardware-pinned machine; lothlaptop: dedicated GPU only), same_machine (only when one A/B side already ran here, with why), via (timed_run|leg), cancel (tr_... id + what reason), status (tr_... id to check queue wait).`;
 
 const MESSAGE_PAIR_TOOL = `For a leg of a pair run: send a message to the other legs' workers (host address/commit, client joined, failure). Resumes a leg that ended its turn; their messages arrive the same way.`;
 
@@ -4301,9 +4302,12 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     // A rescue session on the request that a message replaces with a new session (session "new", an account clash) passes
     // its mark on: that is no give-back (PR #2042 review).
     const rescue = a.moveFrom ? isRescueSession(item, old.info.id) : this.rescueBeside(item, old.info.id);
-    const s = this.startWorker({ sandbox, prompt, title, from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
+    // w11877: on the list its small mark names; a model a person asked for stays with the request's own worker it replaces.
+    const asked = a.moveFrom && old.info.modelPinned === 'asked' ? old.info.model : undefined;
+    const small = !asked && !!requestSmallReason(item);
+    const s = this.startWorker({ sandbox, prompt, title, ...(asked ? { model: asked, modelPinned: 'asked' as const } : {}), ...(small ? { small } : {}), from: a.from, requestedBy: a.requestedBy, attachments: files, workId: item.id });
     if (s.info.status === 'error') return `Created agent ${s.info.id} in sandbox ${sandbox} for ${item.id}, but it did not start: ${s.info.statusDetail}`;
-    orch.linkWorker(item.id, s.info, `new session ${orch.workerLine(s.info.id)} started in the same sandbox as ${orch.workerLine(old.info.id)}, which ${a.moveFrom ? `had ${item.id} until now` : `is not on ${item.id}`}: ${a.why}`, { overrideGate: a.overrideGate });
+    orch.linkWorker(item.id, s.info, `new session ${orch.workerLine(s.info.id)}${asked ? ` on ${s.info.model} (kept: a person asked for it)` : this.listNote(item, s.info)} started in the same sandbox as ${orch.workerLine(old.info.id)}, which ${a.moveFrom ? `had ${item.id} until now` : `is not on ${item.id}`}: ${a.why}`, { overrideGate: a.overrideGate });
     if (rescue) orch.markRescue(item, s.info.id, a.moveFrom ? `a new session replacing rescue session ${old.info.id}` : `a new session started by a message for worker ${old.info.id}, which ${item.id} was moved off, beside a worker still on it`);
     const retired = orch.retireWhenFree(old.info.id);
     const withFiles = files.length ? ` It gets ${files.length === 1 ? 'the attachment' : `${files.length} attachments`} (${files.map((f) => f.id).join(', ')}) in ${INBOX_DIR}/.` : '';
@@ -6498,6 +6502,17 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     if (small && r.none && r.skipped.some((s) => s.model === r.model && s.why.startsWith(NO_AGY_SIGN_IN)))
       return tierModels(r.tiers).find((m) => engineOf(m) !== r.engine) ?? r.model;
     return r.model;
+  }
+
+  /**
+   * w11877: the start line's model words (" on sonnet (small list: sonnet; small: fixed-script timed leg; ...)") for a start
+   * FF Factory makes itself, where no start_agent call names a model: which list picked it, and why.
+   */
+  private listNote(w: WorkItem, info: SessionInfo, small = !!requestSmallReason(w)): string {
+    const person = this.modelPersonFor(w.id, w.requestedBy?.userId);
+    const forced = this.workerForcedModel(person, small, undefined, info.machineId);
+    const who = (person && this.identity.get(person)?.displayName) || person;
+    return movedAtStartNote(info.model, workerModelChoice(this.cfg, small ? { model_reason: requestSmallReason(w) ?? 'small: as its worker before' } : {}, 'orchestrator', forced, who).note);
   }
 
   /** w9100: what start_agent's "small: <why>" reason marks, so the small-task list applies. */
@@ -9083,10 +9098,15 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
         : '';
       const intakeRules = allMoved.filter((r) => r.source).map((r) => workerRules(r, agent ? this.sandboxBranchOf(t) : branch)).join('');
       const prompt = `${head}${requestAsFiled(w, head)}${coFiled}${this.handoverFor(w, t, agent ? undefined : branch)}${coGroupNote}${intakeRules}${requestLineRule(w)}`;
-      const s = this.startWorker({ sandbox: key, prompt, title: info.title, model: info.model, ...(info.modelPinned ? { modelPinned: info.modelPinned } : {}), ...(info.modelAuto ? { modelAuto: info.modelAuto } : {}), ...(info.effort ? { effort: info.effort } : {}), permissionMode: info.permissionMode, from: 'orchestrator', ...(info.requestedBy ? { requestedBy: info.requestedBy } : {}), workId: w.id });
+      // w11877: it stays on its list and model, unless the mark of what it carries says the other list since (a model a
+      // person asked for stays whatever the mark says).
+      const wasSmall = info.modelList === 'small';
+      const small = info.modelPinned === 'asked' ? wasSmall : allMoved.every((r) => requestSmallReason(r)) || (wasSmall && !allMoved.some((r) => r.smallMark?.small === false));
+      const keep = small === wasSmall;
+      const s = this.startWorker({ sandbox: key, prompt, title: info.title, ...(keep ? { model: info.model } : {}), ...(small ? { small } : {}), ...(info.modelPinned ? { modelPinned: info.modelPinned } : {}), ...(keep && info.modelAuto ? { modelAuto: info.modelAuto } : {}), ...(info.effort ? { effort: info.effort } : {}), permissionMode: info.permissionMode, from: 'orchestrator', ...(info.requestedBy ? { requestedBy: info.requestedBy } : {}), workId: w.id });
       if (s.info.status === 'error') throw new Error(`its session ${s.info.id} did not start: ${s.info.statusDetail}`);
       try {
-        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key}: moved from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w2046)`, { moved: true });
+        this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${keep ? ` on ${s.info.model} (${info.modelPinned === 'asked' ? 'a person asked for it' : `${small ? 'small' : 'default'} list: ${s.info.model}`}; kept from worker ${info.id})` : this.listNote(w, s.info, small)} in ${key}: moved from worker ${info.id} on ${info.machineId}/${info.machineSandbox}, since ${hold} (w2046)`, { moved: true });
         if (rescued.get(w.id)) this.orchestrators.markRescue(w, s.info.id, `moved for room from rescue session ${info.id}`);
       } catch (e) {
         // w2438: never leave a started session running unlinked: the request is handed back, so its new session stops.
@@ -9743,11 +9763,11 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     const head = `[timed leg, w2055] FF Factory started this timed leg in ${key} by itself: ${why}. Build and time it here under this computer's exclusive bench ticket, as the brief says.${agentLeg ? '' : ' Take the ticket before you open Unity: it pauses the idle CI runners here, and a Unity launch waits for free RAM while a CI job runs (w10285, w10795).'}\n\n${cur.brief}`;
     const t = this.target(sb.id, machine);
     const prompt = `${head}${requestAsFiled(cur, head)}${this.handoverFor(cur, t, handed.branch)}${cur.source ? workerRules(cur, handed.branch ?? this.sandboxBranchOf(t)) : ''}${requestLineRule(cur)}`;
-    const s = this.startWorker({ sandbox: sb.id, machine, prompt, title: jobTitle(cur.id, cur.title.replace(/^Timed leg for /, 'timed leg for '), { clip: true }), from: 'orchestrator', ...(cur.requestedBy ? { requestedBy: cur.requestedBy } : {}), workId: cur.id });
+    const s = this.startWorker({ sandbox: sb.id, machine, prompt, title: jobTitle(cur.id, cur.title.replace(/^Timed leg for /, 'timed leg for '), { clip: true }), ...(requestSmallReason(cur) ? { small: true } : {}), from: 'orchestrator', ...(cur.requestedBy ? { requestedBy: cur.requestedBy } : {}), workId: cur.id });
     if (s.info.status === 'error') throw new Error(`its session ${s.info.id} did not start: ${s.info.statusDetail}`);
     this.lastPlaced = machine;
-    this.orchestrators.linkWorker(cur.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)} in ${key} by FF Factory (w2055): ${why}`);
-    console.log(`timed leg (w2055): ${cur.id} started on ${key} as worker ${s.info.id} (${machine}: ${why})`);
+    this.orchestrators.linkWorker(cur.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${this.listNote(cur, s.info)} in ${key} by FF Factory (w2055): ${why}`);
+    console.log(`timed leg (w2055): ${cur.id} started on ${key} as worker ${s.info.id}${this.listNote(cur, s.info)} (${machine}: ${why})`);
     this.machines.report?.(`[machines] timed leg ${cur.id} started on ${key}${moves.length ? ` after ${moves.length} worker(s) moved off it` : ''} (w2055).`);
   }
 
@@ -11208,8 +11228,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
   ): Promise<string> {
     // w11661: FF Factory starts its own test's legs itself; a dispatcher's or a person's start would give them no fixed brief.
     if (w.pair?.portalRun && !portal) throw new Error(`${w.id} is FF Factory's own Steam lobby test: it starts, runs and closes it itself. Nothing was started.`);
-    const small = Agents.smallStart(a.model_reason);
     const legPerson = this.modelPersonFor(w.id, requestedBy.userId);
+    a = withSmallMark(this.cfg, a, w, from, this.workerForcedModel(legPerson, false)); // w11877
+    const small = Agents.smallStart(a.model_reason);
     const legForced = this.workerForcedModel(legPerson, small);
     const picked = workerModelChoice(this.cfg, a, from, legForced);
     const crossOs = w.pair?.crossOs;
@@ -11255,6 +11276,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
       portal?.started(started.map((x) => x.session));
       const legNote = movedAtStartNote(s.info.model, legModel ? picked.note : liveDefaultNote(this.cfg, picked.note, legForced, this.workerForcedModel(legPerson, small, undefined, l.machine), legPerson && this.identity.get(legPerson)?.displayName || legPerson, a.model_reason));
       this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${legNote} as leg ${i + 1} of its pair run${why}`, { overrideGate: a.override_gate });
+      if (small) this.orchestrators.rememberSmall(w.id, a.model_reason);
       lines.push(`leg ${i + 1}${i ? '' : ' (host)'}: agent ${s.info.id} in ${l.label}${handed.note}${this.queuedLine(s.info.id)}`);
     }
     this.orchestrators.pairStarted(w.id, started, crossOs ? { crossOs } : {});
@@ -14675,6 +14697,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           spend_read: z.literal(true).optional().describe('A spend analysis: its workers may use spend_export.'),
           words: OWN_WORDS,
           override_decline: z.string().max(500).optional().describe("After a w7316 hold: your person's words asking for it."),
+          small: z.string().max(200).optional().describe('w11877: why it is a small job (fixed script, read-only check, contained clean-up, docs): its workers start on the Small tasks list.'),
           ledger_read: z.literal(true).optional().describe('A ledger task (e.g. "list the finished requests"): its workers may list and read every open and stalled request with read_work, not only theirs and the ones they name. Only when the task is about the ledger itself.'),
           repo: z.string().max(120).optional().describe('The repository the work is in, "owner/name" ("Final-Factory/ff-factory", "Final-Factory/ffbox", "Final-Factory/final-factory-agents", "Final-Factory/FinalFactory" for the game). Set it whenever the brief names one: any but the game repo needs only an agent slot (w1098), so any computer with one free takes it. Left out, FF Factory guesses once from the title and brief and logs the guess.'),
           needs: z.enum(['game', 'agent']).optional().describe('What it needs of a computer when repo does not say: "game" (a game sandbox with an editor: the game repo, playing, builds) or "agent" (only an agent slot: any non-Unity repo) (w1098).'),
@@ -14763,6 +14786,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           load_test_yes: z.union([z.string(), z.literal(false)]).optional().describe('A machine id: your owner\'s own yes lets its load test in despite noLoadTests until it closes. words: their whole message or card answer, verbatim, naming (or answering one naming) request, computer and load test. false: takes it back.'),
           heavy_work_yes: z.union([z.string(), z.literal(false)]).optional().describe('The same for "heavy work" (noNewHeavyWork).'),
           spend_read: z.boolean().optional().describe("true: its workers may use spend_export (like ledger_read)."),
+          small: z.string().max(200).optional().describe('w11877: why it is a small job (Small tasks list from its next start), or "none".'),
           ledger_read: z.boolean().optional().describe("true: its workers may read every open and stalled request with read_work (a ledger task); false takes it back. Your person's own request only, never the intake's."),
           hold: z
             .object({ machine: z.string(), action: z.enum(['hold', 'lift']), except: z.array(z.string()).max(EXCEPT_MAX).optional(), scope: z.enum(['everything', 'agents']).optional() })
@@ -15175,6 +15199,7 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           report: z.union([z.enum(REPORT_KINDS), z.literal(false)]).optional().describe('w2541, with any action: false takes a report mark back. w5223: mark none (yours files a worker note, no DONE gate).'),
           timed: z.boolean().optional().describe('w3720: false: times nothing (a determinism pair); true: measures timing. Beats its words.'),
           window: z.boolean().optional().describe('true: draws a window (never on a locked screen); false: headless'),
+          small: z.boolean().optional().describe('w11877: true: starts on the Small tasks list (why in note); false: default list'),
           ffu_build: z.boolean().optional().describe('w10337: false: builds no FFU checkout (no ffu slot, no 30 GB disk floor)'),
           pin: z.string().max(60).optional().describe('Only computer for it/its group; why in note; "none" lifts'),
           seat: z.enum(['game', 'agent']).optional().describe('w6931: game (editor, player) or agent (light folder)'),
@@ -15200,12 +15225,12 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
           }
           // w4634: without an action only the flags change; the action's own fields need one.
           if (!a.action) {
-            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.ffu_build !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
+            const flags = a.seat !== undefined || a.timed !== undefined || a.window !== undefined || a.small !== undefined || a.ffu_build !== undefined || a.pin !== undefined || a.report !== undefined || a.pair_legs !== undefined || a.pair_menus !== undefined || a.pair_steam !== undefined || a.pair_split !== undefined || !!a.pair_allow?.length;
             const actionOnly = (['into', 'session_ids', 'needs', 'drop_leg', 'blocker', 'blockers', 'add_blocker', 'override_gate', 'for', 'no_previews'] as const).filter((k) => a[k] !== undefined);
             if (questions !== undefined) actionOnly.push('questions' as never);
             if (title !== undefined) actionOnly.push('title' as never);
             if (actionOnly.length) throw new Error(`decide_work: ${actionOnly.join(', ')} belong${actionOnly.length === 1 ? 's' : ''} to an action; give the action (${DECISIONS.join(', ')}).`);
-            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, ffu_build, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
+            if (!flags) throw new Error(`decide_work needs an action (${DECISIONS.join(', ')}), or, to change only a flag, that flag alone (seat, timed, window, small, ffu_build, pin, report, pair_legs, pair_menus, pair_steam, pair_split, pair_allow) with no action (w4634).`);
           }
           // Workers given a request are titled for it (w575): link names the job. (A merge moves no worker: only a request
           // nobody works on yet can be merged.)
@@ -15739,7 +15764,7 @@ ${this.worldBrief(true)}
 - Worker updates, delegation requests, \`[auto-delegation]\` news and worker follow-ups go to the people's orchestrators, not you; list_work shows each request's latest outcome. People message each other orchestrator to orchestrator (message_person): you neither relay nor see that.
 - Placement: one sandbox per independent stream of work, named for the work ("spec-098", "tutorial-playtest"). For spec work, list_branches finds the spec's branch to check out; else create \`NNN-short-name\` from ${this.cfg.defaultBase}. Reuse an idle sandbox when the request refers to it or the work continues there. Work that never opens Unity (Discord reading, docs, planning) still needs a sandbox as its working directory: create it with seed_library=false, or reuse an idle one. To keep heavy work (builds, editors, play, timings) off a computer, set machine_settings noNewHeavyWork with the owner's request as work_id (it ends when that closes, or at until), never a note: placement reads none (w11267). One request may go in on an owner's own yes (heavy_work_yes). A worker there that asks for another computer: stop_agent move_to.
 - One session per request (w740, Lothsahn and Ben): related work stays in the session that did the earlier work, unrelated work gets a fresh one (workers have no auto-compaction; stale context costs on every turn). start_agent always starts a NEW session, into a FREE sandbox (w1089: refused for a sandbox another request's agent occupies, and past max_agents_per_sandbox; a \`[ledger] Capacity may have freed\` ping can be minutes old, so look again just before you start; work that needs no editor and no game tree may sit beside another agent on purpose with extra_agent: true, which never switches its branch, w1607). message_agent with a work_id for a worker not on that request: the server sends a RELATED request (it names one of the worker's requests in related_ids, is about its PR or branch, or the overlap check calls it a match: a fix for a regression it just shipped, its feature's next step, a correction to its PR) to that session, and starts a NEW session in the same sandbox for an unrelated one (the default when nothing ties them), whose first message carries the brief, the request as filed, the branch state and the related requests (read with read_work); the old session stops once it has nothing in hand, never mid-turn. When it is ambiguous, pass session "same" or "new" with session_reason (one plain line; recorded in the reply and the log). Updates to a request (notes, answers, follow-ups, resumes) go to the session already on it: message_agent with the same work_id, never a new session. decide_work merge is for a duplicate; link is for a direct follow-up of what a worker is on, refused for an unrelated request while it has another in hand. **One person per session** (w1076: lothsahn's w1072, sent into Ben's worker, ran on Ben's Claude pool and stopped on Ben's limit): a request never goes into a session holding another person's open request, because a session runs on its requests' person's tokens; message_agent then starts a new session there (even with session "same"), a request already in such a session moves out on its next message_agent, and link is refused. To restart a request somewhere fresh (its session stopped on a usage limit, say), message_agent with its work_id, session "new" and a session_reason.
-- Model (w2010, w11825): model_reason "small: <why>" (no model; Small tasks list) for read-only/post-deploy checks, fixed-script legs, clean-up/salvage, docs/bumps, or contained fixes (clear done-criteria). Omit for arch, security/safety, sim/netcode/save, design, review, or hunts; else "asked: <words>".
+- Model (w11825): model_reason "small: <why>" (no model) for read-only/post-deploy checks, fixed-script legs, clean-up, docs/bumps, or contained fixes (clear done-criteria). Omit for arch, security, sim/netcode/save, design, review, hunts; else "asked: <words>". The request keeps it; queueing: decide_work small.
 - Titles (w575): each time you hand a worker a request, give \`title\`: the job in a few plain words for a person scanning the dashboard ("LothDesktop fresh install, sandboxes slot1..6"), not the request's title cut short; the request id goes in front by itself. start_agent always takes one; message_agent with a work_id needs one when the worker is not on that request yet; decide_work link takes one for the workers it links. set_agent_title renames a worker otherwise.
 - Sandbox labels are their names (slot1..N on a worker root) and never change; nobody sets them. A sandbox is free when list_sandboxes marks it FREE; what it is doing is its agents' titles. A worker stopped with its check-in more than ${RELEASE_AFTER_MS / 60_000} min away, its request over, ${HOLD_PLACE_MS / 60_000} min after its daemon restarted under it, or by FF Factory after ${RELEASE_AFTER_MS / 60_000} min Idle with nothing pending releases a clean sandbox (w640, w656): it shows FREE and the worker's line says "its sandbox is released"; new work there is switched to a fresh branch first, and the worker is placed again when it resumes (its own sandbox if still free, else another free one on its machine, on its branch). A sandbox "spoken for" is a resuming worker's: never new work there. Urgent and frantic workers keep their sandbox (w5260).
 - Where new work runs (w416, w428): new game-repo work (code, tests, Unity, built players) goes where the Capacity block's last line (list_sandboxes, system_status) says, "Next new game-repo work: <computer> (why)", even when a sandbox elsewhere is free. That line follows config placement first${this.placementLine()}: the first computer in placement.prefer with room, then the others not avoided, spread by room (ROOM n%: the free share of agent slots, sandboxes, RAM and editors against each one's own limits; BUSY: at its agent limit, RAM at ${RAM_BUSY_PCT}% or more, no sandbox to use or make; within ${Math.round(EVEN_MARGIN * 100)} points, fewer live agents, then taking turns), and an avoided computer only when nothing else has room. Every worker runs in a sandbox (w536): start_agent with a machine alone is refused, and a machine without a sandbox_root takes no workers. Posting as Max does not pin a computer (post_as_max, w901). A computer that is avoided or not next keeps only what needs it: ${pinnedWork(this.review?.root)}. **Work that needs no Unity editor goes by agent slot alone** (w1098, lothsahn, 2026-10-12: "FFBox and FF Factory updates don't need unity editors"): a request on another repo than the game's (FF Factory, FFBox, the ff-agents plugin; its list_work line says "needs an agent slot only", set at filing from its repo) goes where the Capacity block's "Next non-game work: <computer> (why)" says, in any sandbox with an agent seat (a free one first, else beside another request's agent with start_agent extra_agent: true, never past max_agents_per_sandbox: it works in its own clone in its temp folder), whatever the editors or RAM. It still respects the computer's agent limit, the person's own Claude pool (a held pool queues the worker's first prompt) and holds and avoids, and one queued while an allowed computer has an agent slot is flagged WRONG like game work; check the guessed repo in the log of one whose repo was not set. A worker going on in its own sandbox stays there (message_agent), and a running worker is never moved. Live view, urgent release and timed work go by "Next Live view work" / "Next urgent release work" / "Next timed work" (w1600, w1606, w1628: a worker's own build gets no BEAST preference; timed or exclusive-lock work, w1872: that line's ranking is the default, unless a machine is named: smallest first, BEAST last, never a computer that takes no timed runs (m5), where a pin is refused back to you: pick another or queue it (w2147); w1996: a request whose timing is a Windows player A/B goes where its code work goes, since its worker builds there and timed_run times it on a small computer); stop_agent move_to moves a waiting one there; build_plan clears one for an urgent release. start_agent and create_sandbox add a note when new work goes elsewhere than the next one: follow it unless one of those reasons holds, and say which. People change the preference with set_app_config placement.prefer / avoid / live / build / minPriority (null clears).
@@ -16418,6 +16443,10 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
     // person's own default model, as their own requests do.
     const modelPerson = this.modelPersonFor(a.work_id, modelBy);
     // w9100: a "small: <why>" start follows the person's small-task list, any other their Workers list.
+    // w11877: the request's own small mark makes it one, unless a person named the model; the mark of a "small:" start stays
+    // on the request for its next worker (an extra agent's start says nothing of the request).
+    const saidSmall = isSmallReason(a.model_reason) && !a.extra_agent;
+    a = withSmallMark(this.cfg, a, a.extra_agent ? undefined : w, from, this.workerForcedModel(modelPerson, false));
     const small = Agents.smallStart(a.model_reason);
     const forcedModel = this.workerForcedModel(modelPerson, small);
     const modelWho = modelPerson && this.identity.get(modelPerson)?.displayName || modelPerson;
@@ -16634,6 +16663,7 @@ ${portalChatBrief(owner.displayName)}` : ''}${!info.portal && owner && isPortalO
       if (w) {
         const why = startWhy(override, had.length ? another : undefined);
         this.orchestrators.linkWorker(w.id, s.info, `started ${this.orchestrators.workerLine(s.info.id)}${modelNote}${why}`, { overrideGate: a.override_gate, withGroup: group.length > 1 });
+        if (saidSmall) this.orchestrators.rememberSmall(w.id, a.model_reason);
         this.orchestrators.groupStarted(group, s.info);
         this.recordRescueHeir(w, s.info.id);
         this.failedStarts.delete(w.id); // w6432: started now, it holds no sandbox as a failed start any more

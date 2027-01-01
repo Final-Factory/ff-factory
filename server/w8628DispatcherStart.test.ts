@@ -124,8 +124,8 @@ test("w8888: a start on the person's default reads it when the worker starts, no
   assert.equal(toAuto.isError, false, toAuto.text);
   const a = toAuto.text.match(/agent (\S+)/)?.[1];
   assert.equal(sessions.get(a!).info.model, 'opus', 'set back to Auto during the start: the worker starts on Auto, not the stale fable');
-  assert.match(toAuto.text, /on opus \(Lothsahn's default model is Auto now\)/);
-  assert.ok(store.work.get('w1')!.log.some((l) => /on opus \(Lothsahn's default model is Auto now\)/.test(l)), 'the request log says the model it really started on');
+  assert.match(toAuto.text, /on opus \(default list: opus; Lothsahn's default model is Auto now\)/);
+  assert.ok(store.work.get('w1')!.log.some((l) => /on opus \(default list: opus; Lothsahn's default model is Auto now\)/.test(l)), 'the request log says the model it really started on');
 
   next = { lothsahn: 'sonnet' };
   store.putSettings({ model: {} });
@@ -134,7 +134,7 @@ test("w8888: a start on the person's default reads it when the worker starts, no
   const b = toSonnet.text.match(/agent (\S+)/)?.[1];
   assert.equal(sessions.get(b!).info.model, 'sonnet', 'a default picked during the start applies to it');
   assert.equal(sessions.get(b!).info.modelAuto, 'opus', 'and a return to Auto moves it back');
-  assert.match(toSonnet.text, /on sonnet \(Lothsahn's default model\)/);
+  assert.match(toSonnet.text, /on sonnet \(default list: sonnet; Lothsahn's default model\)/);
 });
 
 test('w11692: a "small:" start that names no model takes the Small tasks list, Sonnet on Auto, and keeps its label in the log', async (t) => {
@@ -145,7 +145,7 @@ test('w11692: a "small:" start that names no model takes the Small tasks list, S
   const auto = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Fix the typo.', title: 'A typo', work_id: 'w1', model_reason: 'small: one doc file' });
   assert.equal(auto.isError, false, auto.text);
   assert.equal(sessions.get(auto.text.match(/agent (\S+)/)![1]).info.model, 'sonnet', 'not Opus');
-  assert.match(auto.text, /on sonnet \(small: one doc file; \S+ Small tasks list is Auto\)/);
+  assert.match(auto.text, /on sonnet \(small list: sonnet; small: one doc file; \S+ Small tasks list is Auto\)/);
   // lothsahn's own lists: Gemini first, then Sonnet, with no Antigravity sign-in his pool can use.
   store.putSettings({ modelLists: { lothsahn: { worker: { primary: ['opus'], fallback: [] }, small: { primary: ['gemini-4-neon'], fallback: ['sonnet'] } } } });
   const list = await call(dispatcher(), 'start_agent', { sandbox: 'pc/beta', prompt: 'Fix the typo.', title: 'A typo', work_id: 'w2', model_reason: 'small: one doc file' });
@@ -153,7 +153,7 @@ test('w11692: a "small:" start that names no model takes the Small tasks list, S
   const s = sessions.get(list.text.match(/agent (\S+)/)![1]).info;
   assert.equal(s.model, 'sonnet');
   assert.equal(s.modelList, 'small');
-  assert.match(list.text, /on sonnet \(small: one doc file; \S+ Small tasks list\)/);
+  assert.match(list.text, /on sonnet \(small list: sonnet; small: one doc file; \S+ Small tasks list\)/);
   // Its Claude account at its limit too: it waits for Sonnet, never for a Gemini sign-in the pool does not have.
   const a = agents as unknown as { claudePool(): object; gemini(): object };
   a.claudePool = () => ({ out: 'used up until 18:00' });

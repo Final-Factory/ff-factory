@@ -44,11 +44,11 @@ test('the default Gemini model: Auto passes no --model (agy defaults to Neon), N
 test("a worker's model (w8628): Auto keeps today's choice; a picked default replaces the dispatcher's pick, a person's named model wins", () => {
   const cfg = { models: ['opus', 'sonnet', 'fable', 'haiku'], defaultModel: 'opus' };
   // Auto: today's rules (w2010)
-  assert.deepEqual(workerModelChoice(cfg, {}, 'orchestrator'), { model: undefined, note: '' });
+  assert.deepEqual(workerModelChoice(cfg, {}, 'orchestrator'), { model: undefined, note: ' on opus (default list: opus; Auto)' });
   assert.equal(workerModelChoice(cfg, { model: 'sonnet', model_reason: 'small: one doc' }, 'orchestrator').model, 'sonnet');
   assert.throws(() => workerModelChoice(cfg, { model: 'sonnet' }, 'orchestrator'), /model_reason is required/);
   // forced Fable: no model named, or the dispatcher's "small:" Sonnet, both start on the forced one (startWorker fills it in)
-  assert.deepEqual(workerModelChoice(cfg, {}, 'orchestrator', 'fable'), { model: undefined, note: " on fable (the person's default model)" });
+  assert.deepEqual(workerModelChoice(cfg, {}, 'orchestrator', 'fable'), { model: undefined, note: " on fable (default list: fable; the person's default model)" });
   assert.equal(workerModelChoice(cfg, { model: 'sonnet', model_reason: 'small: one doc' }, 'orchestrator', 'fable').model, undefined);
   assert.equal(workerModelChoice(cfg, { model: 'sonnet' }, 'orchestrator', 'fable').model, undefined, 'no reason needed: the pick is dropped');
   // a model the person named keeps it

@@ -256,7 +256,7 @@ test("routing: a worker's update goes to its requesters' own chats, never the di
   assert.match(heard(ben.id, '[worker update]')[0].text, /\(requested by Ben\) in sandbox pc\/alpha finished a turn\. Its final message:\n\nEcho: Add a skip button/);
   // Titled for its job (w575): the request id, then the dispatcher's description.
   assert.equal(sessions.get(id).info.title, 'w1: Tutorial skip');
-  assert.match(heard(ben.id, '[dispatch]')[0].text, new RegExp(`^\\[dispatch\\] w1 "Make the tutorial skippable": started worker ${id} "w1: Tutorial skip" in pc/alpha\\.`));
+  assert.match(heard(ben.id, '[dispatch]')[0].text, new RegExp(`^\\[dispatch\\] w1 "Make the tutorial skippable": started worker ${id} "w1: Tutorial skip" in pc/alpha on opus \\(default list: opus; Auto\\)\\.`));
   const w = store.work.get('w1')!;
   assert.equal(w.status, 'active');
   assert.deepEqual(w.sessionIds, [id]);
@@ -287,7 +287,7 @@ test('w2010: a worker the dispatcher names no model for starts on the default, a
   await call(chat(BEN).info, 'request_work', { title: 'Make the tutorial skippable', brief: 'Add a skip button.' });
   const r = await call(dispatcher().info, 'start_agent', { sandbox: 'pc/alpha', prompt: 'skip button', title: 'Tutorial skip', work_id: 'w1' });
   assert.equal(r.isError, false, r.text);
-  assert.match(r.text, / in sandbox pc\/alpha on opus, requested by Ben/);
+  assert.match(r.text, / in sandbox pc\/alpha on opus \(default list: opus; Auto\), requested by Ben/);
   assert.equal(sessions.get(/Started agent (\w+)/.exec(r.text)![1]).info.model, 'opus');
 });
 

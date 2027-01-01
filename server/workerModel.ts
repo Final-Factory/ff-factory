@@ -63,7 +63,7 @@ export function liveDefaultNote(cfg: { models: string[]; defaultModel: string },
   if (was === now) return note;
   if (isSmallReason(reason)) return smallNote(now ?? autoSmallModel(cfg), reason, who, !now);
   const whose = who ? `${who}'s` : "the person's";
-  return now ? ` on ${now} (${whose} default model)` : ` on ${autoWorkerModel(cfg)} (${whose} default model is Auto now)`;
+  return now ? ` on ${now} (default list: ${now}; ${whose} default model)` : ` on ${autoWorkerModel(cfg)} (default list: ${autoWorkerModel(cfg)}; ${whose} default model is Auto now)`;
 }
 
 /** w11711: the start line's model words for a worker its start moved to another provider (startWorker): what it runs on too. */
@@ -78,7 +78,7 @@ export const MODEL_REASON_MAX = 200;
 /** w11692: a small start's words when its model came from a list: the reason stays in the log, so small starts can be counted. */
 function smallNote(model: string, reason: string | undefined, who: string | undefined, auto = false): string {
   const why = (reason ?? '').replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
-  return ` on ${model} (${why}; ${who ? `${who}'s` : "the person's"} Small tasks list${auto ? ' is Auto' : ''})`;
+  return ` on ${model} (small list: ${model}; ${why}; ${who ? `${who}'s` : "the person's"} Small tasks list${auto ? ' is Auto' : ''})`;
 }
 
 /**
@@ -104,7 +104,7 @@ export function workerModelChoice(
   if (forced) {
     const asked = !!model && (from === 'human' || isAskedReason(a.model_reason));
     if (!asked && isSmallReason(a.model_reason)) return { model: undefined, note: smallNote(forced, a.model_reason, who) };
-    if (!asked) return { model: undefined, note: ` on ${forced} (${who ? `${who}'s` : "the person's"} default model)` };
+    if (!asked) return { model: undefined, note: ` on ${forced} (default list: ${forced}; ${who ? `${who}'s` : "the person's"} default model)` };
     const reason = a.model_reason?.replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX);
     // w8742: asked for the model that is their default as well: still asked, so a later default change leaves it alone.
     if (sameModel(model, forced)) return { model: undefined, note: ` on ${forced}${reason && isAskedReason(reason) ? ` (${reason})` : " (the person's default model)"}`, ...(named ? { asked: true as const } : {}) };
@@ -113,7 +113,9 @@ export function workerModelChoice(
   }
   // w11692: a small task that names no model starts on Auto's small model, not on the default one (it fell to Opus).
   if (!model && isSmallReason(a.model_reason)) return { model: autoSmallModel(cfg), note: smallNote(autoSmallModel(cfg), a.model_reason, who, true) };
-  if (!model || model === auto) return { model, note: '', ...(named ? { asked: true as const } : {}) };
+  // w11877: every start line says which list picked the model; Auto's own pick too.
+  if (named && model === auto) return { model, note: ` on ${auto} (${(a.model_reason ?? '').replace(/\s+/g, ' ').trim().slice(0, MODEL_REASON_MAX)})`, asked: true };
+  if (!model || model === auto) return { model, note: ` on ${auto} (default list: ${auto}; Auto)` };
   // w8742 (lothsahn, 2026-12-06): on Auto, a model an orchestrator names because it is "the person's default model" is a
   // stale copy (the default is read here, at the start, as `forced`): the worker starts on the default instead.
   if (from === 'orchestrator' && !named && namesDefault(a.model_reason)) return { model: undefined, note: ` on ${auto} (not ${model}: the person's default is Auto now)` };

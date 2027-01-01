@@ -291,7 +291,7 @@ test("w8742: back on Auto, a worker whose model came from a default follows it (
   assert.deepEqual(all.map((s) => s.info.model), ['fable', 'fable']);
   // As a worker started before w8703 kept the model Auto gives: no modelAuto, its start line says the default put it there.
   delete all[0].info.modelAuto;
-  assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (Lothsahn's default model)")), store.work.get('w1')!.log.join('\n'));
+  assert.ok(store.work.get('w1')!.log.some((l) => l.includes(`started worker ${old} `) && l.includes("on fable (default list: fable; Lothsahn's default model)")), store.work.get('w1')!.log.join('\n'));
 
   agents.setModelPref('lothsahn', 'claude', 'auto', page('Lothsahn'));
   // The dispatcher names fable from a stale copy of the default: the start reads the default now, and it is Auto.

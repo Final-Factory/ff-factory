@@ -573,7 +573,7 @@ test('w11711: a new worker moved to the other provider at its start is not plann
   const r = await w.call(w.dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Do w1.', title: 'w1 work', work_id: 'w1' });
   assert.equal(r.isError, false, r.text);
   const s = w.sessions.get(idOf(r.text));
-  assert.match(r.text, / on opus \(Lothsahn's default model\), moved at its start to gemini-4-neon, requested by/);
+  assert.match(r.text, / on opus \(default list: opus; Lothsahn's default model\), moved at its start to gemini-4-neon, requested by/);
   assert.equal(s.info.model, 'gemini-4-neon');
   const plan = () => (w.agents as unknown as { modelPlan(i: SessionInfo): { model: string } | undefined }).modelPlan({ ...s.info, sdkSessionId: undefined });
   assert.equal(plan(), undefined, 'Claude has no room for it on this computer');

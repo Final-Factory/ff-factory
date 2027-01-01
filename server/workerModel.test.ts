@@ -6,8 +6,8 @@ import { DEFAULT_CONFIG_MODELS, DEFAULT_WORKER_EFFORT, DEFAULT_WORKER_MODEL } fr
 const cfg = { models: ['opus', 'sonnet', 'haiku'], defaultModel: 'opus' };
 
 test('w2010: a worker starts on the default model unless one is named, and the default needs no reason', () => {
-  assert.deepEqual(workerModelChoice(cfg, {}, 'orchestrator'), { model: undefined, note: '' });
-  assert.deepEqual(workerModelChoice(cfg, { model: ' Opus ' }, 'orchestrator'), { model: 'opus', note: '' });
+  assert.deepEqual(workerModelChoice(cfg, {}, 'orchestrator'), { model: undefined, note: ' on opus (default list: opus; Auto)' });
+  assert.deepEqual(workerModelChoice(cfg, { model: ' Opus ' }, 'orchestrator'), { model: 'opus', note: ' on opus (default list: opus; Auto)' });
 });
 
 test('w2010: an orchestrator naming another model says why, and the reason is what the log carries', () => {
@@ -28,8 +28,8 @@ test('w8744: under Auto an orchestrator\'s other model needs small: (sonnet, hai
   assert.throws(() => workerModelChoice(withFable, { model: 'sonnet', model_reason: 'cheaper' }, 'orchestrator'), /or "small: <why/);
   assert.equal(workerModelChoice(withFable, { model: 'fable', model_reason: 'asked: "fable please"' }, 'orchestrator').model, 'fable');
   assert.equal(workerModelChoice(withFable, { model: 'haiku', model_reason: 'small: a lookup' }, 'orchestrator').model, 'haiku');
-  assert.deepEqual(workerModelChoice(withFable, { model: 'opus', model_reason: 'anything' }, 'orchestrator'), { model: 'opus', note: '' });
-  assert.deepEqual(workerModelChoice(withFable, { model: 'auto' }, 'orchestrator'), { model: undefined, note: '' });
+  assert.deepEqual(workerModelChoice(withFable, { model: 'opus', model_reason: 'anything' }, 'orchestrator'), { model: 'opus', note: ' on opus (default list: opus; Auto)' });
+  assert.deepEqual(workerModelChoice(withFable, { model: 'auto' }, 'orchestrator'), { model: undefined, note: ' on opus (default list: opus; Auto)' });
   assert.equal(workerModelChoice(withFable, { model: 'fable' }, 'human').model, 'fable', "a person's own start needs no reason");
 });
 
@@ -125,7 +125,9 @@ test("w8742: a worker its start put on a default model follows a return to Auto;
     '2026-12-06 started worker 967f62fb "w1: a look" in biscuit/sb1 on fable (asked: "use the default model Fable for this")',
     '2026-12-06 started worker ed29a090 "w1: more on fable (the person\'s default model)" in biscuit/sb2 on sonnet (small: one doc file)',
     '2026-12-06 started worker 4aefc811 "w1: one more" in biscuit/sb3',
+    '2027-01-02 started worker 5bd0a1c2 "w1: since w11877" in biscuit/sb3 on fable (default list: fable; lothsahn\'s default model)',
   ];
+  assert.equal(startedOnDefault(log, '5bd0a1c2'), true, 'the start line names its list since w11877');
   assert.equal(startedOnDefault(log, '3e22c2ad'), true, 'started on the forced default before modelAuto was kept');
   assert.equal(startedOnDefault(log, '0b50a9e8'), true, "a dispatcher's start naming the default as its reason");
   assert.equal(startedOnDefault(log, '967f62fb'), false, 'a person asked for it');
@@ -190,10 +192,10 @@ test('w11825: MODEL_REASON_HELP names Sonnet-class categories and Opus guardrail
   const autoCfg = { models: ['opus', 'sonnet', 'haiku'], defaultModel: 'auto' };
   assert.deepEqual(workerModelChoice(autoCfg, { model_reason: 'small: read-only 24h daemon log check' }, 'orchestrator', undefined, 'Lothsahn'), {
     model: 'sonnet',
-    note: " on sonnet (small: read-only 24h daemon log check; Lothsahn's Small tasks list is Auto)",
+    note: " on sonnet (small list: sonnet; small: read-only 24h daemon log check; Lothsahn's Small tasks list is Auto)",
   });
   assert.deepEqual(workerModelChoice(autoCfg, { model_reason: 'small: contained unit test fix' }, 'orchestrator', 'sonnet', 'Lothsahn'), {
     model: undefined,
-    note: " on sonnet (small: contained unit test fix; Lothsahn's Small tasks list)",
+    note: " on sonnet (small list: sonnet; small: contained unit test fix; Lothsahn's Small tasks list)",
   });
 });

@@ -6,12 +6,12 @@ import {
   assessWork,
   autoDispatchMode,
   autoDispatchPrompt,
-  autoDispatchSmallReason,
   classifyDispatcherNotice,
   hasJudgementSignals,
   planSummary,
   type AutoDispatchAssessContext,
 } from './autoDispatch.ts';
+import { requestSmallReason } from './smallMark.ts';
 import { BEN, setup, setupOnMachine, until } from './orchestratorsTestKit.ts';
 
 const baseWork = (overrides: Partial<WorkItem> = {}): WorkItem => ({
@@ -198,32 +198,32 @@ test('assessWork on capacity_freed starts already-triaged queued work without re
   assert.equal(plan.decision, 'start');
 });
 
-test('w11860: autoDispatchSmallReason and assessWork route Small: and worktree-salvage requests to Small tasks, not regular or complex work', () => {
+test('w11860: requestSmallReason and assessWork route Small: and worktree-salvage requests to Small tasks, not regular or complex work', () => {
   // 1. Explicitly marked Small in title
   const smallTitle = baseWork({
     title: 'Small: tighten ask_person, set_app_config, and list_work tool descriptions',
     brief: 'Trim redundant wording in the three tool descriptions.',
     needs: 'agent',
   });
-  assert.match(autoDispatchSmallReason(smallTitle) ?? '', /^small:/i);
+  assert.match(requestSmallReason(smallTitle) ?? '', /^small:/i);
   const smallPlan = assessWork(smallTitle, 'work_request', cleanCtx({ fittingMachines: [{ id: 'beast' }] }));
   assert.equal(smallPlan.decision, 'start');
   assert.match(smallPlan.modelReason ?? '', /^small:/i);
   assert.match(planSummary(smallPlan), /\(small\)$/);
 
-  assert.match(autoDispatchSmallReason(baseWork({ title: '[Small] Update changelog wording' })) ?? '', /^small:/i);
-  assert.match(autoDispatchSmallReason(baseWork({ title: 'Small task: check nightly log output' })) ?? '', /^small:/i);
+  assert.match(requestSmallReason(baseWork({ title: '[Small] Update changelog wording' })) ?? '', /^small:/i);
+  assert.match(requestSmallReason(baseWork({ title: 'Small task: check nightly log output' })) ?? '', /^small:/i);
 
   // 2. Explicitly marked Small in brief
   assert.match(
-    autoDispatchSmallReason(baseWork({
+    requestSmallReason(baseWork({
       title: '24h post-deploy check',
       brief: 'Check portal logs after deploy.\n\nNote: Read-only measurement check (fits Small tasks).',
     })) ?? '',
     /^small:/i,
   );
   assert.match(
-    autoDispatchSmallReason(baseWork({
+    requestSmallReason(baseWork({
       title: 'Bump lodash patch version',
       brief: 'Size: Small\nUpdate package.json and run tests.',
     })) ?? '',
@@ -236,7 +236,7 @@ test('w11860: autoDispatchSmallReason and assessWork route Small: and worktree-s
     brief: 'Check uncommitted files in beast/agent12 and push or drop.',
     needs: 'agent',
   });
-  assert.equal(autoDispatchSmallReason(salvageByTitle), 'small: routine worktree-salvage job');
+  assert.equal(requestSmallReason(salvageByTitle), 'small: routine worktree-salvage job');
   const salvagePlan = assessWork(salvageByTitle, 'work_request', cleanCtx({ fittingMachines: [{ id: 'beast' }], pinIds: ['beast'] }));
   assert.equal(salvagePlan.decision, 'start');
   assert.equal(salvagePlan.modelReason, 'small: routine worktree-salvage job');
@@ -246,7 +246,7 @@ test('w11860: autoDispatchSmallReason and assessWork route Small: and worktree-s
     brief: 'Inspect folder and salvage commits.',
     folderSave: { machine: 'm3', folder: 'agent4', mark: 'abc123', session: 'deadbeef' },
   });
-  assert.equal(autoDispatchSmallReason(salvageByField), 'small: routine worktree-salvage job');
+  assert.equal(requestSmallReason(salvageByField), 'small: routine worktree-salvage job');
 
   // 4. Regular, security, root-cause, architecture, and complex multi-system requests are NOT auto-downgraded
   const nonSmallCases = [
@@ -273,7 +273,7 @@ test('w11860: autoDispatchSmallReason and assessWork route Small: and worktree-s
     }),
   ];
   for (const w of nonSmallCases) {
-    assert.equal(autoDispatchSmallReason(w), undefined, `should not auto-downgrade: ${w.title}`);
+    assert.equal(requestSmallReason(w), undefined, `should not auto-downgrade: ${w.title}`);
     const plan = assessWork(w, 'work_request', cleanCtx());
     assert.equal(plan.decision, 'start');
     assert.equal(plan.modelReason, undefined);
@@ -285,7 +285,7 @@ test('w11860: autoDispatchSmallReason and assessWork route Small: and worktree-s
     title: 'Small: fix typo in security fence error message',
     brief: 'Fix spelling mistake in server/daemonReads.ts error text.',
   });
-  assert.match(autoDispatchSmallReason(explicitSmallSecurity) ?? '', /^small:/i);
+  assert.match(requestSmallReason(explicitSmallSecurity) ?? '', /^small:/i);
 });
 
 // ---------------------------------------------------------------- shadow-mode tracker
