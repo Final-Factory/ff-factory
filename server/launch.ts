@@ -24,6 +24,7 @@ import { readChainHook } from './readChainHook.ts';
 import { gitIdentityEnv } from './publicGit.ts';
 import { usageEnv } from './usage.ts';
 import { FFU_SLOTS_PARAM } from '../shared/ffuSlotClear.ts';
+import { withNoSteam } from '../shared/noSteam.ts';
 import type { StandingToolGroup } from '../shared/types.ts';
 import { WORK_LIVE_STATES, type WorkLiveState } from '../shared/workState.ts';
 import type { SecretRules } from './secretGuard.ts';
@@ -768,7 +769,8 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
   const sshRefused = workerSshMode(spec.env?.[WORKER_SSH_VAR]) === 'refuse';
   // Git fails fast instead of waiting on a credential prompt nobody will answer.
   // w5559: no path to the machine's own Claude login (FF_CLAUDE_LEGACY_DIR) reaches the agent (claudeHome.ts withoutLoginPaths).
-  const agentEnv = withoutLoginPaths((() => {
+  // w11878: every agent's shell, last of all: no game it starts talks to Steam (shared/noSteam.ts).
+  const agentEnv = withNoSteam(withoutLoginPaths((() => {
     // w2012: a sandbox worker learns where the ff-agents scripts are (FF_SKILLS), read on this machine at launch, so it never
     // searches the disk for ui_look.py or pr_evidence.py (server/pluginPaths.ts).
     // w5870: a launch that is not a sandbox's never falls back to the old checkout workers write.
@@ -800,7 +802,7 @@ export function buildOptions(spec: LaunchSpec, handlers: Partial<Record<CatalogT
       Object.assign(out, sshRefusePathEnv(out, made.dir, made.envFile));
     }
     return out;
-  })());
+  })()));
   // w3758: a worker with a vault GitHub token keeps the token's last calls for the portal's CI waits and merges, and hears
   // when one command of its own spent hundreds of them (server/ghSpendHook.ts).
   // w9813: and its commands that would fan GitHub calls out in parallel are refused (server/ghFanOut.ts).

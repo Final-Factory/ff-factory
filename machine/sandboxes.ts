@@ -2,6 +2,7 @@
 // clone, each on its own branch in the configured sandbox root, with its own Library (seeded warm) and at most one
 // Unity editor. The portal keeps the labels and agents; this keeps the folders, git and the editors, and reports every
 // change as a snapshot. State survives daemon restarts in <app_dir>/sandboxes.json.
+import { NO_STEAM_ENV } from '../shared/noSteam.ts';
 import { startCheck } from '../server/startChecks.ts';
 import { mcpStatusDirs } from '../server/unityHang.ts';
 import { isGone, isThere, nonEmpty } from './goneSandboxes.ts';
@@ -419,7 +420,8 @@ export function sandboxEditorEnv(env: NodeJS.ProcessEnv, sandbox: string, root: 
   const own = editorTmpdirEnv(root, sandbox, tmpdir, platform);
   // w5615: with the shared lock, the sandbox's own clones of the tool caches and its own determinism-audit folder.
   // w9328: and silent: FF1's AudioController mutes every sound under FF_MUTE, as it does a worker's players (server/agents.ts).
-  return { FF_MUTE: '1', ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
+  // w11878: and off Steam (shared/noSteam.ts).
+  return { FF_MUTE: '1', ...NO_STEAM_ENV, ...sandboxGameDataEnv(env, sandbox), ...testHistoryEnv(root, sandbox), ...sandboxUvEnv(env, root), ...slotCacheEnv(root, sandbox, sharedLock, platform), ...(own.TMPDIR ? own : editorSystemTempEnv(env, platform)) };
 }
 
 /**

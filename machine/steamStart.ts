@@ -31,6 +31,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readSteamClient, regValue, realSteamDeps, type SteamClientDeps } from './steamClient.ts';
 import type { SteamClient } from '../shared/steam.ts';
+import { withoutNoSteam } from '../shared/noSteam.ts';
 
 export interface SteamStartDeps extends SteamClientDeps {
   sleep: (ms: number) => Promise<void>;
@@ -67,7 +68,7 @@ export const realSteamStartDeps = (log: (line: string) => void): SteamStartDeps 
 export function steamEnv(e: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(e)) {
-    if (v !== undefined && !/^(FF|FFW|FFSB|CLAUDE|ANTHROPIC|GH|GITHUB|NODE|AWS)_|TOKEN|SECRET|PASSW|CREDENTIAL|_?KEY(_|$)|PRIVATE|_PAT$|AUTH/i.test(k)) out[k] = v;
+    if (v !== undefined && !/^(FF|FFU|FFW|FFSB|CLAUDE|ANTHROPIC|GH|GITHUB|NODE|AWS)_|TOKEN|SECRET|PASSW|CREDENTIAL|_?KEY(_|$)|PRIVATE|_PAT$|AUTH/i.test(k)) out[k] = v;
   }
   return out;
 }
@@ -210,7 +211,7 @@ export async function startSteam(d: SteamStartDeps, o: { waitMs: number; why: st
       if (desk.shell) {
         d.log(`steam start (${o.why}): handing ${found.exe} to the desktop's Explorer in session ${desk.session}${note}`);
         // explorer.exe answers 1 even when it started the program: whether Steam came up is read below, not from this.
-        await d.run(explorer, [found.exe], RUN);
+        await d.run(explorer, [found.exe], { ...RUN, env: withoutNoSteam(process.env) });
         return;
       }
       d.log(`steam start (${o.why}): no Explorer shell runs in session ${desk.session}; starting ${found.exe} directly, detached${note}`);

@@ -2764,8 +2764,8 @@ export function unmountText(r: { cleared: string[]; left: Mount[] }, out: (s: st
   return r.left.length ? 1 : 0;
 }
 
-/** A worker's variables that say it owns a process, or hold its credentials: never handed to a person's program (w4047). */
-const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
+/** A worker's variables that say it owns a process, or hold its credentials: never handed to a person's program (w4047). Nor what keeps an agent's games off Steam (w11878). */
+const NOT_FOR_PERSON = /^(FF_SESSION_ID|FF_TEST_OWNER|FF_SANDBOX_ID|FF_MACHINE_ID|FF_WORKER_ROOT|FF_DAEMON_SCOPE|FF_LEFTOVERS_\w+|FF_CLEANUP_FACTS|FFU?_NO_STEAM|CLAUDECODE|(CLAUDE|ANTHROPIC)_\w+|GH_TOKEN|GITHUB_TOKEN)$/i;
 
 /**
  * w4047: the environment of a program a worker starts for a person. On Ben's m5 (w4046) the Epic Games Launcher a worker

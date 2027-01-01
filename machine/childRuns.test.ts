@@ -113,10 +113,10 @@ for (const os of OSES) {
 
   test(`${os.platform}: a cell's FF_ variables are the known ones; none that names a folder or program of the daemon's`, async () => {
     const cwd = [os.root, 'sandboxes', 'agent-work', 'agent1'].join(os.sep);
-    const env = { FF_AGY_HOME: os.out, ff_agy_home: os.out, FF_AGY_PATH: 'x', FF_PYTHON: 'x', FF_GH_APP_HELPER: 'x', FF_AGY_BUNDLE: 'b', FF_FACTORY_URL: 'u', FF_FACTORY_NIGHTLY_KEY: 'k', FF_NIGHTLY_FIRED_AT: 'a', FF_SESSION_ID: 's', FFU_MUTE: '1', GH_TOKEN: 't', MCP_TIMEOUT: '1' };
+    const env = { FF_AGY_HOME: os.out, ff_agy_home: os.out, FF_AGY_PATH: 'x', FF_PYTHON: 'x', FF_GH_APP_HELPER: 'x', FF_AGY_BUNDLE: 'b', FF_FACTORY_URL: 'u', FF_FACTORY_NIGHTLY_KEY: 'k', FF_NIGHTLY_FIRED_AT: 'a', FF_SESSION_ID: 's', FFU_MUTE: '1', FF_NO_STEAM: '1', FFU_NO_STEAM: '1', GH_TOKEN: 't', MCP_TIMEOUT: '1' };
     const r = await fencedChildSpec(specOf({ sandbox: 'agent1', cwd, env, childFenced: true }), { session: 's', root: os.root, sandboxRoot: `${os.root}${os.sep}sandboxes`, platform: os.platform, real: same });
     assert.ok('spec' in r);
-    assert.deepEqual(Object.keys(r.spec.env!).sort(), ['FFU_MUTE', 'FF_AGY_BUNDLE', 'FF_FACTORY_NIGHTLY_KEY', 'FF_FACTORY_URL', 'FF_NIGHTLY_FIRED_AT', 'FF_SESSION_ID', 'GH_TOKEN', 'MCP_TIMEOUT']);
+    assert.deepEqual(Object.keys(r.spec.env!).sort(), ['FFU_MUTE', 'FFU_NO_STEAM', 'FF_AGY_BUNDLE', 'FF_FACTORY_NIGHTLY_KEY', 'FF_FACTORY_URL', 'FF_NIGHTLY_FIRED_AT', 'FF_NO_STEAM', 'FF_SESSION_ID', 'GH_TOKEN', 'MCP_TIMEOUT']);
     assert.equal(r.spec.childFenced, undefined, 'the mark is the daemon\'s alone');
   });
 

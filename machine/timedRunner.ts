@@ -19,6 +19,7 @@ import { createGzip } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { playerMaxFpsOf, playerRefusedArgsIn } from '../shared/machineConfig.ts';
 import { priorityRank, type AttachmentRef } from '../shared/types.ts';
+import { withNoSteam } from '../shared/noSteam.ts';
 import { fpsCapLine, legArgs, legFpsCap, legOrder, legTimeoutS, perfSummaryOf, refusedArgIn, refusedArgText, summaryTable, timedArgsProblem, timedSettingsOf, variantNameProblem, TIMED_SLOTS, TURN_PLAN_MS, type LegSummary, type Piece, type TimedRunOrder, type TimedRunReport, type TimedVariant } from '../shared/timedRun.ts';
 import { fetchAttachment } from './attachments.ts';
 import { benchLockDir, pidAlive } from './benchLock.ts';
@@ -198,9 +199,9 @@ export { TURN_PLAN_MS };
  * stays the asking worker's (w1996: the queue's order and turn limits and BenchTurn's quiet machine go by it), and
  * FF_TIMED_RUN marks it the run's (w4588): the leftover sweep keeps it while the run is live, though that worker stopped or
  * its request moved to another (machine/leftovers.ts; lothdesktop, 2026-11-17: tr_6b6935944b's helper was ended as worker
- * 974429a3's leftover while it waited for ticket t00007358).
+ * 974429a3's leftover while it waited for ticket t00007358). w11878: and off Steam (shared/noSteam.ts).
  */
-export const timedRunEnv = (base: NodeJS.ProcessEnv, session: string, run: string): NodeJS.ProcessEnv => ({ ...base, FF_SESSION_ID: session, FF_TIMED_RUN: run });
+export const timedRunEnv = (base: NodeJS.ProcessEnv, session: string, run: string): NodeJS.ProcessEnv => withNoSteam({ ...base, FF_SESSION_ID: session, FF_TIMED_RUN: run });
 
 /**
  * A timed leg's player environment: the run's, the system temp folder it had before the daemon moved its own (w6000: a Low

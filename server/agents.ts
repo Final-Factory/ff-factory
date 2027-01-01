@@ -128,6 +128,7 @@ import { catalogue, clipAnswer, matchAction } from './portalAct.ts';
 import { bus, type Store } from './store.ts';
 import { branchProblem, slugify, withBaseRepoLock } from './sandboxes.ts';
 import { gameSandboxes, isLight, lightFolders, lightUseText, ownLightFolders } from '../shared/sandboxKind.ts';
+import { NO_STEAM_ENV } from '../shared/noSteam.ts';
 import { isLightId } from '../machine/lightFolders.ts';
 import { agentInGameSandbox, gameInLightFolder, needsHow } from './seatRules.ts';
 import { CI_RUNNER_KINDS, MAX_CI_RUNNER_COUNT, ciRunnerCountArg, ciRunnerCountOf, type CiRunnerKind } from '../shared/ciRunnerCounts.ts';
@@ -10916,6 +10917,8 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
         // it to 0 for that command. Before, each worker had to remember FFU_MUTE, and game music played on a person's own Mac.
         FFU_MUTE: '1',
         FF_MUTE: '1',
+        // w11878: and off Steam. launch.ts puts these in every agent's shell too; from here a daemon not updated yet has them.
+        ...NO_STEAM_ENV,
         // And SDL's silent driver for what FFU_MUTE does not cover: `ffu --audio` opens the device whatever FFU_MUTE says (its
         // JSON line then names the driver "dummy"); FFU's own audio tests set this driver themselves.
         SDL_AUDIO_DRIVER: 'dummy',
