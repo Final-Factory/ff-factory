@@ -7,7 +7,7 @@ import { CLOSED_LATELY, GIT_NOT_RUN, GIT_REFUSED, dropNested, hasRealCommits, lo
 import { CONTEXT_MAX_AGE_HOURS, requestIdsIn, type StaleContext, type StalePlan } from './staleOutput.ts';
 import { expandShortNamesAsync, mentionsKnown, real, realAsync } from './ownLeftovers.ts';
 import { procPlaces, type ProcPlace } from './procPlaces.ts';
-import { isLink } from './fsLink.ts';
+import { isLink, isLinkAsync } from './fsLink.ts';
 import { gitIgnores, strayCargoOutput } from './cleanupFolders.ts';
 import { isPublished, type PublishedRecord } from './published.ts';
 import { gitExecFile } from './safeGit.ts';
@@ -527,6 +527,18 @@ export function isParrelSyncClone(dir: string): boolean {
   }
 }
 
+/** Async twin of isParrelSyncClone: keeps isLink (lstat/realpath) and marker checks off the main event loop (w11879). */
+export async function isParrelSyncCloneAsync(dir: string): Promise<boolean> {
+  if (!PARRELSYNC_CLONE_NAME.test(path.basename(dir))) return false;
+  try {
+    if (await isLinkAsync(dir)) return false;
+    const exists = (p: string) => fs.promises.access(p).then(() => true, () => false);
+    return (await exists(path.join(dir, '.clone'))) || (await exists(path.join(dir, '.parrelsyncarg')));
+  } catch {
+    return false;
+  }
+}
+
 /** Reserved direct children of an ffu slot (`ffu-sandboxes/slot<N>/*`) that are never treated as a stray sibling cargo target. */
 export const FFU_SLOT_RESERVED_CHILDREN = new Set(['target', 'ffu', 'cargo', 'sccache-tmp', 'holder']);
 
@@ -553,6 +565,17 @@ export function isGoneSlotTarget(dir: string): boolean {
   }
 }
 
+/** Async twin of isGoneSlotTarget: keeps isLink (lstat/realpath) and lstat off the main event loop (w11879). */
+export async function isGoneSlotTargetAsync(dir: string): Promise<boolean> {
+  if (!GONE_SLOT_TARGET.test(path.basename(dir))) return false;
+  try {
+    if (await isLinkAsync(dir)) return false;
+    return (await fs.promises.lstat(dir)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** w9542/w9544: a sibling cargo target inside an ffu slot (`slot<N>/<name>`, e.g. `target-mine`), verified by CACHEDIR.TAG. */
 export function isStraySlotCargoTarget(dir: string): boolean {
   const name = path.basename(dir).toLowerCase();
@@ -563,6 +586,18 @@ export function isStraySlotCargoTarget(dir: string): boolean {
     return false;
   }
   return isCargoTarget(dir);
+}
+
+/** Async twin of isStraySlotCargoTarget: keeps isLink (lstat/realpath) and CACHEDIR.TAG read off the main event loop (w11879). */
+export async function isStraySlotCargoTargetAsync(dir: string): Promise<boolean> {
+  const name = path.basename(dir).toLowerCase();
+  if (FFU_SLOT_RESERVED_CHILDREN.has(name) || GONE_SLOT_TARGET.test(name)) return false;
+  try {
+    if (await isLinkAsync(dir)) return false;
+  } catch {
+    return false;
+  }
+  return isCargoTargetAsync(dir);
 }
 
 /** w10361: replaced tool copies in `<root>/tools/` (agentGit, agentNode, agentPython, agentRust, agentSccache, agentUvGh). */
@@ -976,6 +1011,16 @@ const CARGO_TAG = 'Signature: 8a477f597d28d172789f06886806bc55';
 export function isCargoTarget(p: string): boolean {
   try {
     const tag = fs.readFileSync(path.join(p, 'CACHEDIR.TAG'), 'utf8');
+    return tag.startsWith(CARGO_TAG) && /created by cargo/i.test(tag);
+  } catch {
+    return false;
+  }
+}
+
+/** Async twin of isCargoTarget: keeps CACHEDIR.TAG read off the main event loop (w11879). */
+export async function isCargoTargetAsync(p: string): Promise<boolean> {
+  try {
+    const tag = await fs.promises.readFile(path.join(p, 'CACHEDIR.TAG'), 'utf8');
     return tag.startsWith(CARGO_TAG) && /created by cargo/i.test(tag);
   } catch {
     return false;
@@ -2583,7 +2628,7 @@ export async function planInstallLeftovers(o: {
         for (const ch of await children(slot)) {
           if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
           const gone = path.join(slot, ch.name);
-          if (items.has(gone) || !isGoneSlotTarget(gone)) continue;
+          if (items.has(gone) || !(await isGoneSlotTargetAsync(gone))) continue;
           const eps = await expandedProcs();
           if (neverDelete(gone, o.guard)) continue;
           if (await runsFromDir(gone, gone, eps, await places())) continue;
@@ -2608,7 +2653,7 @@ export async function planInstallLeftovers(o: {
           for (const ch of await children(slot)) {
             if (!ch.isDirectory() || ch.isSymbolicLink()) continue;
             const stray = path.join(slot, ch.name);
-            if (items.has(stray) || !isStraySlotCargoTarget(stray)) continue;
+            if (items.has(stray) || !(await isStraySlotCargoTargetAsync(stray))) continue;
             const eps = await expandedProcs();
             const runners = await cargoTargetRunners(stray, eps);
             if (runners.length || (await cargoTargetBusy(stray, slot, eps, Infinity, now, runners)) || neverDelete(stray, o.guard)) continue;
@@ -2954,7 +2999,7 @@ export async function planInstallLeftovers(o: {
   const runnerTempEntries = async (runner: string, name: string, work: string) => {
     if (s.runnerTempMode === 'off') return;
     const tempDir = path.join(work, '_temp');
-    if (items.has(tempDir) || !fs.existsSync(tempDir) || isLink(tempDir)) return;
+    if (items.has(tempDir) || !fs.existsSync(tempDir) || (await isLinkAsync(tempDir))) return;
     const minAge = o.low ? settleMs : RUNNER_TEMP_IDLE_AGE_MS;
     const cut = runnerTempCutoff(runner, o.procs, now, minAge, o.runnerLog);
     if ('skip' in cut) return;
@@ -2963,7 +3008,7 @@ export async function planInstallLeftovers(o: {
     for (const e of await children(tempDir)) {
       if (e.isSymbolicLink() || RUNNER_TEMP_INTERNAL.test(e.name)) continue;
       const p = path.join(tempDir, e.name);
-      if (items.has(p) || isLink(p) || neverDelete(p, relaxed(runner))) continue;
+      if (items.has(p) || (await isLinkAsync(p)) || neverDelete(p, relaxed(runner))) continue;
       if (await runsFromDir(p, p, eps, where)) continue;
       if (await linkOnPath(root, p, e.isDirectory())) continue;
       const newest = await runnerTempActivity(p, now);
@@ -3100,11 +3145,11 @@ export async function planInstallLeftovers(o: {
     // Skipped in releaseSweep (scope 'sandboxes') so daemon.json deadLeftoversMode is always honored.
     if (s.deadLeftoversMode !== 'off' && o.scope !== 'sandboxes') {
       const cicdBuilds = path.join(sb, 'cicd', 'builds');
-      const cicdIgnored = fs.existsSync(cicdBuilds) && !isLink(cicdBuilds) ? await gitIgnores(sb, cicdBuilds) : false;
+      const cicdIgnored = fs.existsSync(cicdBuilds) && !(await isLinkAsync(cicdBuilds)) ? await gitIgnores(sb, cicdBuilds) : false;
       for (const e of await children(cicdBuilds)) {
         if (e.isSymbolicLink()) continue;
         const p = path.join(cicdBuilds, e.name);
-        if (items.has(p) || isLink(p) || neverDelete(p, relaxed(sb))) continue;
+        if (items.has(p) || (await isLinkAsync(p)) || neverDelete(p, relaxed(sb))) continue;
         if (!(cicdIgnored || (await gitIgnores(sb, p)))) continue;
         if (!o.procs || await runsFromDir(p, p, await expandedProcs(), await places())) continue;
         if (await linkOnPath(root, p, e.isDirectory())) continue;
@@ -3138,9 +3183,9 @@ export async function planInstallLeftovers(o: {
       for (const e of await children(parent)) {
         if (!e.isDirectory() || e.isSymbolicLink()) continue;
         const p = path.join(parent, e.name);
-        if (managed.has(norm(p)) || !within(p, root) || !isParrelSyncClone(p)) continue;
+        if (managed.has(norm(p)) || !within(p, root) || !(await isParrelSyncCloneAsync(p))) continue;
         const lib = path.join(p, 'Library');
-        if (!fs.existsSync(lib) || isLink(lib) || items.has(lib)) continue;
+        if (!fs.existsSync(lib) || (await isLinkAsync(lib)) || items.has(lib)) continue;
         const keep = (why: string) => listed.set(lib, `a ParrelSync clone's Library (${e.name}/Library) kept: ${why} (w9768)`);
         if (fs.existsSync(path.join(p, '.git'))) { keep('the clone holds a .git (a checkout of its own, not a ParrelSync link set)'); continue; }
         // w9785: relax the sandboxes parent directory itself (cleanupGuard puts it in guard.keep) while keeping every
@@ -3234,7 +3279,7 @@ export async function planInstallLeftovers(o: {
     const checkOldCopy = async (parent: string, name: string, ts: number, label: string) => {
       if (Math.abs(now - ts) < OLD_TOOL_MIN_AGE_MS) return;
       const p = path.join(parent, name);
-      if (items.has(p) || isLink(p) || neverDelete(p, relaxed(parent))) return;
+      if (items.has(p) || (await isLinkAsync(p)) || neverDelete(p, relaxed(parent))) return;
       if (await runsFromDir(p, p, eps, where)) return;
       if (await linkOnPath(root, p, true)) return;
       const newest = await newestTopWrite(p);
@@ -3327,19 +3372,19 @@ export async function planInstallLeftovers(o: {
     const keepCutoff = now - s.cargoHomeKeepDays * DAY;
     const gbs = (b: number) => `${(b / GB).toFixed(2)} GB`;
     for (const home of cargoHomes) {
-      if (home.busy || !fs.existsSync(home.dir) || isLink(home.dir) || !within(home.dir, root)) continue;
+      if (home.busy || !fs.existsSync(home.dir) || (await isLinkAsync(home.dir)) || !within(home.dir, root)) continue;
       if (neverDelete(home.dir, relaxed(home.base)) || (await linkOnPath(root, home.dir, true))) continue;
       const candidates: { p: string; mtime: number; bytes: number }[] = [];
       for (const sub of ['registry/cache', 'registry/src', 'git/checkouts']) {
         const subDir = path.join(home.dir, ...sub.split('/'));
-        if (!fs.existsSync(subDir) || isLink(subDir)) continue;
+        if (!fs.existsSync(subDir) || (await isLinkAsync(subDir))) continue;
         for (const idx of await children(subDir)) {
           if (!idx.isDirectory() || idx.isSymbolicLink()) continue;
           const idxDir = path.join(subDir, idx.name);
           for (const e of await children(idxDir)) {
             if (e.isSymbolicLink()) continue;
             const p = path.join(idxDir, e.name);
-            if (isLink(p) || neverDelete(p, relaxed(home.base))) continue;
+            if ((await isLinkAsync(p)) || neverDelete(p, relaxed(home.base))) continue;
             const st = fs.statSync(p, { throwIfNoEntry: false });
             if (!st) continue;
             const bytes = e.isDirectory() ? await sizeOf(p, 50_000) : st.size;

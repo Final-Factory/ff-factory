@@ -41,9 +41,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sharedCacheDir } from "./sharedCaches.ts";
-import { isLinkAt, plainDirAt, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
+import { isLinkAt, plainDirAt, plainDirAtAsync, writeFileSafe, type WorkerCopy } from "./workerCopy.ts";
 import { sharedLockParents, sharedLockRel } from "./sharedLockPaths.ts";
-import { isDeadWatchName, isLink, linkSame } from "../server/fsLink.ts";
+import { isDeadWatchName, isLink, isLinkAsync, linkSame } from "../server/fsLink.ts";
 import type { ProcPlace } from "../server/procPlaces.ts";
 import { startCheck } from "../server/startChecks.ts";
 
@@ -895,20 +895,21 @@ export function entrySize(p: string): { bytes: number; mtime: number } {
 /**
  * Each folder from `seed` down to `seed/rel` is a plain folder where it should be; a missing one is made, one level at a
  * time, only below a folder already checked (w6212 B2: a recursive mkdir would follow a link a worker planted).
+ * Async so lstat, mkdir and realpath stay off the daemon main event loop (w11879).
  */
-function plainDirsTo(seed: string, rel: string): boolean {
+async function plainDirsToAsync(seed: string, rel: string): Promise<boolean> {
   let at = "";
   for (const part of rel === "." ? [] : rel.split(path.sep)) {
     at = at ? path.join(at, part) : part;
     const dir = path.join(seed, at);
     let st: fs.Stats | undefined;
     try {
-      st = fs.lstatSync(dir);
+      st = await fs.promises.lstat(dir);
     } catch {
       st = undefined;
     }
-    if (!st) fs.mkdirSync(dir);
-    if (!plainDirAt(dir, seed, at)) return false;
+    if (!st) await fs.promises.mkdir(dir);
+    if (!(await plainDirAtAsync(dir, seed, at))) return false;
   }
   return true;
 }
@@ -964,7 +965,7 @@ export async function mergeBack(
     const tmp = path.join(stage, `${process.pid}-${now}-${n}-${path.basename(dst)}`);
     try {
       fs.mkdirSync(stage, { recursive: true });
-      if (!plainDirsTo(seed, path.dirname(e.rel))) continue;
+      if (!(await plainDirsToAsync(seed, path.dirname(e.rel)))) continue;
       await copy(path.join(clone, e.rel), tmp, { links: "keep" });
       if (e.dir) fs.renameSync(tmp, dst);
       else {
@@ -1584,9 +1585,9 @@ export class SlotCaches {
       for (const t of keepNew ? this.seeds() : []) {
         const own = path.join(away, t.dir);
         const seed = path.join(seedRoot, t.dir);
-        if (!t.merge || isLink(own) || !fs.existsSync(own)) continue;
+        if (!t.merge || (await isLinkAsync(own)) || !(await fs.promises.access(own).then(() => true, () => false))) continue;
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
-        if (plainDirsTo(seedRoot, t.dir))
+        if (await plainDirsToAsync(seedRoot, t.dir))
           merged += await mergeBack(own, seed, t.merge, this.d.copy, this.now(), QUIET_MS, path.join(away, ".ff-merge"), this.d.lockIn);
       }
       await this.d.removeTree(away);
@@ -1998,7 +1999,7 @@ export class SlotCaches {
       if (replace && t.merge && fs.existsSync(own)) {
         // w8144 5: made one level at a time below the seed root, never through a link planted at cache/<tool>.
         this.step = `${sandbox}: merging its ${t.dir} back into the seed`;
-        if (plainDirsTo(seedRoot, t.dir))
+        if (await plainDirsToAsync(seedRoot, t.dir))
           merged += await mergeBack(
             own,
             seed,
@@ -2044,9 +2045,9 @@ export class SlotCaches {
           }
         }
         fs.mkdirSync(path.dirname(own), { recursive: true });
-        if (fs.existsSync(seed)) {
+        if (await fs.promises.access(seed).then(() => true, () => false)) {
           // Review w6374: like the merge-back above, never through a link a worker planted under off or warn.
-          if (!plainDirAt(seed, seedRoot, t.dir))
+          if (!(await plainDirAtAsync(seed, seedRoot, t.dir)))
             throw new Error(`${seed} is a link or junction, or lies below one; not cloned from (w6374)`);
           // w9062: the garbage a day of uv runs leaves in the seed is pruned first, not copied into every clone
           if (t.bound === "uv" && this.d.pruneSeedUv && this.seedOk) {
