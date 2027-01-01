@@ -31,6 +31,15 @@ export const real = (p: string) => {
   }
 };
 
+/** Async twin of real: uses fs.promises.realpath (libuv uv_fs_realpath / GetFinalPathNameByHandle on Windows, off the event loop, w11879). */
+export const realAsync = async (p: string): Promise<string> => {
+  try {
+    return await fs.promises.realpath(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
 /**
  * `p` is a link or junction: lstat says so, or its entry in the parent folder does. Node's lstat reports a junction
  * stored as `\??\Global\X:\...` as a plain folder (libuv reads only the `\??\X:\` and `\??\UNC\` forms as a
@@ -45,6 +54,21 @@ export function isLinkAt(p: string): boolean {
   const name = path.basename(p);
   try {
     return fs.readdirSync(path.dirname(p), { withFileTypes: true }).some((e) => e.name === name && e.isSymbolicLink());
+  } catch {
+    return true; // a folder whose parent cannot be listed is not one the daemon writes in
+  }
+}
+
+/** Async twin of isLinkAt: keeps lstat and parent readdir off the main event loop (w11879). */
+export async function isLinkAtAsync(p: string): Promise<boolean> {
+  try {
+    if ((await fs.promises.lstat(p)).isSymbolicLink()) return true;
+  } catch {
+    return false;
+  }
+  const name = path.basename(p);
+  try {
+    return (await fs.promises.readdir(path.dirname(p), { withFileTypes: true })).some((e) => e.name === name && e.isSymbolicLink());
   } catch {
     return true; // a folder whose parent cannot be listed is not one the daemon writes in
   }
@@ -72,6 +96,25 @@ export function linkIn(tree: string): string | undefined {
   return walk('');
 }
 
+/** Async twin of linkIn: keeps lstat and readdir off the main event loop (w11879). */
+export async function linkInAsync(tree: string): Promise<string | undefined> {
+  if (await isLinkAtAsync(tree)) return '.';
+  const st = await fs.promises.lstat(tree);
+  if (!st.isDirectory()) return undefined;
+  const walk = async (rel: string): Promise<string | undefined> => {
+    for (const e of await fs.promises.readdir(path.join(tree, rel), { withFileTypes: true })) {
+      const r = rel ? path.join(rel, e.name) : e.name;
+      if (e.isSymbolicLink()) return r;
+      if (e.isDirectory()) {
+        const x = await walk(r);
+        if (x) return x;
+      }
+    }
+    return undefined;
+  };
+  return walk('');
+}
+
 /**
  * A plain folder (not a link or junction, nor below one) at `base/rel`: `dir` itself is no link, and its real path is
  * `rel` under the real `base`. The daemon checks this before it writes or deletes in a folder a worker can change.
@@ -84,6 +127,18 @@ export function plainDirAt(dir: string, base: string, rel: string): boolean {
   }
   const want = path.join(real(base), rel);
   const got = real(dir);
+  return process.platform === 'win32' ? got.toLowerCase() === want.toLowerCase() : got === want;
+}
+
+/** Async twin of plainDirAt: keeps lstat, readdir and realpath off the main event loop (w11879). */
+export async function plainDirAtAsync(dir: string, base: string, rel: string): Promise<boolean> {
+  try {
+    if ((await isLinkAtAsync(dir)) || !(await fs.promises.lstat(dir)).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const [baseReal, got] = await Promise.all([realAsync(base), realAsync(dir)]);
+  const want = path.join(baseReal, rel);
   return process.platform === 'win32' ? got.toLowerCase() === want.toLowerCase() : got === want;
 }
 
@@ -178,12 +233,12 @@ export type WorkerCopy = (src: string, dst: string, o: { links: 'keep' | 'refuse
 export function workerCopier(d: WorkerCopyDeps): WorkerCopy {
   const platform = d.platform ?? process.platform;
   return async (src, dst, o) => {
-    const s = real(src);
+    const s = await realAsync(src);
     if (o.links === 'refuse') {
-      const l = linkIn(s);
+      const l = await linkInAsync(s);
       if (l) throw new Error(`${s} holds a link or junction (${l}); a build to copy holds none`);
     }
-    const parent = real(path.dirname(dst));
+    const parent = await realAsync(path.dirname(dst));
     let cmd: string;
     let argv: string[];
     if (o.hardLink && platform !== 'linux') throw new Error(`hard-linked copies are made on Linux only, not ${platform} (w9062)`);
@@ -210,8 +265,8 @@ export function workerCopier(d: WorkerCopyDeps): WorkerCopy {
       const why = lines.find((l) => /^\w*Error: /.test(l)) ?? lines.slice(-3).join(' ');
       throw new Error(`copying ${s} failed (${r.code}): ${why.trim().slice(0, 300)}`);
     }
-    if (o.links === 'refuse' && fs.existsSync(dst)) {
-      const l = linkIn(dst);
+    if (o.links === 'refuse' && (await fs.promises.access(dst).then(() => true, () => false))) {
+      const l = await linkInAsync(dst);
       if (l) {
         await d.removeTree(dst).catch(() => undefined);
         throw new Error(`the copy of ${s} held a link or junction (${l}); removed`);

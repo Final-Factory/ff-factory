@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { LOW_COPY_SCRIPT, isLinkAt, linkIn, plainDirAt } from './workerCopy.ts';
+import { LOW_COPY_SCRIPT, isLinkAt, isLinkAtAsync, linkIn, linkInAsync, plainDirAt, plainDirAtAsync, realAsync } from './workerCopy.ts';
 
 const skip = process.platform !== 'win32';
 
@@ -46,6 +46,24 @@ test('a mklink /J junction is a link to isLinkAt, plainDirAt and linkIn, at the 
   fs.mkdirSync(path.join(d, 'players'));
   mklinkJ(path.join(d, 'players', 's1-0'), path.join(d, 'secret'));
   assert.equal(plainDirAt(path.join(d, 'players', 's1-0'), path.join(d, 'players'), 's1-0'), false);
+});
+
+test('w11879: async twins (isLinkAtAsync, plainDirAtAsync, linkInAsync, realAsync) detect a mklink /J junction identically', { skip: skip && 'Windows only' }, async (t) => {
+  const d = tmp(t);
+  put(path.join(d, 'secret', 'key.txt'), 'shh');
+  fs.mkdirSync(path.join(d, 'build'));
+  put(path.join(d, 'build', 'Game.exe'));
+  mklinkJ(path.join(d, 'build', 'evil'), path.join(d, 'secret'));
+  assert.equal(await isLinkAtAsync(path.join(d, 'build', 'evil')), true);
+  assert.equal(await isLinkAtAsync(path.join(d, 'build')), false);
+  assert.equal(await plainDirAtAsync(path.join(d, 'build', 'evil'), path.join(d, 'build'), 'evil'), false);
+  assert.equal(await plainDirAtAsync(path.join(d, 'build'), d, 'build'), true);
+  assert.equal(await linkInAsync(path.join(d, 'build')), 'evil');
+  assert.equal(await linkInAsync(path.join(d, 'build', 'evil')), '.');
+  assert.equal((await realAsync(path.join(d, 'build', 'evil'))).toLowerCase(), path.join(d, 'secret').toLowerCase());
+  fs.mkdirSync(path.join(d, 'players'));
+  mklinkJ(path.join(d, 'players', 's1-0'), path.join(d, 'secret'));
+  assert.equal(await plainDirAtAsync(path.join(d, 'players', 's1-0'), path.join(d, 'players'), 's1-0'), false);
 });
 
 test('LOW_COPY_SCRIPT never enters a mklink /J junction: refuse ends with exit 3, keep makes it again as a junction', { skip: skip && 'Windows only' }, (t) => {
