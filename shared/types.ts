@@ -3480,8 +3480,12 @@ export interface WorkItem {
    * `ask` (w2900): the asked brief, folded (timedAskKey), so only the same worker's repeat of it folds into this leg.
    * `stuckNotedAt` (w10795): when its log last said which condition a pinned leg still waits on.
    * `conflictTold` (w11722): the contradiction between its pin and its words its orchestrator was told of.
+   * `placed` (w11876): the worker FF Factory started on a computer it was not filed for (an idle one, w2055), so that
+   * computer's guard lets it time there whatever starts beside it meanwhile.
+   * `misplaced` (w11876): timed_place refused this worker of it where it runs: between turns FF Factory puts the leg back in
+   * the queue for `needs`.
    */
-  timedLeg?: { for: string; forSession: string; from: string; small: string[]; widened?: string; platform?: string; ask?: string; stuckNotedAt?: string; conflictTold?: { why: string; at: string } };
+  timedLeg?: { for: string; forSession: string; from: string; small: string[]; widened?: string; platform?: string; ask?: string; stuckNotedAt?: string; conflictTold?: { why: string; at: string }; placed?: { session: string; machine: string; at: string }; misplaced?: { session: string; from: string; needs: string[]; why: string; at: string } };
   /**
    * w2521: the computers this work must run on, for a hardware reason (a display, a GPU, an OS), and why: set by timed_place's
    * `machine` on the leg it files. It goes there or waits for them, never elsewhere (server/machinePin.ts; a request's

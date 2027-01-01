@@ -234,9 +234,9 @@ export interface TimedPlaceInput {
    * w2610: the asking worker's request is itself a timed leg (filed by timed_place): its placement already put this worker
    * here, so the answer follows it and never files another leg for the same work. `widened`: it may run on any computer that
    * takes timed runs (w2048's fallback, or w2544's drop of its wait for a computer away past the grace); `small`: the
-   * computers it was filed for.
+   * computers it was filed for; `placedOn`: the computer FF Factory itself started this worker on, not one of those (w11876).
    */
-  ownLeg?: { id: string; widened?: string; small: readonly string[] };
+  ownLeg?: { id: string; widened?: string; small: readonly string[]; placedOn?: string };
   /**
    * w2521: the one computer the leg must run on (timed_place's `machine`, the asking request's constraints, or "must run on X"
    * in its what, brief or same_machine) and why. It runs there or waits there, never anywhere else (server/machinePin.ts).
@@ -355,6 +355,8 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
       const why = `${o.id} is itself the timed leg, and FF Factory let it run on any computer that takes timed runs (${o.widened})`;
       return { verdict: 'here', ownLeg: o.id, bigFallback: why, why: `${why}: time here. ${bigFallbackRules(here.id)}` };
     }
+    // w11876: FF Factory started it here while this computer was idle (w2055): work that came since does not send it away.
+    if (o.placedOn === here.id) return { verdict: 'here', ownLeg: o.id, why: `${o.id} is itself the timed leg, and FF Factory started it on ${here.id} by the timing order (w2055): every number of it comes from ${here.id}` };
     if (o.small.includes(here.id)) return { verdict: 'here', ownLeg: o.id, why: `${o.id} is itself the timed leg, filed for ${o.small.join(' or ')}, and this is ${here.id}` };
     const f = filed!;
     if (!f.ok.length && f.dropped.length) {
@@ -392,6 +394,19 @@ export function decideTimedPlace(a: TimedPlaceInput): TimedPlaceDecision {
  * The computers a timed leg was filed for, split (w4621): `ok` may still take it (unknown to the portal now counts as ok, as
  * before); `dropped` takes no timed runs now, each with why (its noTimedRuns: the m5, or the m3, which runs no game players).
  */
+/**
+ * w11876: why a worker of timed leg `leg` may not start on `target`, or undefined. It is the answer timed_place would give that
+ * worker once there, so a leg is never started where its computer's guard then refuses its run.
+ */
+export function legStartProblem(leg: { id: string; widened?: string; small: readonly string[] }, target: string, places: readonly Computer[], prefs: PlacementPrefs = {}, platform?: string): string | undefined {
+  const c = places.find((p) => p.id === target);
+  if (!c) return undefined;
+  const here = { ...c, live: c.live + 1, midTurn: c.midTurn + 1 };
+  const d = decideTimedPlace({ here, places: places.map((p) => (p.id === target ? here : p)), prefs, ownLeg: leg, now: Date.now(), ...(platform ? { platform } : {}) });
+  if (d.verdict === 'here') return undefined;
+  return `${leg.id} is a timed leg, and the guard on ${target} would refuse its timed run (w11876): ${d.why}. Leave it Queued${d.needs?.length ? ` for ${d.needs.join(' > ')}` : ''}: FF Factory starts it there by itself when one can take it (w2055).`;
+}
+
 export function ownLegTargets(ids: readonly string[], places: readonly Computer[]): { ok: string[]; dropped: string[] } {
   const ok: string[] = [];
   const dropped: string[] = [];

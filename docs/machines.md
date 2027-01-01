@@ -3067,7 +3067,7 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   a timed leg's wait is a widening** (`agents.ts` `unpinAwayNeeds` stamps `widened`; `orchestrators.ts` `ownTimedLegOf`
   also reads `awayMove` for a leg dropped before this), so its worker hears **here** on any computer that takes timed runs,
   the same computers `flagQueuedWithRoom` counts as room once the needs are gone. A leg that is not widened hears **here**
-  on one of its `small` computers, else **not here**: the dispatcher is told to move it (`misplacedTimedLeg`) and no leg is
+  on one of its `small` computers, else **not here**: FF Factory moves it (`misplacedTimedLeg`, w11876 below) and no leg is
   filed; `fileTimedLeg` refuses a timed leg outright. When a narrowing (`timedLegBound`) sets the needs again it deletes
   `widened`, and both sides agree on the small computers again. Two gates went with it (`shared/blockers.ts`): a block on a
   request merged into the blocked request itself is refused (`blockerProblem`) and, set before, cleared at the merge
@@ -3075,6 +3075,24 @@ and w1891 waited behind it there, and w1789 waited on LothDesktop behind shared 
   wakes when the leg is Blocked only if the leg waits on the parent itself (a commit or an answer), never on its own copy,
   a time, CI or a person: w2597 was resumed three times with "w2607, its timed leg, is itself Blocked" and blocked again
   each time. Tests: `w2544AwayMachines.test.ts` "w2610: ...", `blockers.test.ts` "w2377/w2610" and "w2610".
+- **A timed leg starts only where its guard lets it time, and a refused one goes back in the queue** (w11876). Final
+  Factory's w100528, filed for lothlaptop, was started on lothdesktop, built both sides there, was refused by that
+  computer's guard, and its report "blocked on FF Factory guard (w1969/w2610) refusing ..." was read as a wait on a portal
+  deploy (w2457), which no deploy clears. Three rules:
+  - **The queue keeps its computer.** Under `placement.exclusions: enforce` the exclusion audit (w6754) saw no live reason
+    for the big computers a leg's needs left out and added them (measured on w11646, 2026-12-27 04:44Z: biscuit and
+    lothdesktop, in the second it was filed for a busy lothlaptop). A leg filed for named small computers and not widened
+    now is that reason (`exclusionReason`, kind `subject`).
+  - **One rule starts it and guards it.** `legStartProblem` (`server/timedAsk.ts`) asks `decideTimedPlace`, the guard's
+    own rule, before a worker starts (the dispatcher's start_agent and message_agent, auto-dispatch, a move). Full or busy
+    small computer: the leg waits Queued for it. The fallbacks stay, and the guard allows each: a widened leg (w2048,
+    w2544) anywhere that takes timed runs, and an idle computer of any class (w2055). `timedLeg.placed` records a worker
+    started on a computer the leg was not filed for, so work that lands there later does not turn its guard to "not here".
+  - **A refusal requeues it.** timed_place's "not here", or a report that names the refusal (`timedRefusalIn`,
+    `shared/workState.ts`), sets `timedLeg.misplaced`; once that worker's turn has ended, the next ledger pass stops it,
+    frees its sandbox and sets the leg Queued for its own computers (`requeueMisplacedLeg`, `requeuedTimedLeg`). It is
+    never a deploy gate. A leg that waits on a real FF Factory change still is one (w2457).
+  - Tests: `server/w11876TimedLegOwnComputer.test.ts`.
 - **Size classes, and the timing order with pre-emption** (w2055; lothsahn, 2026-10-24: "Small:1 slot, medium:2-3 slots.
   Large:4-6 slots. Xlarge:7+"; "If timing runs arrive and small machines (single slot) are working on non timing work, the
   dispatcher should pre-empt their existing work and move it to make space for the timing work if it's possible for the
@@ -4843,7 +4861,8 @@ LothDesktop and Beast, not just when BEAST is full").
   w3697; no players; no timed runs for a timed run; Medium integrity for a pre-w5297 player), a computer where a leg of
   the run a retry replaces failed (`WorkPair.failedOn`, set by the server only, w2041), a pin on the machine the work is
   about (its title or brief names it, not as one to avoid) or a pin its worker set with timed_place, or a person's words
-  (a `pin_words` pin, the request's or its parent's constraints, a person's note). Needs that only repeat the request's
+  (a `pin_words` pin, the request's or its parent's constraints, a person's note), or a big computer for a timed leg filed for
+  small ones and not widened (w11876). Needs that only repeat the request's
   pin are not judged again.
   - **Stage 1, warn-only** (lothsahn's lockout rule): an exclusion with none of these gets one line on its request,
     `w6687 warn-only, nothing dropped: enforcing would drop <machine> from <its pair avoid | its pin | its queue needs>:
