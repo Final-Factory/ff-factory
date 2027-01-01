@@ -263,6 +263,8 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // hub refuses/defers full-profile assignment until the daemon updates.
 // w11545 (no bump): `fullProfileShared` on hello (daemon to portal, optional). An older portal ignores it; an older daemon omits it
 // and the hub refuses it every full-profile assignment.
+// w11880 (no bump): `multiFullProfile` on hello (daemon to portal, optional). An older portal ignores it; an older daemon omits it
+// and the hub refuses assigning a second or non-hub full-profile project until the daemon updates.
 // w5616 stage 3 (no bump): LaunchSpec.ffuWorker (portal to daemon, optional) and DaemonSettings.ffuSlotLease 'start'. An older
 // daemon ignores ffuWorker, so its ffu workers take their slot themselves as before; an older portal never sends it, and a daemon
 // only runs 'start' once its own update wrote it (the update's flag parser is the new code's).
@@ -420,7 +422,7 @@ import { OLDEST_DAEMON_PROTOCOL, OLDEST_PORTAL_PROTOCOL, PROTOCOL_VERSION } from
 // daemon then reads `on`) and drops the two fields.
 // w11526 (no bump): `placed` on the `sandbox` delete, optional: whether a folder kept only for where its repositories are may go. An older
 // daemon ignores it and only says what it would do, as before; an older portal never sends it, and a new daemon then does the same.
-const DECIDED = { protocol: 9, fingerprint: '1c83ac770fbcf79f' };
+const DECIDED = { protocol: 9, fingerprint: '2034730c8475ca27' };
 
 /** The messages (machineProtocol.ts from DaemonSandbox on) and the launch spec (launch.ts LaunchSpec), without comments or spaces. */
 function protocolSurface(root = path.join(import.meta.dirname, '..')): string {

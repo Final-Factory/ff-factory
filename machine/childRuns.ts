@@ -29,6 +29,7 @@ import { hasOwnGithub } from './ownerSecrets.ts';
 interface ChildCfg {
   parentAdmission?: string;
   sharedRoot?: boolean;
+  fullProfile?: boolean;
 }
 interface ChildRuleCfg {
   childFenceMode?: unknown;
@@ -96,8 +97,10 @@ export function childRulesLine(cfg: ChildCfg & ChildRuleCfg): string | undefined
   return `project rules: every run fenced: ${isLightChild(cfg) ? say(cfg.childFenceMode) : 'not for a full-profile project'}; the computer's GitHub login never lent: ${say(cfg.childGithubMode)} (w11548)`;
 }
 
-/** A child with a root of its own: the fence is not a choice there. */
-export const isLightChild = (cfg: ChildCfg): boolean => isChild(cfg) && !cfg.sharedRoot;
+/** A child with a root of its own (sibling `ff-<project>`): light or own-root full (w11880). */
+export const isOwnRootChild = (cfg: ChildCfg): boolean => isChild(cfg) && !cfg.sharedRoot;
+/** A light child (its own root, no game sandboxes or Unity editors): the fence is not a choice there. */
+export const isLightChild = (cfg: ChildCfg): boolean => isChild(cfg) && !cfg.sharedRoot && !cfg.fullProfile;
 
 /** The config with this OS's fence key on: a light child's, whatever its daemon.json (its parent's copy) says. */
 export function childFenceOn<T extends { workerFence?: string; writeLock?: boolean; workerIntegrity?: string; pathFence?: unknown }>(sent: T, platform: NodeJS.Platform): T {

@@ -74,7 +74,7 @@ test("w11546: an owner's share never takes another project's slots, reserve or w
   assert.ok(takingProblem(over, 'pc', { cap: 5, reserve: 3 }, { cap: 5, reserve: 2 }));
   assert.match(takingProblem(room([p('mine')], 0), 'pc', { cap: 1, reserve: 0 })!, /takes no agents/);
   const held = room([p('mine'), p('other', { cap: 1, reserve: 0, profile: 'full' })]);
-  assert.match(takingProblem(held, 'pc', { cap: 1, reserve: 0, profile: 'full' })!, /held whole/);
+  assert.equal(takingProblem(held, 'pc', { cap: 1, reserve: 0, profile: 'full' }), undefined, 'w11880: multiple full-profile projects may share a computer within slot limits');
   assert.equal(takingProblem(held, 'pc', { cap: 1, reserve: 0, profile: 'light' }), undefined);
 });
 
@@ -180,6 +180,8 @@ test('w11546: a real hub: the admin, an owner, another project\'s owner and a me
   const gone = path.join(base, 'gone');
   // w11573: while it exists, `pc` can end a leaving project's workers, says what still runs there, and has a folder one left.
   const forceable = path.join(base, 'forceable');
+  // w11880: while it exists, daemons also advertise multiFullProfile.
+  const multiFull = path.join(base, 'multi-full');
   const preload = path.join(base, 'links.mjs');
   fs.writeFileSync(
     preload,
@@ -192,12 +194,12 @@ const can = () => existsSync(process.env.TEST_FORCEABLE);
 M.prototype.projectForce = function (id) { return can() && id === 'pc' && this.isOnline(id); };
 M.prototype.projectLeaving = function (id, project) { return can() && id === 'pc' && project === 'final-factory' ? { running: [{ id: 'abcd1234', sandbox: 'alpha' }] } : undefined; };
 M.prototype.deleteLightFolder = async function (id, folder, ...rest) { console.log('TEST-FREE ' + JSON.stringify([id, folder, ...rest])); if (folder === 'agent8') throw new Error('it holds unsaved work'); return 'deleted'; };
-M.prototype.isOnline = function (id) { globalThis.mm = this; if (id === 'away' || id === named(process.env.TEST_OFFLINE)) return false; const safe = existsSync(process.env.TEST_FULL_SAFE); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}) }); return this.store.machines.has(id); };
+M.prototype.isOnline = function (id) { globalThis.mm = this; if (id === 'away' || id === named(process.env.TEST_OFFLINE)) return false; const safe = existsSync(process.env.TEST_FULL_SAFE); const multi = existsSync(process.env.TEST_MULTI_FULL); this.hellos.set(id, { protocol: 9, childDaemons: true, ...(safe ? { fullProfileChild: true, fullProfileShared: true } : {}), ...(multi ? { multiFullProfile: true } : {}) }); return this.store.machines.has(id); };
 M.prototype.post = function (id, msg, must = true) { if (id === named(process.env.TEST_OFFLINE)) { if (must) throw new Error('machine ' + id + ' is offline'); return; } console.log('TEST-POST ' + JSON.stringify({ machine: id, msg })); };
 `,
   );
 
-  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_OFFLINE: offline, TEST_HELLO: hello, TEST_GONE: gone, TEST_FORCEABLE: forceable, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+  const env: NodeJS.ProcessEnv = { ...process.env, FFSB_DRY_RUN: '1', TEST_FULL_SAFE: fullSafe, TEST_MULTI_FULL: multiFull, TEST_OFFLINE: offline, TEST_HELLO: hello, TEST_GONE: gone, TEST_FORCEABLE: forceable, FFSB_CONFIG: path.join(base, 'config.json'), HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'DISCORD_TOKEN']) delete env[k];
   const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(import.meta.dirname, 'index.ts')], { cwd: path.join(import.meta.dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = new Promise<void>((r) => child.once('exit', () => r()));
@@ -341,6 +343,22 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   fs.writeFileSync(fullSafe, '');
   assert.equal((await ask('pat', 'PUT', M('pc', 'final-factory'), full)).status, 200);
   assert.deepEqual(machinesOf('final-factory').pc, full);
+  // w11880: a second full-profile project on `pc` requires multiFullProfile on the daemon, then succeeds alongside final-factory.
+  const noMulti = await ask('ada', 'PUT', M('pc', 'wingman'), { cap: 2, reserve: 1, profile: 'full' });
+  assert.equal(noMulti.status, 409, noMulti.text);
+  assert.match(noMulti.json.error, /does not support multiple full-profile projects yet/);
+  fs.writeFileSync(multiFull, '');
+  const secondFull = await ask('ada', 'PUT', M('pc', 'wingman'), { cap: 2, reserve: 1, profile: 'full' });
+  assert.equal(secondFull.status, 200, secondFull.text);
+  assert.deepEqual(machinesOf('wingman').pc, { cap: 2, reserve: 1, profile: 'full' });
+  assert.deepEqual(machinesOf('final-factory').pc, full);
+  // Clean up wingman's full assignment on pc so the rest of the test proceeds from the same baseline.
+  assert.equal((await ask('ada', 'DELETE', M('pc', 'wingman'))).status, 200);
+  const wGone = log.split('TEST-GONE').length;
+  fs.writeFileSync(gone, 'pc wingman');
+  await until('wingman gone', () => log.split('TEST-GONE').length > wGone);
+  assert.equal(machinesOf('wingman').pc, undefined);
+  fs.rmSync(multiFull);
   fs.rmSync(fullSafe);
   const stuck = await ask('pat', 'DELETE', M('pc', 'final-factory'));
   assert.equal(stuck.status, 409, stuck.text);

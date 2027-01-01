@@ -219,6 +219,12 @@ export function childConfig(parent: DaemonConfig, project: string, cap: number, 
 }
 
 /**
+ * w11880: whether a full-profile child shares the parent's worker root in place (Final Factory only).
+ * Other full-profile projects run in their own isolated sibling root (`ff-<project>`) with `fullProfile: true`.
+ */
+export const sharesParentRoot = (project: string, profile?: 'light' | 'full'): boolean => profile === 'full' && project === HUB_PROJECT;
+
+/**
  * w8946 (H4 PR 6): a full-profile child daemon's daemon.json: private daemon/secrets/logs in `<childDir>`, while
  * sharing the parent's game root, sandboxes, repo, Unity, and player caches in place (zero re-clone, zero Library
  * rebuild). Still keeps machine-wide managers, tray, hostGuard, voice, and outsideWatch OFF.
@@ -238,6 +244,7 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
     appDir: f.appDir,
     root: parent.root,
     sharedRoot: true,
+    fullProfile: true,
     repoPath: parent.repoPath,
     tempDir: parent.tempDir,
     extraRoots: parent.extraRoots,
@@ -256,6 +263,50 @@ export function fullChildConfig(parent: DaemonConfig, project: string, cap: numb
     sandboxes: {
       ...(parent.sandboxes ?? { root: path.join(parent.root ?? childDir, 'sandboxes'), maxSandboxes: 0, maxAgentsPerSandbox: 2 }),
       maxAgents: cap,
+    },
+  } as DaemonConfig;
+}
+
+/**
+ * w11880: a full-profile child daemon for a non-hub project (e.g. `lens-scout`): private sibling root `<parent of root>/ff-<project>`
+ * with its own `repo/`, `sandboxes/`, `tmp/`, `daemon/`, and `secrets/`, while allowing game sandboxes and editors (`fullProfile: true`,
+ * `sharedRoot` unset) and reading pinned tools from `parentRoot`/`parentAppDir`.
+ */
+export function ownRootFullChildConfig(parent: DaemonConfig, project: string, cap: number, root: string, parentAppDir?: string): DaemonConfig {
+  const f = childFiles(root);
+  const copied: Record<string, unknown> = {};
+  for (const k of [...COPIED, ...FULL_COPIED]) if (parent[k] !== undefined) copied[k] = parent[k];
+  Object.assign(copied, childRulesFor(parent, project).rules);
+  const resolvedParentAppDir = parentAppDir ?? parent.appDir ?? (parent.root ? path.join(parent.root, 'daemon') : undefined);
+  return {
+    ...copied,
+    ...MACHINE_WIDE_OFF,
+    portalUrl: `${parent.portalUrl.replace(/\/+$/, '')}/p/${project}`,
+    id: parent.id,
+    token: '',
+    root,
+    ...(parent.root ? { parentRoot: parent.root } : {}),
+    ...(resolvedParentAppDir ? { parentAppDir: resolvedParentAppDir } : {}),
+    fullProfile: true,
+    repoPath: path.join(root, 'repo'),
+    ...(parent.unityEditorRoot ? { unityEditorRoot: parent.unityEditorRoot } : {}),
+    ...(parent.unityPath ? { unityPath: parent.unityPath } : {}),
+    slotQueueDir: path.join(f.appDir, 'slot-queue'),
+    parentAdmission: f.channel,
+    rpcKeyFile: path.join(f.secrets, 'daemon-rpc.key'),
+    project,
+    tray: false,
+    foregroundLockGuard: false,
+    leftovers: true,
+    cleanup: { everyMinutes: 0, softFreeGB: 0 },
+    sandboxes: {
+      root: path.join(root, 'sandboxes'),
+      maxSandboxes: parent.sandboxes?.maxSandboxes ?? 4,
+      maxAgentsPerSandbox: parent.sandboxes?.maxAgentsPerSandbox ?? 2,
+      maxAgents: cap,
+      maxUnity: parent.sandboxes?.maxUnity ?? 2,
+      diskWarnGB: parent.sandboxes?.diskWarnGB ?? 30,
+      diskCriticalGB: parent.sandboxes?.diskCriticalGB ?? 15,
     },
   } as DaemonConfig;
 }
@@ -491,21 +542,21 @@ export class ChildDaemons {
     return false;
   }
 
-  /** w11545: the project whose full-profile child waits for this machine's game sandboxes: no new worker of the parent goes in one. */
+  /** w11545: the project whose shared-root full-profile child waits for this machine's game sandboxes: no new worker of the parent goes in one. */
   waitingForSandboxes(): string | undefined {
-    for (const c of this.children.values()) if (c.rec.profile === 'full' && !c.rec.handedOver) return c.rec.project;
+    for (const c of this.children.values()) if (sharesParentRoot(c.rec.project, c.rec.profile) && !c.rec.handedOver) return c.rec.project;
     return undefined;
   }
 
   /** w11545: who held a game sandbox when the wait for them began; undefined: no wait, or not known yet. */
   handoverHolders(): string[] | undefined {
-    for (const c of this.children.values()) if (c.rec.profile === 'full' && !c.rec.handedOver) return c.rec.holders;
+    for (const c of this.children.values()) if (sharesParentRoot(c.rec.project, c.rec.profile) && !c.rec.handedOver) return c.rec.holders;
     return undefined;
   }
 
-  /** w11545: the project the game sandboxes are handed over to. */
+  /** w11545: the project the parent's game sandboxes are handed over to. */
   sandboxOwner(): string | undefined {
-    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.rec.project;
+    for (const c of this.children.values()) if (sharesParentRoot(c.rec.project, c.rec.profile) && c.rec.handedOver) return c.rec.project;
     return undefined;
   }
 
@@ -518,9 +569,9 @@ export class ChildDaemons {
     return this.children.get(project)?.rec.profile === 'full';
   }
 
-  /** w11819: the projects whose workers may build on this computer: their install folder when it is their own (light), and whether their daemon runs. */
+  /** w11819: the projects whose workers may build on this computer: their install folder when it is their own (light or own-root full), and whether their daemon runs. */
   growthProjects(): { project: string; root?: string; runs: boolean }[] {
-    return [...this.children.values()].map((c) => ({ project: c.rec.project, ...(c.rec.profile === 'full' ? {} : { root: c.root }), runs: !!c.proc }));
+    return [...this.children.values()].map((c) => ({ project: c.rec.project, ...(sharesParentRoot(c.rec.project, c.rec.profile) ? {} : { root: c.root }), runs: !!c.proc }));
   }
 
   leaving(project: string): { leaving: boolean; leavingSince?: string } {
@@ -728,7 +779,7 @@ export class ChildDaemons {
       }
       if (ownDaemonToo(c.rec)) this.d.log(`child daemons: project ${c.rec.project} is marked to run inside this computer's main program, which this release cannot do: its own program does its work, in the same folders`);
       c.unwritten = true;
-      if (c.rec.profile === 'full' && !c.rec.handedOver) this.takeSandboxes(c);
+      if (sharesParentRoot(c.rec.project, c.rec.profile) && !c.rec.handedOver) this.takeSandboxes(c);
       else if (!(c.rec.leaving && c.rec.forced)) this.launchOrAgain(c);
       // Whatever became of its start: one being unassigned is seen to its end.
       if (c.rec.leaving) this.drain(c);
@@ -751,13 +802,13 @@ export class ChildDaemons {
       if (this.unreadable) throw new Error(this.unreadable);
       if (!Number.isInteger(cap) || cap < 1 || cap > 64 || !Number.isInteger(reserve) || reserve < 0 || reserve > cap) throw new Error(`cap ${cap} and reserve ${reserve}: a cap from 1 to 64 and a reserve from 0 to the cap`);
       if (typeof token !== 'string' || !token.trim() || /\s/.test(token.trim())) throw new Error('no credential came with it');
-      if (profile === 'full') {
-        const other = [...this.children.values()].find((x) => x.rec.project !== project && x.rec.profile === 'full');
-        if (other) throw new Error(`project ${other.rec.project} already holds the full-profile assignment on this machine`);
+      if (sharesParentRoot(project, profile)) {
+        const other = [...this.children.values()].find((x) => x.rec.project !== project && sharesParentRoot(x.rec.project, x.rec.profile));
+        if (other) throw new Error(`project ${other.rec.project} already holds the shared-root full-profile assignment on this machine`);
       }
       let was = this.children.get(project)?.rec;
       if (was && runsInside(was)) throw new Error(INSIDE_SAID);
-      if (was && (was.profile === 'full') !== (profile === 'full')) throw new Error(`it is assigned with the ${was.profile ?? 'light'} profile here: unassign it first`);
+      if (was && sharesParentRoot(project, was.profile) !== sharesParentRoot(project, profile)) throw new Error(`it is assigned with the ${was.profile ?? 'light'} profile here: unassign it first`);
       const root = childRootOf(this.d.cfg.root, project, this.platform, { allowFinalFactory: profile === 'full' });
       const f = childFiles(root);
       for (const dir of [root, f.appDir, f.logs, f.tmp]) fs.mkdirSync(dir, { recursive: true });
@@ -799,7 +850,7 @@ export class ChildDaemons {
       if (c.proc) {
         c.restart = true;
         this.stopProc(c);
-      } else if (profile === 'full' && !rec.handedOver) this.takeSandboxes(c);
+      } else if (sharesParentRoot(project, profile) && !rec.handedOver) this.takeSandboxes(c);
       else this.launch(c);
     } catch (e) {
       this.d.log(`child daemons: could not take project ${project}: ${(e as Error).message}`);
@@ -811,7 +862,7 @@ export class ChildDaemons {
       if (taken.proc) {
         taken.restart = true;
         this.stopProc(taken);
-      } else if (profile === 'full' && !taken.rec.handedOver) this.again(taken, () => this.takeSandboxes(taken!));
+      } else if (sharesParentRoot(project, profile) && !taken.rec.handedOver) this.again(taken, () => this.takeSandboxes(taken!));
       else this.exited(taken);
     }
   }
@@ -878,7 +929,7 @@ export class ChildDaemons {
     this.children.delete(c.rec.project);
     this.admission.drop(c.rec.project);
     this.writeFences();
-    if (c.rec.profile === 'full' && !c.rec.handedOver) this.d.onHandoverWait?.();
+    if (sharesParentRoot(c.rec.project, c.rec.profile) && !c.rec.handedOver) this.d.onHandoverWait?.();
   }
 
   private again(c: Child, next: () => void) {
@@ -1214,7 +1265,11 @@ export class ChildDaemons {
   private writeConfig(c: Child) {
     const f = childFiles(c.root);
     fs.mkdirSync(f.appDir, { recursive: true });
-    const cfg = c.rec.profile === 'full' ? fullChildConfig({ ...this.d.cfg, ...this.d.locks?.() }, c.rec.project, c.rec.cap, c.root) : childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root, path.resolve(this.d.appDir));
+    const cfg = sharesParentRoot(c.rec.project, c.rec.profile)
+      ? fullChildConfig({ ...this.d.cfg, ...this.d.locks?.() }, c.rec.project, c.rec.cap, c.root)
+      : c.rec.profile === 'full'
+        ? ownRootFullChildConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root, path.resolve(this.d.appDir))
+        : childConfig(this.d.cfg, c.rec.project, c.rec.cap, c.root, path.resolve(this.d.appDir));
     fs.writeFileSync(f.config, JSON.stringify(cfg, null, 2), { mode: 0o600 });
   }
 
@@ -1359,7 +1414,7 @@ export class ChildDaemons {
     const rules = childRulesFor(this.d.cfg, c.rec.project);
     if (rules.own.length) this.d.log(`project ${c.rec.project}: its own rules on this computer (childRuleModes): ${rules.own.join(', ')} (w11556)`);
     for (const odd of rules.odd) this.d.log(`project ${c.rec.project}: ${odd}: not used (w11556)`);
-    const env = childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, c.rec.profile === 'full', childRuleMode(rules.rules.childGithubMode) === 'on');
+    const env = childEnv(this.d.env ?? process.env, this.d.cfg.root ?? '', c.root, this.platform, sharesParentRoot(c.rec.project, c.rec.profile), childRuleMode(rules.rules.childGithubMode) === 'on');
     const inside = this.startsInside(c);
     const fd = inside ? undefined : fs.openSync(f.log, 'a');
     let proc: ChildProc;

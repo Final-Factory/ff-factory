@@ -746,6 +746,8 @@ export type FromDaemon =
       fullProfileChild?: boolean;
       /** w11545: this daemon and a full-profile child know each other's workers on the root they share. The hub assigns a full profile only to a daemon that says so. */
       fullProfileShared?: boolean;
+      /** w11880: it supports multiple full-profile child daemons on one machine (Final Factory on the shared root; other full-profile projects on their own sibling roots `ff-<project>`). */
+      multiFullProfile?: boolean;
       /** w11573: it can carry out a disconnect by force (`project_unassign` with `force`). */
       projectForce?: boolean;
       /** w8913 S5a: it keeps the hub's secret of a remote cell on this machine (`cell_secret`). An older portal ignores it. */

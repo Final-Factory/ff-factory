@@ -413,7 +413,8 @@ export class Projects {
 
   /**
    * S3 (§5, §7): assign a machine to a project with its cap, reserve, and optional profile ('light' | 'full'), or
-   * unassign it (`null`). At most one project per machine may hold `profile: 'full'` (w8946).
+   * unassign it (`null`). Multiple projects may hold `profile: 'full'` on the same machine (w11880: Final Factory shares
+   * the parent's root in place; other full-profile projects run in their own isolated sibling root `ff-<project>`).
    */
   setMachine(id: string, machine: string, share: { cap: number; reserve: number; profile?: 'light' | 'full'; pendingAssign?: boolean } | null): ProjectRecord {
     const records = this.raw();
@@ -421,10 +422,6 @@ export class Projects {
     if (id === HUB_PROJECT && !allowFF) throw new Error(`${HUB_PROJECT}'s machines are every enrolled machine; none is assigned to it`);
     const i = records.findIndex((r) => isObj(r) && r.id === id);
     if (i < 0) throw new Error(`no project "${id.slice(0, 40)}"`);
-    if (share?.profile === 'full') {
-      const other = records.find((r) => isObj(r) && r.id !== id && r.archived !== true && isObj(r.machines) && isObj((r.machines as Record<string, unknown>)[machine]) && ((r.machines as Record<string, Record<string, unknown>>)[machine].profile === 'full'));
-      if (other) throw new Error(`machine ${machine} already holds a full-profile assignment for "${String((other as Record<string, unknown>).id)}" (at most one full-profile project per machine)`);
-    }
     const rec = { ...(records[i] as Record<string, unknown>) };
     const machines = { ...(isObj(rec.machines) ? (rec.machines as Record<string, unknown>) : {}) };
     if (share) {
@@ -444,13 +441,19 @@ export class Projects {
     return rec as unknown as ProjectRecord;
   }
 
-  /** w8946: the active project holding profile: 'full' on `machine`, if any. */
-  fullProfileProject(machine: string): string | undefined {
+  /** w11880: all active projects holding profile: 'full' on `machine`. */
+  fullProfileProjects(machine: string): string[] {
+    const out: string[] = [];
     for (const p of this.list()) {
       if (p.builtIn || p.archived) continue;
-      if (p.machines?.[machine]?.profile === 'full') return p.id;
+      if (p.machines?.[machine]?.profile === 'full') out.push(p.id);
     }
-    return undefined;
+    return out;
+  }
+
+  /** w8946: the first active project holding profile: 'full' on `machine`, if any. */
+  fullProfileProject(machine: string): string | undefined {
+    return this.fullProfileProjects(machine)[0];
   }
 
   /** S3/w8946: the projects a machine is assigned to (excluding pendingAssign, which attaches via onFullProfileHello). */

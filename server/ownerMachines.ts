@@ -66,7 +66,7 @@ export interface Room {
   maxCap: number;
   /** The most it may reserve without lowering what another project can reach there now. */
   maxReserve: number;
-  /** Another project holds the computer whole (the one full assignment a computer takes). */
+  /** w11880: whether another project holds `profile: 'full'` on this machine (informational; multiple full projects may share a machine). */
   held: boolean;
 }
 
@@ -93,7 +93,6 @@ export function roomFor(all: readonly ProjectRecord[], id: string, machine: stri
  * lowering what the admin gave takes nothing new, so it always passes, even on a computer the admin overcommitted.
  */
 export function takingProblem(room: Room, machine: string, want: Share, was?: Share): string | undefined {
-  if (want.profile === 'full' && room.held) return `${machine} is already held whole by another project, and only the admin can move it`;
   if (room.slots <= 0) return `${machine} takes no agents`;
   if (want.cap > room.maxCap && want.cap > (was?.cap ?? 0)) {
     return room.maxCap ? `the cap on ${machine} is at most ${room.maxCap}: the rest of its ${room.slots} agent slots are reserved for other projects` : `every agent slot of ${machine} is reserved for other projects`;
