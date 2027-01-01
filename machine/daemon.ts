@@ -110,6 +110,7 @@ import { savedInBuildWhy } from '../server/savedInBuild.ts';
 import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
+import { NO_STEAM_ENV } from '../shared/noSteam.ts';
 import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { Remembered } from './diskLook.ts';
@@ -14487,12 +14488,21 @@ function carryWhenFenced(env: NodeJS.ProcessEnv, say: (line: string) => void, le
   setTimeout(() => carryWhenFenced(env, say, left - 1), 30_000).unref();
 }
 
+/**
+ * daemon.json's "env" into the daemon's own environment, then the no-Steam variables, which it cannot turn off (w11878:
+ * what this daemon starts keeps off Steam, shared/noSteam.ts).
+ */
+export function putDaemonEnv(env: DaemonConfig['env'], into: NodeJS.ProcessEnv): void {
+  for (const [k, v] of daemonJsonEnv(env)) into[k] = v;
+  Object.assign(into, NO_STEAM_ENV);
+}
+
 /** The config in a daemon.json's text, with its token, and its "env" set for the project whose work this is. */
 function configAt(file: string, text: string): DaemonConfig {
   // configFile: where a relocate keeps the portal's new URL (w466). A BOM (an editor's) is not JSON.
   const cfg: DaemonConfig = withRootDefaults({ ...JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text), configFile: file });
   cfg.token = readToken(cfg);
-  for (const [k, v] of daemonJsonEnv(cfg.env)) process.env[k] = v;
+  putDaemonEnv(cfg.env, process.env);
   projectNow().envNames = daemonJsonEnv(cfg.env).map(([k]) => k);
   return cfg;
 }

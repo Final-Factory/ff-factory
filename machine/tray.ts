@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { run } from '../server/proc.ts';
 import { startProgram, type PipedChild } from '../server/pipedChild.ts';
+import { withoutNoSteam } from '../shared/noSteam.ts';
 
 export const TRAY_EXE = 'FFFactoryTray.exe';
 export const TRAY_SOURCES = ['FFFactoryTray.cs', 'fff.ico', 'fff-paused.ico'];
@@ -109,7 +110,8 @@ export class TrayHost {
       return;
     }
     if (this.stopped) return;
-    const child = startProgram(build.exe, ['--instance', this.d.instance], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false });
+    // w11878: the tray opens the person's browser, which must not carry the agents' no-Steam variables.
+    const child = startProgram(build.exe, ['--instance', this.d.instance], { env: withoutNoSteam(process.env), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false });
     this.child = child;
     this.startedAt = Date.now();
     child.on('error', (e) => this.d.log(`tray: ${e.message}`));

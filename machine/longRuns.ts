@@ -46,6 +46,7 @@ import path from 'node:path';
 import { RpcRefused, type Caller, type RpcHandler } from './daemonRpc.ts';
 import { capsFor, type CapsMode } from './workerCaps.ts';
 import { bootFor, lockDeadSinceBoot, oursFor, pidAlive } from './pids.ts';
+import { withNoSteam } from '../shared/noSteam.ts';
 
 export type LongRunsSetting = 'off' | 'warn' | 'on';
 
@@ -290,12 +291,12 @@ export function readEnvFile(sandbox: string, file: unknown): Record<string, stri
   return env;
 }
 
-/** The run's environment: what it was given, less what ties it to its worker, plus its own id. */
+/** The run's environment: what it was given, less what ties it to its worker, plus its own id, and off Steam (w11878). */
 export function runEnv(given: Record<string, string>, id: string): Record<string, string> {
   const env = { ...given };
   for (const k of Object.keys(env)) if (DROPPED_ENV.includes(k.toUpperCase())) delete env[k];
   env[RUN_ENV] = id;
-  return env;
+  return withNoSteam(env);
 }
 
 /** What a call asks for, checked: the plan, or a refusal. Nothing runs here; nothing is read or removed before the gate. */

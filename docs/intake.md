@@ -1065,6 +1065,9 @@ shouldn't assume silence means a successful (or failed) run." The Windows tasks 
 
 ## The nightly Steam lobby test
 
+**It cannot pass while agents' games stay off Steam** (w11878, no exception: docs/machines.md "Agents' games stay off
+Steam"): both workers' players carry `FF_NO_STEAM=1`, so a player that obeys it makes no lobby. Keep it off.
+
 **Off, and nothing can start it yet** (w11661; report r461). lothsahn, 2026-12-28: "Can you have the portal orchestrate
 starting two workers so we don't have workers talking to each other?" The night's scenario `MP-W3087-steam-lobby-pair`
 needs two computers with two Steam accounts, and the nightly worker may not reach BEAST (`workerSsh` stays `"refuse"`).

@@ -956,6 +956,21 @@ log on again. A deploy while nobody is logged on installs everything and says so
   `app_dir`) is protected in every spelling (`C:\Users\x\.ff-factory`, `~/.ff-factory`, `%USERPROFILE%`,
   `$env:USERPROFILE`, Git Bash's `/c/Users/...`; `D:\work\.ff-factory`, `D:/work/...`, `/d/work/...`).
 
+### Agents' games stay off Steam (w11878)
+
+lothsahn: "Yes, stop agents syncing to the steam cloud entirely. It's why my steam cloud filled up". Every
+process an agent starts carries `FFU_NO_STEAM=1` (FFU) and `FF_NO_STEAM=1` (FF1). `shared/noSteam.ts` holds both names.
+
+- **Where they are set:** every agent's shell (`server/launch.ts`), the daemon's own environment after daemon.json's `env`
+  (`machine/daemon.ts` `putDaemonEnv`), timed runs and their players, long and nightly runs, players-broker players and
+  sandbox editors. All three systems use the same code.
+- **No exception and no switch.** An env file, daemon.json or a caller's value is replaced by `1`. A run that needs Steam
+  (the nightly Steam lobby test, a `request_pair` run marked `steam`, FFU's `steam_smoke`, `workshop_live` and live hosting
+  test) does not work in a game that obeys them. It is a default, not a fence: a command in an agent's own shell can unset it.
+- **Never a person's.** Nothing is written to the computer's or the user's environment, the registry or a shell profile.
+  `ff-leftovers launch`, the Steam client the daemon starts and the tray (which opens the person's browser) get neither.
+- A game obeys them only if its build reads them; the variables alone stop nothing in a build that does not.
+
 ### Starting the Steam client (w6727)
 
 One narrow, named operation of the Windows daemon (`machine/steamStart.ts`, lothsahn 2026-11-27: "Great.  Do it"): start the
