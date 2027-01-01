@@ -227,7 +227,10 @@ diagnosis, code changes or picture judgement); `request_work` and `update_work` 
 the timing order, pair legs, a new session in the same sandbox and a move for room. A cleared mark (`small: false`) also
 stops the two wording rules (worktree salvage, "Small:" in the request). A model a person names ("asked:", a dashboard
 start) wins over the mark; an orchestrator's own pick does not. At start the portal marks open timed legs with no worker and
-no mark (journal: `small mark (w11877)`). Every start line names the list: `on sonnet (small list: sonnet; small:
+no mark, and judges again the waiting ones its own rule held not small, never a mark a person or a dispatcher set (journal:
+`small mark (w11877): queued timed legs marked: 2 small (ids), 1 not small (ids); judged again ...`). The rule goes by what
+the brief asks for, not by words it mentions (w100550: "iteration 2 after w100537 diagnosis" is an earlier leg's); in doubt, a
+leg with set commits and a listed script is small. Every start line names the list: `on sonnet (small list: sonnet; small:
 fixed-script timed leg; ...)` or `on opus (default list: opus; ...)`. Tests: `server/w11877SmallMark.test.ts`.
 When nothing in the list can run, the start waits for its first entry, except a Gemini entry whose pool has no Antigravity
 sign-in at all: then for the list's Claude entry. The dispatcher decides small or not at every start: its "Model" rule

@@ -119,6 +119,7 @@ import { backupStatusLines } from './backupStatus.ts';
 import { ActScope, NOT_YOURS, type ActPolicy } from '../shared/actAccess.ts';
 import { checkObject, dataRecoveries, describeRecovery, readJsonDurable, SnapshotFile, writeFileDurable, writeJsonDurable } from './durable.ts';
 import { DispatcherChatRefused, PermissionAnswerRefused } from './orchestrators.ts';
+import { markedLegsLine } from './smallMark.ts';
 import { OPS_LIMITS, OPS_PEOPLE, OPS_REFUSED } from './opsWorker.ts';
 import { backupMemory, healMemory, MEMORY_TRASH_DAYS, memoryDirFor, memoryRootOf, pruneMemoryTrash } from './orchestratorMemory.ts';
 import { deleteLogin, LOGIN_DELETE_DIR, serveLoginDeletes } from './loginDelete.ts';
@@ -1731,8 +1732,8 @@ agents.reports = reports;
 }
 // w11877: timed legs still queued from before the small mark start on the Small tasks list too.
 {
-  const ids = agents.orchestrators.markQueuedLegs();
-  if (ids.length) console.log(`small mark (w11877): ${ids.length} queued timed leg(s) marked: ${ids.join(', ')}`);
+  const line = markedLegsLine(agents.orchestrators.markQueuedLegs());
+  if (line) console.log(line);
 }
 agents.onReport = (report) => broadcast({ type: 'report', report });
 // w4613: and the packed players open pair runs name, kept while the run waits for room (w4622).

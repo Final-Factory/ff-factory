@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import type { SessionInfo, WorkItem } from '../shared/types.ts';
 import { Store } from './store.ts';
 import { LOTH, putRequests, setupOnMachine, startedFor, timedLegRow, twoComputers, until } from './orchestratorsTestKit.ts';
-import { legsToMark, requestSmallReason, timedLegMark, timedLegNeedsDefault, withSmallMark } from './smallMark.ts';
+import { legsToMark, markedLegsLine, requestSmallReason, timedLegMark, timedLegNeedsDefault, withSmallMark } from './smallMark.ts';
 import { workerModelChoice } from './workerModel.ts';
 
 const LISTS = { lothsahn: { worker: { primary: ['opus'], fallback: [] }, small: { primary: ['sonnet'], fallback: [] } } };
@@ -140,7 +140,7 @@ test('decide_work small sets and clears it on a queued request, with the note as
   const clear = await e.call(e.dispatcher().info, 'decide_work', { id: 'w2', small: false, note: 'it judges stills' });
   assert.equal(clear.isError, false, clear.text);
   assert.equal(w2(e).smallMark?.small, false);
-  assert.deepEqual(e.agents.orchestrators.markQueuedLegs(), [], 'the backfill never marks a cleared one again');
+  assert.deepEqual(e.agents.orchestrators.markQueuedLegs(), { small: [], notSmall: [], judgedAgain: [] }, 'the backfill never marks a cleared one again');
   assert.equal((await start(e)).isError, false);
   assert.equal(last(e).model, 'opus');
 });
@@ -172,7 +172,7 @@ test('timed_place marks the leg it files, and not one whose brief needs the defa
 test('the mark lasts through a restart, and the start-up backfill marks only queued legs without a worker', async (t) => {
   const e = await rig(t, {});
   putRequests(e.store, [{ ...timedLegRow('w3'), requestedBy: LOTH, brief: 'Time it, then judge the picture quality of both stills.' }, { ...timedLegRow('w4'), requestedBy: LOTH, status: 'active', sessionIds: ['aaaaaaaa'] }, { id: 'w5', requestedBy: LOTH, status: 'queued' }]);
-  assert.deepEqual(e.agents.orchestrators.markQueuedLegs(), ['w2', 'w3']);
+  assert.deepEqual(e.agents.orchestrators.markQueuedLegs(), { small: ['w2'], notSmall: ['w3'], judgedAgain: [] });
   assert.deepEqual(['w2', 'w3', 'w4', 'w5'].map((id) => e.store.work.get(id)!.smallMark?.small), [true, false, undefined, undefined]);
   e.store.flush();
   const again = new Store(e.dir);
@@ -185,7 +185,7 @@ test('the rules on their own', () => {
   assert.equal(timedLegNeedsDefault('Compare the frame times of both sides on save X.'), undefined);
   assert.equal(timedLegNeedsDefault('If it is slower, fix the code and time again.'), 'code changes');
   assert.equal(timedLegNeedsDefault('Judge the picture of both builds.'), 'picture-quality judgement');
-  assert.equal(timedLegMark('bench', 'x', 'now').why, 'fixed-script timed leg');
+  assert.equal(timedLegMark({ title: 'bench', brief: 'x' }, 'x', 'now').why, 'fixed-script timed leg');
   assert.equal(requestSmallReason({ title: 'Small: fix a word', brief: 'x', smallMark: { ...MARK, small: false } }), undefined);
   const cfg = { models: ['opus', 'sonnet', 'fable'], defaultModel: 'auto' };
   const w = { title: 'a', brief: 'b', smallMark: MARK };
@@ -193,4 +193,73 @@ test('the rules on their own', () => {
   assert.equal(withSmallMark(cfg, { model: 'opus' }, w, 'human').model, undefined);
   assert.equal(withSmallMark(cfg, { model: 'fable' }, w, 'human').model, 'fable');
   assert.equal(workerModelChoice(cfg, withSmallMark(cfg, {}, w, 'orchestrator'), 'orchestrator').model, 'sonnet');
+});
+
+const FIXED = 'Sides: A = 1a2b3c4d5, B = 9f8e7d6c5. Run scripts/bench/belts.py on save X, 5 runs a side, 1920x1080. PASS: p99 of B at most 2% over A.';
+test('a leg that only mentions earlier diagnosis, code changes or picture work is small', () => {
+  for (const s of [
+    'Belt pass iteration 2 after w100537 diagnosis.',
+    'This times the fix from the root cause found in w100537.',
+    'For the investigation in w100537, we need the numbers of both sides.',
+    'Report p50 and p99 for the investigation in w100537.',
+    'Report the numbers after the w100537 diagnosis, and a table.',
+    'The bug hunt in w100537 is finished; its bisect named 9f8e7d6c5.',
+    'Background: investigate the stall, w100537, closed.',
+    'Times the optimization in PR #812.',
+    'PR #812: optimize the belt shader. Time it against main.',
+    'B holds the change "Refactor the cull system" (w100537).',
+    'w100541: rewrite of the splitter system, merged.',
+    'B is the branch optimize-belts, which workers used to fix the shader bug.',
+    'w100537 had to fix the code of the culling pass first.',
+    'The picture quality was judged in w100537 and is not part of this leg.',
+    'Compare p99 at picture quality High on both sides.',
+    'Stills were compared after w100537; compare only the frame times here.',
+    'Do not change any code, investigate or diagnose: if B fails, report the numbers.',
+    'Report what you measured and do not\ninvestigate.',
+    'If a run fails, do not fix the code.',
+    'Title of the parent request: Fix the shader bug.',
+    'Previous iteration: diagnose the stall (done).',
+    'If B misses, hand the numbers back; w100537 investigates.',
+    'This leg serves w100540 (implement the batch path).',
+    'Commits: 1a2b3c4d5 (fix the shader bug), 9f8e7d6c5 (main).',
+  ]) assert.equal(timedLegNeedsDefault(`${s}\n${FIXED}`, 'belts iteration 2 after w100537 diagnosis'), undefined, s);
+  // In doubt, set commits and a listed script make it small: only its title, a quote or a purpose words the ask.
+  assert.equal(timedLegNeedsDefault(FIXED, 'Optimize the belt shader'), undefined);
+  assert.equal(timedLegNeedsDefault(`Time both to find the root cause of the stall. ${FIXED}`), undefined);
+  assert.equal(timedLegNeedsDefault('See how it goes.', 'Optimize the belt shader'), 'code changes');
+  assert.equal(timedLegNeedsDefault('Time both to find the root cause of the stall.'), 'open-ended diagnosis');
+});
+
+test('a leg that asks for diagnosis, code changes or picture judgement stays not small, set commits or not', () => {
+  const asks: [string, string[]][] = [
+    ['open-ended diagnosis', ['Diagnose any stall over 50 ms.', 'Then find the root cause of the stall.', 'If B is slower, investigate.', 'Build both, run the script and diagnose any regression.', 'After the w100537 diagnosis, work out why B still stalls.', '- bisect the regression between A and B', 'You must explain why B is slower.', 'Report the numbers and a root-cause analysis.', 'Goal: find what causes the hitch.', 'Why is B slower?', 'A short diagnosis is needed.', 'Run the script, then hunt down the spike.']],
+    ['code changes', ['Fix the shader if it is slower.', 'Then optimize the worst system and time again.', 'If it is slower, fix the code and time again.', 'Time both, refactor the slow path, and time again.', '2. Implement the batch path.', 'Please rewrite the cull loop.']],
+    ['picture-quality judgement', ['Judge the picture of both builds.', 'Take stills and compare the two images.', 'Time both, then rate the stills.', 'Say which side looks better.', 'Look at both stills and say which looks better.', 'Assess the picture quality.']],
+  ];
+  for (const [what, all] of asks) for (const s of all) {
+    assert.equal(timedLegNeedsDefault(`${FIXED}\n${s}`), what, s);
+    assert.equal(timedLegNeedsDefault(s), what, s);
+  }
+});
+
+test('at start, legs the automatic rule held not small are judged again; a mark a person or dispatcher set is not', async (t) => {
+  const held = (by: string, why = 'its brief asks for open-ended diagnosis') => ({ small: false, why, by, at: '2027-01-01T04:30:30.000Z' });
+  const brief = `Iteration 2 after w100537 diagnosis. ${FIXED}`;
+  const e = await rig(t, { brief, smallMark: held('FF Factory') });
+  const leg = (id: string, more: Partial<WorkItem>) => ({ ...timedLegRow(id), requestedBy: LOTH, brief, ...more });
+  putRequests(e.store, [
+    leg('w3', { smallMark: held('FF Factory (timed_place)') }),
+    leg('w4', { smallMark: held('dispatcher') }),
+    leg('w5', { smallMark: held('Lothsahn', 'it needs judgement') }),
+    leg('w6', { smallMark: held('FF Factory'), brief: `${FIXED} Then diagnose the stall.` }),
+    leg('w7', { smallMark: held('FF Factory'), status: 'active' }),
+  ]);
+  const m = e.agents.orchestrators.markQueuedLegs();
+  assert.deepEqual(m, { small: [], notSmall: [], judgedAgain: ['w2', 'w3'] });
+  assert.deepEqual(['w2', 'w3', 'w4', 'w5', 'w6', 'w7'].map((id) => e.store.work.get(id)!.smallMark!.small), [true, true, false, false, false, false]);
+  assert.deepEqual(e.agents.orchestrators.markQueuedLegs().judgedAgain, []);
+  assert.equal((await start(e)).isError, false);
+  assert.equal(last(e).model, 'sonnet');
+  assert.equal(markedLegsLine({ small: ['w1', 'w2'], notSmall: ['w3'], judgedAgain: ['w4'] }), 'small mark (w11877): queued timed legs marked: 2 small (w1, w2), 1 not small (w3); judged again from not small to small: 1 leg(s) (w4)');
+  assert.equal(markedLegsLine({ small: [], notSmall: [], judgedAgain: [] }), undefined);
 });

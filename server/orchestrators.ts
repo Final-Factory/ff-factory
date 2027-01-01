@@ -8,7 +8,8 @@ import { exceptProblem } from './machineDrain.ts';
 import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
-import { legsToMark, legWords, smallMarkOf, timedLegMark } from './smallMark.ts';
+import { legsToJudgeAgain, legsToMark, legWords, smallMarkOf, timedLegMark } from './smallMark.ts';
+import { isLiveAgent } from '../shared/fleet.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
 import { crashHoldLine, crashHoldNote, crashHoldOverNote, liveCrashHolds, openCrashHolds, restarted, type DropFacts } from './crashHolds.ts';
@@ -6916,14 +6917,26 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     this.store.putWork(w);
   }
 
-  /** w11877, at start: timed legs filed before the mark, with no worker yet, get it. Returns their ids. */
-  markQueuedLegs(): string[] {
-    const legs = legsToMark(this.store.openWork.values());
-    for (const w of legs) {
-      const m = timedLegMark(legWords(w), 'FF Factory', this.now().toISOString());
+  /**
+   * w11877, at start: timed legs filed before the mark, with no worker yet, get it, and waiting ones the automatic rule held
+   * not small are judged again by today's rule (w100550). A mark a person or a dispatcher set stays. Returns the ids.
+   */
+  markQueuedLegs(): { small: string[]; notSmall: string[]; judgedAgain: string[] } {
+    const out = { small: [] as string[], notSmall: [] as string[], judgedAgain: [] as string[] };
+    const at = this.now().toISOString();
+    for (const w of legsToMark(this.store.openWork.values())) {
+      const m = timedLegMark(legWords(w), 'FF Factory', at);
       this.setSmallMark(w, m.small, m.by, m.why);
+      (m.small ? out.small : out.notSmall).push(w.id);
     }
-    return legs.map((w) => w.id);
+    const running = (w: WorkItem) => w.sessionIds.some((sid) => { const s = this.store.sessions.get(sid); return !!s && isLiveAgent(s); });
+    for (const w of legsToJudgeAgain(this.store.openWork.values(), running)) {
+      const m = timedLegMark(legWords(w), 'FF Factory', at);
+      if (!m.small) continue;
+      this.setSmallMark(w, true, m.by, m.why);
+      out.judgedAgain.push(w.id);
+    }
+    return out;
   }
 
   /**
@@ -10571,7 +10584,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       updatedAt: now,
       sessionIds: [],
       needs: ffu ? 'agent' : 'game',
-      smallMark: timedLegMark(`${x.what}\n${x.brief}`, 'FF Factory (timed_place)', now),
+      smallMark: timedLegMark({ title: x.what, brief: x.brief }, 'FF Factory (timed_place)', now),
       timedLeg: { for: w.id, forSession: sessionId, from: x.from, small: [...x.needs], ask: timedAskKey(x.brief), ...(x.platform ? { platform: x.platform } : {}) },
       overlaps: [],
       asks: 0,
