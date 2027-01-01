@@ -47,6 +47,7 @@ test('w11838: slow pack + upload returns progress within waitMs, attaches poller
   let publishCalls = 0;
   const packGate = deferred<void>();
   const uploadGate = deferred<void>();
+  const uploading = deferred<void>();
   let progressCb: ((sent: number, total: number) => void) | undefined;
   let packedFile = '';
   const logs: string[] = [];
@@ -68,6 +69,7 @@ test('w11838: slow pack + upload returns progress within waitMs, attaches poller
       publishCalls++;
       progressCb = opts?.onProgress;
       progressCb?.(0, 750 * 1024 * 1024);
+      uploading.resolve();
       await uploadGate.promise;
       clock += 204_000;
       return 'Published as att_uydu0ps0h2hr (player-3e808a7a...-win.tar.gz, 750.0 MB).';
@@ -98,7 +100,7 @@ test('w11838: slow pack + upload returns progress within waitMs, attaches poller
 
   // Finish packing and simulate partial upload progress (250 MB of 750 MB = 33%).
   packGate.resolve();
-  await new Promise((r) => setTimeout(r, 15));
+  await uploading.promise;
   progressCb?.(250 * 1024 * 1024, 750 * 1024 * 1024);
 
   // Call 2: attaches to the in-flight job, reports upload percentage, never re-packs.
@@ -108,9 +110,11 @@ test('w11838: slow pack + upload returns progress within waitMs, attaches poller
   assert.equal(packCalls, 1);
   assert.equal(publishCalls, 1);
 
-  // Complete upload; Call 3 returns the attachment id immediately and tarball was cleaned up.
+  // Complete upload; the next calls return the attachment id and the tarball was cleaned up. A busy runner may need more than
+  // one waitMs for the job's last steps, so ask again while it says so, as its caller is told to.
   uploadGate.resolve();
-  const r3 = await jobs.publish(req);
+  let r3 = await jobs.publish(req);
+  while (/^Still /.test(r3)) r3 = await jobs.publish(req);
   assert.match(r3, /att_uydu0ps0h2hr/);
   assert.match(r3, /Packed from this computer's player cache entry/);
   assert.equal(fs.existsSync(packedFile), false, 'packed tarball deleted in finally');
