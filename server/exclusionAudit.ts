@@ -19,7 +19,7 @@
 //     that takes no players or no timed runs, a pre-w5297 player on a Windows sandbox not measured at Medium integrity);
 //   - person: a person's own words name it (a pin set with pin_words, the request's constraints or a person's note).
 import { liveCrashHolds } from './crashHolds.ts';
-import { holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
+import { classRank, holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
 import type { WorkItem } from '../shared/types.ts';
 import { barredWorkOf, gpuWorkOf, isFfuCargoWork, loadWorkOf } from '../shared/capacity.ts';
 import { workBarText } from '../shared/workSettings.ts';
@@ -74,7 +74,7 @@ export function liveCrashHoldList(work: Iterable<Pick<WorkItem, 'id' | 'status' 
 
 const hhmm = (iso: string) => `${iso.slice(11, 16)}Z`;
 
-type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin' | 'createdAt'>>;
+type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin' | 'createdAt' | 'awayMove'>>;
 
 /** The pin's own why when a worker set it naming the machine (timed_place machine, same_machine, what or brief: agents.ts timedPinFor). */
 const WORKER_PIN = /^its (?:worker named \S+ \(timed_place machine\)|same_machine: |what: |brief: )/;
@@ -150,6 +150,11 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
   if (w.timedLeg) {
     const e = textExclusions(w, parent, known)[id];
     if (e) return { kind: 'person', reason: `${e.request}'s ${exclusionText(id, e)}` };
+    // w11876: the timing order itself (w2055) keeps a leg off a big computer it was not filed for until it is widened. Read as
+    // "no live reason", the audit added biscuit and lothdesktop to w11646's wait for a busy lothlaptop, and it was started on
+    // lothdesktop, whose guard then refused its timed run.
+    if (w.timedLeg.small.length && !w.timedLeg.widened && !w.awayMove && classRank(c) >= 2 && !w.timedLeg.small.map(placeId).includes(id))
+      return { kind: 'subject', reason: `${w.id} is a timed leg filed for ${w.timedLeg.small.join(' or ')} and not widened to big computers (w2055)` };
   }
   return undefined;
 }

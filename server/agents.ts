@@ -245,7 +245,7 @@ import type { BenchTicketGlance, PairPlayer, BuildHold, HostHealth, TimedVerdict
 import { workerTickets } from './benchHolders.ts';
 import { BenchStops } from './benchStop.ts';
 import { PLAYERS_IN_SANDBOX } from './cloneGuard.ts';
-import { decideTimedPlace, fleetLoad, isSmallTimed, smallTimedStates, timedAskMark, timedTooLong, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
+import { decideTimedPlace, fleetLoad, isSmallTimed, legStartProblem, smallTimedStates, timedAskMark, timedTooLong, unavailableWait, TIMED_VERDICT_MS, TIMED_WAIT_IDLE_MIN } from './timedAsk.ts';
 import { machinePinOf, pinFromText, pinRefusal, type MachinePin } from './machinePin.ts';
 import { awayLead, awayLine, awayOf, longAway, namesMachine, type Away, type AwayFacts } from './machineAway.ts';
 import { exclusionText, lastNoteAllowing, textExclusions, type PinConflict, type TextExclusion } from './machineWords.ts';
@@ -1622,6 +1622,7 @@ export class Agents {
       startTimedLeg: (w, m, why, moves) => this.startTimedLeg(w, m, why, moves),
       // w2168: a started leg waiting for an exclusive ticket on a big computer moves to a small one that became idle.
       relocateTimedLeg: (w) => this.relocateTimedLeg(w),
+      requeueMisplacedLeg: (w) => this.requeueMisplacedLeg(w),
       withdrawStaleTimedHere: () => this.withdrawStaleTimedHere(),
       machineOnline: (id) => (store.machines.has(id.toLowerCase()) ? machines.isOnline(id.toLowerCase()) : undefined),
       machineDisk: (id) => machines.diskRoom(id),
@@ -3024,6 +3025,7 @@ export class Agents {
     const request = typeof a.request === 'string' && a.request.trim() ? a.request : undefined;
     let text: string;
     if (d.verdict === 'here') {
+      this.orchestrators.timedLegFits(info.id, ownLeg?.id);
       this.setTimedVerdict(info, { verdict: 'here', why: d.why, until, ...(d.bigFallback ? { fallback: true, ...(platform ? { platform } : {}) } : {}) });
       const where = d.bigFallback ? `here on a big computer (w2048 fallback: ${d.bigFallback}; every number of it from ${machineId}, comparable with no other computer's)` : `here: ${d.why}`;
       this.orchestrators.noteTimedAsk(info.id, request, `timed leg ask (w1969) from worker ${info.id.slice(0, 8)} on ${machineId}: ${where} ("${clip(what, 80)}")`);
@@ -9572,6 +9574,34 @@ Note: ${secrets.problems.join('; ')}` : ''}`;
     return out;
   }
 
+  /**
+   * w11876: a timed leg whose worker was refused where it runs (timedLeg.misplaced) goes back in the queue for its own
+   * computers once that worker is between turns: it is stopped, its sandbox released. Never over another wait the worker set
+   * (a deploy the ledger read from the refusal is no such wait), and never while it holds a bench ticket.
+   */
+  requeueMisplacedLeg(w: WorkItem): string | undefined {
+    const m = w.timedLeg?.misplaced;
+    if (!m || w.status === 'question' || gatesOf(w).some((g) => g.kind !== 'deploy' || !g.reported)) return undefined;
+    const info = this.store.sessions.get(m.session);
+    if (!info || !onRequest(w, m.session)) return undefined;
+    if (isMidTurn(info) || info.pendingPermissions.length || info.queuedSend || this.roomMoving.has(info.id) || this.timedMoving.has(info.id) || this.isMoving(info.id)) return undefined;
+    const mine = (t: { session?: string }) => !!t.session && (t.session === info.id || info.id.startsWith(t.session));
+    if (info.machineId && this.machines.statsOf(info.machineId)?.bench?.running.some(mine)) return undefined;
+    const to = m.needs.join(' > ') || 'a computer that takes timed runs';
+    const from = `${info.machineId}/${info.machineSandbox}`;
+    // Its sandbox goes only when this leg was all its worker still had.
+    if (this.openWorkOf(info).every((x) => x.id === w.id)) {
+      this.sessions.sessions.get(info.id)?.stop(true);
+      if (info.machineSandbox) info.placeReleased = { at: new Date().toISOString(), sandbox: info.machineSandbox, branch: this.branchNow(info) ?? info.machineSandbox, why: `timed leg ${w.id} went back in the queue for ${to} (w11876)` };
+      this.store.putSession(info);
+      this.waker.cancel(info.id);
+      this.store.append(info.id, { kind: 'system', text: `Stopped by FF Factory between turns: timed leg ${w.id} may not time on ${info.machineId} and goes back in the queue for ${to}. Its sandbox ${from} is released (w11876).` });
+    }
+    this.orchestrators.requeuedTimedLeg(w, info.id, [...m.needs], m.why);
+    console.log(`timed leg (w11876): ${w.id} taken off worker ${info.id} on ${from}, back in the queue for ${to}: ${m.why}`);
+    return `ledger: QUEUED for ${to} by FF Factory (w11876): worker ${info.id.slice(0, 8)} on ${from} may not time it there`;
+  }
+
   /** Move a waiting timed leg to an idle small computer (w2168, timedLegRelocateFor): the line for its log, or undefined. */
   relocateTimedLeg(w: WorkItem): string | undefined {
     const r = this.timedLegRelocateFor(w);
@@ -12305,7 +12335,10 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
     }
     if (w?.queuedFor?.needs?.length && !w.timedLeg && w.queuedFor.needs.some((n) => placeId(n) === target)) return undefined;
     const platform = t === 'timed:win32' ? 'win32' : t === 'timed:darwin' ? 'darwin' : w?.timedLeg?.platform;
-    return timedStartProblem(w?.id ?? 'this', target, this.places(), this.placement(), platform);
+    const places = this.places();
+    const order = timedStartProblem(w?.id ?? 'this', target, places, this.placement(), platform);
+    if (order || !w?.timedLeg || this.pinOf(w)) return order;
+    return legStartProblem(this.orchestrators.legPlacement(w)!, target, places, this.placement(), platform);
   }
 
   /**
@@ -12744,6 +12777,9 @@ File a report (\`mcp__machine__file_report\`) only when the request is marked re
             }
             if (item && !linked) {
               if (!title?.trim()) throw new Error(`message_agent with work_id ${item.id} needs title here: worker ${w.info.id} is not on ${item.id} yet, and a worker handed a request is retitled for it (a new session is titled with it). ${TITLE_HELP}`);
+              // w11876: a timed leg handed to a worker already running obeys the computer's rule as one started there does.
+              const misfit = item.timedLeg && w.info.machineId ? this.timedOrderProblem(w.info.machineId, item) : undefined;
+              if (misfit) throw new Error(misfit);
               const rel = this.orchestrators.relationTo(item, w.info.id);
               const read = `the server read it as ${rel.related ? 'related' : 'unrelated'}: ${rel.why}`;
               if (session && !clash && !session_reason?.trim()) throw new Error(`session "${session}" overrules the server's reading (${read}): say why in session_reason`);

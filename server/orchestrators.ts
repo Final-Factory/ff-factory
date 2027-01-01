@@ -647,6 +647,8 @@ export interface OrchestratorsDeps {
   startTimedLeg?: (w: WorkItem, machine: string, why: string, moves: readonly Occupant[]) => boolean;
   /** w2168: a started leg waiting for an exclusive ticket on a big computer moves to an idle small one: its log line, if it did. */
   relocateTimedLeg?: (w: WorkItem) => string | undefined;
+  /** w11876: stop a timed leg's refused worker between turns and queue the leg for its own computers: the line for its log. */
+  requeueMisplacedLeg?: (w: WorkItem) => string | undefined;
   /** w11607: why a worker's computer takes no wake now (offline, paused, on hold), or undefined. */
   wakeHeld?: (sessionId: string) => string | undefined;
   /** w11625: whether a computer's daemon update runs now (MachineRollout.updating). A project's own portal does not know of one. */
@@ -10407,7 +10409,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    * run: `widened` when FF Factory let it go to any computer that takes timed runs (w2048's fallback, or w2544's drop of its
    * wait for a computer away past the grace: its awayMove), and the computers it was filed for. Undefined for any other request.
    */
-  ownTimedLegOf(sessionId: string, request: string | undefined): { id: string; widened?: string; small: string[] } | undefined {
+  ownTimedLegOf(sessionId: string, request: string | undefined): { id: string; widened?: string; small: string[]; placedOn?: string } | undefined {
     let w: WorkItem;
     try {
       w = this.workerRequest(sessionId, request, 'timed_place');
@@ -10416,13 +10418,47 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     }
     const leg = w.timedLeg;
     if (!leg) return undefined;
+    const placedOn = leg.placed?.session === sessionId ? leg.placed.machine : undefined;
+    return { ...this.legPlacement(w)!, ...(placedOn ? { placedOn } : {}) };
+  }
+
+  /** What decideTimedPlace reads of timed leg `w` (w2610, w11876): the computers it was filed for and whether it is widened. */
+  legPlacement(w: WorkItem): { id: string; widened?: string; small: string[] } | undefined {
+    const leg = w.timedLeg;
+    if (!leg) return undefined;
     const widened = leg.widened ? `widened at ${leg.widened.slice(11, 16)} UTC, w2048` : w.awayMove ? `${w.awayMove.line} at ${w.awayMove.at.slice(11, 16)} UTC, w2544` : undefined;
     return { id: w.id, ...(widened ? { widened } : {}), small: [...leg.small] };
   }
 
+  /** w11876: timed_place now lets this worker time where it is, so its leg is not taken back to the queue. */
+  timedLegFits(sessionId: string, id: string | undefined) {
+    const w = id ? this.store.work.get(id) : undefined;
+    if (w?.timedLeg?.misplaced?.session !== sessionId) return;
+    const { misplaced: _m, ...rest } = w.timedLeg;
+    w.timedLeg = rest;
+    this.store.putWork(w);
+  }
+
+  /**
+   * w11876: a stopped worker's report says its computer's guard refused the timed leg's run ("blocked on FF Factory guard
+   * (w1969/w2610) refusing unity-slot --bench exclusive on lothdesktop"). No deploy clears that: the leg goes back in the
+   * queue for the computers it was filed for (timedLegSteps). True when it is marked now.
+   */
+  recordTimedRefusal(id: string, sessionId: string, line: string): boolean {
+    const w = this.store.work.get(id);
+    const leg = w?.timedLeg;
+    const machine = placeId(this.store.sessions.get(sessionId)?.machineId ?? '');
+    if (!w || !leg || !machine || leg.misplaced || leg.small.map(placeId).includes(machine)) return false;
+    w.timedLeg = { ...leg, misplaced: { session: sessionId, from: machine, needs: [...leg.small], why: `${machine}'s guard refused its timed run: "${clip(line, 200)}"`, at: this.now().toISOString() } };
+    this.stamp(w, `its worker ${sessionId.slice(0, 8)} reports that ${machine}'s guard refused its timed run: it goes back in the queue for ${leg.small.join(' > ') || 'a computer that takes timed runs'}, no deploy is waited for (w11876)`);
+    this.store.putWork(w);
+    return true;
+  }
+
   /**
    * w2610: timed_place told a timed leg's own worker it may not time where it is: no new leg is filed (that looped, w2607 ->
-   * w2608 -> w2609); its log says so and the dispatcher is told to move it. Returns what the worker is told.
+   * w2608 -> w2609); its log says so, and once the worker's turn ends FF Factory puts the leg back in the queue (w11876:
+   * until then the dispatcher was asked to, and w100528 was sent back to the same worker). Returns what the worker is told.
    */
   misplacedTimedLeg(sessionId: string, id: string, from: string, needs: readonly string[], why: string, pinned?: { id: string; why: string }): string {
     const w = this.store.work.get(id);
@@ -10434,12 +10470,12 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         w.machinePin = { ids: [m], why: pinned.why };
         if (w.status === 'queued') w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [m] };
       }
+      w.timedLeg = w.timedLeg && { ...w.timedLeg, misplaced: { session: sessionId, from, needs: [...needs], why, at: this.now().toISOString() } };
       this.stamp(w, `timed leg ask (w1969) from its own worker ${sessionId.slice(0, 8)} on ${from}: not here, it moves to ${to}; no new leg filed (w2610): ${why}`);
       this.store.putWork(w);
-      this.toDispatcher(`[ledger] ${w.id} "${clip(w.title, 80)}" is a timed leg whose own worker ${sessionId.slice(0, 8)} runs on ${from}, where timed_place does not let it time (${why}). Move it: stop_agent with move_to ${needs[0] ?? 'a computer that takes timed runs'}, or decide_work queue it with needs ${to}. FF Factory filed no new leg (w2610).`, w.requestedBy);
     }
     console.log(`timed ask (w2610): ${id} own worker ${sessionId.slice(0, 8)} on ${from}: not here, moves to ${to}; no new leg: ${why}`);
-    return `Do not time it here and file nothing: ${id} is itself the timed leg, and the dispatcher was told to move it to ${to}. Commit and push anything of yours, then end your turn with a line "${id}: still open: waiting to be moved to ${to} for its timed run (w2610)". Do not call blocked_on for this.`;
+    return `Do not time it here and file nothing: ${id} is itself the timed leg, and FF Factory moves it to ${to} by itself once your turn ends (w11876). Commit and push anything of yours, then end your turn with a line "${id}: still open: waiting to be moved to ${to} for its timed run (w2610)". Do not call blocked_on for this.`;
   }
 
   /** A timed_place answer that keeps the leg where it is (w1969): a line in the asking request's log and the portal's journal. */
@@ -10608,6 +10644,14 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
         continue;
       }
       if (w.status !== 'queued') {
+        // w11876: one its computer refused goes back in the queue for its own.
+        const back = this.d.requeueMisplacedLeg?.(w);
+        if (back) {
+          this.stamp(w, back);
+          this.store.putWork(w);
+          did(w.id);
+          continue;
+        }
         // w2168: a started leg that waits for an exclusive ticket on a big computer moves to a small one that became idle.
         const moved = this.d.relocateTimedLeg?.(w);
         if (moved) {
@@ -10638,7 +10682,8 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const needs = 'widen' in step ? step.widen : step.wait;
       if (!needs.length) continue;
       const was = w.queuedFor?.needs ?? leg.small;
-      if (was.length === needs.length && was.every((x, i) => x === needs[i])) continue;
+      // w11876: needs that reach the big computers already still widen it, or their guard refuses the worker started there.
+      if (was.length === needs.length && was.every((x, i) => x === needs[i]) && (!big || leg.widened)) continue;
       w.queuedFor = { at: w.queuedFor?.at ?? w.createdAt, needs: [...needs] };
       const first = big && !leg.widened;
       const { widened: _w, ...rest } = w.timedLeg ?? leg;
@@ -10739,8 +10784,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
    */
   relocatedTimedLeg(w: WorkItem, sessionId: string, to: string, why: string): void {
     this.moveOff(w, sessionId, `its timed leg moves to ${to} (w2168): ${why}`);
-    w.status = 'queued';
-    w.queuedFor = { at: this.now().toISOString(), needs: [to] };
+    this.requeueLeg(w, [to]);
     this.roomFlags.delete(w.id);
     this.store.putWork(w);
     const asker = w.timedLeg ? this.store.work.get(w.timedLeg.for) : undefined;
@@ -10748,6 +10792,27 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       this.stamp(asker, `ledger: its timed leg ${w.id} moves to ${to}, which became idle, instead of waiting for an exclusive ticket on a big computer (w2168)`);
       this.store.putWork(asker);
     }
+  }
+
+  private requeueLeg(w: WorkItem, needs: string[]) {
+    w.status = 'queued';
+    w.stalled = undefined;
+    w.queuedFor = { at: this.now().toISOString(), needs };
+    if (w.timedLeg) {
+      const { placed: _p, misplaced: _m, ...rest } = w.timedLeg;
+      w.timedLeg = rest;
+    }
+  }
+
+  /** w11876: a timed leg its computer refused, taken off that worker and back in the queue for `needs`. */
+  requeuedTimedLeg(w: WorkItem, sessionId: string, needs: string[], why: string): void {
+    const to = needs.join(' > ') || 'a computer that takes timed runs';
+    this.moveOff(w, sessionId, `its timed leg goes back in the queue for ${to} (w11876): ${why}`);
+    w.blocked = undefined;
+    w.alsoBlocked = undefined;
+    this.requeueLeg(w, needs);
+    this.roomFlags.delete(w.id);
+    this.store.putWork(w);
   }
 
   noteTimedLegStart(id: string, line: string): void {
@@ -12223,6 +12288,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       const rest = (w.legs ?? []).filter((l) => !started.includes(l));
       w.legs = rest.length ? rest : undefined;
       what += `; its ${legsName(started)} started (queued ${started.map((l) => l.at.slice(11, 16)).join(', ')} UTC)`;
+    }
+    // w11876: started by FF Factory on a computer it was not filed for: that computer's guard lets this worker time there.
+    if (w.timedLeg && machine && !wasOn) {
+      const { placed: _p, misplaced: _m, ...rest } = w.timedLeg;
+      w.timedLeg = rest.small.map(placeId).includes(machine) ? rest : { ...rest, placed: { session: s.id, machine: placeId(machine), at: this.now().toISOString() } };
     }
     if (others.length) {
       w.blocked = others[0];

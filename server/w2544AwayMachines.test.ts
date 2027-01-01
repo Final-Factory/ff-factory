@@ -286,7 +286,7 @@ test('w2610: a timed leg whose wait for an away computer was dropped times where
   // Not widened and started on a big computer it was not filed for: told to move, still no new leg.
   const narrow = decideTimedPlace({ ...ask, ownLeg: { id: 'w2542', small: ['m3'] } });
   assert.deepEqual([narrow.verdict, narrow.ownLeg, narrow.needs], ['elsewhere', 'w2542', ['m3']]);
-  assert.match(o.misplacedTimedLeg('9b0ad6be', 'w2542', 'beast', ['m3'], narrow.why), /^Do not time it here and file nothing: w2542 is itself the timed leg, and the dispatcher was told to move it to m3/);
+  assert.match(o.misplacedTimedLeg('9b0ad6be', 'w2542', 'beast', ['m3'], narrow.why), /^Do not time it here and file nothing: w2542 is itself the timed leg, and FF Factory moves it to m3 by itself once your turn ends/);
   assert.equal(store.work.get('w2543'), undefined);
   // 3. Had a copy been filed and the leg blocked on it, merging the copy into the leg clears that gate (it named itself).
   store.putWork({ id: 'w2543', title: 'Timed leg for w2542: 5 arms', brief: 'Time them.', priority: 'high', keys: [], requestedBy: BEN, requesters: [BEN], humanAsked: false, status: 'queued', queuedFor: { at: ago(MIN), needs: ['m3'] }, timedLeg: { for: 'w2542', forSession: '9b0ad6be', from: 'beast', small: ['m3'] }, createdAt: OLD, updatedAt: OLD, sessionIds: [], overlaps: [], asks: 0, log: [] });

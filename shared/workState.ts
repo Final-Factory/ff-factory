@@ -501,6 +501,17 @@ export function portalWaitIn(line: string, people: readonly string[] = []): bool
 }
 
 /**
+ * w11876: a timed leg's line that says its computer's guard refused its timed run, or that it waits to be moved for it
+ * ("blocked on FF Factory guard (w1969/w2610) refusing unity-slot --bench exclusive on lothdesktop", "waiting to be moved to
+ * lothlaptop for its timed run (w2610)"). Only asked of a timed leg; "blocked on FF Factory letting lothdesktop grant the
+ * exclusive ticket" names no refusal and stays w2457's wait.
+ */
+export function timedRefusalIn(line: string): boolean {
+  if (/\bwaiting to be moved\b/i.test(line)) return true;
+  return /\b(?:refus(?:es|ed|ing|al)|not allowed|does not let)\b/i.test(line) && /\bw(?:1969|2610|11876)\b|\bexclusive\b|\btimed[ _](?:run|leg|place)\b/i.test(line);
+}
+
+/**
  * w3338: a line that says its worker stopped for low disk space on its machine, so the disk's recovery resumes it. On
  * 2026-11-07 lothdesktop's V: fell to 11 GB at 07:07Z and five workers ended their turns so: "paused for low disk",
  * "paused for low disk space", "paused for the disk warning", "waiting on disk space on lothdesktop", "waiting on enough
