@@ -967,10 +967,14 @@ process an agent starts carries `FFU_NO_STEAM=1` (FFU) and `FF_NO_STEAM=1` (FF1)
 - **FF1's own argument.** Builds of FF1 that do not read the variable do read `-ffNoSteam`, which wins over every other Steam
   setting in the game. `machine/steamOff.ts` puts it on every sandbox editor (`machine/unity.ts`), a Unity or FF1 binary
   under `unity-slot run` (directly or through a wrapper such as `timeout`), every players-broker player and every timed
-  player. The broker refuses (403) arguments that ask for Steam: `-ffAutomationSteam true`, `-ffAutomationSteamLobby`,
+  player. A timed leg's `launch.txt` shows the argument and the two variables its player was given (no other variable). The
+  broker refuses (403) arguments that ask for Steam: `-ffAutomationSteam true`, `-ffAutomationSteamLobby`,
   `-ffAutomationSteamLobbyTag`, `+connect_lobby`, `-applaunch`, `steam://`.
 - **Why `FF_GAME_DATA_DIR` is not enough.** With it set the game makes no Steam Cloud call itself, but Steam's Auto-Cloud
   syncs the signed-in user's real FF1 folder for any process logged into Steam as the game, wherever that process saves.
+- **The editor's import helpers** (Unity's AssetImportWorker processes) carry the variables but not the argument, and need no
+  more: the game's only Steam login is `SteamworksManager.Start`, which runs in play mode, and a helper never enters it
+  (read in the game's code and seen in Steam's logs on LothLaptop, 2027-01-01).
 - **Not covered:** a script that starts Unity or the game inside itself (under `unity-slot run` or not) and leaves out
   `-ffNoSteam`. The editor logs into Steam only where a person turned on the game's "Log Into Steam In The Editor".
 - **No exception and no switch.** An env file, daemon.json or a caller's value is replaced by `1`. A run that needs Steam
