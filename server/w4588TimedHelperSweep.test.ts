@@ -186,5 +186,5 @@ test('movedRequestsOf: open and stalled requests with another worker now, never 
 test('FF_TIMED_RUN is read from every platform form of an environment', () => {
   assert.deepEqual(envFrom([`FF_SESSION_ID=${WORKER}`, `FF_TIMED_RUN=${RUN}`]), { session: WORKER, run: RUN });
   assert.deepEqual(macEnvLine(`26508 python3 bench_queue.py hold FF_SESSION_ID=${WORKER} FF_TIMED_RUN=${RUN}`)?.env, { session: WORKER, run: RUN });
-  assert.deepEqual(timedRunEnv({ PATH: '/bin' }, WORKER, RUN), { PATH: '/bin', FF_SESSION_ID: WORKER, FF_TIMED_RUN: RUN });
+  assert.deepEqual(timedRunEnv({ PATH: '/bin' }, WORKER, RUN), { PATH: '/bin', FF_SESSION_ID: WORKER, FF_TIMED_RUN: RUN, FFU_NO_STEAM: '1', FF_NO_STEAM: '1' });
 });
