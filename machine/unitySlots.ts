@@ -31,6 +31,7 @@ import { batchUnityLogFile } from './sharedCaches.ts';
 import { beeAccessDenied, compilerServerAdvice, compilerServers, logFileArg, logTail } from './compilerServer.ts';
 import { rpcAvailable, rpcCall, RpcRefused, RpcUnavailable, type Caller } from './daemonRpc.ts';
 import { isMainModule } from './isMain.ts';
+import { commandWithSteamOff } from './steamOff.ts';
 
 /**
  * The pointer a worker-root install (w513, scripts/worker/worker.ts) leaves for scripts outside the daemon: its mailbox
@@ -2257,7 +2258,8 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     // w5297: a batch Unity run that names no -logFile writes the person's own Editor.log; it gets one in the worker's temp folder.
     const logFile = batchUnityLogFile(o.rest, env, o.label ?? 'batch');
     if (logFile) d.say(`no -logFile given: Unity logs to ${logFile} (w5297: never the person's own Editor.log)`);
-    const run = commandToSpawn(logFile ? [...o.rest, '-logFile', logFile] : o.rest, process.platform, env);
+    // w11878: a Unity or FF1 binary starts off Steam
+    const run = commandToSpawn(commandWithSteamOff(logFile ? [...o.rest, '-logFile', logFile] : o.rest), process.platform, env);
     const { FF_UNITY_SLOT_JOB: _job, ...childEnv } = foundationHomeEnv(editorHomeEnv(run.shell ? [] : [run.cmd, ...run.args], editorStatusEnv(env)));
     const child = spawn(run.cmd, run.args, {
       stdio: 'inherit',

@@ -136,7 +136,7 @@ test('w5631: a Linux sandbox editor starts through the fenced launch with its ow
   assert.equal(a.world.plain.length, 0, 'never the unfenced launch');
   assert.equal(a.world.fenced[0].fence, enforce);
   assert.equal(a.world.fenced[0].bin, BIN);
-  assert.deepEqual(a.world.fenced[0].args, ['-projectPath', REPO]);
+  assert.deepEqual(a.world.fenced[0].args, ['-ffNoSteam', '-projectPath', REPO]);
   assert.match(said, /inside the workers' Landlock write rules/);
   assert.deepEqual(a.u.fenced, { on: true });
 
@@ -150,7 +150,7 @@ test('w5631: with no licensing client running, no fenced launcher or no fence, t
   const noClient = fakeLinux(enforce, { client: 'no Unity licensing client runs for this user' });
   assert.match(await noClient.u.start(), /unfenced \(no Unity licensing client runs for this user\)/);
   assert.equal(noClient.world.fenced.length, 0);
-  assert.deepEqual(noClient.world.plain[0], [BIN, '-projectPath', REPO]);
+  assert.deepEqual(noClient.world.plain[0], [BIN, '-ffNoSteam', '-projectPath', REPO]);
 
   const noLauncher = fakeLinux(enforce, { fenced: false });
   assert.match(await noLauncher.u.start(), /unfenced \(no fenced launcher here\)/);
@@ -177,7 +177,7 @@ test('w5631: the daemon reads <root>/home/.unity-mcp from its start on Linux too
 test('w6354 (review of w5631): a fenced launch that throws starts the editor unfenced in warn and says why; enforced, the start fails', async () => {
   const w = fakeLinux(linuxEditorFenceFor(RULES, ROOT, 'warn')!, { throws: 'EACCES: mkdir' });
   assert.match(await w.u.start(), /unfenced \(the fenced launch failed: EACCES: mkdir\)/);
-  assert.deepEqual(w.world.plain[0], [BIN, '-projectPath', REPO]);
+  assert.deepEqual(w.world.plain[0], [BIN, '-ffNoSteam', '-projectPath', REPO]);
   const e = fakeLinux(linuxEditorFenceFor(RULES, ROOT, 'enforce')!, { throws: 'EACCES: mkdir' });
   await assert.rejects(e.u.start(), /EACCES: mkdir/);
   assert.equal(e.world.plain.length, 0, 'never an unfenced editor once enforced');

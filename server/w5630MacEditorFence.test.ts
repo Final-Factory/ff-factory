@@ -80,7 +80,7 @@ test('w5630: a Mac sandbox editor starts through the fenced launch with its own 
   assert.equal(a.world.plain.length, 0, 'never the unfenced launch');
   assert.equal(a.world.fenced[0].bin, BIN);
   assert.equal(a.world.fenced[0].fence, enforce);
-  assert.deepEqual(a.world.fenced[0].args, ['-projectPath', REPO]);
+  assert.deepEqual(a.world.fenced[0].args, ['-ffNoSteam', '-projectPath', REPO]);
   assert.match(said, /inside the workers' Seatbelt profile/);
   assert.deepEqual(a.u.fenced, { on: true });
 
@@ -93,12 +93,12 @@ test('w5630: no fenced launcher, no fence (editorFence false or the workers\' fe
   const enforce = macEditorFenceFor(WORKER, 'enforce')!;
   const noLauncher = fakeMac(enforce, false);
   assert.match(await noLauncher.u.start(), /unfenced \(no fenced launcher here\)/);
-  assert.deepEqual(noLauncher.world.plain[0], [BIN, '-projectPath', REPO]);
+  assert.deepEqual(noLauncher.world.plain[0], [BIN, '-ffNoSteam', '-projectPath', REPO]);
 
   const off = fakeMac(undefined, true);
   const saidOff = await off.u.start();
   assert.equal(off.world.fenced.length, 0);
-  assert.deepEqual(off.world.plain[0], [BIN, '-projectPath', REPO]);
+  assert.deepEqual(off.world.plain[0], [BIN, '-ffNoSteam', '-projectPath', REPO]);
   assert.doesNotMatch(saidOff, /fence|unfenced/);
 
   const win = fakeMac(enforce, true, 'win32');

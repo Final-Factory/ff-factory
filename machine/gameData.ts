@@ -18,8 +18,10 @@ export const workerGameDataDir = (root: string) => path.join(root, 'gamedata');
  * w5557: each sandbox's own data root inside the machine's, `<root>/gamedata/sandboxes/<id>`. Its agent (slotEnv) and its
  * editor (sandboxes.ts) get it as FF_GAME_DATA_DIR, and so does every player or batch run the agent starts, so one
  * sandbox's saves, settings, logs and AgentControl never mix with another's or the person's (lothsahn: "worker-run games use
- * per-slot save folders; owner's saves protected"). The game turns Steam Cloud off whenever FF_GAME_DATA_DIR is set
- * (game repo SteamCloudGuard), and no folder under the install is in Steam's Auto-Cloud rule (LocalLow/Never Games/...).
+ * per-slot save folders; owner's saves protected"). It does not keep a game off Steam Cloud (w11878): with it set the game
+ * makes no Steam Cloud call of its own (game repo Assets/Scripts/Steam/SteamCloud.cs), but Steam's Auto-Cloud works outside
+ * the game: for any process logged into Steam as the game it syncs the signed-in user's real folder (LocalLow/Never
+ * Games/...), wherever that process saves. What keeps an agent's game out of it is `-ffNoSteam` (machine/steamOff.ts).
  */
 export const SANDBOX_GAME_DATA_FOLDER = 'sandboxes';
 

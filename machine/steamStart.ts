@@ -21,7 +21,7 @@
 //   window title of Steam's or a crash reporter that is up (read with tasklist /V, never clicked: never press Repair).
 // Nothing is written anywhere: no scheduled task, service, registry value or file.
 //
-// Self-healing (SteamStarter.beforePlayer): a players broker launch on Windows finds Steam installed but not running, and
+// Self-healing (SteamStarter.beforePlayer), called by nothing since w11878 (no agent's game uses Steam): a players broker launch on Windows finds Steam installed but not running, and
 // starts it the same way before the player, within the launch's own time (the game repo's broker_start waits 120 s). Bounded:
 // one start at a time (callers share it), automatic tries back off (2, 10, 30 min after each failure) and stop at 4 in 6 h
 // until Steam is seen running again; every try is logged. A try that leaves Steam not running refuses that launch with a
@@ -284,7 +284,7 @@ export class SteamStarter {
   }
 
   /**
-   * Before the players broker starts a player on Windows: Steam installed but not running is started first (above).
+   * Called by nothing since w11878. Before the players broker starts a player on Windows: Steam installed but not running is started first (above).
    * Answers whether the launch goes on, or its refusal when a try left Steam not running. Never throws.
    */
   async beforePlayer(who: string): Promise<{ ok: true } | { refused: string }> {

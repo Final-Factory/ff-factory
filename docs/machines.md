@@ -964,6 +964,15 @@ process an agent starts carries `FFU_NO_STEAM=1` (FFU) and `FF_NO_STEAM=1` (FF1)
 - **Where they are set:** every agent's shell (`server/launch.ts`), the daemon's own environment after daemon.json's `env`
   (`machine/daemon.ts` `putDaemonEnv`), timed runs and their players, long and nightly runs, players-broker players and
   sandbox editors. All three systems use the same code.
+- **FF1's own argument.** Builds of FF1 that do not read the variable do read `-ffNoSteam`, which wins over every other Steam
+  setting in the game. `machine/steamOff.ts` puts it on every sandbox editor (`machine/unity.ts`), a Unity or FF1 binary
+  under `unity-slot run` (directly or through a wrapper such as `timeout`), every players-broker player and every timed
+  player. The broker refuses (403) arguments that ask for Steam: `-ffAutomationSteam true`, `-ffAutomationSteamLobby`,
+  `-ffAutomationSteamLobbyTag`, `+connect_lobby`, `-applaunch`, `steam://`.
+- **Why `FF_GAME_DATA_DIR` is not enough.** With it set the game makes no Steam Cloud call itself, but Steam's Auto-Cloud
+  syncs the signed-in user's real FF1 folder for any process logged into Steam as the game, wherever that process saves.
+- **Not covered:** a script that starts Unity or the game inside itself (under `unity-slot run` or not) and leaves out
+  `-ffNoSteam`. The editor logs into Steam only where a person turned on the game's "Log Into Steam In The Editor".
 - **No exception and no switch.** An env file, daemon.json or a caller's value is replaced by `1`. A run that needs Steam
   (the nightly Steam lobby test, a `request_pair` run marked `steam`, FFU's `steam_smoke`, `workshop_live` and live hosting
   test) does not work in a game that obeys them. It is a default, not a fence: a command in an agent's own shell can unset it.
@@ -996,14 +1005,9 @@ so it is the one place a Steam can start the way a person's double-click starts 
 - **Who calls it.** A person's orchestrator, through `ops_worker` action `steam_start` with `machine` and one of that
   person's own open requests in `work_ids` (docs/ops-worker.md). The daemon offers it in its hello (`steamStart`).
 
-**Self-healing.** Before the players broker starts a player on a Windows PC (`players/launch`: every players run and pair
-run), the daemon checks Steam. Installed but not running, it starts it as above and waits up to 45 s, inside the game
-repo's 120 s broker wait. The check runs before the broker's queue and its `players/` write mark, so a Steam wait
-holds up no other sandbox's install or launch. One start runs at a time: a launch that finds one under way (a person's,
-or another launch's) waits for it at most 45 s and spends no try; only the launch that began a start counts its failure. A try that leaves Steam not
-running refuses that launch with a clear error; the next automatic try waits 2, then 10, then 30 minutes, and there are at
-most 4 in 6 hours, until Steam is seen running again or a person starts it. A launch that cannot try (no desktop user,
-Steam not installed, backing off, at the cap) starts the player as before. The daemon log has a line for every try.
+**No start before a player (w11878).** Until w11878 a player launch on a Windows PC started Steam first when it was not
+running (`SteamStarter.beforePlayer`). Agents' games stay off Steam now, so nothing calls it; the function stays, and only a
+person's `steam_start` starts Steam.
 
 Left out, on purpose: clicking or closing any Steam dialog (never press Repair; driving another program's window is
 not safe to do blind); ending a Steam that hangs (it may be updating, or be a person's own Steam); timed runs (a start
