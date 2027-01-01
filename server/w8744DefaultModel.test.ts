@@ -108,7 +108,7 @@ test('w8744: a Settings change of a person\'s default model is what the next pla
   const onFable = await call(dispatcher(), 'start_agent', { sandbox: 'pc/alpha', prompt: 'Look.', title: 'A look', work_id: 'w1' });
   assert.equal(onFable.isError, false, onFable.text);
   assert.equal(sessions.get(started(onFable.text)!).info.model, 'fable');
-  assert.match(onFable.text, /on fable \(Lothsahn's default model\)/);
+  assert.match(onFable.text, /on fable \(default list: fable; Lothsahn's default model\)/);
 
   // The Settings page's select (POST /api/settings) sets him back to Auto; the dispatcher still has "fable" in its notes.
   agents.setModelPref('lothsahn', 'claude', 'auto', page('Lothsahn'));

@@ -8,6 +8,7 @@ import { exceptProblem } from './machineDrain.ts';
 import { doubtDones, saidDoneNow } from './saidDone.ts';
 import { TERMINAL_RISE, type TerminalRiseHit } from './terminalRise.ts';
 import { firstOfEngine, migrateModelSettings, storedModelTiers } from '../shared/modelPriority.ts';
+import { legsToMark, legWords, smallMarkOf, timedLegMark } from './smallMark.ts';
 import { autoDispatchMode, classifyDispatcherNotice, type AutoDispatchTracker, type AutoDispatchTrigger } from './autoDispatch.ts';
 import { deployResumeNote, deployResumeOn } from './deployResume.ts';
 import { crashHoldLine, crashHoldNote, crashHoldOverNote, liveCrashHolds, openCrashHolds, restarted, type DropFacts } from './crashHolds.ts';
@@ -399,7 +400,7 @@ const YES = {
   heavy: { key: 'heavyWorkYes', ended: 'heavyWorkYesEndedAt', field: 'heavy_work_yes', setting: 'noNewHeavyWork', name: 'heavy-work', what: 'heavy work', a: 'heavy work', many: 'heavy work', by: 'w11267', of: heavyWorkYesOf },
 } as const;
 
-type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; main_clone?: string | false; load_test_yes?: string | false; heavy_work_yes?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
+type UpdateInput = { hold?: HoldInput; id: string; question_for?: string; already_asked?: boolean; note?: string; answers_question?: number | 'all'; priority?: WorkPriority; close?: 'done' | 'cancelled'; reopen?: boolean; approve?: boolean; decline?: boolean; subjects?: string[]; ledger_read?: boolean; spend_read?: boolean; small?: string; main_clone?: string | false; load_test_yes?: string | false; heavy_work_yes?: string | false; disk_cleanup?: string | false; when?: ConditionInput; words?: string; expires_days?: number; assign_to?: string; report?: ReportKind | false; needs?: 'game' | 'agent' };
 
 /** Held calls kept per chat at most, and for how long. */
 const HELD_MAX = 10;
@@ -961,6 +962,8 @@ export interface WorkInput {
   subjects?: string[];
   /** A ledger task (w642): its workers may list and read every open and stalled request (read_work all). */
   ledger_read?: boolean;
+  /** w11877: why its workers start on the Small tasks list, or "none" (server/smallMark.ts). */
+  small?: string;
   /** A spend analysis (w2653): its workers may export the spend record (spend_export). */
   spend_read?: boolean;
   /** w2541: its result is a report of this kind (a design, an analysis, a profile, research): its worker files one. */
@@ -4520,6 +4523,7 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
       ...(input.repo?.trim() ? { repo: clip(input.repo.trim(), 120) } : {}),
       ...(toPortal ? { ledger: 'portal' as const } : {}),
       ...(input.ledger_read ? { ledgerRead: { by: owner.displayName, at: now.toISOString() } } : {}),
+      ...(input.small?.trim() ? { smallMark: smallMarkOf(!saysNone(input.small), saysNone(input.small) ? 'said at filing' : input.small, owner.displayName, now.toISOString()) } : {}),
       ...(input.spend_read ? { spendRead: { by: owner.displayName, at: now.toISOString() } } : {}),
       ...(input.report && (REPORT_KINDS as readonly string[]).includes(input.report) ? { report: { kind: input.report, at: now.toISOString(), by: owner.displayName, asked: human } } : {}),
       ...(cloneMachine ? { mainCloneAccess: { machine: cloneMachine, by: owner.displayName, at: now.toISOString() } } : {}),
@@ -5008,6 +5012,14 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
     }
     // LEDGER READING (w642): grant or take back; with nothing else asked, that is the whole update.
     let readLine = '';
+    // w11877: which model list its workers start on, as decide_work small.
+    if (input.small?.trim()) {
+      if (!isFor(w, owner.userId) && !this.reviewers().some((r) => same(r.userId, owner.userId))) throw new Error(`${w.id} is not ${owner.displayName}'s request`);
+      const none = saysNone(input.small);
+      readLine = this.setSmallMark(w, !none, owner.displayName, none ? input.note?.trim() || 'cleared' : input.small);
+      const rest = Object.entries(input).some(([k, v]) => v !== undefined && !['id', 'small', 'words'].includes(k));
+      if (!rest) return readLine;
+    }
     // SPEND EXPORT (w2653): the same, for spend_export.
     if (input.spend_read !== undefined) {
       readLine = [readLine, this.setSpendRead(owner, w, input.spend_read)].filter(Boolean).join(' ');
@@ -6886,6 +6898,35 @@ ${JSON.stringify([ask.question, ask.options.map((o) => o.label)])}`;
   }
 
   /**
+   * w11877: mark a request small (its workers start on its person's Small tasks list) or clear that (their Workers list);
+   * read at its next start, so a running worker keeps its model.
+   */
+  setSmallMark(w: WorkItem, small: boolean, by: string, why: string): string {
+    w.smallMark = smallMarkOf(small, why, by, this.now().toISOString());
+    this.stamp(w, `${by}: ${small ? 'small: starts on the Small tasks list' : 'not small: starts on the default list'} (w11877): ${w.smallMark.why}`);
+    this.store.putWork(w);
+    return `${w.id} ${small ? 'is small now: its next worker starts on the Small tasks list' : 'is not small now: its next worker starts on the default list'} (w11877; a model a person names still wins, a running worker keeps its own).`;
+  }
+
+  /** w11877: a "small: <why>" start marks its request, so the worker that replaces this one starts on the same list. */
+  rememberSmall(id: string, reason: string | undefined): void {
+    const w = this.store.work.get(id);
+    if (!w || w.smallMark?.small) return;
+    w.smallMark = smallMarkOf(true, reason ?? '', 'dispatcher (its start)', this.now().toISOString());
+    this.store.putWork(w);
+  }
+
+  /** w11877, at start: timed legs filed before the mark, with no worker yet, get it. Returns their ids. */
+  markQueuedLegs(): string[] {
+    const legs = legsToMark(this.store.openWork.values());
+    for (const w of legs) {
+      const m = timedLegMark(legWords(w), 'FF Factory', this.now().toISOString());
+      this.setSmallMark(w, m.small, m.by, m.why);
+    }
+    return legs.map((w) => w.id);
+  }
+
+  /**
    * w10337: say outright whether a request builds an FFU checkout (decide_work ffu_build): isFfuCargoWork then reads neither its
    * repo nor its words. One that builds none takes no ffu build slot and is not held to the disk space of a cold cargo build.
    */
@@ -7551,7 +7592,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
   }
 
   /** The dispatcher decides about a request (decide_work); the requesters' orchestrators get the reply. */
-  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; needs_only?: boolean; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; ffu_build?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
+  decide(input: { id: string; action?: Decision; note: string; into?: string; session_ids?: string[]; needs?: string[]; needs_only?: boolean; blocker?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>; blockers?: Omit<WorkBlocker, 'at' | 'by' | 'sha'>[]; add_blocker?: boolean; drop_leg?: boolean; override_gate?: string; asks?: Ask[]; for?: string; pair_legs?: number; pair_menus?: string; pair_steam?: string; pair_split?: string; pair_allow?: string[]; report?: ReportKind | false; timed?: boolean; window?: boolean; small?: boolean; ffu_build?: boolean; seat?: 'game' | 'agent'; pin?: string; prHeads?: ReadonlyMap<string, PrHealth | undefined>; _autoDispatch?: boolean }): string {
     let keptBefore: WorkBlocker[] = [];
     const w = this.requireWork(input.id);
     if (w.approval?.state === 'pending') throw new Error(`${w.id} waits for a person to approve it (intake); it is not yours to decide yet`);
@@ -7571,6 +7612,11 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     if (input.window !== undefined) {
       const decided = this.decide({ ...input, window: undefined });
       return `${this.setWindowMark(this.requireWork(input.id), input.window, 'dispatcher', input.note)} ${decided}`.trim();
+    }
+    // w11877: which model list its workers start on.
+    if (input.small !== undefined) {
+      const decided = this.decide({ ...input, small: undefined });
+      return `${this.setSmallMark(this.requireWork(input.id), input.small, 'dispatcher', input.note)} ${decided}`.trim();
     }
     // w10337: whether it builds an FFU checkout, said outright: isFfuCargoWork reads no words for it after this.
     if (input.ffu_build !== undefined) {
@@ -10373,7 +10419,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
     const blocked = this.workerBlocked(sessionId, { request: w.id, reports: [leg.id], what: `timed leg ${leg.id}: ${what}` });
     const head = open
       ? `You already have an open timed leg for this measurement on ${w.id}, ${leg.id} (${leg.status}: ${clip(leg.title, 80)}); you wait on it, and nothing new was filed (w2900: a different brief, platform or machine, or another worker, files a leg of its own).`
-      : `Filed ${leg.id}, the timed leg of ${w.id}, Queued for ${a.needs.length ? a.needs.join(' > ') : 'the first computer that takes timed runs to come online'}: it starts by itself when one fits (w2055 order; w2147: a capacity wait, so ask no person for a computer), and a new worker there builds and times both sides of it on that one computer, and reports to you.`;
+      : `Filed ${leg.id}, the timed leg of ${w.id}, Queued for ${a.needs.length ? a.needs.join(' > ') : 'the first computer that takes timed runs to come online'}: it starts by itself when one fits (w2055 order; w2147: a capacity wait, so ask no person for a computer), and a new worker there builds and times both sides of it on that one computer, and reports to you. ${leg.smallMark?.small ? 'It is marked small (Small tasks model list)' : `It starts on the default model list (${leg.smallMark?.why ?? 'not marked small'})`} (w11877).`;
     this.stamp(w, `timed leg ask (w1969) from worker ${sessionId.slice(0, 8)} on ${a.from}: handed to ${leg.id}, queued for ${a.needs.join(' > ')}: ${a.why}`);
     this.store.putWork(w);
     console.log(`timed ask (w1969): ${w.id} worker ${sessionId.slice(0, 8)} on ${a.from}: elsewhere -> ${leg.id} queued for ${a.needs.join(' > ')}: ${a.why}`);
@@ -10525,6 +10571,7 @@ ${x.pair ? `It is a pair run (w2426): the host leg's (leg 1) report with a line 
       updatedAt: now,
       sessionIds: [],
       needs: ffu ? 'agent' : 'game',
+      smallMark: timedLegMark(`${x.what}\n${x.brief}`, 'FF Factory (timed_place)', now),
       timedLeg: { for: w.id, forSession: sessionId, from: x.from, small: [...x.needs], ask: timedAskKey(x.brief), ...(x.platform ? { platform: x.platform } : {}) },
       overlaps: [],
       asks: 0,

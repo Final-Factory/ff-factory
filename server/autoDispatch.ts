@@ -1,6 +1,7 @@
 import type { WorkItem } from '../shared/types.ts';
 import { unwrapOutsideText } from '../shared/outsideText.ts';
 import type { NeedKind } from './placement.ts';
+import { requestSmallReason } from './smallMark.ts';
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
 
@@ -149,39 +150,6 @@ export type AutoDispatchPlan =
   | { decision: 'noop_stay_queued'; why: string }
   | { decision: 'defer_to_model'; reason: string };
 
-const EXPLICIT_SMALL_TITLE = /^\s*(?:\[\s*small(?:\s+task)?\s*:?\s*\]|small(?:\s+task)?\s*:)/i;
-const EXPLICIT_SMALL_BRIEF_LINE = /(?:^|\n)\s*(?:\[\s*small(?:\s+task)?\s*:?\s*\]|small(?:\s+task)?\s*:|(?:task\s+)?size\s*:\s*small\b)/i;
-const EXPLICIT_SMALL_PHRASE = /\b(?:fits\s+(?:the\s+)?small\s+tasks?\b|route\s+(?:this\s+)?to\s+(?:the\s+)?small\s+tasks?\b|this\s+(?:is\s+a\s+|task\s+is\s+)small\s+task\b)/i;
-const WORKTREE_SALVAGE_TITLE = /^\s*save\s+or\s+drop\s+the\s+work\s+left\s+in\b/i;
-
-/**
- * w11860: return a `"small: ..."` model_reason when deterministic auto-dispatch should route a request to the
- * person's Small tasks model list, or `undefined` to stay on their regular Workers list.
- *
- * Only two clear, low-risk cases qualify:
- * 1. Routine worktree-salvage jobs (`folderSave` or `Save or drop the work left in ...`).
- * 2. Requests whose title or brief explicitly marks them as Small (e.g. `Small:` prefix or explicit Small-task marker).
- *
- * Security, root-cause, architecture, and complex multi-system requests are never auto-downgraded unless explicitly
- * marked Small.
- */
-export function autoDispatchSmallReason(
-  w: Pick<WorkItem, 'title' | 'brief' | 'constraints' | 'folderSave'>,
-): string | undefined {
-  if (w.folderSave || WORKTREE_SALVAGE_TITLE.test(w.title)) {
-    return 'small: routine worktree-salvage job';
-  }
-  const briefAndConstraints = w.constraints ? `${w.brief}\n${w.constraints}` : w.brief;
-  if (
-    EXPLICIT_SMALL_TITLE.test(w.title) ||
-    EXPLICIT_SMALL_BRIEF_LINE.test(briefAndConstraints) ||
-    EXPLICIT_SMALL_PHRASE.test(briefAndConstraints)
-  ) {
-    return 'small: explicitly marked Small in request';
-  }
-  return undefined;
-}
-
 const GATE_PHRASE = /\b(?:after|once|wait(?:ing)?\s+(?:for|on|until)|blocked\s+on|depends\s+on|until)\s+(?:w\d+|pr\s*#?\d+|#\d+|that\s+merges|deploy)\b/i;
 const MODEL_OVERRIDE_PHRASE = /\b(?:use|run\s+on|with|start\s+on)\s+(?:opus|sonnet|haiku|claude|gemini|neon|fable|codex)\b|\b(?:high|low|max)\s+effort\b/i;
 const OPS_PHRASE = /\b(?:ops\s+worker|ops_worker|over\s+ssh)\b/i;
@@ -290,7 +258,7 @@ export function assessWork(w: WorkItem, trigger: AutoDispatchTrigger, ctx: AutoD
   if (ctx.fittingMachines.length > 0) {
     const picked = ctx.pickBest(ctx.fittingMachines.map((m) => m.id));
     const chosen = picked ? ctx.fittingMachines.find((m) => m.id === picked.id) ?? ctx.fittingMachines[0]! : ctx.fittingMachines[0]!;
-    const modelReason = autoDispatchSmallReason(w);
+    const modelReason = requestSmallReason(w);
     return {
       decision: 'start',
       machine: chosen.id,

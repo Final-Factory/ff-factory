@@ -217,7 +217,18 @@ job's `Model:` line stay suggestions under the same test. Tests: `server/workerM
 `start_agent` whose `model_reason` starts "small:" on their Small tasks list's, and a running worker follows a change within
 its engine only (docs/vault.md section 4, "Model lists"). The w8628 setting below migrated into those lists.
 A small start names no model (w11692): the list picks, on Auto Sonnet (`autoSmallModel`; it fell to Opus before), and the
-log line keeps the reason (`on sonnet (small: one doc file; lothsahn's Small tasks list)`), so small starts can be counted.
+log line keeps the reason (`on sonnet (small list: sonnet; small: one doc file; lothsahn's Small tasks list)`), so small starts can be counted.
+**The request carries the mark (w11877).** `WorkItem.smallMark` (`{ small, why, by, at }`, `server/smallMark.ts`) says which
+list a request's workers start on, and it lasts through the queue, a stop, a move and a portal restart. Before it, "small" was
+only the reason of one `start_agent` call, so a timed leg started without those words, or by FF Factory itself, went to the
+Workers list (w100528, w100534). Set by: `timed_place` on the leg it files (cleared instead when the leg's brief asks for
+diagnosis, code changes or picture judgement); `request_work` and `update_work` `small` (the why, or "none"); `decide_work`
+`small` true or false with the why in `note`; and any "small:" start. Read by every start: `start_agent`, automatic dispatch,
+the timing order, pair legs, a new session in the same sandbox and a move for room. A cleared mark (`small: false`) also
+stops the two wording rules (worktree salvage, "Small:" in the request). A model a person names ("asked:", a dashboard
+start) wins over the mark; an orchestrator's own pick does not. At start the portal marks open timed legs with no worker and
+no mark (journal: `small mark (w11877)`). Every start line names the list: `on sonnet (small list: sonnet; small:
+fixed-script timed leg; ...)` or `on opus (default list: opus; ...)`. Tests: `server/w11877SmallMark.test.ts`.
 When nothing in the list can run, the start waits for its first entry, except a Gemini entry whose pool has no Antigravity
 sign-in at all: then for the list's Claude entry. The dispatcher decides small or not at every start: its "Model" rule
 and every `[work request]` notice say so.
