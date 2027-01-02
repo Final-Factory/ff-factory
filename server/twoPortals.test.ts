@@ -782,6 +782,55 @@ computer('a light project in the main program', INSIDE, async (r, sub) => {
   });
 });
 
+// ---------------------------------------------------------------- a full-profile project in the main daemon's own process (w11567 step 5)
+
+const FULL_INSIDE: RigOptions = { limit: 12, profile: 'full', config: { agentHosts: true, childProgram: 'main', childGithubMode: 'on' }, env: { GH_TOKEN: 'the-computers-own' } };
+
+computer('a full-profile project in the main program', FULL_INSIDE, async (r, sub) => {
+  await r.connect(5);
+  await sub('one program serves both portals, and each worker has its own project\'s folders and logins', async () => {
+    await oneProgram(r);
+    const temp = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+    for (const side of ['hub', 'cell'] as const) {
+      const w = await r.worker(side, { text: `#printenv ${temp} GH_TOKEN` });
+      await until('its turn over', () => r.info(w).turns === 1, () => r.tail('hub'));
+      const said = r.portal(side).store.readTranscript(w.id).flatMap((e) => (e.kind === 'assistant' ? [e.text] : [])).join('\n');
+      assert.ok(said.includes(`${temp}=${w.temp}`), `its own temp folder ${w.temp}: ${said}`);
+      if (side === 'cell') assert.doesNotMatch(said, /the-computers-own/);
+      assert.throws(() => r.portal(other[side]).sessions.get(w.id), /no session/, 'the other portal never heard of it');
+    }
+  });
+  const on = await atWork(r, 15);
+  try {
+    await sub('a restart of the program leaves the workers of both running', async () => {
+      const was = await oneProgram(r);
+      await r.restart();
+      assert.notEqual(await oneProgram(r), was);
+      await on.keptOn();
+    });
+    await sub('their turns go on to their ends', on.toTheEnd);
+  } finally {
+    await on.end();
+  }
+  await sub('each clean-up leaves the other project\'s folders and unsaved work', async () => {
+    const keep = on.all.map(({ side, w }) => ({ what: `${SAY[side]} worker ${w.id}, its request open`, dir: w.temp, files: ['unsaved.txt'] }));
+    for (const side of ['hub', 'cell'] as const) await r.cleanup(side);
+    assertKept(keep);
+  });
+  await sub('disconnected and reconnected, the program starts anew and serves it in one process', async () => {
+    r.unassign();
+    await r.cellDown();
+    const { w } = on.all.find((x) => x.side === 'cell')!;
+    assert.ok(has(w.temp, 'unsaved.txt'));
+    r.assign(5);
+    await r.parentEnded();
+    await r.startParent();
+    await r.cellUp();
+    await oneProgram(r);
+    assert.ok(has(w.temp, 'unsaved.txt'));
+  });
+});
+
 computer('a crash of the program that serves both', INSIDE, async (r, sub) => {
   await r.connect(5);
   const on = await atWork(r, 40);

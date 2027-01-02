@@ -160,3 +160,17 @@ test('starts that cannot be counted are not made in this program', (t) => {
   fs.writeFileSync(path.join(dir, 'inside-starts.json'), '{');
   assert.equal(new InsideStarts(dir, 'v1').begin('wingman'), false);
 });
+
+test('w11567 step 5: full-profile projects (own-root and shared-root) start in this program when childProgram is "main"', async (t) => {
+  const ownRoot = kids(t, { program: { childProgram: 'main' } });
+  await ownRoot.k.assign('lens-scout', 2, 1, 'tok-lens', 'full');
+  assert.deepEqual([ownRoot.inside.map((i) => i.config), ownRoot.spawned], [[childFiles(childRootOf(ownRoot.root, 'lens-scout')).config], []]);
+
+  const shared = kids(t, { program: { childProgram: undefined, childRuleModes: { 'final-factory': { childProgram: 'main' } } } });
+  await shared.k.assign('final-factory', 2, 1, 'tok-ff', 'full');
+  assert.deepEqual([shared.inside.map((i) => i.config), shared.spawned], [[childFiles(childRootOf(shared.root, 'final-factory', process.platform, { allowFinalFactory: true })).config], []]);
+
+  const heldBack = kids(t, { program: { childProgram: 'main', childRuleModes: { 'final-factory': { childProgram: 'own' } } } });
+  await heldBack.k.assign('final-factory', 2, 1, 'tok-ff', 'full');
+  assert.deepEqual([heldBack.inside.length, heldBack.spawned.length], [0, 1]);
+});

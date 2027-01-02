@@ -8,7 +8,9 @@ import { helperFlagsFor, HELPERS_PENDING } from '../machine/baseline.ts';
 import { comparedKept, keepComparedIn, rememberCompared } from '../machine/comparedWithTrunk.ts';
 import { trustedGh, useDaemonGh } from '../machine/evidenceGate.ts';
 import { ancestorsKept, keepAncestorsIn, onGithub } from '../machine/onGithub.ts';
+import { bootAnchorWarningNow, bootedAtMs, initBootAnchor, resetBootAnchor } from '../machine/pids.ts';
 import { onPortalRedirect, portalFetch } from '../machine/portalPin.ts';
+import { daemonGit, daemonGitBusy } from '../machine/storeLock.ts';
 import { checkLane, laneFence } from './checkLane.ts';
 import { daemonGitOwner, markDaemonGit } from './gitTree.ts';
 import { inProject, projectNow, type ProjectRun } from './projectRun.ts';
@@ -87,4 +89,30 @@ serveChecks({ fence, write: () => { Atomics.wait(new Int32Array(new SharedArrayB
   const write = (p: ProjectRun, name: string) => inProject(p, () => writes.write(path.join(dir, name), 'x')) as Promise<unknown>;
   assert.deepEqual(await Promise.all([write(fenced, '1'), write({}, '2'), write(fenced, '3'), write({}, '4')]), ["a's fence", 'none', "a's fence", 'none']);
   assert.equal(projectNow().gitLauncher, undefined);
+});
+
+test('w11567 step 5: boot anchor and daemonGitBusy stay separate per project in one process', async (t) => {
+  const dir = tmpDir('ff-per-project-step5-', t);
+  const fileA = path.join(dir, 'a', 'boot-anchor.json');
+  const fileB = path.join(dir, 'b', 'boot-anchor.json');
+  const tA = Date.parse('2027-01-01T00:00:00Z');
+  const tB = Date.parse('2027-01-02T00:00:00Z');
+  inProject(a, () => initBootAnchor(fileA, tA + 60_000, 60));
+  inProject(b, () => initBootAnchor(fileB, tB + 60_000, 60));
+  t.after(() => {
+    inProject(a, () => resetBootAnchor());
+    inProject(b, () => resetBootAnchor());
+  });
+  assert.equal(inProject(a, () => bootedAtMs(tA + 120_000, 120)), tA);
+  assert.equal(inProject(b, () => bootedAtMs(tB + 120_000, 120)), tB);
+  assert.equal(inProject(a, () => bootAnchorWarningNow()), undefined);
+  assert.equal(inProject(b, () => bootAnchorWarningNow()), undefined);
+
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const running = inProject(a, () => daemonGit(held));
+  assert.equal(inProject(a, () => daemonGitBusy()), true);
+  assert.equal(inProject(b, () => daemonGitBusy()), false);
+  release();
+  await running;
 });

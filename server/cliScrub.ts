@@ -148,6 +148,7 @@ export class CliScrubber {
   private timer: NodeJS.Timeout | undefined;
   private sweeper: NodeJS.Timeout | undefined;
   private running: Promise<void> | undefined;
+  private sweeping: Promise<void> | undefined;
   private again = false;
   private o: CliScrubOptions;
   constructor(o: CliScrubOptions) {
@@ -247,22 +248,32 @@ export class CliScrubber {
    */
   async sweep(): Promise<void> {
     if (this.o.paused?.()) return;
-    this.watch();
-    // w6494: a file made again under its name at the same size is a new file too (its identity differs), scanned whole
-    const now = await this.filesAsync();
-    for (const [f, { size, id }] of now) {
-      const was = this.ids.get(f);
-      if ((this.read.get(f) ?? -1) !== size || (was !== undefined && id !== was)) this.dirty.add(f);
-    }
-    for (const f of [...this.read.keys()]) {
-      if (now.has(f)) continue;
-      try {
-        await fs.promises.access(f);
-      } catch {
-        this.forget(f);
+    while (this.sweeping || this.running) await (this.sweeping ?? this.running);
+    if (this.o.paused?.()) return;
+    const run = (async () => {
+      this.watch();
+      // w6494: a file made again under its name at the same size is a new file too (its identity differs), scanned whole
+      const now = await this.filesAsync();
+      for (const [f, { size, id }] of now) {
+        const was = this.ids.get(f);
+        if ((this.read.get(f) ?? -1) !== size || (was !== undefined && id !== was)) this.dirty.add(f);
       }
+      for (const f of [...this.read.keys()]) {
+        if (now.has(f)) continue;
+        try {
+          await fs.promises.access(f);
+        } catch {
+          this.forget(f);
+        }
+      }
+      await this.pass('sweep');
+    })();
+    this.sweeping = run;
+    try {
+      await run;
+    } finally {
+      if (this.sweeping === run) this.sweeping = undefined;
     }
-    await this.pass('sweep');
   }
 
   private forget(f: string) {

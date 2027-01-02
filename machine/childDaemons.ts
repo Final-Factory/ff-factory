@@ -414,7 +414,7 @@ export interface ChildDaemonsDeps {
   send(msg: FromDaemon): void;
   log(line: string): void;
   spawn?: SpawnChild;
-  /** w11567: how a light project whose `childProgram` is "main" runs in this process, and how this process starts again. Absent: none can. */
+  /** w11567: how a project whose `childProgram` is "main" runs in this process, and how this process starts again. Absent: none can. */
   inside?: { start: StartInside; restartMain(why: string): void };
   lockSecrets?(dir: string): Promise<void>;
   /** w11614: the computer's processes, for a project daemon the last main daemon left behind. */
@@ -1478,8 +1478,8 @@ export class ChildDaemons {
 
   /** w11567: how the project's daemon is started in this process, or undefined: it gets a process of its own. */
   private startsInside(c: Child): StartInside | undefined {
-    const { project, profile } = c.rec;
-    if (!this.d.inside || profile === 'full' || childProgram(this.d.cfg, project) !== 'main') return undefined;
+    const { project } = c.rec;
+    if (!this.d.inside || childProgram(this.d.cfg, project) !== 'main') return undefined;
     if (this.insideStarts.begin(project)) return this.d.inside.start;
     const text = `project ${project}'s daemon gets a process of its own on ${this.d.cfg.id}, not this program as childProgram says: ${InsideStarts.MAX_STARTS} starts in this program did not last on version ${this.d.version}, or they could not be counted (w11567)`;
     this.d.log(`child daemons: ${text}`);

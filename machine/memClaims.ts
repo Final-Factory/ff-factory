@@ -192,6 +192,8 @@ export interface UnityMemoryDeps {
    * its word is fresh; absent, this daemon claims it all.
    */
   peers?(): { pids: number[]; main?: number };
+  /** w11567 step 5: true (default) for the computer's main daemon, false for a project's child daemon sharing this process. */
+  isMain?: boolean;
   /** Where the folder is written and read: here when absent, the daemon's on a thread (w10397: one mkdir held it 6.8 s). */
   files?: {
     write(root: string, pid: number, leftGB: number, now: number): Promise<boolean>;
@@ -213,9 +215,14 @@ export interface MemClaimed {
   others: Claims;
 }
 
+/** w11567 step 5: active UnityMemory instances sharing one root and process pid (e.g. main + in-process final-factory). */
+const processClaims = new Map<string, Set<UnityMemory>>();
+const claimKey = (root: string, pid: number): string => `${process.platform === 'win32' ? path.resolve(root).toLowerCase() : path.resolve(root)}:${pid}`;
+
 /** This daemon's side of the count: what its Unity still grows into, and what everyone else claims. */
 export class UnityMemory {
   private readonly d: UnityMemoryDeps;
+  private readonly key: string;
   private seen?: Map<number, number>;
   private buildSeen = new Map<number, number>();
   private held = new Map<number, number>();
@@ -228,6 +235,35 @@ export class UnityMemory {
 
   constructor(d: UnityMemoryDeps) {
     this.d = d;
+    this.key = claimKey(d.root, d.pid);
+    let set = processClaims.get(this.key);
+    if (!set) processClaims.set(this.key, (set = new Set()));
+    set.add(this);
+  }
+
+  /** Unregister this instance when its daemon shuts down so its last claim no longer counts for in-process siblings. */
+  close(): void {
+    this.last = undefined;
+    const set = processClaims.get(this.key);
+    if (!set) return;
+    set.delete(this);
+    if (!set.size) processClaims.delete(this.key);
+  }
+
+  private siblings(): UnityMemory[] {
+    const set = processClaims.get(this.key);
+    if (!set || set.size <= 1) return [];
+    const out: UnityMemory[] = [];
+    for (const s of set) if (s !== this) out.push(s);
+    return out;
+  }
+
+  private hasMainPeer(): boolean {
+    return this.d.peers?.().main !== undefined || (this.d.isMain === false && this.siblings().some((s) => s.d.isMain !== false));
+  }
+
+  private activeGb(now: number): number {
+    return this.last && now - this.last.at <= CLAIM_KEEP_MS ? this.last.gb : 0;
   }
 
   /** One look at the process list and the folder. Nothing thrown: a figure that cannot be read counts as before w10901. */
@@ -289,8 +325,15 @@ export class UnityMemory {
 
   /** The other daemons' claims beside the workers' steps: of the main one's, only what this daemon does not count itself. */
   private withPeers({ peersGB, ...c }: Claims): Claims {
-    if (!peersGB) return c;
-    return { ...c, workersGB: c.workersGB + (this.d.peers?.().main !== undefined ? Math.max(0, peersGB - this.growsGB) : peersGB) };
+    let extra = 0;
+    if (peersGB) extra += this.d.peers?.().main !== undefined ? Math.max(0, peersGB - this.growsGB) : peersGB;
+    const now = this.d.now();
+    for (const s of this.siblings()) {
+      const gb = s.activeGb(now);
+      if (!gb) continue;
+      extra += this.d.isMain === false && s.d.isMain !== false ? Math.max(0, gb - this.growsGB) : gb;
+    }
+    return extra ? { ...c, workersGB: c.workersGB + extra } : c;
   }
 
   private async othersWithPids(): Promise<{ claims: Claims; claimPids: Set<number> }> {
@@ -305,7 +348,7 @@ export class UnityMemory {
 
   /** Claim `gb` for the Unity here (0 removes it): in a project's daemon less what the main one claims already. */
   async claim(gb: number): Promise<void> {
-    this.last = { gb: this.d.peers?.().main !== undefined ? Math.max(0, gb - this.growsGB) : gb, at: this.d.now() };
+    this.last = { gb: this.hasMainPeer() ? Math.max(0, gb - this.growsGB) : gb, at: this.d.now() };
     await this.write();
   }
 
@@ -317,7 +360,10 @@ export class UnityMemory {
   }
 
   private async write(): Promise<void> {
-    const args = [this.d.root, this.d.pid, this.last!.gb, this.d.now()] as const;
+    const now = this.d.now();
+    let total = this.activeGb(now);
+    for (const s of this.siblings()) total += s.activeGb(now);
+    const args = [this.d.root, this.d.pid, total, now] as const;
     const ok = this.d.files ? await this.d.files.write(...args).catch(() => false) : writeClaim(...args);
     if (!ok && !this.warned) this.d.log?.('unity memory: the claim could not be written; tried again at the next look');
     this.warned = !ok;

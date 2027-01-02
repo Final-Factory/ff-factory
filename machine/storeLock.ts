@@ -19,6 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { perProject } from '../server/projectRun.ts';
 import { isDeadWatchName } from '../server/fsLink.ts';
 
 export type StoreLockSetting = 'off' | 'warn' | 'on';
@@ -152,19 +153,23 @@ export function storeLockLine(d: StoreLockDecision): string | undefined {
  * The daemon's own git calls: a write to the store while one runs, or within GRACE_MS after, is taken as the daemon's.
  * Every git the sandbox pool runs is counted (PoolDeps.git), in the store or not: it is the warning's filter, not a fence.
  */
-let running = 0;
-let lastEnd = 0;
+const gitState = perProject<{ running: number; lastEnd: number }>();
+const gitNow = () => (gitState.now ??= { running: 0, lastEnd: 0 });
 export const GRACE_MS = 5000;
 export async function daemonGit<T>(p: Promise<T>): Promise<T> {
-  running++;
+  const st = gitNow();
+  st.running++;
   try {
     return await p;
   } finally {
-    running--;
-    lastEnd = Date.now();
+    st.running--;
+    st.lastEnd = Date.now();
   }
 }
-export const daemonGitBusy = (now = Date.now()) => running > 0 || now - lastEnd < GRACE_MS;
+export const daemonGitBusy = (now = Date.now()) => {
+  const st = gitState.now;
+  return !!st && (st.running > 0 || now - st.lastEnd < GRACE_MS);
+};
 
 /** Store paths whose change is not a write the lock would refuse, or is too noisy to say: git's own lock and log files. */
 export function ignoredStorePath(rel: string): boolean {
