@@ -538,7 +538,7 @@ export class ChildDaemons {
   hasFullProfile(): boolean {
     // Not known: then they may be another daemon's.
     if (this.unreadable) return true;
-    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return true;
+    for (const c of this.children.values()) if (sharesParentRoot(c.rec.project, c.rec.profile) && c.rec.handedOver) return true;
     return false;
   }
 
@@ -586,9 +586,9 @@ export class ChildDaemons {
   sharedRootPeers(): SharedRootPeer[] {
     // No facts are read from that file: who else holds what here is not known, so nothing is judged free (w11545).
     if (this.unreadable) return [{ file: this.file }];
-    const now = [...this.children.values()].filter((c) => c.rec.profile === 'full' && c.rec.handedOver).map((c) => ({ file: sharedRootFactsFile(childFiles(c.root).appDir) }));
+    const now = [...this.children.values()].filter((c) => sharesParentRoot(c.rec.project, c.rec.profile) && c.rec.handedOver).map((c) => ({ file: sharedRootFactsFile(childFiles(c.root).appDir) }));
     // One that runs here again says itself what it holds.
-    const again = [...this.children.values()].filter((c) => c.rec.profile === 'full' && c.rec.handedOver).map((c) => this.retiredCopy(c.rec.project));
+    const again = [...this.children.values()].filter((c) => sharesParentRoot(c.rec.project, c.rec.profile) && c.rec.handedOver).map((c) => this.retiredCopy(c.rec.project));
     return [...now, ...this.retired().filter((file) => !again.includes(file)).map((file) => ({ file, retired: true }))];
   }
 
@@ -654,13 +654,13 @@ export class ChildDaemons {
 
   /** w8946: true when there is no full-profile child or it reported idleForGrow (0 live editors & 0 live sandbox workers). */
   isFullProfileIdleForGrow(): boolean {
-    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.idleForGrow === true;
+    for (const c of this.children.values()) if (sharesParentRoot(c.rec.project, c.rec.profile) && c.rec.handedOver) return c.idleForGrow === true;
     return true;
   }
 
   /** w11545: idle, and it said it starts nothing there until the hold ends (its last report is up to 15 s old). */
   isFullProfileHoldingForGrow(): boolean {
-    for (const c of this.children.values()) if (c.rec.profile === 'full' && c.rec.handedOver) return c.idleForGrow === true && c.holding === true;
+    for (const c of this.children.values()) if (sharesParentRoot(c.rec.project, c.rec.profile) && c.rec.handedOver) return c.idleForGrow === true && c.holding === true;
     return true;
   }
 
@@ -752,7 +752,7 @@ export class ChildDaemons {
     const were = this.unreadable !== undefined;
     this.unreadable = undefined;
     this.sayReadable();
-    if (were && !list.some((c) => c.profile === 'full' && c.handedOver)) this.d.onFullProfileChange?.(false);
+    if (were && !list.some((c) => sharesParentRoot(c.project, c.profile) && c.handedOver)) this.d.onFullProfileChange?.(false);
     for (const rec of list) {
       try {
         const root = childRootOf(this.d.cfg.root ?? '', rec.project, this.platform, { allowFinalFactory: rec.profile === 'full' });

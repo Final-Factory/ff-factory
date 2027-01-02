@@ -320,7 +320,7 @@ test.describe('w11545 Final Factory\'s computers', () => {
     await ff.scrollIntoViewIfNeeded();
     await expect(ff).toContainText('waits for the computer to come online');
     for (const [box, m] of [[ff, 'den-pc'], [page.getByTestId('project-machines-wingman'), 'studio']] as const) {
-      await box.getByRole('combobox').selectOption(m);
+      await box.getByRole('combobox', { name: /Computer to assign to/ }).selectOption(m);
       await box.getByRole('button', { name: 'Assign', exact: true }).click();
       await expect(box.getByRole('button', { name: 'Unassign' }).last()).toBeVisible();
       await expect(box).toContainText(m);

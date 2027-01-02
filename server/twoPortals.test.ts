@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { hostFiles, pidAlive } from '../machine/agentHost.ts';
-import { MACHINE, PROJECT, Rig, RIG_FOLDER, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
+import { MACHINE, Rig, RIG_FOLDER, until, type RigOptions, type Worker } from './twoPortalsRig.ts';
 import { killTree } from './proc.ts';
 import { CAP_REFUSED_HOLD_MS } from './sessions.ts';
 import { fencedPs } from './testProcs.ts';
@@ -277,7 +277,7 @@ computer('light folders', { limit: 20 }, async (r, sub) => {
     r.clone(path.join(two, 'work'), true);
     r.unassign();
     await r.gone();
-    const left = () => r.hub.store.machines.get(MACHINE)?.sandboxes?.find((s) => s.leftBy === PROJECT);
+    const left = () => r.hub.store.machines.get(MACHINE)?.sandboxes?.find((s) => s.leftBy === r.project);
     await until('the folder left', left, () => r.tail('hub'));
     assert.equal(left()!.id, 'agent2');
     await r.cleanup('hub');
@@ -567,7 +567,7 @@ computer('connect, disconnect, reconnect', { limit: 20 }, async (r, sub) => {
     await new Promise((res) => setTimeout(res, 1500));
     assert.equal(r.info(c).status, 'running', 'cut off mid-turn');
     // w11573: the main portal knows which worker it waits for.
-    await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
+    await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, r.project)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
     await r.endTurn(c);
     await r.cellDown();
     await goesOn();
@@ -606,7 +606,7 @@ computer('a disconnect by force', { config: { agentHosts: true } }, async (r, su
   try {
     await sub('a worker that never ends is ended, its files stay, and the main portal\'s worker goes on', async () => {
       r.unassign();
-      await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, PROJECT)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
+      await until('what the disconnect waits for', () => r.hub.mm.projectLeaving(MACHINE, r.project)?.running.some((x) => x.id === c.id), () => r.tail('hub'));
       r.unassign(true);
       await r.gone();
       assert.ok(!pidAlive(host), 'its process is gone');
@@ -652,7 +652,7 @@ computer('a project daemon left hanging by a restart', { config: { agentHosts: t
       }
       const last = `(pid ${old}) did not end in order; `;
       await until('the new one to say what the old one handled last', () => r.logOf('cell').includes(last), () => r.tail('cell'));
-      assert.match(r.logOf('cell').split(last)[1].split('\n')[0], new RegExp(`link \\w+ of ${PROJECT}\\b`), 'named with its project (w11567)');
+      assert.match(r.logOf('cell').split(last)[1].split('\n')[0], new RegExp(`link \\w+ of ${r.project}\\b`), 'named with its project (w11567)');
       assert.ok(pidAlive(host), "the worker's host was not touched");
       assert.ok(now.live.includes(w.id), `the new one took the worker back${r.tail('cell')}`);
     });

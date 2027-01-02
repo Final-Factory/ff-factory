@@ -25,6 +25,7 @@ import { testRepos } from './testMachine.ts';
 import { removeTmp, tmpDir } from './testTmp.ts';
 import { hostAlive, hostFiles } from '../machine/agentHost.ts';
 import { childRootOf } from '../machine/childDaemons.ts';
+import { HUB_PROJECT } from '../machine/childrenList.ts';
 import { lifelineEnv } from './testChildEnv.ts';
 
 export const MACHINE = 'mx';
@@ -118,6 +119,7 @@ export class Rig {
   readonly hub: ReturnType<typeof makePortal>;
   readonly cell: ReturnType<typeof makePortal>;
   readonly limit: number;
+  readonly project: string;
   private readonly profile: 'light' | 'full';
   private readonly env: Record<string, string>;
   /** Its workers run in agent hosts of their own, as on a real computer (config.agentHosts). */
@@ -135,21 +137,23 @@ export class Rig {
     this.server = server;
     this.limit = o.limit ?? 6;
     this.profile = o.profile ?? 'full';
+    // w11880: only Final Factory shares the parent's root in place; light projects use their own sibling root (`ff-game`).
+    this.project = this.profile === 'full' ? HUB_PROJECT : PROJECT;
     this.env = o.env ?? {};
     this.hosts = o.config?.agentHosts === true;
     // macOS's temp folder is behind a link; a daemon names its folders by their real path.
     this.scratch = fs.realpathSync.native(tmpDir(RIG_FOLDER));
     this.root = path.join(this.scratch, 'ffw');
-    this.childRoot = childRootOf(this.root, PROJECT);
+    this.childRoot = childRootOf(this.root, this.project, process.platform, { allowFinalFactory: this.profile === 'full' });
     for (const d of ['daemon', 'secrets', 'tmp', 'sandboxes']) fs.mkdirSync(path.join(this.root, d), { recursive: true });
     for (const d of ['home', 'rigtmp', 'hubdata', 'celldata']) fs.mkdirSync(path.join(this.scratch, d));
     const repos = testRepos('repos-', this.scratch);
     this.origin = repos.origin;
     fs.renameSync(repos.main, path.join(this.root, 'repo'));
     this.hub = makePortal(path.join(this.scratch, 'hubdata'), () => url);
-    this.cell = makePortal(path.join(this.scratch, 'celldata'), () => `${url}/p/${PROJECT}`);
-    this.hub.mm.projectsFor = () => (this.share ? [{ project: PROJECT, ...this.share, profile: this.profile }] : []);
-    this.hub.mm.projectsGone = () => (this.share ? [] : [PROJECT]);
+    this.cell = makePortal(path.join(this.scratch, 'celldata'), () => `${url}/p/${this.project}`);
+    this.hub.mm.projectsFor = () => (this.share ? [{ project: this.project, ...this.share, profile: this.profile }] : []);
+    this.hub.mm.projectsGone = () => (this.share ? [] : [this.project]);
     this.token = this.hub.mm.register({
       id: MACHINE,
       host: MACHINE,
@@ -193,7 +197,7 @@ export class Rig {
     server.on('upgrade', (req, socket, head) => {
       if (this.portalsDown) return void socket.destroy();
       // The hub's proxy (server/cellProxy.ts) takes /p/<project>/machine to the project's portal.
-      (req.url?.startsWith(`/p/${PROJECT}/`) ? this.cell : this.hub).mm.upgrade(req, socket, head, '127.0.0.1');
+      (req.url?.startsWith(`/p/${this.project}/`) ? this.cell : this.hub).mm.upgrade(req, socket, head, '127.0.0.1');
     });
   }
 
@@ -304,16 +308,16 @@ export class Rig {
     const r = machineCredential(
       {
         has: (id) => c.store.machines.has(id),
-        register: (id, n) => c.mm.register({ id, host: id, purpose: `assigned to ${PROJECT} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: c.url(), noSsh: true, agentLimit: n }).token,
+        register: (id, n) => c.mm.register({ id, host: id, purpose: `assigned to ${this.project} by the hub`, status: 'ready', repoPath: '', home: '', portalUrl: c.url(), noSsh: true, agentLimit: n }).token,
         issue: (id) => issueMachineToken(c.dataDir, id),
         revoke: (id) => revokeMachineToken(c.dataDir, id),
         log: () => undefined,
       },
-      PROJECT,
+      this.project,
       { machine: MACHINE, action: 'issue', cap },
     );
     this.share = { cap, reserve };
-    this.hub.mm.post(MACHINE, { type: 'project_assign', project: PROJECT, cap, reserve, token: String(r.body.token), profile: this.profile } satisfies ToDaemon, false);
+    this.hub.mm.post(MACHINE, { type: 'project_assign', project: this.project, cap, reserve, token: String(r.body.token), profile: this.profile } satisfies ToDaemon, false);
   }
   async connect(cap = 3, reserve = 0): Promise<void> {
     this.assign(cap, reserve);
@@ -334,7 +338,7 @@ export class Rig {
   /** The hub's half of a disconnect. */
   unassign(force = false): void {
     this.share = undefined;
-    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: PROJECT, ...(force ? { force } : {}) } satisfies ToDaemon, false);
+    this.hub.mm.post(MACHINE, { type: 'project_unassign', project: this.project, ...(force ? { force } : {}) } satisfies ToDaemon, false);
   }
   cellDown = () =>
     until('the project daemon stopped', async () => {
