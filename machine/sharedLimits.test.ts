@@ -51,13 +51,13 @@ interface Side {
 function computer(t: TestContext) {
   const root = path.join(fs.realpathSync(tmpDir('w11584-', t)), 'ffw');
   const appDir = path.join(root, 'daemon');
-  const childDir = path.join(path.dirname(root), 'ff-game');
+  const childDir = path.join(path.dirname(root), 'ff-final-factory');
   fs.mkdirSync(appDir, { recursive: true });
   fs.writeFileSync(path.join(root, 'root.json'), '{}');
   RUNNER_RIG.runners = async () => [];
   t.after(() => delete RUNNER_RIG.runners);
   const parentCfg = withRootDefaults({ portalUrl: 'http://127.0.0.1:9', id: 'pc', token: 't', root, appDir, repoPath: path.join(root, 'repo'), claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null, leftovers: false } as unknown as DaemonConfig);
-  const childCfg = withRootDefaults({ ...fullChildConfig(parentCfg, 'game', 2, childDir), token: 't', claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null } as DaemonConfig);
+  const childCfg = withRootDefaults({ ...fullChildConfig(parentCfg, 'final-factory', 2, childDir), token: 't', claude: 'no-such-claude', pinnedClaude: 'off', maxEventsFile: null } as DaemonConfig);
   fs.mkdirSync(childCfg.appDir!, { recursive: true });
   fs.writeFileSync(childFenceFile(childCfg.appDir!), JSON.stringify({ secrets: [], codeAppDir: appDir }));
 
@@ -73,7 +73,7 @@ function computer(t: TestContext) {
     return d;
   };
   const main = start(parentCfg);
-  main.children!.children.set('game', { root: childDir, rec: { project: 'game', cap: 2, reserve: 0, profile: 'full', assignedAt: new Date().toISOString(), handedOver: true } });
+  main.children!.children.set('final-factory', { root: childDir, rec: { project: 'final-factory', cap: 2, reserve: 0, profile: 'full', assignedAt: new Date().toISOString(), handedOver: true } });
   const project = start(childCfg);
   return { root, mem, procs, main, project, mainFacts: sharedRootFactsFile(appDir), projectFacts: sharedRootFactsFile(childCfg.appDir!) };
 }

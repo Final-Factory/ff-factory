@@ -403,7 +403,7 @@ computer('running programs', { limit: 20 }, async (r, sub) => {
       const theirs = await r.worker(other[side]);
       await until('its turn over', () => r.info(theirs).turns === 1);
       const theirsDone = await finished(r, other[side]);
-      const scope = (s: Side) => (s === 'hub' ? 'hub' : 'game');
+      const scope = (s: Side) => (s === 'hub' ? 'hub' : r.project);
       const cmd = path.join(r.root, 'players', 'game-player');
       const ended = await r.reap(side, [
         { pid: 900001, cmd: `${cmd} mine`, session: mine.id, scope: scope(side) },
