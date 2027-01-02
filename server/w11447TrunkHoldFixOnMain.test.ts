@@ -78,9 +78,9 @@ function replayEnv(
   const { o: orch } = setup(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ffsb-w11447-'));
   const th = new TestHistory({ dataDir: dir });
-  t.after(() => {
-    th.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+  t.after(async () => {
+    await th.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   let now = ms(o.start);
   (orch as unknown as { now: () => Date }).now = () => new Date(now);
