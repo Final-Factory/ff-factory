@@ -357,6 +357,7 @@ M.prototype.post = function (id, msg, must = true) { if (id === named(process.en
   const wGone = log.split('TEST-GONE').length;
   fs.writeFileSync(gone, 'pc wingman');
   await until('wingman gone', () => log.split('TEST-GONE').length > wGone);
+  await until('wingman let go', () => !machinesOf('wingman').pc);
   assert.equal(machinesOf('wingman').pc, undefined);
   fs.rmSync(multiFull);
   fs.rmSync(fullSafe);
