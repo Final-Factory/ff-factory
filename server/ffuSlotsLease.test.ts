@@ -353,14 +353,16 @@ test('w11872: real cargo honors writeSlotCargoConfig — dev/test incremental fo
     assert.equal(r.status, 0, `cargo ${args.join(' ')} failed:\n${r.stderr}`);
     return r.stderr.split(/\r?\n/).filter((l) => /Running `.*rustc/.test(l));
   };
+  // Cargo 1.99+ shell-quotes arguments containing Windows backslashes/colons (e.g. -C 'incremental=C:/...\incremental').
+  const hasIncremental = (l: string) => /-C\s+['"]?incremental=/.test(l);
   const dev = run(['build']);
   const simDev = dev.find((l) => l.includes('--crate-name ffu_sim')) ?? '';
   const cliDev = dev.find((l) => l.includes('--crate-name ffu_client')) ?? '';
-  assert.ok(simDev && !simDev.includes('-C incremental='), `ffu-sim dev must stay non-incremental:\n${simDev}`);
+  assert.ok(simDev && !hasIncremental(simDev), `ffu-sim dev must stay non-incremental:\n${simDev}`);
   assert.ok(simDev.includes('-C opt-level=3'), `ffu-sim dev must keep opt-level=3:\n${simDev}`);
-  assert.ok(cliDev && cliDev.includes('-C incremental='), `ffu-client dev must be incremental:\n${cliDev}`);
+  assert.ok(cliDev && hasIncremental(cliDev), `ffu-client dev must be incremental:\n${cliDev}`);
   const rel = run(['build', '--release']);
-  assert.ok(rel.length >= 2 && rel.every((l) => !l.includes('-C incremental=')), `release build must stay non-incremental:\n${rel.join('\n')}`);
+  assert.ok(rel.length >= 2 && rel.every((l) => !hasIncremental(l)), `release build must stay non-incremental:\n${rel.join('\n')}`);
   const bench = run(['bench', '--no-run']);
-  assert.ok(bench.length >= 1 && bench.every((l) => !l.includes('-C incremental=')), `bench build must stay non-incremental:\n${bench.join('\n')}`);
+  assert.ok(bench.length >= 1 && bench.every((l) => !hasIncremental(l)), `bench build must stay non-incremental:\n${bench.join('\n')}`);
 });
