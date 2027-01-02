@@ -232,13 +232,21 @@ test('w1484: AgentSession saves the meter after its calls and a new process of t
     store.flush();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const settle = () => new Promise((r) => setTimeout(r, 30));
+  const waitFor = async <T>(fn: () => T | Promise<T>, what: string, ms = 10_000): Promise<NonNullable<T>> => {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const v = await fn();
+      if (v) return v as NonNullable<T>;
+      if (Date.now() >= deadline) assert.fail(`timed out waiting for ${what} after ${ms}ms`);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
   const call = (id: string, u: { in: number; cr: number; cw: number }, content: unknown[] = [{ type: 'text', text: 'ok' }]) =>
     emit({ type: 'assistant', parent_tool_use_id: null, uuid: `as-${id}`, session_id: 'conv-1484', message: { id, model: 'claude-opus-5-5', content, usage: { input_tokens: u.in, cache_read_input_tokens: u.cr, cache_creation_input_tokens: u.cw, output_tokens: 0 } } });
   const result = (uuid: string) => emit({ type: 'result', subtype: 'success', is_error: false, result: 'ok', total_cost_usd: 0, num_turns: 1, duration_ms: 1, user_message_uuids: [uuid], session_id: 'conv-1484', uuid: `r-${Math.random()}` });
-  const meterOf = (sid: string): MeterTurn => {
-    const r = store.readTranscript(sid).filter((e: TranscriptEvent) => e.kind === 'result').at(-1)!;
-    return (r.kind === 'result' && r.usage?.meter) as MeterTurn;
+  const meterOf = (sid: string): MeterTurn | undefined => {
+    const r = store.readTranscript(sid).filter((e: TranscriptEvent) => e.kind === 'result').at(-1);
+    return r?.kind === 'result' ? r.usage?.meter : undefined;
   };
   const info: SessionInfo = { id: 'sess-1484', kind: 'worker', title: 't', status: 'idle', permissionMode: 'bypassPermissions', createdAt: 'x', lastActivityAt: 'x', turns: 0, costUsd: 0, pendingPermissions: [] };
   store.putSession(info);
@@ -246,26 +254,27 @@ test('w1484: AgentSession saves the meter after its calls and a new process of t
   // the first process: a brief, a file read, a reply
   const one = new AgentSession({ ...info }, store, () => ({}), new EventEmitter());
   const u1 = one.send('x'.repeat(2_300));
-  await settle();
   call('a1', { in: 0, cr: 0, cw: 61_001 }, [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'F:/x/a.cs' } }]);
   emit({ type: 'user', parent_tool_use_id: null, uuid: 'tr1', session_id: 'conv-1484', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'y'.repeat(230_000) }] } });
   call('a2', { in: 0, cr: 61_001, cw: 100_000 });
   result(u1);
-  await settle();
+  await waitFor(() => meterOf('sess-1484'), 'first process result');
   emit('END');
-  await settle();
+  await waitFor(() => !one.live, 'first process exit');
   assert.equal(one.live, false, 'the process ended');
   assert.equal(one.info.sdkSessionId, 'conv-1484');
-  assert.equal((await store.meters.load('conv-1484'))?.lastCtx, 161_001, 'saved for the next process');
+  const saved = await waitFor(async () => {
+    const s = await store.meters.load('conv-1484');
+    return s?.lastCtx === 161_001 ? s : undefined;
+  }, 'saved meter');
+  assert.equal(saved.lastCtx, 161_001, 'saved for the next process');
 
   // the next process of the same conversation: a new host, a new AgentSession
   const two = new AgentSession({ ...info, sdkSessionId: 'conv-1484', id: 'sess-1484b' }, store, () => ({}), new EventEmitter());
   const u2 = two.send('z'.repeat(2_300));
-  await settle();
   call('b1', { in: 0, cr: 161_001, cw: 1_000 });
   result(u2);
-  await settle();
-  const m = meterOf('sess-1484b');
+  const m = await waitFor(() => meterOf('sess-1484b'), 'resumed process result');
   assert.equal(m.cats.carried, undefined, `carried ${JSON.stringify(m.cats.carried)}`);
   near(m.cats['file-read']?.tok, 100_000, 3, 'file-read');
   // the base is what the first process measured (its brief less the characters send() wraps around it), measured again
@@ -275,5 +284,5 @@ test('w1484: AgentSession saves the meter after its calls and a new process of t
   near(r.base, r.prevBase, 3, 'the same base, measured again');
   near(m.cats.base?.tok, r.base, 3, 'base');
   emit('END');
-  await settle();
+  await waitFor(() => !two.live, 'resumed process exit');
 });
