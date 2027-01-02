@@ -5,7 +5,8 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CHILDREN, ChildDaemons, childConfig, childEnv, childFiles, fullChildConfig, readChildren, childrenCopy, childrenFile, type ChildProc } from './childDaemons.ts';
+import { CHILDREN, ChildDaemons, childConfig, childEnv, childFiles, fullChildConfig, ownRootFullChildConfig, readChildren, childrenCopy, childrenFile, type ChildProc } from './childDaemons.ts';
+import { isLightChild, isOwnRootChild } from './childRuns.ts';
 import { takeSweepModeOf } from './ffuSlotTakeSweep.ts';
 import type { DaemonConfig } from './daemon.ts';
 import { peerView, sharedRootFactsFile, writeSharedRootFacts, type SharedRootFacts } from './sharedRoot.ts';
@@ -157,9 +158,41 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
       assert.equal(writtenCfg.root, root);
       assert.equal(readChildren(childrenFile(appDir))[0]?.profile, 'full');
 
-      // Refuses a second full-profile project on the same machine
-      await children.assign('wingman', 2, 1, 'ffm_biscuit_' + 'b'.repeat(48), 'full');
-      assert.equal(sent.some((m) => m.type === 'project_rollout' && m.project === 'wingman' && m.ok === false), true);
+      // w11880: allows a second full-profile project on the same machine in its own isolated sibling root
+      await children.assign('lens-scout', 4, 3, 'ffm_biscuit_' + 'b'.repeat(48), 'full');
+      assert.equal(sent.some((m) => m.type === 'project_rollout' && m.project === 'lens-scout' && m.ok === false), false);
+      const lensDir = path.join(base, 'ff-lens-scout');
+      const lensCfg = JSON.parse(fs.readFileSync(childFiles(lensDir).config, 'utf8'));
+      assert.equal(lensCfg.fullProfile, true);
+      assert.equal(lensCfg.sharedRoot, undefined);
+      assert.equal(lensCfg.root, lensDir);
+      assert.equal(lensCfg.parentRoot, root);
+      assert.equal(lensCfg.repoPath, path.join(lensDir, 'repo'));
+      assert.equal(lensCfg.sandboxes?.root, path.join(lensDir, 'sandboxes'));
+      assert.equal(lensCfg.sandboxes?.maxSandboxes, 4);
+      assert.equal(lensCfg.sandboxes?.maxUnity, 2);
+      assert.equal(lensCfg.sandboxes?.maxAgents, 4);
+      assert.equal(lensCfg.leftovers, true);
+      assert.equal(isOwnRootChild(lensCfg), true);
+      assert.equal(isLightChild(lensCfg), false);
+      // final-factory remains the sole owner of the parent's shared game sandboxes
+      assert.equal(children.hasFullProfile(), true);
+      assert.equal(children.sandboxOwner(), 'final-factory');
+      assert.equal(children.waitingForSandboxes(), undefined);
+      assert.deepEqual(
+        children.growthProjects().find((g) => g.project === 'lens-scout'),
+        { project: 'lens-scout', root: lensDir, runs: true },
+      );
+      assert.deepEqual(
+        children.growthProjects().find((g) => g.project === 'final-factory'),
+        { project: 'final-factory', runs: true },
+      );
+      // Unassigning the own-root full child leaves final-factory's shared-root ownership intact
+      await children.unassign('lens-scout');
+      assert.equal(children.hasFullProfile(), true);
+      assert.equal(children.sandboxOwner(), 'final-factory');
+      assert.equal(sent.some((m) => m.type === 'project_unassigned' && m.project === 'lens-scout'), true);
+      sent.length = 0;
 
       // Update child's sandboxes.json, then unassign: parent gets updated sandboxes.json back and resumes ownership
       const updatedSb = JSON.stringify([{ id: 'slot1', path: path.join(root, 'sandboxes', 'slot1'), status: 'ready', branch: 'h4-test' }], null, 2);
@@ -187,26 +220,104 @@ describe('w8946 PR 6: Full-profile child daemon (in-place sandboxes & Unity owne
     }
   });
 
-  it('Projects tracks profile: full, enforces one full-profile project per machine, and queues offline pendingAssign', () => {
+  it('w11880: switches an own-root project from light to full in place while final-factory holds the shared root', async () => {
+    const base = tmpDir('ff-w11880-switch-');
+    const root = path.join(base, 'ffw');
+    const appDir = path.join(root, 'daemon');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'sandboxes.json'), '[]');
+
+    const sent: any[] = [];
+    const procs = new Map<string, ReturnType<typeof fakeProc>[]>();
+    const children = new ChildDaemons({
+      cfg: {
+        portalUrl: 'http://127.0.0.1:8787',
+        id: 'beast',
+        token: 'parent-tok',
+        root,
+        repoPath: path.join(root, 'repo'),
+        sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 6, maxAgentsPerSandbox: 2, maxAgents: 6, maxUnity: 3 },
+      } as DaemonConfig,
+      appDir,
+      script: '/app/machine/daemon.ts',
+      nodeArgs: [],
+      version: 'test-ver',
+      holds: () => ({ total: 6, parentUsed: 0 }),
+      send: (m) => sent.push(m),
+      log: () => {},
+      lockSecrets: async (dir) => {
+        fs.mkdirSync(dir, { recursive: true });
+      },
+      spawn: (_cmd, args) => {
+        const cfgPath = args[1] ?? '';
+        const p = fakeProc();
+        const key = cfgPath.includes('ff-lens-scout') ? 'lens-scout' : 'final-factory';
+        (procs.get(key) ?? (procs.set(key, []), procs.get(key)!)).push(p);
+        return p;
+      },
+    });
+
+    try {
+      await children.assign('final-factory', 3, 1, 'ffm_beast_' + 'a'.repeat(48), 'full');
+      await children.assign('lens-scout', 2, 1, 'ffm_beast_' + 'b'.repeat(48), 'light');
+      const lensDir = path.join(base, 'ff-lens-scout');
+      const lightCfg = JSON.parse(fs.readFileSync(childFiles(lensDir).config, 'utf8'));
+      assert.equal(lightCfg.fullProfile, undefined);
+      assert.equal(lightCfg.sandboxes?.maxSandboxes, 0);
+      assert.equal(isLightChild(lightCfg), true);
+
+      // Switch lens-scout from light to full in place without unassigning
+      await children.assign('lens-scout', 4, 3, 'ffm_beast_' + 'c'.repeat(48), 'full');
+      for (let i = 0; i < 50 && (procs.get('lens-scout')?.length ?? 0) < 2; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(procs.get('lens-scout')?.length, 2, 'lens-scout restarted with new full config');
+      assert.equal(procs.get('final-factory')?.length, 1, 'final-factory was not disrupted');
+      const fullCfg = JSON.parse(fs.readFileSync(childFiles(lensDir).config, 'utf8'));
+      assert.equal(fullCfg.fullProfile, true);
+      assert.equal(fullCfg.sharedRoot, undefined);
+      assert.equal(fullCfg.sandboxes?.root, path.join(lensDir, 'sandboxes'));
+      assert.equal(fullCfg.sandboxes?.maxSandboxes, 6);
+      assert.equal(fullCfg.sandboxes?.maxAgents, 4);
+      assert.equal(isLightChild(fullCfg), false);
+      assert.equal(isOwnRootChild(fullCfg), true);
+      // ownRootFullChildConfig direct check
+      const direct = ownRootFullChildConfig({ portalUrl: 'https://hub.example', id: 'beast', root, sandboxes: { root: path.join(root, 'sandboxes'), maxSandboxes: 6, maxAgentsPerSandbox: 2, maxAgents: 6, maxUnity: 3 } } as DaemonConfig, 'lens-scout', 4, lensDir, appDir);
+      assert.equal(direct.fullProfile, true);
+      assert.equal(direct.sharedRoot, undefined);
+      assert.equal(direct.root, lensDir);
+      assert.equal(direct.parentRoot, root);
+      assert.equal(direct.parentAppDir, appDir);
+      assert.equal(sent.some((m) => m.type === 'project_rollout' && m.ok === false), false);
+    } finally {
+      await children.stopAll();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('Projects tracks profile: full, allows multiple full-profile projects per machine, and queues offline pendingAssign', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-h4-pr6-proj-'));
     try {
       const projects = new Projects(dir, () => 'Final Factory');
       projects.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
-      projects.add({ id: 'other', name: 'Other', by: 'ben' });
+      projects.add({ id: 'lens-scout', name: 'Lens Scout', by: 'ben' });
 
       // Queue an offline full-profile assignment
       projects.setMachine('wingman', 'beast', { cap: 4, reserve: 2, profile: 'full', pendingAssign: true });
       assert.equal(projects.fullProfileProject('beast'), 'wingman');
+      assert.deepEqual(projects.fullProfileProjects('beast'), ['wingman']);
       assert.deepEqual(projects.assignedTo('beast'), []);
       assert.deepEqual(projects.pendingFor('beast'), [{ project: 'wingman', cap: 4, reserve: 2, profile: 'full' }]);
 
-      // Refuses a second full-profile project on the same machine
-      assert.throws(() => projects.setMachine('other', 'beast', { cap: 2, reserve: 1, profile: 'full' }), /already holds a full-profile assignment/);
+      // Allows a second full-profile project on the same machine (w11880)
+      projects.setMachine('lens-scout', 'beast', { cap: 4, reserve: 3, profile: 'full' });
+      assert.deepEqual(projects.fullProfileProjects('beast'), ['wingman', 'lens-scout']);
 
       // Clearing pendingAssign moves it from pendingFor into assignedTo with profile: 'full'
       projects.setMachine('wingman', 'beast', { cap: 4, reserve: 2, profile: 'full' });
       assert.deepEqual(projects.pendingFor('beast'), []);
-      assert.deepEqual(projects.assignedTo('beast'), [{ project: 'wingman', cap: 4, reserve: 2, profile: 'full' }]);
+      assert.deepEqual(projects.assignedTo('beast'), [
+        { project: 'wingman', cap: 4, reserve: 2, profile: 'full' },
+        { project: 'lens-scout', cap: 4, reserve: 3, profile: 'full' },
+      ]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

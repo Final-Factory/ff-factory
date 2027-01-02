@@ -172,7 +172,8 @@ function ProjectMachines({ p, reload, enrolled, leaving }: { p: AdminProject; re
   const [machine, setMachine] = useState('');
   const [cap, setCap] = useState(2);
   const [reserve, setReserve] = useState(1);
-  const full = p.id === 'final-factory';
+  const [profile, setProfile] = useState<'light' | 'full'>(p.id === 'final-factory' ? 'full' : 'light');
+  const full = p.id === 'final-factory' || profile === 'full';
   const act = async <T extends { warning?: string }>(what: () => Promise<T>, saying: string | ((r: T) => string)) => {
     setBusy(true);
     try {
@@ -278,6 +279,15 @@ function ProjectMachines({ p, reload, enrolled, leaving }: { p: AdminProject; re
           <span>Reserve</span>
           <input className="input input-sm" type="number" inputMode="numeric" min={0} max={cap} aria-label="Reserve" value={reserve} onChange={(e) => setReserve(Math.max(0, Math.trunc(Number(e.target.value)) || 0))} />
         </label>
+        {p.id !== 'final-factory' && (
+          <label>
+            <span>Profile</span>
+            <select className="input input-sm" aria-label={`Profile for ${p.name}`} value={profile} onChange={(e) => setProfile(e.target.value === 'full' ? 'full' : 'light')}>
+              <option value="light">light</option>
+              <option value="full">full</option>
+            </select>
+          </label>
+        )}
         <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !/^[a-z0-9][a-z0-9-]{0,23}$/.test(id) || reserve > cap} title={id ? undefined : 'Pick a computer first'}>
           Assign
         </button>

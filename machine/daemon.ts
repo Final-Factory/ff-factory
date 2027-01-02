@@ -111,7 +111,7 @@ import { DeleteLog, lastCommits } from './deleteLog.ts';
 import { DeleteJournal } from '../server/cleanupJournal.ts';
 import { splitFolderState, SWEEP_WAITS, UNCHECKED } from '../shared/folderState.ts';
 import { NO_STEAM_ENV } from '../shared/noSteam.ts';
-import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
+import { assertNoLink, carriesFence, childFenceOn, childGitHome, childOwnEnv, childPoolSettings, childRuleMode, fencedChildSpec, fencedPlaceProblem, childRulesLine, fencesAll, isChild, isLightChild, isOwnRootChild, isOwnRun, lendsNoLogin, lightChildRefusal, refusalReply, withGhToken, withGithubNote } from './childRuns.ts';
 import { linkedProblem, poolRootProblem, portalValueProblem, runPlaceProblem, samePlace, shown, withoutBadRoots } from './portalValues.ts';
 import { Remembered } from './diskLook.ts';
 import { FIRST_LOOK_MS, runLinksLines } from './runLinks.ts';
@@ -1048,6 +1048,8 @@ export interface DaemonConfig {
   rpcKeyFile?: string;
   /** w8946: true when a full-profile child daemon shares its parent's <root> (game sandboxes/Unity in place). */
   sharedRoot?: boolean;
+  /** w11880: true when a child daemon runs with the full profile (game sandboxes/editors allowed, either on sharedRoot or its own sibling root). */
+  fullProfile?: boolean;
   /** w10802: parent daemon's worker root for light child daemons to resolve the machine's shared Windows pinned tool cache (<parentRoot>\tools\*). */
   parentRoot?: string;
   /** w10802: parent daemon's appDir (read-only codeAppDir) for light child daemons to resolve the machine's shared macOS/Linux pinned tools. */
@@ -6791,7 +6793,7 @@ export class Daemon {
     // w7093: the baseline again every hour, so a read taken while an update had the firewall rules down is not shown for days.
     this.timers.push(setInterval(this.timerFn('resendBaseline', () => void this.resendBaseline()), BASELINE_RESEND_MS));
     if (this.cfg.parentAdmission) this.timers.push(setInterval(this.timerFn('recheckProjectTools', () => void this.recheckProjectTools()), 5 * 60_000));
-    if (isLightChild(this.cfg)) this.timers.push(setInterval(this.timerFn('fillProjectPlugins', () => void this.fillProjectPlugins()), 5 * 60_000));
+    if (isOwnRootChild(this.cfg)) this.timers.push(setInterval(this.timerFn('fillProjectPlugins', () => void this.fillProjectPlugins()), 5 * 60_000));
     // w5377: the worker fence, set up in the background (Windows labels folders); w5555: sandbox workers wait until it is
     // decided, and are held if it failed, never started unfenced.
     this.fenceReady = this.fenceSetup().catch(() => undefined);
@@ -8096,8 +8098,8 @@ export class Daemon {
       renameSandbox: true,
       // w10659: its light folder delete takes `retire` (refuses what a new clone would lack, answers what the folder held).
       lightRetire: true,
-      // w8913 S3 / w8946: it runs child daemons (light and full-profile) for projects the hub assigns this machine to.
-      ...(this.children ? { childDaemons: true, fullProfileChild: true, fullProfileShared: true, projectForce: true } : {}),
+      // w8913 S3 / w8946 / w11880: it runs child daemons (light and multiple full-profile) for projects the hub assigns this machine to.
+      ...(this.children ? { childDaemons: true, fullProfileChild: true, fullProfileShared: true, multiFullProfile: true, projectForce: true } : {}),
       // w10802: this daemon is a child daemon managed and rolled by its parent daemon on the hub.
       ...(this.cfg.parentAdmission ? { childManaged: true } : {}),
       // w8913 S5a: it keeps the hub's secret of a remote cell on this machine (machine/cellSecrets.ts); a parent only.
@@ -10504,7 +10506,7 @@ export class Daemon {
   /** w11567: this light project's Claude homes on the plugins of the computer's main root, which alone the tools publish fills (fillProjectHomes). */
   private async fillProjectPlugins(): Promise<void> {
     const { root, parentRoot } = this.cfg;
-    if (!isLightChild(this.cfg) || !root || !parentRoot || process.env.CLAUDE_CONFIG_DIR !== workerClaudeDir(root) || this.pluginsFilling || this.slotHomesStop.signal.aborted) return;
+    if (!isOwnRootChild(this.cfg) || !root || !parentRoot || process.env.CLAUDE_CONFIG_DIR !== workerClaudeDir(root) || this.pluginsFilling || this.slotHomesStop.signal.aborted) return;
     this.pluginsFilling = true;
     try {
       const said = (await fillProjectHomes(root, parentRoot, { signal: this.slotHomesStop.signal })).join('; ');
@@ -11834,7 +11836,7 @@ export class Daemon {
     const version = readVersion();
     const token = (await this.machineGhRead('the read fence\'s probe')).GH_TOKEN;
     const noMachineLogin = lendsNoLogin(this.cfg) || ownGithub().vaultOnly;
-    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token, noMachineLogin, ...(isLightChild(this.cfg) ? { repo: PUBLIC_PROBE_REPO } : {}), ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
+    const { legs, skipped } = ownerToolLegs({ platform: process.platform, gh: trustedGh(root, appDir), token, noMachineLogin, ...(isOwnRootChild(this.cfg) ? { repo: PUBLIC_PROBE_REPO } : {}), ghConfigDir: workerGhConfigDir(root), credentialEnv: githubCredentialEnv(process.env), keychainHeld: keychainHeld(holdFile, version) });
     const said: ToolLegVerdict[] = [];
     for (const leg of legs) {
       const argv = fenced(leg.cmd, leg.args);

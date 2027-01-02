@@ -47,10 +47,11 @@ describe('w8946 PR 3: final-factory cell enablement behind flag', () => {
       assert.equal(portalOnly.list()[0].id, HUB_PROJECT);
       assert.equal(portalOnly.list()[0].builtIn, undefined);
 
-      // Machine profile: at most one project per machine may hold profile: 'full'
+      // Machine profile: multiple projects may hold profile: 'full' on one machine (w11880)
       portalOnly.add({ id: 'wingman', name: 'Wingman', by: 'ben' });
       portalOnly.setMachine(HUB_PROJECT, 'beast', { cap: 6, reserve: 2, profile: 'full' });
-      assert.throws(() => portalOnly.setMachine('wingman', 'beast', { cap: 2, reserve: 1, profile: 'full' }), /at most one full-profile/);
+      portalOnly.setMachine('wingman', 'beast', { cap: 2, reserve: 1, profile: 'full' });
+      assert.deepEqual(portalOnly.fullProfileProjects('beast'), [HUB_PROJECT, 'wingman']);
       portalOnly.setMachine('wingman', 'beast', { cap: 2, reserve: 1, profile: 'light' });
       const assigned = portalOnly.assignedTo('beast');
       assert.equal(assigned.find((a) => a.project === HUB_PROJECT)?.profile, 'full');

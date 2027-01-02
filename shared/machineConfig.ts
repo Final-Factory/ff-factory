@@ -112,6 +112,7 @@ export const DERIVED_DAEMON_KEYS: readonly string[] = [
   'parentAppDir',
   'rpcKeyFile',
   'sharedRoot',
+  'fullProfile',
 ];
 
 /** daemon.json keys that hold a secret: never in the config, never printed. */

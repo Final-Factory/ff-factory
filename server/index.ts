@@ -3449,13 +3449,18 @@ route('PUT', PROJECT_PATH, async (req, [id, mid]) => {
           throw new HttpError(409, no);
         }
       }
-      if (profile === 'full') {
-        const other = projects.fullProfileProject(mid);
-        if (other && other !== id) throw new HttpError(409, `machine ${mid} already has a full-profile project ("${other}")`);
-      }
       // w11545: before the queue below too, and before the cell issues a credential
       const unsafe = assignRefusal({ project: id, machine: mid, profile, sharedSafe: machines.fullProfileShared(mid) });
       if (unsafe) throw new HttpError(409, unsafe);
+      // w11880: multiple full-profile projects on one machine, or switching a non-hub project's profile in place, require a daemon updated to multiFullProfile.
+      if (profile === 'full') {
+        const was = shareNow(id, mid);
+        const hasOtherFull = projects.fullProfileProjects(mid).some((p) => p !== id);
+        const switchesProfile = !!was && !was.pendingAssign && !was.lapsed && (was.profile === 'full') !== (profile === 'full');
+        if ((hasOtherFull || id !== HUB_PROJECT || switchesProfile) && machines.isOnline(mid) && !machines.multiFullProfile(mid)) {
+          throw new HttpError(409, `machine ${mid}'s daemon does not support multiple full-profile projects yet (update it first)`);
+        }
+      }
       return { cell, actor };
     };
     const { cell, actor } = ready();
