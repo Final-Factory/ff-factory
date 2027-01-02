@@ -109,6 +109,8 @@ export interface DoorLink {
   main: boolean;
   /** It may run the game here (a full project). */
   game?: boolean;
+  /** It shares the main daemon's folder (final-factory). Absent: assumed when game is true. */
+  shared?: boolean;
   /** The only portal of its daemon: what acts on the computer acts on that daemon alone, as today, and is never refused here. */
   alone?: boolean;
 }
@@ -193,7 +195,7 @@ export function doorRefusal(msg: ToDaemon, link: DoorLink, owners: Owners, gone:
   if (!cls) return link.main ? undefined : no('this computer does not know what it does');
   if (cls === 'computer') return link.main ? undefined : no("it acts on the whole computer, which is the main portal's");
   if (cls === 'game') return link.main || link.game ? undefined : no('it runs or reads the game, and this project has light agent folders only');
-  if (cls === 'settings') return link.main || !link.game ? undefined : no("it sets what is kept in the folder it shares with the main portal's daemon");
+  if (cls === 'settings') return link.main || !(link.shared ?? link.game) ? undefined : no("it sets what is kept in the folder it shares with the main portal's daemon");
   if (cls !== 'owned') return undefined;
   let unknown: string | undefined;
   let known = false;

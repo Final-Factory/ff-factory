@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { FromDaemon, ToDaemon } from '../server/machineProtocol.ts';
 import { addSecretValues, redactSecrets } from '../server/secrets.ts';
+import { perProject } from '../server/projectRun.ts';
 import { STEAM_CHILD } from '../server/claudeHome.ts';
 import { gitFence, type GitLaunch, gitStart, isGit, REFUSED_EXIT, refusedStderr } from '../server/safeGit.ts';
 
@@ -131,7 +132,7 @@ export async function installSteamcmd(root: string, account: string | undefined,
   return { steamcmd: exe, downloaded };
 }
 
-let busy = false;
+const busy = perProject<boolean>();
 
 // The ffbox clone's git goes through server/safeGit.ts (w5541): a worker could have written a config it would read.
 const defaultRun: Runner = async (cmd, args, o) => {
@@ -288,11 +289,11 @@ export async function runSteamJob(msg: SteamUploadMsg, d: SteamRunDeps): Promise
   // The account name is no secret, but no output repeats it (w5640): the portal's setting, and the one config.json names
   // already, which a check prints when the setting is unset (ffsteam's "<account> logs in", seen on BEAST 2026-11-25).
   addSecretValues([msg.account, readConfig(d.root).release?.steam?.account].filter((v): v is string => !!v));
-  if (busy) return say({ state: 'failed', error: 'this computer runs another Steam job now (one steamcmd session per account): ask again when it ends' });
+  if (busy.now) return say({ state: 'failed', error: 'this computer runs another Steam job now (one steamcmd session per account): ask again when it ends' });
   const sdir = steamDir(d.root);
   const lock = path.join(sdir, 'job.lock');
   let staging: string | undefined;
-  busy = true;
+  busy.now = true;
   try {
     fs.mkdirSync(sdir, { recursive: true });
     try {
@@ -377,6 +378,6 @@ export async function runSteamJob(msg: SteamUploadMsg, d: SteamRunDeps): Promise
     } catch {
       // No lock of ours.
     }
-    busy = false;
+    busy.now = false;
   }
 }

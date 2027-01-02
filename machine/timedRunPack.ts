@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { perProject } from '../server/projectRun.ts';
 import { planPieces, skippedInBuild, MAX_VARIANTS, PIECE_MAX_BYTES, timedArgsProblem, timedPlanProblem, timedSettingsOf, variantNameProblem, type Piece, type TimedVariant } from '../shared/timedRun.ts';
 import { sendChunks, type PublishOptions } from './review.ts';
 
@@ -165,7 +166,9 @@ export async function abortRun(c: TimedRunCall, a: Record<string, unknown>): Pro
 export const ANSWER_WITHIN_MS = 10 * 60_000;
 
 /** w2928: the timed runs this daemon is still sending, by session: a second call from one is refused, not sent again. */
-const sending = new Map<string, { runId: string; machine: string; pieces: number; of: number; bytes: number; total: number; since: string }>();
+type SendingEntry = { runId: string; machine: string; pieces: number; of: number; bytes: number; total: number; since: string };
+const sendingOf = perProject<Map<string, SendingEntry>>();
+const sending = (): Map<string, SendingEntry> => (sendingOf.now ??= new Map());
 
 const mb = (n: number) => `${(n / 1024 ** 2).toFixed(0)} MB`;
 
@@ -178,7 +181,7 @@ const abs = (cwd: string, p: unknown) => path.resolve(cwd, String(p ?? '').trim(
 export async function timedRunFromMachine(c: TimedRunCall): Promise<string> {
   const a = c.args;
   const startedAt = Date.now();
-  const busy = c.key !== undefined ? sending.get(c.key) : undefined;
+  const busy = c.key !== undefined ? sending().get(c.key) : undefined;
   if (busy) {
     throw new Error(
       `timed run ${busy.runId} of yours is still sending its pieces from this computer for ${busy.machine} (${busy.pieces} of ${busy.of} pieces, ${mb(busy.bytes)} of ${mb(busy.total)}, since ${busy.since.slice(11, 16)}Z). FF Factory messages you when it is handed to ${busy.machine}, or when the sending fails: wait for that (end your turn with a wake_me check-in) rather than call timed_run again, which would send every piece again beside it.`,
@@ -265,9 +268,9 @@ export async function timedRunFromMachine(c: TimedRunCall): Promise<string> {
     c.log?.(`timed_run ${plan.runId}: sent ${plan.uploads.length} piece(s), ${mb(progress.bytes)}, to the portal for ${plan.machine} in ${Math.round((Date.now() - startedAt) / 1000)} s`);
     return c.rpc({ phase: 'go', runId: plan.runId, uploaded, sentBytes: progress.bytes, ...(answered ? { late: true } : {}) });
   };
-  if (c.key !== undefined) sending.set(c.key, progress);
+  if (c.key !== undefined) sending().set(c.key, progress);
   const work = send().finally(() => {
-    if (c.key !== undefined && sending.get(c.key) === progress) sending.delete(c.key);
+    if (c.key !== undefined && sending().get(c.key) === progress) sending().delete(c.key);
   });
   let timer: NodeJS.Timeout | undefined;
   const late = Symbol('late');

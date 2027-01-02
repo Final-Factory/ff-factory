@@ -76,7 +76,7 @@ import { DaemonWrites, SlotCaches, asDaemonWrite, deadSlotCacheMode, deadSlotCac
 import { makeSharedLockDirs, WORKER_CACHE_CHILDREN } from './sharedLockPaths.ts';
 import { lockIn } from './lockIn.ts';
 import { playersBroker, processStartTimes } from './playersBroker.ts';
-import { bootAnchorFile, bootAnchorWarning, bootedAtMs, bootFor, initBootAnchor } from './pids.ts';
+import { bootAnchorFile, bootAnchorWarningNow, bootedAtMs, bootFor, initBootAnchor } from './pids.ts';
 import { brokerLauncher } from './playersLaunch.ts';
 import { adoptSurvivors, longRunsRpcHandlers, longRunsSetting, type LongRunsDeps } from './longRuns.ts';
 import { playerFenceFor, type PlayerFence } from './playerFence.ts';
@@ -1776,6 +1776,7 @@ export class Daemon {
   /** The ledger's facts for the stale-output rules (w459), as the portal last sent them; kept in memory only. */
   private staleCtxOwn?: StaleContext;
 
+  private unityMemory?: UnityMemory;
   /** w10397: what the parent wrote for this child (childFence.ts), read off the loop. */
   private readonly childFence = new ChildFenceFile(() => appDirOfConfig(this.cfg));
   /** w10397: the agent hosts' folders for the regular looks, read off the loop. */
@@ -2699,9 +2700,11 @@ export class Daemon {
             // w11487: of a CI job only what it may still grow by is reserved, and a paused build is not growing
             ciJobs: new CiJobMemory({ stateFile: path.join(appDirOfConfig(cfg), 'ci-job-memory.json'), now: () => Date.now(), memOf: (pids) => memOfPids(platform, pids), log: (line) => log(line), ...(platform === 'win32' ? { runnerTemps: readRunnerTemps } : {}) }),
             peers: () => this.peerDaemons(),
+            isMain: !cfg.parentAdmission,
             paused: () => new Set(this.benchQuiet?.pausedNow().map((p) => p.pid)),
             files: { write: (...a) => quickLook('writeClaim', ...a), read: (...a) => quickLook('readClaims', ...a), readWithPids: (...a) => quickLook('readClaimsWithPids', ...a) } })
         : undefined;
+    this.unityMemory = unityMemory;
     if (unityMemory) this.timers.push(setInterval(() => void unityMemory.refresh(), CLAIM_REFRESH_MS).unref());
     this.slotMailbox = cfg.unitySlotsDir ?? path.join(appDirOfConfig(cfg), 'unity-slots');
     const memNumbers = memGateNumbers(cfg.memGate, os.totalmem() / 1024 ** 3);
@@ -6709,8 +6712,9 @@ export class Daemon {
     }
     // w7132: this boot's earliest boot time, kept across daemon restarts, for the before-boot rule of the lock readers (pids.ts).
     if (this.cfg.root && !this.inside) {
-      initBootAnchor(bootAnchorFile(this.cfg.root));
-      if (bootAnchorWarning) log(bootAnchorWarning);
+      initBootAnchor(this.inside && this.cfg.sharedRoot ? undefined : bootAnchorFile(this.cfg.root));
+      const anchorWarn = bootAnchorWarningNow();
+      if (anchorWarn) log(anchorWarn);
     }
     // w8913 S3: the child daemons of the projects this machine is assigned to, again (none assigned: nothing at all), and a
     // child's census to its parent every 15 s.
@@ -7321,6 +7325,7 @@ export class Daemon {
     this.handling?.stop();
     this.linkBeat?.stop();
     this.ffuSlotsAudit?.close();
+    this.unityMemory?.close();
     this.slots.close();
     // Not on purpose (a redeploy, a restart, logging off): each agent keeps its restart marks (turnOpenSince), so the
     // portal knows which ones were mid-turn and resumes them when the daemon is back (MachineManager.resumeCutOff).
@@ -13297,7 +13302,7 @@ export class Daemon {
   private throughDoor(msg: ToDaemon): boolean {
     const mode = doorMode(process.env.FF_LINK_DOOR);
     if (mode === 'off') return true;
-    const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), alone: !projectNow().inside };
+    const link: DoorLink = { scope: scopeOf(this.cfg), main: !isChild(this.cfg), game: !isLightChild(this.cfg), shared: !!this.cfg.sharedRoot, alone: !projectNow().inside };
     const no = doorRefusal(msg, link, this.labels, this.gone);
     if (!no) {
       if (this.doorRecord?.wants(msg) && namesOwn(msg, link.scope, this.labels)) this.doorRecord.own(msg);
@@ -14505,7 +14510,7 @@ function configAt(file: string, text: string): DaemonConfig {
 }
 
 /**
- * w11567 step 4: the start of a light project's daemon in this process (machine/insideProject.ts), as the start below is of one in
+ * w11567 step 4/5: the start of a project's daemon in this process (machine/insideProject.ts), as the start below is of one in
  * a process of its own: its settings, its logins, its folder's lock, then `begin`. What that start sets for the whole process, the main one's did.
  */
 export const insideStart = (begin: (cfg: DaemonConfig) => Daemon): StartInside => (file, env, end, gone) => {

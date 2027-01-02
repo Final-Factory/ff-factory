@@ -216,6 +216,39 @@ test("the memory one Unity still grows into is claimed once by the two daemons, 
   assert.equal(fs.existsSync(path.join(buildGateDir(root), `claim-${MAIN}`)), true);
 });
 
+test('w11567 step 5: two daemons sharing one root and one process pid keep each other\'s Unity claims intact', async (t) => {
+  const root = tmpDir('w11567-mem-same-pid-', t);
+  let now = Date.now();
+  const PID = 99;
+  const main = new UnityMemory({ root, pid: PID, isMain: true, stateFile: path.join(root, 'seen-main.json'), now: () => now, alive: () => true, memOf: async () => new Map(), peers: () => ({ pids: [] }) });
+  const project = new UnityMemory({ root, pid: PID, isMain: false, stateFile: path.join(root, 'seen-proj.json'), now: () => now, alive: () => true, memOf: async () => new Map(), peers: () => ({ pids: [] }) });
+  t.after(() => {
+    project.close();
+    main.close();
+  });
+  const none: Proc[] = [];
+  for (const m of [main, project]) await m.look(none, []);
+  now += MIN;
+  const editor = [{ pid: 10, ppid: 1, name: 'Unity', cmd: '/opt/unity/Editor/Unity -projectPath /w/slot1' }] as Proc[];
+  for (let i = 0; i < 2; i++)
+    for (const m of [main, project]) {
+      const l = await m.look(editor, unityProcesses(editor, 'linux'));
+      assert.deepEqual([l.unityGB, l.buildsGB, l.ciClaimGB], [18, 0, 0]);
+      await m.claim(l.unityGB);
+    }
+  assert.equal(readClaims(root, { now, alive: () => true }).ciGB, 18, 'counted once in the shared claim-<pid> file');
+  await project.claim(18 + 18);
+  assert.equal(readClaims(root, { now, alive: () => true }).ciGB, 36);
+  assert.equal((await main.others()).workersGB, 18, 'main sees project pending start');
+  await main.claim(0);
+  assert.equal(readClaims(root, { now, alive: () => true }).ciGB, 18, 'main writing 0 never deletes project claim');
+  await project.claim(18);
+  await main.claim(18 + 18);
+  assert.equal((await project.others()).workersGB, 18, 'project sees main pending start');
+  project.close();
+  assert.equal((await main.others()).workersGB, 0, 'closed project claim is gone');
+});
+
 test("each daemon knows the other's process, and the project's which one is the main (w11584)", async (t) => {
   const pc = computer(t);
   for (const d of [pc.main, pc.project]) d.writeSharedRootFacts();

@@ -55,10 +55,12 @@ test("no portal acts on another project's worker, sandbox, file or call, the mai
   assert.ok(ask({ type: 'sandbox', op: 'delete', sandbox: 'fresh' }));
 });
 
-test('a light project sets its own clean-up, pause, usage and slots; one that shares the main folder does not', () => {
+test('a light or own-root full project sets its own clean-up, pause, usage and slots; one that shares the main folder does not', () => {
   for (const type of ['activity_config', 'ci_memory', 'cleanup_config', 'ffu_slot_count', 'usage_config']) {
     assert.equal(ask({ type }), undefined, type);
     assert.equal(ask({ type }, main), undefined, type);
+    assert.equal(ask({ type }, { ...project, game: true, shared: false }), undefined, type);
+    assert.equal(ask({ type }, { ...project, game: true, shared: true })?.class, 'settings', type);
     assert.equal(ask({ type }, { ...project, game: true })?.class, 'settings', type);
   }
 });
