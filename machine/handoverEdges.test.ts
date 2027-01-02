@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../server/testTmp.ts';
-import { at, own, world as slotWorld, NOW } from '../server/ffuSlotsTestKit.ts';
+import { at, own, world as slotWorld } from '../server/ffuSlotsTestKit.ts';
 import { hostFiles } from './hostLook.ts';
 import { FFU_SLOT_IDLE_MS, readSlotState, slotCheckout, slotFree, takeSlot } from './ffuSlots.ts';
 import { CHILDREN, ChildDaemons, childFiles, childrenCopy, childrenFile, readChildren, type ChildDaemonsDeps, type ChildProc } from './childDaemons.ts';
@@ -156,11 +156,14 @@ test("w11573 case 1: with a project connected, the older copy of this computer's
 
 test('w11573 case 2: the build slot of a worker of a disconnected project is free once unused for 2 h, its work saved first', (t) => {
   const { root, remote } = slotWorld(t);
-  assert.equal(takeSlot(at(root, 'a04b9811', NOW), { branch: 'feat', remote }), 'slot1');
+  // w11883: capture `now` after slotWorld and pin wip.rs's mtime to it; module-load NOW drifts >1 min behind Date.now() on loaded Windows runners.
+  const now = Date.now();
+  assert.equal(takeSlot(at(root, 'a04b9811', now), { branch: 'feat', remote }), 'slot1');
   const file = path.join(slotCheckout(root, 'slot1'), 'wip.rs');
   fs.writeFileSync(file, '// not committed\n');
+  fs.utimesSync(file, new Date(now), new Date(now));
   const view = (ms: number, o: object) => {
-    const d = at(root, 'bbbb2222', NOW + ms, { max: 1, live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
+    const d = at(root, 'bbbb2222', now + ms, { max: 1, live: ['bbbb2222'], owners: { bbbb2222: own('active') } });
     Object.assign(d.facts!, o);
     return d;
   };
