@@ -20,7 +20,8 @@
 //   - person: a person's own words name it (a pin set with pin_words, the request's constraints or a person's note).
 import { liveCrashHolds } from './crashHolds.ts';
 import { classRank, holdReason, placeId, type Computer, type ExclusionMode, type PlacementPrefs } from './placement.ts';
-import type { WorkItem } from '../shared/types.ts';
+import { atLeast, type WorkItem } from '../shared/types.ts';
+import { effectivePriority } from '../shared/effectivePriority.ts';
 import { barredWorkOf, gpuWorkOf, isFfuCargoWork, loadWorkOf } from '../shared/capacity.ts';
 import { workBarText } from '../shared/workSettings.ts';
 import { exclusionText, namesMachine, textExclusions } from './machineWords.ts';
@@ -74,7 +75,7 @@ export function liveCrashHoldList(work: Iterable<Pick<WorkItem, 'id' | 'status' 
 
 const hhmm = (iso: string) => `${iso.slice(11, 16)}Z`;
 
-type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin' | 'createdAt' | 'awayMove'>>;
+type Subject = Pick<WorkItem, 'id' | 'constraints' | 'notes' | 'needs' | 'pair'> & Partial<Pick<WorkItem, 'title' | 'brief' | 'timedLeg' | 'timedMark' | 'machinePin' | 'createdAt' | 'awayMove' | 'priority' | 'raised' | 'queuedFor'>>;
 
 /** The pin's own why when a worker set it naming the machine (timed_place machine, same_machine, what or brief: agents.ts timedPinFor). */
 const WORKER_PIN = /^its (?:worker named \S+ \(timed_place machine\)|same_machine: |what: |brief: )/;
@@ -150,11 +151,30 @@ export function exclusionReason(machine: string, w: Subject, facts: ExclusionFac
   if (w.timedLeg) {
     const e = textExclusions(w, parent, known)[id];
     if (e) return { kind: 'person', reason: `${e.request}'s ${exclusionText(id, e)}` };
-    // w11876: the timing order itself (w2055) keeps a leg off a big computer it was not filed for until it is widened. Read as
-    // "no live reason", the audit added biscuit and lothdesktop to w11646's wait for a busy lothlaptop, and it was started on
-    // lothdesktop, whose guard then refused its timed run.
-    if (w.timedLeg.small.length && !w.timedLeg.widened && !w.awayMove && classRank(c) >= 2 && !w.timedLeg.small.map(placeId).includes(id))
-      return { kind: 'subject', reason: `${w.id} is a timed leg filed for ${w.timedLeg.small.join(' or ')} and not widened to big computers (w2055)` };
+    if (w.timedLeg.platform && c.platform && c.platform !== w.timedLeg.platform)
+      return { kind: 'capability', reason: `${id} is on ${c.platform}, and ${w.id} needs ${w.timedLeg.platform}` };
+    // w11876, w11882: the timing order itself (w2055) keeps a timed leg off bigger computers until it is widened (high/urgent
+    // fallback or every smaller class offline). A leg originally filed with big computers as fallback (e.g. while lothlaptop
+    // was offline) still has them in `timedLeg.small` after w2055 narrows `queuedFor.needs` back to the smaller class and clears
+    // `widened` — so respect the narrowing regardless of whether `id` was in `small`.
+    if (w.timedLeg.small.length && !w.awayMove) {
+      const rank = classRank(c);
+      const queued = (w.queuedFor?.needs ?? []).map(placeId);
+      const on = queued.length ? queued.join(' or ') : w.timedLeg.small.join(' or ');
+      if (!w.timedLeg.widened && rank >= 2)
+        return { kind: 'subject', reason: `${w.id} is a timed leg queued for ${on} and not widened to big computers (w2055)` };
+      const prio = effectivePriority(w) ?? 'normal';
+      if (!atLeast(prio, 'high') && queued.length) {
+        const upNeeds = queued.map((n) => facts.computers.find((x) => placeId(x.id) === n)).filter((x): x is Computer => !!x && x.online);
+        if (upNeeds.length) {
+          const maxNeedRank = Math.max(...upNeeds.map(classRank));
+          // Normal/low priority waits on the smallest online class (baseClass, w2055): exclude strictly larger classes.
+          // When widened is set on a normal/low leg, w2055 only sets it if baseClass itself is big (maxNeedRank >= 2).
+          if (rank > maxNeedRank && (!w.timedLeg.widened || maxNeedRank >= 2))
+            return { kind: 'subject', reason: `${w.id} is a ${prio}-priority timed leg narrowed by w2055 to ${on} (smaller class than ${id})` };
+        }
+      }
+    }
   }
   return undefined;
 }
@@ -211,11 +231,12 @@ export function auditExclusions(w: WorkItem, facts: ExclusionFacts, parent?: Wor
  */
 export function needsUnreasoned(w: Subject, needs: readonly string[], facts: ExclusionFacts, parent?: Subject, all = false): ExclusionVerdict[] {
   const named = new Set(needs.map(placeId));
+  const subject = w.queuedFor?.needs === needs ? w : { ...w, queuedFor: { at: w.queuedFor?.at ?? '', needs: [...needs] } };
   const out: ExclusionVerdict[] = [];
   for (const c of facts.computers) {
     const id = placeId(c.id);
     if (named.has(id)) continue;
-    const r = exclusionReason(id, w, facts, parent);
+    const r = exclusionReason(id, subject, facts, parent);
     if (r && all) out.push({ source: 'queuedFor.needs', machine: id, keep: true, ...r });
     else if (!r) out.push({ source: 'queuedFor.needs', machine: id, keep: false, reason: `left out of its needs (${[...named].join(', ')}): ${NONE}` });
   }
