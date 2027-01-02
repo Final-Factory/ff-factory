@@ -272,10 +272,10 @@ test('w10234 BlockerWatch: persisted rechecks cap survives portal restart and mo
 test('w10234 FF1 (1): recentPrGateTestFailures reads Final-Factory/FinalFactory pr-gate failures under NUnit test names and auto-files a game-slot frantic fix', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10234-ff1-th-'));
   const th = new TestHistory({ dataDir: dir });
-  // One hook, the database first: Windows refuses to delete a folder that holds an open file.
-  t.after(() => {
-    th.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+  // One hook, the database first: Windows refuses to delete a folder that holds an open file (await worker close, w11883).
+  t.after(async () => {
+    await th.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
 
   const testName = 'Tests.UI.AccessibilitySettingsUpgradeTest.AFreshFile_GetsTheDefaults';
@@ -540,10 +540,10 @@ test('w10234 replay 2026-12-22 21:28Z: zero false holds on pre-deploy, pre-fix, 
   // Verify SQLite TestHistory.recentTestPasses returns the 3 passing PR gates after 20:30Z.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-w10234-replay-'));
   const th = new TestHistory({ dataDir: dir });
-  // One hook, the database first: Windows refuses to delete a folder that holds an open file.
-  t.after(() => {
-    th.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+  // One hook, the database first: Windows refuses to delete a folder that holds an open file (await worker close, w11883).
+  t.after(async () => {
+    await th.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   for (const [ciRun, pr, branch, sha, started, finished, outcome] of [
     [51158207386, 3043, 'w10224-ship-park-queue-races', '5f918f9f', '2026-12-22T20:34:22Z', '2026-12-22T20:37:23Z', 'fail'],

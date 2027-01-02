@@ -30,9 +30,11 @@ if (kid) { const r = require('child_process').spawnSync(process.execPath, [__fil
 const tr = (k, f) => { try { f(); did[k] = 'ok'; } catch (e) { did[k] = e.code || String(e.message); } };
 const own = path.join(tmp, 'ffa-own');
 const put = (d) => { const f = path.join(d, 'x.txt'); fs.writeFileSync(f, 'x'); fs.unlinkSync(f); };
+const rmDir = (d) => fs.rmdirSync(d, { maxRetries: 5, retryDelay: 50 });
+const wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 tr('root file', () => put(tmp));
-tr('root folder', () => { fs.mkdirSync(path.join(tmp, 'ffa-new')); fs.rmdirSync(path.join(tmp, 'ffa-new')); });
-tr('root junction', () => { fs.symlinkSync(own, path.join(tmp, 'j'), 'junction'); fs.rmdirSync(path.join(tmp, 'j')); });
+tr('root folder', () => { const d = path.join(tmp, 'ffa-new'); fs.mkdirSync(d); rmDir(d); });
+tr('root junction', () => { const j = path.join(tmp, 'j'); for (let i = 0; ; i++) { try { fs.symlinkSync(own, j, 'junction'); break; } catch (e) { if (i >= 3 || e.code !== 'EPERM') throw e; fs.rmSync(j, { recursive: true, force: true, maxRetries: 5 }); wait(50); } } rmDir(j); });
 tr('root rename', () => { fs.renameSync(own, own + 'x'); fs.renameSync(own + 'x', own); });
 tr('root moved in', () => { fs.writeFileSync(path.join(own, 'm'), 'x'); try { fs.renameSync(path.join(own, 'm'), path.join(tmp, 'm')); fs.unlinkSync(path.join(tmp, 'm')); } finally { fs.rmSync(path.join(own, 'm'), { force: true }); } });
 tr('root through a link', () => put(link));
