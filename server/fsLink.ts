@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { retrySync } from './durable.ts';
 import { wayReachedLater } from './fenceWay.ts';
 import { launchedProgram } from './safeGit.ts';
 import { execFileOffThread } from './spawnThread.ts';
@@ -451,7 +452,9 @@ export function writeFresh(file: string, text: string, rename = false): void {
   try {
     // One call by path, so that a project's daemon can have it made inside the worker fence (w11555, fenceGuard.ts).
     fs.writeFileSync(tmp, text, { flag: 'wx' });
-    fs.renameSync(tmp, file);
+    // sync-ok: writeFresh is synchronous (daemon callers run it on a worker thread via startCheck); Windows retries transient EPERM/EBUSY while a concurrent reader holds `file` open (w11883)
+    if (process.platform === 'win32') retrySync(() => fs.renameSync(tmp, file));
+    else fs.renameSync(tmp, file); // sync-ok: atomic rename in synchronous writeFresh
   } catch (e) {
     try {
       fs.unlinkSync(tmp);

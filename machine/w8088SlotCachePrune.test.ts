@@ -447,9 +447,14 @@ test("w8088: a clone or refresh that never ends holds back neither the gone sand
   age(gone, 2 * GONE_MS);
   // The first tick's clones' lane never ends; its gone lane does all the same (not awaited: the tick as a whole hangs).
   void caches.tick();
-  await new Promise((r) => setTimeout(r, 50));
+  // w11883: wait for both the clones' lane to enter copy and the gone lane to finish and clear `pruning` (removeAway
+  // renames `gone` away before removeTree and `finally { this.pruning = false }`, so a fixed 50 ms sleep raced with the next tick).
+  const firstTickDone = () =>
+    copies === 1 && !fs.existsSync(gone) && log.some((l) => l.includes("agent7")) && !(caches as unknown as { pruning: boolean }).pruning;
+  for (let i = 0; i < 200 && !firstTickDone(); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(copies, 1, "the first tick is stuck in its copy");
   assert.equal(fs.existsSync(gone), false, "the gone folder went beside the stuck copy");
+  assert.equal((caches as unknown as { pruning: boolean }).pruning, false, "the first tick's gone lane finished");
   // A later tick: it answers, removes another gone folder, and the stuck lane says where it is once STUCK_MS has passed.
   const later = clone(root, "agent8");
   age(later, 2 * GONE_MS);
